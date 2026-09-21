@@ -245,16 +245,29 @@ resolve_index(const char **pn, uint32_t np, const char **un, uint32_t nu,
 {
 	char my[MAX_HOST_NAME_DESC_LENGTH];
 	if (gethostname(my,sizeof(my))) return -1;
-	*tot=np+nu;
-	const char **all=rte_malloc(NULL,*tot*sizeof(char*),0); if(!all) return -1;
+	/* Merge provider_nodes + user_nodes into ONE sorted, deduplicated
+	 * node list. A host may appear in BOTH lists (a node that is
+	 * provider AND user at once): it must occupy exactly one slot,
+	 * otherwise the same physical node gets two peer indexes and the
+	 * shm layout / queue mapping no longer matches across endpoints.
+	 * Sorting makes indexes deterministic: every endpoint passing the
+	 * same NAME SET (in any order) derives identical indexes. */
+	const char **all=rte_malloc(NULL,(np+nu)*sizeof(char*),0); if(!all) return -1;
 	uint32_t k=0;
 	for (uint32_t i=0;i<np;i++)all[k++]=pn[i];
 	for (uint32_t i=0;i<nu;i++)all[k++]=un[i];
-	qsort(all,*tot,sizeof(char*),cmp_node);
-	for (uint32_t i=0;i<*tot;i++){
-		if (names) snprintf(names[i],64,"%s",all[i]);
-		if(!strcmp(all[i],my)){*mi=i;rte_free(all);return 0;}}
-	rte_free(all); return -1;
+	qsort(all,np+nu,sizeof(char*),cmp_node);
+	uint32_t n=0; *mi=UINT32_MAX;
+	for (uint32_t i=0;i<np+nu;i++){
+		if (n && !strcmp(all[i],all[n-1])) continue; /* dedup (sorted) */
+		if (names) snprintf(names[n],64,"%s",all[i]);
+		if (!strcmp(all[i],my)) *mi=n;
+		n++;
+	}
+	rte_free(all);
+	if (*mi>=UB_RING_MAX_NODES || n>UB_RING_MAX_NODES) return -1;
+	*tot=n;
+	return 0;
 }
 
 static int
@@ -281,6 +294,7 @@ rte_ub_ring_provider_init(const char **pn, uint32_t np, const char **un, uint32_
 	char my[MAX_HOST_NAME_DESC_LENGTH]; ubsmem_options_t o; ubsmem_region_attributes_t a;
 	uint32_t mi, tot; char nm[128]; void *sh=NULL; size_t ms, rs, ras; int rc;
 
+	if (nu!=1){UB_RING_LOG(ERR,"exactly one user node required (nu=%u)",nu);rte_errno=EINVAL;return NULL;}
 	if (!pn||!np||np>UB_RING_MAX_NODES||nu>UB_RING_MAX_NODES||!reg||!pre||!sz||!nq||nq>UB_RING_MAX_QUEUES||!qd||!rte_is_power_of_2(qd)){rte_errno=EINVAL;return NULL;}
 	struct rte_ub_ring_handle *h=rte_zmalloc(NULL,sizeof(*h),0); if(!h)return NULL;
 	h->role=UB_RING_ROLE_PROVIDER; snprintf(h->region_name,64,"%s",reg); snprintf(h->shm_prefix,64,"%s",pre);
@@ -292,8 +306,9 @@ rte_ub_ring_provider_init(const char **pn, uint32_t np, const char **un, uint32_
 	UB_RING_LOG(INFO,"provider: %s idx=%u/%u nq=%u qd=%u sz=%zu",my,mi,tot,nq,qd,sz);
 	if ((rc=ubsmem_init_attributes(&o))||(rc=ubsmem_initialize(&o))){UB_RING_LOG(ERR,"ubsmem:%s(%d)",ubs_strerror(rc),rc);goto fail_ub;}
 	memset(&a,0,sizeof(a));a.host_num=tot;
-	for(uint32_t i=0;i<np;i++){strncpy(a.hosts[i].host_name,pn[i],MAX_HOST_NAME_DESC_LENGTH-1);a.hosts[i].affinity=true;}
-	for(uint32_t i=0;i<nu;i++){strncpy(a.hosts[np+i].host_name,un[i],MAX_HOST_NAME_DESC_LENGTH-1);a.hosts[np+i].affinity=true;}
+	/* deduplicated merged node list: every physical node exactly once,
+	 * in the same sorted order on every endpoint */
+	for(uint32_t i=0;i<tot;i++){strncpy(a.hosts[i].host_name,names[i],MAX_HOST_NAME_DESC_LENGTH-1);a.hosts[i].affinity=true;}
 	rc=ubsmem_create_region(reg,0,&a);if(rc!=UBSM_OK&&rc!=UBSM_ERR_ALREADY_EXIST){UB_RING_LOG(ERR,"region:%s(%d)",ubs_strerror(rc),rc);goto fail_ub;}
 	snprintf(nm,128,"%s_%s",pre,my); ubsmem_shmem_deallocate(nm);
 	ubs_mem_provider_t src_loc;
@@ -333,7 +348,7 @@ rte_ub_ring_provider_init(const char **pn, uint32_t np, const char **un, uint32_
 		char pn2[128];snprintf(pn2,128,"%s_%s",pre,pn[i]);ubsmem_shmem_desc_t dl[32];uint32_t dc=32;uint64_t ps=0;
 		ubsmem_shmem_list_lookup(pre,dl,&dc);for(uint32_t k=0;k<dc;k++)if(!strcmp(dl[k].name,pn2)){ps=dl[k].size;break;}if(!ps)continue;
 		void*psh=NULL;if(ubsmem_shmem_map(NULL,ps,PROT_READ|PROT_WRITE,MAP_SHARED,pn2,0,&psh))continue;
-		uint32_t pi=UINT32_MAX;for(uint32_t j=0;j<tot;j++){const char*n=j<np?pn[j]:un[j-np];if(!strcmp(n,pn[i])){pi=j;break;}}if(pi>=UB_RING_MAX_NODES)continue;
+		uint32_t pi=UINT32_MAX;for(uint32_t j=0;j<tot;j++){if(!strcmp(names[j],pn[i])){pi=j;break;}}if(pi>=UB_RING_MAX_NODES)continue;
 		h->peers[pi].shm_base=psh;if(wait_meta((struct ub_ring_metadata*)psh)<0)goto fail_reg;
 		h->peers[pi].total_size=((struct ub_ring_metadata*)psh)->total_size;
 		h->peers[pi].nb_queues=((struct ub_ring_metadata*)psh)->nb_queues;
@@ -382,6 +397,7 @@ rte_ub_ring_user_init(const char **pn, uint32_t np, const char **un, uint32_t nu
 {
 	char my[MAX_HOST_NAME_DESC_LENGTH]; ubsmem_options_t o; ubsmem_region_attributes_t a;
 	uint32_t mi, tot; int rc;
+	if (nu!=1){UB_RING_LOG(ERR,"exactly one user node required (nu=%u)",nu);rte_errno=EINVAL;return NULL;}
 	if (!pn||!np||np>UB_RING_MAX_NODES||nu>UB_RING_MAX_NODES||!reg||!pre||!elt){rte_errno=EINVAL;return NULL;}
 	/* element = 128B ownership header + caller payload, as a 128B
 	 * multiple: every buffer starts on a 128B boundary (given the
@@ -397,8 +413,9 @@ rte_ub_ring_user_init(const char **pn, uint32_t np, const char **un, uint32_t nu
 	UB_RING_LOG(INFO,"user: %s idx=%u/%u elt=%u",my,mi,tot,elt);
 	if ((rc=ubsmem_init_attributes(&o))||(rc=ubsmem_initialize(&o))){UB_RING_LOG(ERR,"ubsmem:%s(%d)",ubs_strerror(rc),rc);goto fail_ub;}
 	memset(&a,0,sizeof(a));a.host_num=tot;
-	for(uint32_t i=0;i<np;i++){strncpy(a.hosts[i].host_name,pn[i],MAX_HOST_NAME_DESC_LENGTH-1);a.hosts[i].affinity=true;}
-	for(uint32_t i=0;i<nu;i++){strncpy(a.hosts[np+i].host_name,un[i],MAX_HOST_NAME_DESC_LENGTH-1);a.hosts[np+i].affinity=true;}
+	/* deduplicated merged node list: every physical node exactly once,
+	 * in the same sorted order on every endpoint */
+	for(uint32_t i=0;i<tot;i++){strncpy(a.hosts[i].host_name,names[i],MAX_HOST_NAME_DESC_LENGTH-1);a.hosts[i].affinity=true;}
 	rc=ubsmem_create_region(reg,0,&a);if(rc!=UBSM_OK&&rc!=UBSM_ERR_ALREADY_EXIST){UB_RING_LOG(ERR,"region:%s(%d)",ubs_strerror(rc),rc);goto fail_ub;}
 	UB_RING_LOG(INFO,"waiting for %u provider shms...",np);
 	if (wait_shms(pre,pn,np)<0){UB_RING_LOG(ERR,"timeout");goto fail_reg;}
@@ -408,13 +425,16 @@ rte_ub_ring_user_init(const char **pn, uint32_t np, const char **un, uint32_t nu
 	if (!h->data_rings) goto fail_reg;
 
 	uint32_t nb_prov=0, pi_arr[UB_RING_MAX_NODES], pq_arr[UB_RING_MAX_NODES];
+	/* Lay out the data rings on EVERY provider shm — including our own
+	 * when this node is both user and provider (dual-role). No self-skip:
+	 * the old "user is never a provider" assumption is gone, and self's
+	 * shm (created by provider_init) maps exactly like any peer's. */
 	for (uint32_t i=0;i<np;i++){
-		if (!strcmp(pn[i],my)) continue;
 		char pn2[128]; snprintf(pn2,128,"%s_%s",pre,pn[i]);
 		ubsmem_shmem_desc_t dl[32];uint32_t dc=32;uint64_t ps=0;
 		ubsmem_shmem_list_lookup(pre,dl,&dc); for(uint32_t k=0;k<dc;k++)if(!strcmp(dl[k].name,pn2)){ps=dl[k].size;break;}if(!ps)continue;
 		void*psh=NULL;if(ubsmem_shmem_map(NULL,ps,PROT_READ|PROT_WRITE,MAP_SHARED,pn2,0,&psh))continue;
-		uint32_t pi=UINT32_MAX;for(uint32_t j=0;j<tot;j++){const char*n=j<np?pn[j]:un[j-np];if(!strcmp(n,pn[i])){pi=j;break;}}if(pi>=UB_RING_MAX_NODES)continue;
+		uint32_t pi=UINT32_MAX;for(uint32_t j=0;j<tot;j++){if(!strcmp(names[j],pn[i])){pi=j;break;}}if(pi>=UB_RING_MAX_NODES)continue;
 		h->peers[pi].shm_base=psh;
 		struct ub_ring_metadata*pm=(struct ub_ring_metadata*)psh;
 		if (wait_meta(pm)<0){UB_RING_LOG(ERR,"meta timeout %s",pn2);goto fail_reg;}
@@ -490,8 +510,6 @@ rte_ub_ring_user_init(const char **pn, uint32_t np, const char **un, uint32_t nu
 		pi_arr[nb_prov]=pi; pq_arr[nb_prov]=h->peers[pi].nb_queues; nb_prov++;
 		UB_RING_LOG(INFO,"data ring %s: %u bufs, local+return",pn2,mx);
 	}
-	h->peers[mi].return_ring=NULL; h->peers[mi].data_buf_area=NULL;
-
 	uint32_t tq=0;for(uint32_t p=0;p<nb_prov;p++)tq+=pq_arr[p];
 	h->total_queues=tq;
 	h->rx_rings=rte_malloc(NULL,tq*sizeof(void*),0);h->tx_rings=rte_malloc(NULL,tq*sizeof(void*),0);
@@ -542,29 +560,83 @@ void
 rte_ub_ring_return_buf(struct rte_ub_ring_handle *h, void *buf)
 {
 	if (!h || !buf) return;
-	/* the provider performing the return uses its OWN return ring;
-	 * the element carries {pi, offset} from the buffer's header, so
-	 * ownership is independent of which ring the buffer passes through */
+	/* Role-aware routing — same rule as free_buf()/return_burst():
+	 * on a USER handle the buffer goes straight back to its owning
+	 * provider's LOCAL data ring (the shared return ring is strictly
+	 * provider→user and is never written from the user side, even on
+	 * a dual-role node where peers[my] is self); on a PROVIDER handle
+	 * the buffer is packed and returned via the CALLING provider's
+	 * own return ring as before */
+	struct ub_ring_buf_hdr *hd = ub_ring_buf_hdr(buf);
+	if (h->data_rings && h->data_rings[hd->node_index]) {
+		void *e = buf_elem(buf);
+		if (rte_ring_mp_enqueue_bulk(h->data_rings[hd->node_index],
+				&e, 1, NULL) != 1)
+			UB_RING_LOSS_ADD("return_buf", 1, "own data ring full");
+		return;
+	}
+	/* provider path: the CALLING provider's own return ring, SPSC —
+	 * only the provider's drain lcore may call (any other caller must
+	 * be serialized with it, e.g. at teardown) */
 	struct rte_ring *rr = own_return_ring(h);
-	if (!rr) return;
+	if (!rr) {
+		UB_RING_LOG(ERR, "return_buf %p: no return ring (leak!)", buf);
+		return;
+	}
 	void *e = buf_elem(buf);
-	rte_ring_sp_enqueue_bulk(rr, &e, 1, NULL);
+	if (rte_ring_sp_enqueue_bulk(rr, &e, 1, NULL) != 1)
+		UB_RING_LOSS_ADD("return_buf", 1, "own return ring full");
 }
 
 void
 rte_ub_ring_return_burst(struct rte_ub_ring_handle *h, void **bufs, uint16_t nb)
 {
 	if (!h || !bufs || !nb) return;
+	/* Role-aware routing: on a USER handle the buffers go straight
+	 * back to their owning providers' LOCAL data rings — never the
+	 * shared return ring (strictly provider→user; writing it from the
+	 * user side would both leak on a pure user and corrupt the SPSC
+	 * ring on a dual-role node). On a PROVIDER handle the batch is
+	 * packed into the calling provider's own return ring as before. */
+	if (h->data_rings) {
+		void *e[nb];
+		for (uint16_t i = 0; i < nb; i++)
+			e[i] = buf_elem(bufs[i]);
+		/* group consecutive same-owner elements into one bulk MP
+		 * enqueue per run (mirror collect_dispatch's grouping) */
+		uint16_t k = 0;
+		while (k < nb) {
+			uint32_t ni = ub_ring_elem_get_node(e[k]);
+			uint16_t run = 1;
+			while (k + run < nb &&
+			       ub_ring_elem_get_node(e[k + run]) == ni)
+				run++;
+			if (!h->data_rings[ni]) {
+				UB_RING_LOG(ERR,
+					"return_burst: no data ring for pi=%u (leak!)",
+					ni);
+				k += run;
+				continue;
+			}
+			uint16_t s = rte_ring_mp_enqueue_bulk(h->data_rings[ni],
+				&e[k], run, NULL);
+			if (s < run)
+				UB_RING_LOSS_ADD("return_burst", run - s, "data ring full");
+			k += run;
+		}
+		UB_RING_FLOW_N("return_burst", nb);
+		return;
+	}
+	/* provider path: one bulk SP enqueue per drain pass instead of one
+	 * CAS per buffer (workers would serialize on the return ring) */
 	struct rte_ring *rr = own_return_ring(h);
 	if (!rr) {
-		UB_RING_FLOW_WARN("return_burst: no own return ring (data ring not synced?)");
+		UB_RING_LOG(ERR, "return_burst: no own return ring (leak!)");
 		return;
 	}
 	void *e[nb];
 	for (uint16_t i = 0; i < nb; i++)
 		e[i] = buf_elem(bufs[i]);
-	/* one bulk SP enqueue per drain pass instead of one CAS
-	 * per buffer (workers would serialize on the return ring) */
 	uint16_t s = rte_ring_sp_enqueue_bulk(rr, e, nb, NULL);
 	if (s < nb)
 		UB_RING_LOSS_ADD("return_burst", nb - s, "own return ring full");
@@ -897,9 +969,17 @@ uint32_t rte_ub_ring_get_total_queues(struct rte_ub_ring_handle *h) { return h?h
 int rte_ub_ring_get_node_index(struct rte_ub_ring_handle *h, uint32_t *i) { if(!h||!i)return -EINVAL;*i=h->my_node_index;return 0; }
 int rte_ub_ring_get_peer_index(struct rte_ub_ring_handle *h, const char *hn, uint32_t *i)
 { if(!h||!hn||!i)return -EINVAL;for(uint32_t j=0;j<h->nb_nodes;j++){if(!strcmp(h->peers[j].node_name,hn)){*i=j;return 0;}}return -ENOENT; }
+int rte_ub_ring_get_node_name(struct rte_ub_ring_handle *h, uint32_t idx, char *buf, uint32_t len)
+{ if(!h||!buf||!len||idx>=h->nb_nodes)return -EINVAL;snprintf(buf,len,"%s",h->peers[idx].node_name);return 0; }
 void rte_ub_ring_fini(struct rte_ub_ring_handle *h) {
 	if (!h) return;
-	for (uint32_t i=0;i<UB_RING_MAX_NODES;i++){if(i==h->my_node_index)continue;if(h->peers[i].shm_base)ubsmem_shmem_unmap(h->peers[i].shm_base,h->peers[i].total_size);}
+	/* provider owns (and deallocates) its own shm in the next block; a
+	 * user-side handle on a dual-role node still unmaps its own provider
+	 * shm here (without deallocating — the provider handle owns it) */
+	for (uint32_t i=0;i<UB_RING_MAX_NODES;i++){
+		if (i==h->my_node_index && h->role==UB_RING_ROLE_PROVIDER) continue;
+		if(h->peers[i].shm_base)ubsmem_shmem_unmap(h->peers[i].shm_base,h->peers[i].total_size);
+	}
 	if(h->role==UB_RING_ROLE_PROVIDER&&h->peers[h->my_node_index].shm_base){ubsmem_shmem_unmap(h->peers[h->my_node_index].shm_base,h->peers[h->my_node_index].total_size);char nm[128],my[MAX_HOST_NAME_DESC_LENGTH];if(!gethostname(my,sizeof(my))){snprintf(nm,128,"%s_%s",h->shm_prefix,my);ubsmem_shmem_deallocate(nm);}}
 	if(h->data_rings){for(uint32_t i=0;i<UB_RING_MAX_NODES;i++)if(h->data_rings[i])rte_ring_free(h->data_rings[i]);rte_free(h->data_rings);}
 	for(uint32_t i=0;i<UB_RING_MAX_NODES;i++)rte_free(h->alloc_caches[i]);

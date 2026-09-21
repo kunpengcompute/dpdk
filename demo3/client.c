@@ -37,8 +37,6 @@
 static volatile sig_atomic_t g_running = 1;
 static struct rte_ub_ring_handle *g_h;
 static uint32_t g_nb_q;
-static const char **g_pn;  /* provider node names, argv order */
-static int g_nb_pn;        /* number of providers */
 
 static void on_sigint(int sig)
 {
@@ -113,11 +111,17 @@ static void join_names(char *buf, size_t sz, const char **v, int n)
 	}
 }
 
-/* provider node name serving global queue q ("?" if out of range) */
+/* provider node name serving global queue q ("?" if out of range).
+ * pi is the index in the MERGED, deduplicated node list — never index
+ * the raw --pn array with it (breaks as soon as a node appears in both
+ * pn and un, or the lists arrive in a different order on each end) */
 static const char *q_provider_name(uint32_t q)
 {
+	static __thread char nm[64];
 	uint32_t pi = rte_ub_ring_queue_to_provider(g_h, q);
-	return (pi < (uint32_t)g_nb_pn) ? g_pn[pi] : "?";
+	if (rte_ub_ring_get_node_name(g_h, pi, nm, sizeof nm) == 0)
+		return nm;
+	return "?";
 }
 
 /* reverse-map global queue q to its index WITHIN the owning provider
@@ -386,7 +390,7 @@ int main(int argc, char **argv)
 		rte_ub_ring_get_total_bufs(h),
 		duration ? "timed" : "Ctrl+C to stop", pns, uns);
 
-	g_h = h; g_nb_q = tq; g_pn = pn; g_nb_pn = nb_pn;
+	g_h = h; g_nb_q = tq;
 
 	/* flush threads: queues split evenly, each queue owned by exactly
 	 * one flush thread (per-queue SP/SC preserved — see farg above) */

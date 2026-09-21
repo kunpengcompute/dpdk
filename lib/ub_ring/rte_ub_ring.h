@@ -142,6 +142,13 @@ enum ub_ring_role {
  * @param nb_providers    Number of provider nodes
  * @param user_nodes      User node hostnames (NULL if nb_users==0)
  * @param nb_users        Number of user nodes
+ *
+ * NOTE: provider_nodes and user_nodes are merged into ONE sorted,
+ * deduplicated node list — a host may appear in both lists (one node
+ * can be provider AND user at once). Node indexes derive from the
+ * sorted list; every endpoint must pass the same node NAME SET (order
+ * does not matter) or the shm layouts will not match.
+ * Exactly ONE user node is required: nb_users must be 1.
  * @param region          ubsmem region name
  * @param shm_prefix      shm name prefix ("{prefix}_{hostname}")
  * @param shm_size        Shared memory size in bytes
@@ -170,6 +177,16 @@ rte_ub_ring_provider_init(const char **provider_nodes, uint32_t nb_providers,
  * @param nb_providers    Number of provider nodes
  * @param user_nodes      User node hostnames (self must be included)
  * @param nb_users        Number of user nodes
+ *
+ * NOTE: provider_nodes and user_nodes are merged into ONE sorted,
+ * deduplicated node list — a host may appear in both lists (one node
+ * can be provider AND user at once). Node indexes derive from the
+ * sorted list; every endpoint must pass the same node NAME SET (order
+ * does not matter) or the shm layouts will not match.
+ * Exactly ONE user node is required: nb_users must be 1. On a
+ * dual-role node (its own name in provider_nodes) the user side
+ * initializes its OWN provider shm's data ring like any other
+ * provider — it is never skipped.
  * @param region          ubsmem region name
  * @param shm_prefix      shm name prefix
  * @param data_elt_size   Size of each data ring buffer element
@@ -188,6 +205,18 @@ rte_ub_ring_user_init(const char **provider_nodes, uint32_t nb_providers,
 int rte_ub_ring_get_node_index(struct rte_ub_ring_handle *h, uint32_t *idx);
 int rte_ub_ring_get_peer_index(struct rte_ub_ring_handle *h,
 			       const char *hostname, uint32_t *idx);
+
+/**
+ * Get a node's hostname by node index (index in the merged,
+ * deduplicated node list — see rte_ub_ring_get_node_index() /
+ * rte_ub_ring_get_peer_index()). Unlike indexing the caller's own
+ * provider array, this is safe once a node appears in BOTH lists or
+ * the lists arrive in a different order on each end.
+ *
+ * @return 0 on success, -EINVAL on error
+ */
+int rte_ub_ring_get_node_name(struct rte_ub_ring_handle *h,
+			      uint32_t idx, char *buf, uint32_t len);
 
 int rte_ub_ring_get_queue_mapping(struct rte_ub_ring_handle *h,
 				  uint32_t provider_node_index,
@@ -237,19 +266,26 @@ void rte_ub_ring_free_elem_cached(struct rte_ub_ring_handle *h,
 				  void *elem);
 
 /**
- * Return a used buffer (provider side). The element enqueued to the
- * return ring is packed {node_index, offset} read from the buffer's
- * 128B header, and the ring used is the CALLING provider's own return
- * ring — independent of which provider owns the buffer.
- * Return rings are SPSC: only the provider's drain lcore may call this
- * (any other caller must be serialized with it, e.g. at teardown).
+ * Return a used buffer. Role-aware routing:
+ *  - user handle: the buffer goes straight back to its owning provider's
+ *    LOCAL data ring (MP, concurrent with collect) — the shared return
+ *    ring is strictly provider→user and is never written from the user
+ *    side, even on a dual-role node.
+ *  - provider handle: packed {node_index, offset} (from the buffer's
+ *    128B header) is enqueued to the CALLING provider's own return ring,
+ *    independent of which provider owns the buffer. Return rings are
+ *    SPSC: only the provider's drain lcore may call this (any other
+ *    caller must be serialized with it, e.g. at teardown).
  */
 void rte_ub_ring_return_buf(struct rte_ub_ring_handle *h, void *buf);
 
 /**
- * Return a batch of used buffers (provider side). Same rules as
- * rte_ub_ring_return_buf() — packed {node_index, offset} elements into
- * the calling provider's own return ring, one bulk SP enqueue per batch.
+ * Return a batch of used buffers. Same role-aware routing as
+ * rte_ub_ring_return_buf(): on a user handle, runs of consecutive
+ * same-owner buffers are bulk-inserted into that provider's local data
+ * ring (one MP enqueue per run); on a provider handle, the batch is
+ * packed into the calling provider's own return ring with one bulk SP
+ * enqueue.
  */
 void rte_ub_ring_return_burst(struct rte_ub_ring_handle *h, void **bufs,
 			      uint16_t nb);
