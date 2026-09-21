@@ -2,7 +2,8 @@
  * Client — N send lcores + 1 flush lcore + collect 2-stage pipeline
  * (fetch + dispatch), continuous TX with per-second rate output on
  * every lcore.
- * Run: ./client --no-huge -l 1-6 --ns=2 --pktlen=500 [--f=1] [--pn=a,b] [--un=c,d] [--time=10]
+ * Run: ./client --no-huge -l 1-6 --ns=2 --pktlen=500 [--f=1] [--region=r]
+ *      [--prefix=p] [--pn=a,b] [--un=c,d] [--time=10]
  *      ns     = number of sender lcores (any value vs server queues:
  *               ns <= nq → contiguous queue blocks, RR within block;
  *               ns >  nq → sender s shares queue s % nq)
@@ -16,6 +17,7 @@
  *      time   = run duration in seconds (0 = run until Ctrl+C)
  *      pn/un  = UB provider/user node names: comma-separated list or
  *               repeated --pn/--un (must match the server)
+ *      region/prefix = ubsmem region name / shm name prefix (must match server)
  */
 #include <stdio.h>
 #include <stdlib.h>
@@ -377,6 +379,9 @@ int main(int argc, char **argv)
 				      "master");
 	int nb_un = app_opt_strs(&argc, argv, "--un", un, UB_RING_MAX_NODES,
 				      "worker1");
+	const char *region[1], *prefix[1];
+	app_opt_strs(&argc, argv, "--region", region, 1, "region1");
+	app_opt_strs(&argc, argv, "--prefix", prefix, 1, "ubring");
 	rte_eal_init(argc, argv);
 	signal(SIGINT, on_sigint);
 	signal(SIGTERM, on_sigint);
@@ -395,7 +400,7 @@ int main(int argc, char **argv)
 
 	uint32_t elt = sizeof(struct rte_mbuf) + RTE_MBUF_DEFAULT_BUF_SIZE;
 	struct rte_ub_ring_handle *h = rte_ub_ring_user_init(
-		pn, nb_pn, un, nb_un, "region1", "ubring", elt);
+		pn, nb_pn, un, nb_un, region[0], prefix[0], elt);
 	int mrc = rte_ub_ring_enable_mpmc(h);
 	if (mrc) {
 		fprintf(stderr,

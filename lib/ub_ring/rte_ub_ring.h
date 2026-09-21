@@ -154,6 +154,8 @@ enum ub_ring_role {
  * @param shm_size        Shared memory size in bytes
  * @param nb_queues       Number of queues per direction
  * @param queue_depth     Ring element count (must be power of 2)
+ * @param socket_id       ubsmem socket id for this provider's own shm allocation
+ * @param numa_id         ubsmem numa id for this provider's own shm allocation
  * @return handle on success, NULL on error
  */
 struct rte_ub_ring_handle *
@@ -161,7 +163,8 @@ rte_ub_ring_provider_init(const char **provider_nodes, uint32_t nb_providers,
 			  const char **user_nodes, uint32_t nb_users,
 			  const char *region, const char *shm_prefix,
 			  size_t shm_size, uint32_t nb_queues,
-			  uint32_t queue_depth);
+			  uint32_t queue_depth, uint32_t socket_id,
+			  uint32_t numa_id);
 
 /* ================================================================
  *  User API

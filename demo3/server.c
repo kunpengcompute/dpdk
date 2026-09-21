@@ -10,10 +10,13 @@
  * all worker returns funnel through ret_stage to keep a single SP
  * producer. No ethdev, no mbuf, no mempool.
  *
- * Run: ./server --no-huge -l 1-6 --nq=4 [--pn=a,b] [--un=c,d] [--time=10]
- *      nq   = number of queues/workers (needs nq+1 lcores: workers+drain)
- *      pn/un = UB provider/user node names (must match the client)
- *      time = run duration in seconds (0 = run until Ctrl+C)
+ * Run: ./server --no-huge -l 1-6 --nq=4 [--region=r] [--prefix=p]
+ *      [--socket=n] [--numa=n] [--pn=a,b] [--un=c,d] [--time=10]
+ *      nq     = number of queues/workers (needs nq+1 lcores: workers+drain)
+ *      region/prefix = ubsmem region name / shm name prefix (must match client)
+ *      socket/numa = ubsmem socket/numa id for this node's shm allocation
+ *      pn/un  = UB provider/user node names (must match the client)
+ *      time   = run duration in seconds (0 = run until Ctrl+C)
  */
 #include <stdio.h>
 #include <stdlib.h>
@@ -223,6 +226,11 @@ int main(int argc, char **argv)
 				      "master");
 	int nb_un = app_opt_strs(&argc, argv, "--un", un, UB_RING_MAX_NODES,
 				      "worker1");
+	uint32_t socket_id = app_opt_uint(&argc, argv, "--socket", 0);
+	uint32_t numa_id   = app_opt_uint(&argc, argv, "--numa", 0);
+	const char *region[1], *prefix[1];
+	app_opt_strs(&argc, argv, "--region", region, 1, "region1");
+	app_opt_strs(&argc, argv, "--prefix", prefix, 1, "ubring");
 	rte_eal_init(argc, argv);
 	signal(SIGINT, on_sigint);
 	signal(SIGTERM, on_sigint);
@@ -241,12 +249,15 @@ int main(int argc, char **argv)
 	join_names(pns, sizeof pns, pn, nb_pn);
 	join_names(uns, sizeof uns, un, nb_un);
 	printf("\n===== Server (demo3: %u queues, %u workers + 1 drain, %s, "
+		"region=%s prefix=%s socket=%u numa=%u, "
 		"pn=[%s] un=[%s]) =====\n\n",
-		g_nq, g_nq, duration ? "timed" : "Ctrl+C to stop", pns, uns);
+		g_nq, g_nq, duration ? "timed" : "Ctrl+C to stop",
+		region[0], prefix[0], socket_id, numa_id, pns, uns);
 
 	g_h = rte_ub_ring_provider_init(
-		pn, nb_pn, un, nb_un, "region1", "ubring",
-		4UL * 1024 * 1024 * 1024, g_nq, 1024 * 1024);
+		pn, nb_pn, un, nb_un, region[0], prefix[0],
+		4UL * 1024 * 1024 * 1024, g_nq, 1024 * 1024,
+		socket_id, numa_id);
 	if (!g_h) {
 		fprintf(stderr, "rte_ub_ring_provider_init FAILED\n");
 		return 1;

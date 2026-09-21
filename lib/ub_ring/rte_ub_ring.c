@@ -289,7 +289,8 @@ wait_shms(const char *pre, const char **pn, uint32_t np)
 
 struct rte_ub_ring_handle *
 rte_ub_ring_provider_init(const char **pn, uint32_t np, const char **un, uint32_t nu,
-	const char *reg, const char *pre, size_t sz, uint32_t nq, uint32_t qd)
+	const char *reg, const char *pre, size_t sz, uint32_t nq, uint32_t qd,
+	uint32_t socket_id, uint32_t numa_id)
 {
 	char my[MAX_HOST_NAME_DESC_LENGTH]; ubsmem_options_t o; ubsmem_region_attributes_t a;
 	uint32_t mi, tot; char nm[128]; void *sh=NULL; size_t ms, rs, ras; int rc;
@@ -313,8 +314,8 @@ rte_ub_ring_provider_init(const char **pn, uint32_t np, const char **un, uint32_
 	snprintf(nm,128,"%s_%s",pre,my); ubsmem_shmem_deallocate(nm);
 	ubs_mem_provider_t src_loc;
 	strncpy(src_loc.host_name, my, MAX_HOST_NAME_DESC_LENGTH - 1);
-	src_loc.socket_id = 0;
-	src_loc.numa_id   = 0;
+	src_loc.socket_id = socket_id;
+	src_loc.numa_id   = numa_id;
 	src_loc.port_id   = UINT32_MAX;
 	if((rc=ubsmem_shmem_allocate_with_provider(&src_loc,nm,sz,0600,UBSM_FLAG_ONLY_IMPORT_NONCACHE|UBSM_FLAG_WR_DELAY_COMP|UBSM_FLAG_MMAP_HUGETLB_PMD))){UB_RING_LOG(ERR,"alloc:%s(%d)",ubs_strerror(rc),rc);goto fail_reg;}
 	if((rc=ubsmem_shmem_map(NULL,sz,PROT_READ|PROT_WRITE,MAP_SHARED,nm,0,&sh))){UB_RING_LOG(ERR,"map:%s(%d)",ubs_strerror(rc),rc);goto fail_reg;}

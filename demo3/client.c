@@ -9,7 +9,8 @@
  * returns it; the element flows back through return ring → mid ring →
  * local data ring and is reused. Zero data-region writes, zero memcpy.
  *
- * Run: ./client --no-huge -l 1-6 --ns=2 [--f=1] [--elt=128] [--pn=a,b] [--un=c,d] [--time=10]
+ * Run: ./client --no-huge -l 1-6 --ns=2 [--f=1] [--elt=128]
+ *      [--region=r] [--prefix=p] [--pn=a,b] [--un=c,d] [--time=10]
  *      ns    = sender lcore count (queue split identical to demo2:
  *              ns <= tq → contiguous blocks + RR; ns > tq → share q = s % tq)
  *      f     = flush lcore count (each queue owned by exactly one flush
@@ -20,6 +21,7 @@
  *              buffers (mx) → shadow_tx per queue = 2×mx×8B ≈ 128MB
  *              local memory; lower it (or pass a bigger --elt) if the
  *              local hugepages budget is tight.
+ *      region/prefix = ubsmem region name / shm name prefix (must match server)
  *      pn/un = UB provider/user node names (must match the server)
  *      time  = run duration in seconds (0 = run until Ctrl+C)
  */
@@ -341,6 +343,9 @@ int main(int argc, char **argv)
 				      "master");
 	int nb_un = app_opt_strs(&argc, argv, "--un", un, UB_RING_MAX_NODES,
 				      "worker1");
+	const char *region[1], *prefix[1];
+	app_opt_strs(&argc, argv, "--region", region, 1, "region1");
+	app_opt_strs(&argc, argv, "--prefix", prefix, 1, "ubring");
 	rte_eal_init(argc, argv);
 	signal(SIGINT, on_sigint);
 	signal(SIGTERM, on_sigint);
@@ -358,7 +363,7 @@ int main(int argc, char **argv)
 	}
 
 	struct rte_ub_ring_handle *h = rte_ub_ring_user_init(
-		pn, nb_pn, un, nb_un, "region1", "ubring", elt);
+		pn, nb_pn, un, nb_un, region[0], prefix[0], elt);
 	if (!h) {
 		fprintf(stderr, "rte_ub_ring_user_init FAILED: rte_errno=%d (%s)\n",
 			rte_errno, rte_strerror(rte_errno));
