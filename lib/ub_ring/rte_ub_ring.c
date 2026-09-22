@@ -304,6 +304,20 @@ rte_ub_ring_provider_init(const char **pn, uint32_t np, const char **un, uint32_
 	h->nb_nodes=tot; h->my_node_index=mi;
 	for (uint32_t j=0;j<tot;j++) snprintf(h->peers[j].node_name,64,"%s",names[j]);
 	if (gethostname(my,sizeof(my)))goto fail;
+	/* fast-fail: this provider's own hostname must be listed in
+	 * provider_nodes — otherwise the user side never maps our shm and
+	 * the DATA_RING_READY wait below would stall until timeout */
+	{
+		uint32_t pself = 0;
+		for (uint32_t i = 0; i < np; i++)
+			if (!strcmp(pn[i], my)) { pself = 1; break; }
+		if (!pself) {
+			UB_RING_LOG(ERR, "this node '%s' is not in provider_nodes "
+				"(pn/un mismatch)", my);
+			rte_errno = EINVAL;
+			goto fail;
+		}
+	}
 	UB_RING_LOG(INFO,"provider: %s idx=%u/%u nq=%u qd=%u sz=%zu",my,mi,tot,nq,qd,sz);
 	if ((rc=ubsmem_init_attributes(&o))||(rc=ubsmem_initialize(&o))){UB_RING_LOG(ERR,"ubsmem:%s(%d)",ubs_strerror(rc),rc);goto fail_ub;}
 	memset(&a,0,sizeof(a));a.host_num=tot;
@@ -351,6 +365,26 @@ rte_ub_ring_provider_init(const char **pn, uint32_t np, const char **un, uint32_
 		void*psh=NULL;if(ubsmem_shmem_map(NULL,ps,PROT_READ|PROT_WRITE,MAP_SHARED,pn2,0,&psh))continue;
 		uint32_t pi=UINT32_MAX;for(uint32_t j=0;j<tot;j++){if(!strcmp(names[j],pn[i])){pi=j;break;}}if(pi>=UB_RING_MAX_NODES)continue;
 		h->peers[pi].shm_base=psh;if(wait_meta((struct ub_ring_metadata*)psh)<0)goto fail_reg;
+		{
+			/* handshake: the peer's shm metadata must agree with THIS
+			 * endpoint's merged node list — the same node NAME SET on
+			 * every endpoint yields the same nb_nodes, and the peer's
+			 * node_index must equal this endpoint's index for that name
+			 * (write_meta records the peer's own index). A mismatch
+			 * means the pn/un sets differ across endpoints: the shm
+			 * layouts would not match — fail now instead of corrupting */
+			struct ub_ring_metadata *pm2 = (struct ub_ring_metadata *)psh;
+			if (pm2->nb_nodes != tot || pm2->node_index != pi ||
+			    strcmp(pm2->node_name, pn[i]) != 0) {
+				UB_RING_LOG(ERR, "peer %s handshake mismatch: "
+					"meta(nb=%u idx=%u name=%s) != local(nb=%u "
+					"idx=%u) — pn/un sets differ across endpoints",
+					pn2, pm2->nb_nodes, pm2->node_index,
+					pm2->node_name, tot, pi);
+				rte_errno = EINVAL;
+				goto fail_reg;
+			}
+		}
 		h->peers[pi].total_size=((struct ub_ring_metadata*)psh)->total_size;
 		h->peers[pi].nb_queues=((struct ub_ring_metadata*)psh)->nb_queues;
 		h->peers[pi].return_ring=NULL; h->peers[pi].data_buf_area=NULL;
@@ -411,6 +445,16 @@ rte_ub_ring_user_init(const char **pn, uint32_t np, const char **un, uint32_t nu
 	h->nb_nodes=tot; h->my_node_index=mi;
 	for (uint32_t j=0;j<tot;j++) snprintf(h->peers[j].node_name,64,"%s",names[j]);
 	if (gethostname(my,sizeof(my)))goto fail;
+	/* this node must BE the designated user node: user_init maps shms
+	 * and lays out data rings as the user side of the topology, so a
+	 * process on any other host (e.g. a provider-side process calling
+	 * user_init by mistake) must not proceed */
+	if (strcmp(my, un[0])) {
+		UB_RING_LOG(ERR, "this node is '%s', not the required user node '%s'",
+			my, un[0]);
+		rte_errno = EINVAL;
+		goto fail;
+	}
 	UB_RING_LOG(INFO,"user: %s idx=%u/%u elt=%u",my,mi,tot,elt);
 	if ((rc=ubsmem_init_attributes(&o))||(rc=ubsmem_initialize(&o))){UB_RING_LOG(ERR,"ubsmem:%s(%d)",ubs_strerror(rc),rc);goto fail_ub;}
 	memset(&a,0,sizeof(a));a.host_num=tot;
@@ -439,6 +483,25 @@ rte_ub_ring_user_init(const char **pn, uint32_t np, const char **un, uint32_t nu
 		h->peers[pi].shm_base=psh;
 		struct ub_ring_metadata*pm=(struct ub_ring_metadata*)psh;
 		if (wait_meta(pm)<0){UB_RING_LOG(ERR,"meta timeout %s",pn2);goto fail_reg;}
+		{
+			/* handshake: the provider's shm metadata must agree with THIS
+			 * endpoint's merged node list — same node NAME SET on every
+			 * endpoint yields the same nb_nodes, and the provider's
+			 * node_index must equal this endpoint's index for that name
+			 * (write_meta records the provider's own index). A mismatch
+			 * means the pn/un sets differ across endpoints: the shm
+			 * layouts would not match — fail now instead of corrupting */
+			if (pm->nb_nodes != tot || pm->node_index != pi ||
+			    strcmp(pm->node_name, pn[i]) != 0) {
+				UB_RING_LOG(ERR, "provider %s handshake mismatch: "
+					"meta(nb=%u idx=%u name=%s) != local(nb=%u "
+					"idx=%u) — pn/un sets differ across endpoints",
+					pn2, pm->nb_nodes, pm->node_index,
+					pm->node_name, tot, pi);
+				rte_errno = EINVAL;
+				goto fail_reg;
+			}
+		}
 		/* cache metadata locally — no shm reads after init */
 		h->peers[pi].total_size=pm->total_size;
 		h->peers[pi].nb_queues=pm->nb_queues;
@@ -510,6 +573,15 @@ rte_ub_ring_user_init(const char **pn, uint32_t np, const char **un, uint32_t nu
 		pm->state|=UB_RING_STATE_DATA_RING_READY;
 		pi_arr[nb_prov]=pi; pq_arr[nb_prov]=h->peers[pi].nb_queues; nb_prov++;
 		UB_RING_LOG(INFO,"data ring %s: %u bufs, local+return",pn2,mx);
+	}
+	/* every declared provider must have been mapped and initialized —
+	 * a silently skipped provider (map failure, stale shm) would leave
+	 * its queues absent from this endpoint's topology */
+	if (nb_prov != np) {
+		UB_RING_LOG(ERR, "only %u/%u provider shms initialized "
+			"(pn/un mismatch?)", nb_prov, np);
+		rte_errno = EINVAL;
+		goto fail_reg;
 	}
 	uint32_t tq=0;for(uint32_t p=0;p<nb_prov;p++)tq+=pq_arr[p];
 	h->total_queues=tq;

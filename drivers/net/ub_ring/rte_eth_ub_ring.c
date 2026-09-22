@@ -144,16 +144,24 @@ static void *enc(struct rte_mbuf *m, uint32_t pi_pref, uint32_t elt_size,
 	if (elt_size >= need)
 		buf = rte_ub_ring_alloc_buf(h, pi);
 	if (!buf) {
-		for (uint32_t c = 0; c < UB_RING_MAX_NODES; c++) {
-			uint32_t esz;
-			if (c == pi_pref)
-				continue;
-			/* cold path: skip nodes without a data ring */
-			esz = rte_ub_ring_get_data_elt_size(h, c);
-			if (esz == 0 || esz < need)
-				continue;
-			buf = rte_ub_ring_alloc_buf(h, c);
-			if (buf) { pi = c; break; }
+		/* a queue targeting THIS node's own provider must stay on its
+		 * own data ring: borrowed buffers would take the slow remote
+		 * return path and drag the fast local loop down with them.
+		 * Remote-targeted queues may still borrow anywhere. */
+		uint32_t pi_my;
+		if (rte_ub_ring_get_node_index(h, &pi_my) == 0 &&
+		    pi_pref != pi_my) {
+			for (uint32_t c = 0; c < UB_RING_MAX_NODES; c++) {
+				uint32_t esz;
+				if (c == pi_pref)
+					continue;
+				/* cold path: skip nodes without a data ring */
+				esz = rte_ub_ring_get_data_elt_size(h, c);
+				if (esz == 0 || esz < need)
+					continue;
+				buf = rte_ub_ring_alloc_buf(h, c);
+				if (buf) { pi = c; break; }
+			}
 		}
 	}
 	if (!buf) return NULL;

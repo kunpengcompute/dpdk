@@ -148,7 +148,11 @@ enum ub_ring_role {
  * can be provider AND user at once). Node indexes derive from the
  * sorted list; every endpoint must pass the same node NAME SET (order
  * does not matter) or the shm layouts will not match.
- * Exactly ONE user node is required: nb_users must be 1.
+ * Exactly ONE user node is required: nb_users must be 1, and this
+ * provider's own hostname must be in provider_nodes (validated at
+ * init). The provider also validates each mapped peer's shm metadata
+ * (nb_nodes/node_index/node_name) against its own merged list during
+ * the handshake and fails fast on mismatch.
  * @param region          ubsmem region name
  * @param shm_prefix      shm name prefix ("{prefix}_{hostname}")
  * @param shm_size        Shared memory size in bytes
@@ -186,10 +190,16 @@ rte_ub_ring_provider_init(const char **provider_nodes, uint32_t nb_providers,
  * can be provider AND user at once). Node indexes derive from the
  * sorted list; every endpoint must pass the same node NAME SET (order
  * does not matter) or the shm layouts will not match.
- * Exactly ONE user node is required: nb_users must be 1. On a
- * dual-role node (its own name in provider_nodes) the user side
- * initializes its OWN provider shm's data ring like any other
- * provider — it is never skipped.
+ * Exactly ONE user node is required: nb_users must be 1, and it must be
+ * THIS host's hostname — user_init validates that gethostname() matches
+ * user_nodes[0] and fails with EINVAL otherwise (a provider-side process
+ * calling user_init is a topology error). During the handshake it also
+ * validates every mapped provider's shm metadata (nb_nodes/node_index/
+ * node_name) against its own merged list and fails fast on mismatch,
+ * and requires that all provider_nodes materialized (nb_prov == np).
+ * On a dual-role node (its own name in provider_nodes) the user side
+ * initializes its OWN provider shm's data ring like any other provider
+ * — it is never skipped.
  * @param region          ubsmem region name
  * @param shm_prefix      shm name prefix
  * @param data_elt_size   Size of each data ring buffer element
