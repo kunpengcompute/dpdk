@@ -239,10 +239,41 @@ int main(int argc, char **argv)
 	struct rte_ub_ring_handle *h = rte_ub_ring_provider_init(
 		pn, nb_pn, un, nb_un, region[0], prefix[0],
 		4UL*1024*1024*1024, g_nq, 1024*1024, socket_id, numa_id);
+	if (!h) {
+		fprintf(stderr, "rte_ub_ring_provider_init FAILED: "
+			"rte_errno=%d (%s) — is the user node up?\n",
+			rte_errno, rte_strerror(rte_errno));
+		rte_eal_cleanup();
+		return 1;
+	}
 	int pid = rte_eth_ub_ring_attach("server_eth", h);
+	if (pid < 0) {
+		fprintf(stderr, "rte_eth_ub_ring_attach FAILED: "
+			"rte_errno=%d (%s)\n", rte_errno,
+			rte_strerror(rte_errno));
+		rte_ub_ring_fini(h);
+		rte_eal_cleanup();
+		return 1;
+	}
 	struct rte_eth_conf c = { .rxmode = { .max_lro_pkt_size = RTE_ETHER_MAX_LEN } };
-	rte_eth_dev_configure(pid, g_nq, g_nq, &c);
-	rte_eth_dev_start(pid);
+	if (rte_eth_dev_configure(pid, g_nq, g_nq, &c) < 0) {
+		fprintf(stderr, "rte_eth_dev_configure FAILED: "
+			"rte_errno=%d (%s)\n", rte_errno,
+			rte_strerror(rte_errno));
+		rte_eth_dev_close(pid);
+		rte_ub_ring_fini(h);
+		rte_eal_cleanup();
+		return 1;
+	}
+	if (rte_eth_dev_start(pid) < 0) {
+		fprintf(stderr, "rte_eth_dev_start FAILED: "
+			"rte_errno=%d (%s)\n", rte_errno,
+			rte_strerror(rte_errno));
+		rte_eth_dev_close(pid);
+		rte_ub_ring_fini(h);
+		rte_eal_cleanup();
+		return 1;
+	}
 
 	struct targ ta[UB_RING_MAX_QUEUES];
 	int dpid = pid;

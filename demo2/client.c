@@ -401,20 +401,53 @@ int main(int argc, char **argv)
 	uint32_t elt = sizeof(struct rte_mbuf) + RTE_MBUF_DEFAULT_BUF_SIZE;
 	struct rte_ub_ring_handle *h = rte_ub_ring_user_init(
 		pn, nb_pn, un, nb_un, region[0], prefix[0], elt);
+	if (!h) {
+		fprintf(stderr, "rte_ub_ring_user_init FAILED: "
+			"rte_errno=%d (%s) — are the provider nodes up?\n",
+			rte_errno, rte_strerror(rte_errno));
+		rte_eal_cleanup();
+		return 1;
+	}
 	int mrc = rte_ub_ring_enable_mpmc(h);
 	if (mrc) {
 		fprintf(stderr,
 			"rte_ub_ring_enable_mpmc FAILED: rc=%d rte_errno=%d (%s)\n",
 			mrc, rte_errno, rte_strerror(rte_errno));
+		rte_ub_ring_fini(h);
+		rte_eal_cleanup();
 		return 1;
 	}
 	printf("MPMC pipeline OK (shadow_tx/shadow_rx/collect_mid created)\n");
 	int pid = rte_eth_ub_ring_attach("client_eth", h);
+	if (pid < 0) {
+		fprintf(stderr, "rte_eth_ub_ring_attach FAILED: "
+			"rte_errno=%d (%s)\n", rte_errno,
+			rte_strerror(rte_errno));
+		rte_ub_ring_fini(h);
+		rte_eal_cleanup();
+		return 1;
+	}
 
 	struct rte_eth_conf c = { .rxmode = { .max_lro_pkt_size = RTE_ETHER_MAX_LEN } };
 	uint32_t tq = rte_ub_ring_get_total_queues(h);
-	rte_eth_dev_configure(pid, tq, tq, &c);
-	rte_eth_dev_start(pid);
+	if (rte_eth_dev_configure(pid, tq, tq, &c) < 0) {
+		fprintf(stderr, "rte_eth_dev_configure FAILED: "
+			"rte_errno=%d (%s)\n", rte_errno,
+			rte_strerror(rte_errno));
+		rte_eth_dev_close(pid);
+		rte_ub_ring_fini(h);
+		rte_eal_cleanup();
+		return 1;
+	}
+	if (rte_eth_dev_start(pid) < 0) {
+		fprintf(stderr, "rte_eth_dev_start FAILED: "
+			"rte_errno=%d (%s)\n", rte_errno,
+			rte_strerror(rte_errno));
+		rte_eth_dev_close(pid);
+		rte_ub_ring_fini(h);
+		rte_eal_cleanup();
+		return 1;
+	}
 
 	char pns[512] = "", uns[512] = "";
 	join_names(pns, sizeof pns, pn, nb_pn);
