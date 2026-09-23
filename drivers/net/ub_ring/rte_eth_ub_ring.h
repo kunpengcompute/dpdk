@@ -3,6 +3,7 @@
 #ifndef RTE_ETH_UB_RING_H
 #define RTE_ETH_UB_RING_H
 
+#include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <rte_ethdev.h>
@@ -39,6 +40,23 @@ int rte_eth_ub_ring_attach(const char *name, struct rte_ub_ring_handle *h);
  *         (0 = nothing to drain / idle)
  */
 unsigned int rte_eth_ub_ring_drain(int port_id);
+
+/**
+ * Set the wire-format headroom mode for this port (TX path).
+ *
+ * When false (default) the payload is packed right after the mbuf
+ * header — the headroom gap (data_off) is NOT copied into the shared
+ * buffer, shrinking the remote write by data_off bytes per packet.
+ * When true, the legacy layout (header + headroom gap + payload) is
+ * kept. The copied header always describes its own layout, so the RX
+ * side needs no knowledge of this mode.
+ * Call after rte_eth_ub_ring_attach(), before rte_eth_dev_start().
+ *
+ * @param port_id        port returned by rte_eth_ub_ring_attach()
+ * @param use_headroom   true = keep copying the headroom gap
+ * @return 0 on success, -EINVAL on bad port
+ */
+int rte_eth_ub_ring_set_headroom(int port_id, bool use_headroom);
 
 #ifdef __cplusplus
 }

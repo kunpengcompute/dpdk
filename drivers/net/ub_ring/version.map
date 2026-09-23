@@ -3,6 +3,7 @@ DPDK_25 {
 
 	rte_eth_ub_ring_attach;
 	rte_eth_ub_ring_drain;
+	rte_eth_ub_ring_set_headroom;
 
 	local: *;
 };

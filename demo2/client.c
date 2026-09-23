@@ -427,6 +427,18 @@ int main(int argc, char **argv)
 		rte_eal_cleanup();
 		return 1;
 	}
+	/* wire format: do NOT copy the mbuf headroom gap into the shared
+	 * buffer (default) — the payload is packed right after the header,
+	 * shrinking the remote write by data_off bytes per packet. Hardcoded
+	 * for this demo; the PMD API is rte_eth_ub_ring_set_headroom().
+	 * Must run after attach, before rte_eth_dev_start(). */
+	if (rte_eth_ub_ring_set_headroom(pid, false)) {
+		fprintf(stderr, "rte_eth_ub_ring_set_headroom FAILED\n");
+		rte_eth_dev_close(pid);
+		rte_ub_ring_fini(h);
+		rte_eal_cleanup();
+		return 1;
+	}
 
 	struct rte_eth_conf c = { .rxmode = { .max_lro_pkt_size = RTE_ETHER_MAX_LEN } };
 	uint32_t tq = rte_ub_ring_get_total_queues(h);

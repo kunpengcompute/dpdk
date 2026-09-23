@@ -93,6 +93,16 @@ struct ub_ring_eth_internals {
 	struct rte_ub_ring_handle *ub_ring_h;
 	struct rte_mempool *dummy_pool;
 	struct rte_ether_addr address;
+	/* PMD wire-format toggle (TX path): when false (default) the
+	 * payload is packed right after the mbuf header — the headroom gap
+	 * (data_off) is NOT copied into the shared buffer, shrinking the
+	 * remote write by data_off bytes per packet. When true, the legacy
+	 * layout (header + headroom gap + payload) is kept. The copied
+	 * header always describes its own layout, so the RX side needs no
+	 * knowledge of this mode. Set via rte_eth_ub_ring_set_headroom()
+	 * after attach; cached as a plain field so the TX hot path (see
+	 * enc()) never takes a call. */
+	bool use_headroom;
 };
 
 static inline void
@@ -118,17 +128,27 @@ enc_copy64(void *dst, const void *src, uint32_t nb)
 }
 
 
-static void *enc(struct rte_mbuf *m, uint32_t pi_pref, uint32_t elt_size,
-		 struct rte_ub_ring_handle *h)
+static void *enc(struct rte_mbuf *m, uint32_t pi_pref,
+		 struct ub_ring_eth_queue *rq)
 {
+	/* PMD-level wire-format properties live in the internals (set via
+	 * rte_eth_ub_ring_set_headroom() after attach) — read once here,
+	 * no per-call args */
+	struct ub_ring_eth_internals *in = rq->internals;
+	struct rte_ub_ring_handle *h = in->ub_ring_h;
+	uint32_t elt_size = rq->elt_size;
+	bool use_headroom = in->use_headroom;
+
 	/* copy only header + priv + headroom + data (no tailroom), rounded
 	 * UP to 64B: the shm buffers sit in a NONCACHE region, so a
-	 * partial cacheline tail would trigger an extra remote
-	 * transaction on the fabric. The capacity check below uses the
-	 * same aligned size so the copy never crosses into the next
-	 * element */
-	uint32_t need = RTE_ALIGN_CEIL(sizeof(struct rte_mbuf) +
-			m->priv_size + m->data_off + m->data_len, 64);
+	 * partial cacheline tail would trigger an extra remote transaction
+	 * on the fabric. The capacity check below uses the same aligned
+	 * size so the copy never crosses into the next element. The
+	 * headroom gap always stays in the wire layout (the copied
+	 * header's data_off describes it), but without headroom the gap is
+	 * not written — the copy skips data_off bytes per packet. */
+	uint32_t hdr = sizeof(struct rte_mbuf) + m->priv_size;
+	uint32_t need = RTE_ALIGN_CEIL(hdr + m->data_off + m->data_len, 64);
 
 	/*
 	 * Try the target provider's data ring first; if exhausted, fall
@@ -171,7 +191,7 @@ static void *enc(struct rte_mbuf *m, uint32_t pi_pref, uint32_t elt_size,
 	 * shm header's next field must carry, so no re-pack here */
 	void *child = NULL;
 	if (m->next) {
-		child = enc(m->next, pi, elt_size, h);
+		child = enc(m->next, pi, rq);
 		if (!child) { rte_ub_ring_free_buf(h, buf); return NULL; }
 	}
 
@@ -205,7 +225,21 @@ static void *enc(struct rte_mbuf *m, uint32_t pi_pref, uint32_t elt_size,
 	 * back); next stays 0, which now IS the NULL terminator */
 	((struct rte_mbuf *)buf)->refcnt = 1;
 #else
-	enc_copy64(buf, m, need);
+	if (use_headroom) {
+		enc_copy64(buf, m, need);
+	} else {
+		/* no-headroom wire format: header+priv and payload are copied
+		 * as two 64B-aligned segments, skipping the data_off headroom
+		 * gap — the remote write shrinks by data_off bytes per packet
+		 * while the wire layout stays identical. The copied header's
+		 * data_off is preserved, so dec() locates the payload exactly
+		 * as before and needs no knowledge of this mode. Requires
+		 * hdr + data_off to be 64B-multiple — standard pools give
+		 * 128B header + 128B data_off. */
+		enc_copy64(buf, m, hdr);
+		enc_copy64((char *)buf + hdr + m->data_off, (char *)m + hdr + m->data_off,
+				RTE_ALIGN_CEIL(m->data_len, 64));
+	}
 #endif
 
 	m->next = save_next;
@@ -388,7 +422,7 @@ static uint16_t eth_tx(void *q, struct rte_mbuf **m, uint16_t nb) {
 	 * the send path enqueues them as-is, no second encoding */
 	void *elems[nb]; uint16_t c=0;
 	for(uint16_t i=0;i<nb;i++){
-		void *e=enc(m[i],rq->provider_index,rq->elt_size,h);
+		void *e=enc(m[i],rq->provider_index,rq);
 		if(!e)break;
 		elems[c++]=e;
 	}
@@ -457,6 +491,9 @@ vdev_probe(struct rte_vdev_device *vdev)
 	uint32_t nq = rte_ub_ring_get_total_queues(h);
 	struct ub_ring_eth_internals *in = rte_zmalloc_socket(NULL, sizeof(*in), 0, rte_socket_id());
 	if (!in) return -ENOMEM; in->ub_ring_h = h; in->dummy_pool = mkp(h);
+	in->use_headroom = false; /* default wire format: payload packed
+				    * without the headroom gap; toggle via
+				    * rte_eth_ub_ring_set_headroom() */
 	if (!in->dummy_pool) {
 		UB_RING_ETH_LOG(ERR, "vdev_probe: dummy pool creation failed "
 			"(see mkp log above) — aborting probe; the data path "
@@ -546,4 +583,17 @@ rte_eth_ub_ring_drain(int port_id)
 		return 0;
 	struct ub_ring_eth_internals *in = d->data->dev_private;
 	return drn(in->dummy_pool, in->ub_ring_h);
+}
+
+int
+rte_eth_ub_ring_set_headroom(int port_id, bool use_headroom)
+{
+	if (port_id < 0 || port_id >= RTE_MAX_ETHPORTS)
+		return -EINVAL;
+	struct rte_eth_dev *d = &rte_eth_devices[port_id];
+	if (!d->data || !d->data->dev_private)
+		return -EINVAL;
+	struct ub_ring_eth_internals *in = d->data->dev_private;
+	in->use_headroom = use_headroom;
+	return 0;
 }
