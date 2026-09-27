@@ -7,6 +7,7 @@
 #include <string.h>
 
 #include <rte_eal.h>
+#include <rte_eal_paging.h>
 #include <rte_log.h>
 #include <rte_malloc.h>
 #include <rte_errno.h>
@@ -332,6 +333,20 @@ static uint32_t drn(struct rte_mempool *d, struct rte_ub_ring_handle *h)
 	return got;
 }
 
+/* placeholder objects for the dummy pool live in a small anonymous
+ * mapping (ordinary RAM, not hugepages). The pool is a pure counter:
+ * dec() builds mbufs on wire-buffer memory and pktmbuf_free() only
+ * parks pointers into this pool's ring, so the object area must NOT
+ * scale with cap — with elt_size=0 it would still cost cap x cacheline
+ * bytes of hugepage memory (~32GiB at cap=512M) for placeholders that
+ * get drained at startup anyway. */
+#define MKP_ANON_SIZE (1 << 16) /* 64KiB -> ~1024 placeholder objects */
+static void
+mkp_anon_free(__rte_unused struct rte_mempool_memhdr *memhdr, void *opaque)
+{
+	rte_mem_unmap(opaque, MKP_ANON_SIZE);
+}
+
 static struct rte_mempool *mkp(struct rte_ub_ring_handle *h)
 { /* MPSC: put side is MP (each worker's cache overflow flushes into the
    * ring), get side is SC (only the dedicated drain lcore — so the
@@ -352,19 +367,48 @@ static struct rte_mempool *mkp(struct rte_ub_ring_handle *h)
 			"a NULL pool and pktmbuf_free would crash");
 		return NULL;
 	}
-	struct rte_mempool *mp=rte_mempool_create("ub_eth_dummy",(unsigned)cap,0,256,0,NULL,NULL,NULL,NULL,rte_socket_id(),MEMPOOL_F_SC_GET);
+	/* create_empty: only the pool header + internal ring are allocated
+	 * now (ring depth = cap — the true bound on parked mbufs). The
+	 * cap-sized object area is deliberately NOT pre-populated here:
+	 * with elt_size=0 it would still cost cap x cacheline bytes of
+	 * hugepage memory (~32GiB at cap=512M) and every placeholder gets
+	 * drained below anyway — the previous rte_mempool_create(cap,...)
+	 * died exactly there (rte_errno=2, hugepages exhausted). */
+	struct rte_mempool *mp = rte_mempool_create_empty("ub_eth_dummy",
+		(unsigned)cap, 0, 256, 0, rte_socket_id(),
+		MEMPOOL_F_SC_GET | MEMPOOL_F_NO_IOVA_CONTIG);
 	if (!mp) {
-		UB_RING_ETH_LOG(ERR, "mkp: rte_mempool_create(cap=%llu) failed "
-			"rte_errno=%d (%s)", (unsigned long long)cap,
+		UB_RING_ETH_LOG(ERR, "mkp: rte_mempool_create_empty(cap=%llu) "
+			"failed rte_errno=%d (%s)", (unsigned long long)cap,
 			rte_errno, rte_strerror(rte_errno));
+		return NULL;
+	}
+	void *pa = rte_mem_map(NULL, MKP_ANON_SIZE, RTE_PROT_READ | RTE_PROT_WRITE,
+		RTE_MAP_SHARED | RTE_MAP_ANONYMOUS, -1, 0);
+	if (!pa) {
+		UB_RING_ETH_LOG(ERR, "mkp: rte_mem_map(placeholder %u) failed "
+			"rte_errno=%d (%s)", MKP_ANON_SIZE, rte_errno,
+			rte_strerror(rte_errno));
+		rte_mempool_free(mp);
+		return NULL;
+	}
+	/* NO_IOVA_CONTIG: the anonymous area stays a single chunk (single
+	 * free_cb call); the placeholders are never DMA'd */
+	int np = rte_mempool_populate_virt(mp, pa, MKP_ANON_SIZE,
+		rte_mem_page_size(), mkp_anon_free, pa);
+	if (np <= 0) {
+		UB_RING_ETH_LOG(ERR, "mkp: rte_mempool_populate_virt failed "
+			"np=%d rte_errno=%d (%s)", np, rte_errno,
+			rte_strerror(rte_errno));
+		rte_mem_unmap(pa, MKP_ANON_SIZE);
+		rte_mempool_free(mp);
 		return NULL;
 	}
 	{
 		unsigned int avail = rte_mempool_avail_count(mp);
-		if (avail != (unsigned int)cap)
+		if (avail != (unsigned int)np)
 			UB_RING_ETH_LOG(ERR, "mkp: pool created but populated "
-				"partially: avail=%u cap=%llu", avail,
-				(unsigned long long)cap);
+				"partially: avail=%u np=%d", avail, np);
 		/* drain all placeholder objects so only freed mbufs are
 		 * ever retrieved. Dequeue straight from the ring (get_bulk
 		 * would refill this lcore's cache with placeholders):
@@ -382,9 +426,9 @@ static struct rte_mempool *mkp(struct rte_ub_ring_handle *h)
 				break;
 			drained++;
 		}
-		if (drained != (uint32_t)cap)
+		if (drained != (uint32_t)np)
 			UB_RING_ETH_LOG(ERR, "mkp: drain incomplete: drained=%u "
-				"cap=%llu", drained, (unsigned long long)cap);
+				"np=%d", drained, np);
 		UB_RING_ETH_LOG(INFO, "mkp: dummy pool ready (cap=%llu "
 			"drained=%u avail=%u)", (unsigned long long)cap,
 			drained, rte_mempool_avail_count(mp));
