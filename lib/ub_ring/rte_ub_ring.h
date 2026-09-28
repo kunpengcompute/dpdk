@@ -28,7 +28,10 @@ extern "C" {
 #define UB_RING_MAX_NODES    256
 #define UB_RING_MAX_QUEUES   512
 #define UB_RING_MAGIC        0x5542524E4752494EULL  /* "UBRINGRN" */
-#define UB_RING_VERSION      0x00020000
+#define UB_RING_VERSION      0x00030000  /* bumped on meta layout change:
+					   * mixed-version endpoints fail
+					   * the wait_meta handshake instead
+					   * of misreading queue_offsets */
 
 /* ---- metadata structure (in shared memory) ---- */
 
@@ -45,6 +48,8 @@ struct ub_ring_metadata {
 	uint32_t state;                    /* bitmask: meta_ready | data_ring_ready */
 	uint32_t data_elt_size;            /* size of each buffer element */
 	uint32_t data_nb_bufs;             /* number of buffers */
+	uint32_t data_shared_ratio;        /* shared slice % (0..100), written by
+					    * provider_init, read by user_init */
 	uint64_t data_ring_offset;         /* return ring offset from shm base */
 	uint64_t total_size;
 	uint64_t ring_area_offset;         /* tx/rx ring area offset from shm base */
@@ -55,7 +60,7 @@ struct ub_ring_metadata {
 
 /* ---- per-buffer ownership header (128B prefix of every element) ---- */
 
-#define UB_RING_BUF_HDR_SIZE 128
+#define UB_RING_BUF_HDR_SIZE 64
 
 /* per-buffer ownership header, written once by user_init, read-only
  * after. Bitfield node_index:8 | offset:56 (node_index in low 8 bits);
@@ -161,6 +166,12 @@ enum ub_ring_role {
  * @param queue_depth     Ring element count (must be power of 2)
  * @param socket_id       ubsmem socket id for this provider's own shm allocation
  * @param numa_id         ubsmem numa id for this provider's own shm allocation
+ * @param shared_ratio    % of this provider's data buffers that other nodes
+ *                        may borrow (0..100), written into the shm meta and
+ *                        honored by user_init when it splits each provider's
+ *                        buffers into an exclusive slice (data ring) and a
+ *                        shared slice (shared ring, borrowed by other TX
+ *                        paths)
  * @return handle on success, NULL on error
  */
 struct rte_ub_ring_handle *
@@ -169,7 +180,7 @@ rte_ub_ring_provider_init(const char **provider_nodes, uint32_t nb_providers,
 			  const char *region, const char *shm_prefix,
 			  size_t shm_size, uint32_t nb_queues,
 			  uint32_t queue_depth, uint32_t socket_id,
-			  uint32_t numa_id);
+			  uint32_t numa_id, uint32_t shared_ratio);
 
 /* ================================================================
  *  User API
@@ -253,12 +264,28 @@ uint32_t rte_ub_ring_get_total_queues(struct rte_ub_ring_handle *h);
 uint32_t rte_ub_ring_get_total_bufs(struct rte_ub_ring_handle *h);
 
 /**
- * Allocate a buffer from a provider's local data ring (user only).
+ * Allocate a buffer from a provider's EXCLUSIVE slice (user only).
  * Returns the app-visible pointer: element base + 128B ownership
  * header (see ub_ring_buf_hdr()).
+ *
+ * Each provider's buffers are split into an exclusive slice (only
+ * alloc_buf() may hand them out) and a shared slice (only
+ * alloc_buf_shared() may hand them out). The split is fixed by the
+ * provider's shared_ratio at init — user_init populates both slices
+ * from the provider shm meta.
  */
 void *rte_ub_ring_alloc_buf(struct rte_ub_ring_handle *h,
 			    uint32_t provider_node_index);
+
+/**
+ * Allocate a buffer from a provider's SHARED slice (user only) — the
+ * slice any TX path may borrow from, unlike alloc_buf() which only
+ * returns the provider's own exclusive buffers. Same app-visible
+ * pointer semantics as alloc_buf(). Returns NULL when the provider's
+ * shared slice is empty (e.g. the provider set shared ratio 0).
+ */
+void *rte_ub_ring_alloc_buf_shared(struct rte_ub_ring_handle *h,
+				   uint32_t provider_node_index);
 
 /**
  * Free a buffer back to local data ring (user) or return ring (provider).

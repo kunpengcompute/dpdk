@@ -6,6 +6,8 @@
  *      nq   = number of queues/workers (needs nq+1 lcores: workers+drain)
  *      region/prefix = ubsmem region name / shm name prefix (must match client)
  *      socket/numa = ubsmem socket/numa id for this node's shm allocation
+ *      shared = %% of this provider's buffers other nodes may borrow
+ *               (0..100, default 0 = all exclusive)
  *      pn/un = UB provider/user node names: comma-separated list or
  *              repeated --pn/--un (must match the client)
  *      time = run duration in seconds (0 = run until Ctrl+C)
@@ -210,6 +212,11 @@ int main(int argc, char **argv)
 				      "worker1");
 	uint32_t socket_id = app_opt_uint(&argc, argv, "--socket", 0);
 	uint32_t numa_id   = app_opt_uint(&argc, argv, "--numa", 0);
+	uint32_t shared    = app_opt_uint(&argc, argv, "--shared", 0);
+	if (shared > 100) {
+		fprintf(stderr, "bad --shared (0..100)\n");
+		return 1;
+	}
 	const char *region[1], *prefix[1];
 	app_opt_strs(&argc, argv, "--region", region, 1, "region1");
 	app_opt_strs(&argc, argv, "--prefix", prefix, 1, "ubring");
@@ -231,14 +238,15 @@ int main(int argc, char **argv)
 	join_names(pns, sizeof pns, pn, nb_pn);
 	join_names(uns, sizeof uns, un, nb_un);
 	printf("\n===== Server (%u queues, %u workers + 1 drain, %s, "
-		"region=%s prefix=%s socket=%u numa=%u, "
+		"region=%s prefix=%s socket=%u numa=%u shared=%u%%, "
 		"pn=[%s] un=[%s]) =====\n\n",
 		g_nq, g_nq, duration ? "timed" : "Ctrl+C to stop",
-		region[0], prefix[0], socket_id, numa_id, pns, uns);
+		region[0], prefix[0], socket_id, numa_id, shared, pns, uns);
 
 	struct rte_ub_ring_handle *h = rte_ub_ring_provider_init(
 		pn, nb_pn, un, nb_un, region[0], prefix[0],
-		4UL*1024*1024*1024, g_nq, 1024*1024, socket_id, numa_id);
+		4UL*1024*1024*1024, g_nq, 1024*1024, socket_id, numa_id,
+		shared);
 	if (!h) {
 		fprintf(stderr, "rte_ub_ring_provider_init FAILED: "
 			"rte_errno=%d (%s) — is the user node up?\n",

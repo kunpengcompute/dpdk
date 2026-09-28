@@ -136,6 +136,11 @@ struct rte_ub_ring_handle {
 		void            *data_buf_area;
 		uint32_t         data_elt_size;
 		uint32_t         data_nb_bufs;   /* data ring depth (mx) of this peer */
+		uint64_t         excl_bytes;     /* exclusive-slice byte boundary:
+						   * offset > excl_bytes is shared,
+						   * precomputed once by user_init
+						   * (n_excl * elt, no per-element
+						   * multiply) */
 		/* metadata cached locally at init — no shm reads afterwards */
 		uint64_t         total_size;
 		uint32_t         nb_queues;
@@ -144,9 +149,15 @@ struct rte_ub_ring_handle {
 
 	/* local data rings (user only, one per provider shm) */
 	struct rte_ring **data_rings;
+	/* shared-slice rings (user only): borrowable buffers of each
+	 * provider, filled by user_init populate from the provider's
+	 * shared ratio */
+	struct rte_ring **shared_rings;
 
 	/* per-lcore alloc caches (user only, one per provider) */
 	struct alloc_cache *alloc_caches[UB_RING_MAX_NODES];
+	/* per-lcore caches for the shared slices (user only) */
+	struct alloc_cache *shared_caches[UB_RING_MAX_NODES];
 
 	struct rte_ring **rx_rings, **tx_rings, **shadow_tx, **shadow_rx;
 	/* per-queue flush leftovers (user, mpmc only): one SPSC ring per
@@ -204,6 +215,19 @@ buf_elem(void *buf)
 {
 	struct ub_ring_buf_hdr *hd = ub_ring_buf_hdr(buf);
 	return ub_ring_elem_pack((uint8_t)hd->node_index, hd->offset);
+}
+
+/* exclusive/shared slice boundary, compared on the element's OFFSET:
+ * unpack the 56-bit offset (1 shift + 1 mask) and compare it directly
+ * against the precomputed byte boundary excl_bytes = n_excl*elt. No
+ * multiply on the hot path — the boundary is set once by user_init
+ * from the provider's shared ratio; ratio 0 keeps everything
+ * exclusive. */
+static bool
+elem_is_shared(struct rte_ub_ring_handle *h, void *elem)
+{
+	uint32_t pi = ub_ring_elem_get_node(elem);
+	return ub_ring_elem_get_offset(elem) > h->peers[pi].excl_bytes;
 }
 
 /* the return ring used for a return action: the CALLING provider's own
@@ -291,12 +315,13 @@ wait_shms(const char *pre, const char **pn, uint32_t np)
 struct rte_ub_ring_handle *
 rte_ub_ring_provider_init(const char **pn, uint32_t np, const char **un, uint32_t nu,
 	const char *reg, const char *pre, size_t sz, uint32_t nq, uint32_t qd,
-	uint32_t socket_id, uint32_t numa_id)
+	uint32_t socket_id, uint32_t numa_id, uint32_t shared_ratio)
 {
 	char my[MAX_HOST_NAME_DESC_LENGTH]; ubsmem_options_t o; ubsmem_region_attributes_t a;
 	uint32_t mi, tot; char nm[128]; void *sh=NULL; size_t ms, rs, ras; int rc;
 
 	if (nu!=1){UB_RING_LOG(ERR,"exactly one user node required (nu=%u)",nu);rte_errno=EINVAL;return NULL;}
+	if (shared_ratio>100){UB_RING_LOG(ERR,"bad shared_ratio=%u (0..100)",shared_ratio);rte_errno=EINVAL;return NULL;}
 	if (!pn||!np||np>UB_RING_MAX_NODES||nu>UB_RING_MAX_NODES||!reg||!pre||!sz||!nq||nq>UB_RING_MAX_QUEUES||!qd||!rte_is_power_of_2(qd)){rte_errno=EINVAL;return NULL;}
 	struct rte_ub_ring_handle *h=rte_zmalloc(NULL,sizeof(*h),0); if(!h)return NULL;
 	h->role=UB_RING_ROLE_PROVIDER; snprintf(h->region_name,64,"%s",reg); snprintf(h->shm_prefix,64,"%s",pre);
@@ -344,6 +369,9 @@ rte_ub_ring_provider_init(const char **pn, uint32_t np, const char **un, uint32_
 	}
 	struct ub_ring_metadata*om=(struct ub_ring_metadata*)sh;
 	write_meta(om,tot,nq,mi,qd,sz,ms,ras,my);
+	/* shared ratio published BEFORE META_READY: user_init waits on the
+	 * meta bit, so the value it reads is always final */
+	om->data_shared_ratio=shared_ratio;
 	for(uint32_t q=0;q<nq;q++){om->queue_offsets[q]=ms+q*rs;om->queue_offsets[nq+q]=ms+(nq+q)*rs;}
 	om->state|=UB_RING_STATE_META_READY; h->peers[mi].return_ring=NULL; h->peers[mi].data_buf_area=NULL;
 	/* Wait for the USER to initialize OUR shm (data rings) BEFORE
@@ -472,6 +500,10 @@ rte_ub_ring_user_init(const char **pn, uint32_t np, const char **un, uint32_t nu
 	/* create local data rings (one per provider) */
 	h->data_rings = rte_zmalloc(NULL, UB_RING_MAX_NODES*sizeof(void*), 0);
 	if (!h->data_rings) goto fail_reg;
+	/* shared-slice rings: created empty, filled by the populate split
+	 * below (ratio 0 leaves every buffer exclusive) */
+	h->shared_rings = rte_zmalloc(NULL, UB_RING_MAX_NODES*sizeof(void*), 0);
+	if (!h->shared_rings) goto fail_reg;
 
 	uint32_t nb_prov=0, pi_arr[UB_RING_MAX_NODES], pq_arr[UB_RING_MAX_NODES];
 	/* Lay out the data rings on EVERY provider shm — including our own
@@ -546,28 +578,49 @@ rte_ub_ring_user_init(const char **pn, uint32_t np, const char **un, uint32_t nu
 		char dn[64];snprintf(dn,64,"data_%s",pn2);
 		h->data_rings[pi]=rte_ring_create(dn,mx,rte_socket_id(),0);
 		if(!h->data_rings[pi]){UB_RING_LOG(ERR,"local data ring fail");goto fail_reg;}
+		char sn2[64];snprintf(sn2,64,"shrd_%s",pn2);
+		h->shared_rings[pi]=rte_ring_create(sn2,mx,rte_socket_id(),0);
+		if(!h->shared_rings[pi]){UB_RING_LOG(ERR,"shared ring fail");goto fail_reg;}
 		/* pre-allocate the cache array; the entries stay empty and
 		 * are bulk-filled only on the first allocation that finds
 		 * them empty (see alloc_buf) */
 		h->alloc_caches[pi]=rte_zmalloc(NULL,
 			RTE_MAX_LCORE*sizeof(struct alloc_cache),0);
 		if(!h->alloc_caches[pi]){UB_RING_LOG(ERR,"alloc cache fail");goto fail_reg;}
+		h->shared_caches[pi]=rte_zmalloc(NULL,
+			RTE_MAX_LCORE*sizeof(struct alloc_cache),0);
+		if(!h->shared_caches[pi]){UB_RING_LOG(ERR,"shared cache fail");goto fail_reg;}
 
 		/* populate: pass 1 writes every ownership header with a single
-		 * 8B store; pass 2 enqueues the packed {pi, off} elements to
-		 * the local data ring in 1024-wide bursts. Element 0 is
-		 * reserved: packed 0 doubles as the NULL terminator */
+		 * 8B store; pass 2 enqueues the packed {pi, off} elements in
+		 * 1024-wide bursts — exclusive slice (idx ∈ [1,n_excl]) to the
+		 * data ring, shared slice (idx ∈ (n_excl,mx)) to the shared
+		 * ring. Element 0 is reserved: packed 0 doubles as the NULL
+		 * terminator */
 		for(uint32_t idx=1;idx<mx;idx++){
 			struct ub_ring_buf_hdr *hd=(struct ub_ring_buf_hdr*)((char*)ba+(size_t)idx*elt);
 			/* 64-bit multiply first: idx*elt exceeds 32 bits on
 			 * large shm, a uint32 product would wrap */
 			hd->val=(uint64_t)pi|(((uint64_t)idx*(uint64_t)elt)<<8);
 		}
-		for(uint32_t idx=1;idx<mx;idx+=1024){void*e[1024];uint32_t n=RTE_MIN(1024u,mx-idx);
+		/* read the provider's shared ratio from its meta (final — written
+		 * before META_READY) and split the buffers statically: exclusive
+		 * slice to data_rings, shared slice to shared_rings. The byte
+		 * boundary is precomputed once here — elem_is_shared then only
+		 * unpacks the element offset and compares against it */
+		uint64_t n_excl=((uint64_t)(mx-1)*(100-pm->data_shared_ratio))/100;
+		if(n_excl<1)n_excl=1;
+		h->peers[pi].excl_bytes=(uint64_t)n_excl*(uint64_t)elt;
+		for(uint64_t idx=1;idx<=n_excl;idx+=1024){void*e[1024];uint32_t n=RTE_MIN(1024u,(uint32_t)(n_excl-idx+1));
 			for(uint32_t k=0;k<n;k++)
 				e[k]=ub_ring_elem_pack((uint8_t)pi,
-					(uint64_t)(idx+k)*(uint64_t)elt);
+					((uint64_t)idx+k)*(uint64_t)elt);
 			rte_ring_enqueue_burst(h->data_rings[pi],e,n,NULL);}
+		for(uint64_t idx=n_excl+1;idx<mx;idx+=1024){void*e[1024];uint32_t n=RTE_MIN(1024u,(uint32_t)(mx-idx));
+			for(uint32_t k=0;k<n;k++)
+				e[k]=ub_ring_elem_pack((uint8_t)pi,
+					((uint64_t)idx+k)*(uint64_t)elt);
+			rte_ring_enqueue_burst(h->shared_rings[pi],e,n,NULL);}
 
 		pm->data_ring_offset=dr_off;
 		pm->data_elt_size=elt; pm->data_nb_bufs=mx;
@@ -630,13 +683,38 @@ rte_ub_ring_alloc_buf(struct rte_ub_ring_handle *h, uint32_t pi)
 		ub_ring_elem_get_offset(e));
 }
 
+void *
+rte_ub_ring_alloc_buf_shared(struct rte_ub_ring_handle *h, uint32_t pi)
+{
+	if (!h || pi>=UB_RING_MAX_NODES||!h->shared_rings||!h->shared_rings[pi])
+		return NULL;
+	struct alloc_cache *c = &h->shared_caches[pi][rte_lcore_id()];
+	if (c->len == 0) {
+		/* same lazy refill as alloc_buf, from the shared slice */
+		uint32_t n = rte_ring_mc_dequeue_burst(h->shared_rings[pi],
+			c->offs, UB_RING_ALLOC_REFILL, NULL);
+		if (n == 0) {
+			UB_RING_LOSS_ADD("alloc_buf_shared", 1, "shared ring empty");
+			return NULL;
+		}
+		c->len = n;
+		UB_RING_FLOW_N("alloc_buf_shared", n);
+	}
+	void *e = c->offs[--c->len];
+	return ub_ring_buf_ptr(h->peers[pi].data_buf_area,
+		ub_ring_elem_get_offset(e));
+}
+
+/* ---- Return / Collect ---- */
+
 void
 rte_ub_ring_return_buf(struct rte_ub_ring_handle *h, void *buf)
 {
 	if (!h || !buf) return;
 	/* Role-aware routing — same rule as free_buf()/return_burst():
 	 * on a USER handle the buffer goes straight back to its owning
-	 * provider's LOCAL data ring (the shared return ring is strictly
+	 * provider's LOCAL ring (data ring for the exclusive slice, shared
+	 * ring for the shared slice; the shared return ring is strictly
 	 * provider→user and is never written from the user side, even on
 	 * a dual-role node where peers[my] is self); on a PROVIDER handle
 	 * the buffer is packed and returned via the CALLING provider's
@@ -644,9 +722,12 @@ rte_ub_ring_return_buf(struct rte_ub_ring_handle *h, void *buf)
 	struct ub_ring_buf_hdr *hd = ub_ring_buf_hdr(buf);
 	if (h->data_rings && h->data_rings[hd->node_index]) {
 		void *e = buf_elem(buf);
-		if (rte_ring_mp_enqueue_bulk(h->data_rings[hd->node_index],
-				&e, 1, NULL) != 1)
-			UB_RING_LOSS_ADD("return_buf", 1, "own data ring full");
+		struct rte_ring *r = elem_is_shared(h, e)
+			? h->shared_rings[hd->node_index]
+			: h->data_rings[hd->node_index];
+		if (!r ||
+		    rte_ring_mp_enqueue_bulk(r, &e, 1, NULL) != 1)
+			UB_RING_LOSS_ADD("return_buf", 1, "own ring full");
 		return;
 	}
 	/* provider path: the CALLING provider's own return ring, SPSC —
@@ -676,26 +757,30 @@ rte_ub_ring_return_burst(struct rte_ub_ring_handle *h, void **bufs, uint16_t nb)
 		void *e[nb];
 		for (uint16_t i = 0; i < nb; i++)
 			e[i] = buf_elem(bufs[i]);
-		/* group consecutive same-owner elements into one bulk MP
-		 * enqueue per run (mirror collect_dispatch's grouping) */
+		/* group consecutive same-(owner, slice) elements into one bulk
+		 * MP enqueue per run (mirror collect_dispatch's grouping) */
 		uint16_t k = 0;
 		while (k < nb) {
 			uint32_t ni = ub_ring_elem_get_node(e[k]);
+			bool sh = elem_is_shared(h, e[k]);
 			uint16_t run = 1;
 			while (k + run < nb &&
-			       ub_ring_elem_get_node(e[k + run]) == ni)
+			       ub_ring_elem_get_node(e[k + run]) == ni &&
+			       elem_is_shared(h, e[k + run]) == sh)
 				run++;
-			if (!h->data_rings[ni]) {
+			struct rte_ring *r = sh ? h->shared_rings[ni]
+					     : h->data_rings[ni];
+			if (!r) {
 				UB_RING_LOG(ERR,
-					"return_burst: no data ring for pi=%u (leak!)",
+					"return_burst: no ring for pi=%u (leak!)",
 					ni);
 				k += run;
 				continue;
 			}
-			uint16_t s = rte_ring_mp_enqueue_bulk(h->data_rings[ni],
+			uint16_t s = rte_ring_mp_enqueue_bulk(r,
 				&e[k], run, NULL);
 			if (s < run)
-				UB_RING_LOSS_ADD("return_burst", run - s, "data ring full");
+				UB_RING_LOSS_ADD("return_burst", run - s, "ring full");
 			k += run;
 		}
 		UB_RING_FLOW_N("return_burst", nb);
@@ -727,12 +812,16 @@ rte_ub_ring_free_buf(struct rte_ub_ring_handle *h, void *buf)
 	struct ub_ring_buf_hdr *hd = ub_ring_buf_hdr(buf);
 	uint32_t ni = hd->node_index;
 	void *e = ub_ring_elem_pack((uint8_t)ni, hd->offset);
-	/* user: return to the owning provider's local data ring (MP —
+	/* user: return to the owning provider's LOCAL ring — data ring for
+	 * the exclusive slice, shared ring for the shared slice (MP,
 	 * concurrent with collect); provider: return via its OWN return
 	 * ring as a packed {pi, offset} element */
 	if (h->data_rings && h->data_rings[ni]) {
-		if (rte_ring_mp_enqueue_bulk(h->data_rings[ni], &e, 1, NULL) != 1)
-			UB_RING_LOSS_ADD("free_buf", 1, "own data ring full");
+		struct rte_ring *r = elem_is_shared(h, e)
+			? (h->shared_rings ? h->shared_rings[ni] : NULL)
+			: h->data_rings[ni];
+		if (!r || rte_ring_mp_enqueue_bulk(r, &e, 1, NULL) != 1)
+			UB_RING_LOSS_ADD("free_buf", 1, "own ring full");
 		return;
 	}
 	struct rte_ring *rr = own_return_ring(h);
@@ -757,8 +846,13 @@ rte_ub_ring_free_elem_cached(struct rte_ub_ring_handle *h, void *elem)
 {
 	if (!h || !elem) return;
 	uint32_t pi = ub_ring_elem_get_node(elem);
+	/* the element goes back to the cache of ITS slice (exclusive →
+	 * alloc_caches, shared → shared_caches), so a shared element can
+	 * never pollute the exclusive caches */
+	bool sh = elem_is_shared(h, elem);
+	struct alloc_cache **caches = sh ? h->shared_caches : h->alloc_caches;
 	if (!h->data_rings || !h->data_rings[pi] ||
-			!h->alloc_caches || !h->alloc_caches[pi]) {
+			!caches || !caches[pi]) {
 		/* no local data ring/cache (e.g. provider role): fall back
 		 * to the header-based free path */
 		void *buf = ub_ring_buf_ptr(
@@ -767,7 +861,7 @@ rte_ub_ring_free_elem_cached(struct rte_ub_ring_handle *h, void *elem)
 		rte_ub_ring_free_buf(h, buf);
 		return;
 	}
-	struct alloc_cache *c = &h->alloc_caches[pi][rte_lcore_id()];
+	struct alloc_cache *c = &caches[pi][rte_lcore_id()];
 	if (c->len >= UB_RING_ALLOC_CACHE_SIZE) {
 		/* unreachable by design (see capacity note above) — guard
 		 * kept so an invariant break surfaces loudly instead of
@@ -809,8 +903,9 @@ rte_ub_ring_collect_dispatch(struct rte_ub_ring_handle *h)
 {
 	if (!h || !h->collect_mid || !h->data_rings) return 0;
 	/* stage 2: pure local work — SC-dequeue one batch from the mid
-	 * ring and route the packed {pi, offset} elements into pi's
-	 * local data ring, AS-IS (all rings share one element format) */
+	 * ring and route the packed {pi, offset} elements into pi's local
+	 * ring by slice: exclusive to the data ring, shared to the shared
+	 * ring, AS-IS (all rings share one element format) */
 	void *elems[512];
 	uint16_t n = (uint16_t)rte_ring_dequeue_burst(
 		h->collect_mid, elems, 512, NULL);
@@ -819,23 +914,26 @@ rte_ub_ring_collect_dispatch(struct rte_ub_ring_handle *h)
 	uint16_t k = 0;
 	while (k < n) {
 		uint32_t pi = ub_ring_elem_get_node(elems[k]);
-		/* group consecutive same-owner elements into one bulk
-		 * MP enqueue */
+		bool sh = elem_is_shared(h, elems[k]);
+		/* group consecutive same-(owner, slice) elements into one
+		 * bulk MP enqueue */
 		uint16_t run = 1;
 		while (k + run < n &&
-		       ub_ring_elem_get_node(elems[k + run]) == pi)
+		       ub_ring_elem_get_node(elems[k + run]) == pi &&
+		       elem_is_shared(h, elems[k + run]) == sh)
 			run++;
-		if (!h->data_rings[pi]) {
+		struct rte_ring *r = sh ? (h->shared_rings ?
+			h->shared_rings[pi] : NULL) : h->data_rings[pi];
+		if (!r) {
 			UB_RING_LOG(ERR,
-				"collect_dispatch: no data ring for pi=%u (leak!)",
+				"collect_dispatch: no ring for pi=%u (leak!)",
 				pi);
 			k += run;
 			continue;
 		}
-		uint16_t s = rte_ring_mp_enqueue_bulk(h->data_rings[pi],
-			&elems[k], run, NULL);
+		uint16_t s = rte_ring_mp_enqueue_bulk(r, &elems[k], run, NULL);
 		if (s < run)
-			UB_RING_LOSS_ADD("collect_dispatch", run - s, "data ring full (PERM LOSS)");
+			UB_RING_LOSS_ADD("collect_dispatch", run - s, "ring full (PERM LOSS)");
 		k += run;
 	}
 	UB_RING_FLOW_N("collect_dispatch", n);
@@ -1056,7 +1154,9 @@ void rte_ub_ring_fini(struct rte_ub_ring_handle *h) {
 	}
 	if(h->role==UB_RING_ROLE_PROVIDER&&h->peers[h->my_node_index].shm_base){ubsmem_shmem_unmap(h->peers[h->my_node_index].shm_base,h->peers[h->my_node_index].total_size);char nm[128],my[MAX_HOST_NAME_DESC_LENGTH];if(!gethostname(my,sizeof(my))){snprintf(nm,128,"%s_%s",h->shm_prefix,my);ubsmem_shmem_deallocate(nm);}}
 	if(h->data_rings){for(uint32_t i=0;i<UB_RING_MAX_NODES;i++)if(h->data_rings[i])rte_ring_free(h->data_rings[i]);rte_free(h->data_rings);}
+	if(h->shared_rings){for(uint32_t i=0;i<UB_RING_MAX_NODES;i++)if(h->shared_rings[i])rte_ring_free(h->shared_rings[i]);rte_free(h->shared_rings);}
 	for(uint32_t i=0;i<UB_RING_MAX_NODES;i++)rte_free(h->alloc_caches[i]);
+	for(uint32_t i=0;i<UB_RING_MAX_NODES;i++)rte_free(h->shared_caches[i]);
 	if(h->shadow_tx){for(uint32_t q=0;q<h->total_queues;q++)rte_ring_free(h->shadow_tx[q]);rte_free(h->shadow_tx);}
 	if(h->shadow_rx){for(uint32_t q=0;q<h->total_queues;q++)rte_ring_free(h->shadow_rx[q]);rte_free(h->shadow_rx);}
 	if(h->tx_stash){for(uint32_t q=0;q<h->total_queues;q++)rte_ring_free(h->tx_stash[q]);rte_free(h->tx_stash);}

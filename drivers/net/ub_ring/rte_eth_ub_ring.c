@@ -152,9 +152,10 @@ static void *enc(struct rte_mbuf *m, uint32_t pi_pref,
 	uint32_t need = RTE_ALIGN_CEIL(hdr + m->data_off + m->data_len, 64);
 
 	/*
-	 * Try the target provider's data ring first; if exhausted, fall
-	 * back to any other node's data ring. The chosen provider index
-	 * is packed into the returned element.
+	 * Try the target provider's EXCLUSIVE slice first, then its SHARED
+	 * slice (buffers it marked borrowable at init), then — for
+	 * remote-targeted queues only — any other provider's shared slice.
+	 * The chosen provider index is packed into the returned element.
 	 *
 	 * elt_size is cached at queue setup — the element size is
 	 * user-defined and identical across all providers, so the hot
@@ -164,11 +165,13 @@ static void *enc(struct rte_mbuf *m, uint32_t pi_pref,
 	void *buf = NULL;
 	if (elt_size >= need)
 		buf = rte_ub_ring_alloc_buf(h, pi);
+	if (!buf && elt_size >= need)
+		buf = rte_ub_ring_alloc_buf_shared(h, pi);
 	if (!buf) {
 		/* a queue targeting THIS node's own provider must stay on its
-		 * own data ring: borrowed buffers would take the slow remote
-		 * return path and drag the fast local loop down with them.
-		 * Remote-targeted queues may still borrow anywhere. */
+		 * own buffers: borrowed ones would take the slow remote return
+		 * path and drag the fast local loop down with them. Remote-
+		 * targeted queues may still borrow anyone's shared slice. */
 		uint32_t pi_my;
 		if (rte_ub_ring_get_node_index(h, &pi_my) == 0 &&
 		    pi_pref != pi_my) {
@@ -180,7 +183,7 @@ static void *enc(struct rte_mbuf *m, uint32_t pi_pref,
 				esz = rte_ub_ring_get_data_elt_size(h, c);
 				if (esz == 0 || esz < need)
 					continue;
-				buf = rte_ub_ring_alloc_buf(h, c);
+				buf = rte_ub_ring_alloc_buf_shared(h, c);
 				if (buf) { pi = c; break; }
 			}
 		}
