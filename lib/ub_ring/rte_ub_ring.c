@@ -363,7 +363,10 @@ rte_ub_ring_provider_init(const char **pn, uint32_t np, const char **un, uint32_
 	for(uint32_t i=0;i<np;i++){if(!strcmp(pn[i],my))continue;
 		char pn2[128];snprintf(pn2,128,"%s_%s",pre,pn[i]);ubsmem_shmem_desc_t dl[32];uint32_t dc=32;uint64_t ps=0;
 		ubsmem_shmem_list_lookup(pre,dl,&dc);for(uint32_t k=0;k<dc;k++)if(!strcmp(dl[k].name,pn2)){ps=dl[k].size;break;}if(!ps)continue;
-		void*psh=NULL;if(ubsmem_shmem_map(NULL,ps,PROT_READ|PROT_WRITE,MAP_SHARED,pn2,0,&psh))continue;
+		/* a peer shm that cannot be mapped is fatal: proceeding with a
+		 * NULL peer leaves queues absent from this endpoint and the
+		 * DATA_RING_READY wait below would stall — fail now instead */
+		void*psh=NULL;if((rc=ubsmem_shmem_map(NULL,ps,PROT_READ|PROT_WRITE,MAP_SHARED,pn2,0,&psh))){UB_RING_LOG(ERR,"map %s: %s(%d)",pn2,ubs_strerror(rc),rc);goto fail_reg;}
 		uint32_t pi=UINT32_MAX;for(uint32_t j=0;j<tot;j++){if(!strcmp(names[j],pn[i])){pi=j;break;}}if(pi>=UB_RING_MAX_NODES)continue;
 		h->peers[pi].shm_base=psh;if(wait_meta((struct ub_ring_metadata*)psh)<0)goto fail_reg;
 		{
@@ -479,7 +482,10 @@ rte_ub_ring_user_init(const char **pn, uint32_t np, const char **un, uint32_t nu
 		char pn2[128]; snprintf(pn2,128,"%s_%s",pre,pn[i]);
 		ubsmem_shmem_desc_t dl[32];uint32_t dc=32;uint64_t ps=0;
 		ubsmem_shmem_list_lookup(pre,dl,&dc); for(uint32_t k=0;k<dc;k++)if(!strcmp(dl[k].name,pn2)){ps=dl[k].size;break;}if(!ps)continue;
-		void*psh=NULL;if(ubsmem_shmem_map(NULL,ps,PROT_READ|PROT_WRITE,MAP_SHARED,pn2,0,&psh))continue;
+		/* a provider shm that cannot be mapped is fatal: silently
+		 * skipping it would surface later as a missing data ring /
+		 * nb_prov != np at the bottom — fail now instead */
+		void*psh=NULL;if((rc=ubsmem_shmem_map(NULL,ps,PROT_READ|PROT_WRITE,MAP_SHARED,pn2,0,&psh))){UB_RING_LOG(ERR,"map %s: %s(%d)",pn2,ubs_strerror(rc),rc);goto fail_reg;}
 		uint32_t pi=UINT32_MAX;for(uint32_t j=0;j<tot;j++){if(!strcmp(names[j],pn[i])){pi=j;break;}}if(pi>=UB_RING_MAX_NODES)continue;
 		h->peers[pi].shm_base=psh;
 		struct ub_ring_metadata*pm=(struct ub_ring_metadata*)psh;
@@ -547,26 +553,20 @@ rte_ub_ring_user_init(const char **pn, uint32_t np, const char **un, uint32_t nu
 			RTE_MAX_LCORE*sizeof(struct alloc_cache),0);
 		if(!h->alloc_caches[pi]){UB_RING_LOG(ERR,"alloc cache fail");goto fail_reg;}
 
-		/* populate: write each buffer's ownership header (once, then
-		 * read-only), then enqueue all free offsets to the local
-		 * data ring. Element 0 is reserved: the packed chain value
-		 * 0 doubles as the NULL terminator, so no buffer may live
-		 * at offset 0 */
-		/* elements packed {pi, off} like every other ring — no
-		 * format conversion anywhere on the data path */
-		for(uint32_t idx=1;idx<mx;idx+=64){void*e[64];uint32_t n=RTE_MIN(64u,mx-idx);
-			for(uint32_t k=0;k<n;k++){
-				struct ub_ring_buf_hdr *hd=(struct ub_ring_buf_hdr*)((char*)ba+(size_t)(idx+k)*elt);
-				hd->node_index=pi;
-				/* 64-bit multiply first: (idx+k)*elt can exceed 32 bits
-				 * (16G shm / elt=2304 → max offset ≈ 9.4G), a uint32
-				 * product wraps before the (uint64_t) cast */
-				hd->offset=(uint64_t)(idx+k)*(uint64_t)elt;
-				hd->elt_size=elt;
-				hd->magic=UB_RING_BUF_MAGIC;
+		/* populate: pass 1 writes every ownership header with a single
+		 * 8B store; pass 2 enqueues the packed {pi, off} elements to
+		 * the local data ring in 1024-wide bursts. Element 0 is
+		 * reserved: packed 0 doubles as the NULL terminator */
+		for(uint32_t idx=1;idx<mx;idx++){
+			struct ub_ring_buf_hdr *hd=(struct ub_ring_buf_hdr*)((char*)ba+(size_t)idx*elt);
+			/* 64-bit multiply first: idx*elt exceeds 32 bits on
+			 * large shm, a uint32 product would wrap */
+			hd->val=(uint64_t)pi|(((uint64_t)idx*(uint64_t)elt)<<8);
+		}
+		for(uint32_t idx=1;idx<mx;idx+=1024){void*e[1024];uint32_t n=RTE_MIN(1024u,mx-idx);
+			for(uint32_t k=0;k<n;k++)
 				e[k]=ub_ring_elem_pack((uint8_t)pi,
 					(uint64_t)(idx+k)*(uint64_t)elt);
-			}
 			rte_ring_enqueue_burst(h->data_rings[pi],e,n,NULL);}
 
 		pm->data_ring_offset=dr_off;
