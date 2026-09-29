@@ -2,8 +2,8 @@
  * Client — N send lcores + 1 flush lcore + collect 2-stage pipeline
  * (fetch + dispatch), continuous TX with per-second rate output on
  * every lcore.
- * Run: ./client --no-huge -l 1-6 --ns=2 --pktlen=500 [--f=1] [--region=r]
- *      [--prefix=p] [--pn=a,b] [--un=c,d] [--time=10]
+ * Run: ./client --no-huge -l 1-6 --ns=2 --pktlen=500 [--f=1] [--nf=1]
+ *      [--region=r] [--prefix=p] [--pn=a,b] [--un=c,d] [--time=10]
  *      ns     = number of sender lcores (any value vs server queues:
  *               ns <= nq → contiguous queue blocks, RR within block;
  *               ns >  nq → sender s shares queue s % nq)
@@ -12,7 +12,12 @@
  *               EXACTLY ONE flush thread (shadow_tx[q] stays SC_DEQ and
  *               the shm tx_ring[q] stays SP_ENQ), so the per-queue
  *               SP/SC contract holds for any f.
- *               (needs ns+2+f lcores: f×flush + fetch + dispatch + senders)
+ *               (needs ns+f+nf+1 lcores: f×flush + nf×fetch + dispatch + senders)
+ *      nf     = number of collect_fetch lcores (default 1). The provider
+ *               nodes are split evenly across the fetch threads; every
+ *               node's mid ring has EXACTLY ONE fetch thread (SP_ENQ),
+ *               and the single dispatch thread SC-dequeues all mid rings.
+ *               (needs ns+f+nf+1 lcores: f×flush + nf×fetch + dispatch + senders)
  *      pktlen = packet payload size (<= RTE_MBUF_DEFAULT_BUF_SIZE - headroom)
  *      time   = run duration in seconds (0 = run until Ctrl+C)
  *      pn/un  = UB provider/user node names: comma-separated list or
@@ -220,25 +225,32 @@ static int flush_worker(void *arg)
 }
 
 /* collect stage 1: move buffers from the REMOTE return rings into the
- * local mid ring — all the non-cacheable remote reads stay here,
- * everything else is a local SP enqueue */
+ * local mid rings — all the non-cacheable remote reads stay here,
+ * everything else is a local SP enqueue. Each fetch thread owns a
+ * contiguous node range; ranges never overlap, so every node's mid ring
+ * keeps exactly one SP producer. */
+struct carg { uint32_t n0, n_own; };
+
 static int collect_fetch_worker(void *arg)
 {
-	(void)arg;
-	printf("[collect_fetch] lcore %u: returns only, sends to no queue\n",
-		rte_lcore_id());
+	struct carg *ca = arg;
+	uint32_t n0 = ca->n0, n_own = ca->n_own;
+	printf("[collect_fetch] lcore %u: fetch nodes [%u, %u)\n",
+		rte_lcore_id(), n0, n0 + n_own);
 	uint64_t hz = rte_get_tsc_hz(), last = rte_rdtsc();
 	uint64_t loops = 0, work = 0, fetched = 0;
 	while (g_running) {
+		uint64_t f = 0;
+		for (uint32_t i = 0; i < n_own; i++)
+			f += rte_ub_ring_collect_fetch(g_h, n0 + i);
 		loops++;
-		uint64_t f = rte_ub_ring_collect_fetch(g_h);
 		work += f > 0;
 		fetched += f;
 
 		uint64_t now = rte_rdtsc();
 		if (now - last >= hz) {
 			printf("[poll collect_fetch] fetched %llu/s from provider "
-				"return rings -> mid ring | loops=%llu work=%llu "
+				"return rings -> mid rings | loops=%llu work=%llu "
 				"idle=%llu busy=%.1f%%\n",
 				(unsigned long long)fetched,
 				(unsigned long long)loops,
@@ -273,7 +285,7 @@ static int collect_dispatch_worker(void *arg)
 		uint64_t now = rte_rdtsc();
 		if (now - last >= hz) {
 			printf("[poll collect_dispatch] dispatched %llu/s from mid "
-				"-> provider data rings | loops=%llu work=%llu "
+				"rings -> provider data rings | loops=%llu work=%llu "
 				"idle=%llu busy=%.1f%%\n",
 				(unsigned long long)dispatched,
 				(unsigned long long)loops,
@@ -366,6 +378,8 @@ int main(int argc, char **argv)
 	if (ns < 1) { fprintf(stderr, "bad --ns\n"); return 1; }
 	uint32_t nf = app_opt_uint(&argc, argv, "--f", 1);
 	if (nf < 1) { fprintf(stderr, "bad --f\n"); return 1; }
+	uint32_t ncf = app_opt_uint(&argc, argv, "--nf", 1);
+	if (ncf < 1) { fprintf(stderr, "bad --nf\n"); return 1; }
 	uint32_t pkt_len = app_opt_uint(&argc, argv, "--pktlen", 500);
 	if (pkt_len < 1 ||
 	    pkt_len > RTE_MBUF_DEFAULT_BUF_SIZE - RTE_PKTMBUF_HEADROOM) {
@@ -390,11 +404,11 @@ int main(int argc, char **argv)
 	unsigned int lc[RTE_MAX_LCORE]; unsigned int nl = 0;
 	for (unsigned int l = 0; l < RTE_MAX_LCORE; l++)
 		if (rte_lcore_is_enabled(l) && l != ml) lc[nl++] = l;
-	if (nl < ns + 2 + nf) {
+	if (nl < ns + nf + ncf + 1) {
 		fprintf(stderr,
-			"need %u worker lcores (%u flush + collect_fetch + "
+			"need %u worker lcores (%u flush + %u collect_fetch + "
 			"collect_dispatch + %u senders)\n",
-			ns + 2 + nf, nf, ns);
+			ns + nf + ncf + 1, nf, ncf, ns);
 		return 1;
 	}
 
@@ -417,7 +431,7 @@ int main(int argc, char **argv)
 		rte_eal_cleanup();
 		return 1;
 	}
-	printf("MPMC pipeline OK (shadow_tx/shadow_rx/collect_mid created)\n");
+	printf("MPMC pipeline OK (shadow_tx/shadow_rx/collect_mid rings created)\n");
 	int pid = rte_eth_ub_ring_attach("client_eth", h);
 	if (pid < 0) {
 		fprintf(stderr, "rte_eth_ub_ring_attach FAILED: "
@@ -464,8 +478,10 @@ int main(int argc, char **argv)
 	char pns[512] = "", uns[512] = "";
 	join_names(pns, sizeof pns, pn, nb_pn);
 	join_names(uns, sizeof uns, un, nb_un);
-	printf("\n===== Client (%u queues, %u sender lcores, %u flush lcores, %uB pkts, %s, pn=[%s] un=[%s]) =====\n\n",
-		tq, ns, nf, pkt_len, duration ? "timed" : "Ctrl+C to stop", pns, uns);
+	printf("\n===== Client (%u queues, %u sender lcores, %u flush lcores, "
+		"%u fetch lcores, %uB pkts, %s, pn=[%s] un=[%s]) =====\n\n",
+		tq, ns, nf, ncf, pkt_len, duration ? "timed" : "Ctrl+C to stop",
+		pns, uns);
 
 	g_h = h; g_nb_q = tq;
 
@@ -480,8 +496,19 @@ int main(int argc, char **argv)
 		fg[i].nq_own = (i < tq) ? fbase + (i < frem) : 0;
 		rte_eal_remote_launch(flush_worker, &fg[i], lc[i]);
 	}
-	rte_eal_remote_launch(collect_fetch_worker, NULL, lc[nf]);
-	rte_eal_remote_launch(collect_dispatch_worker, NULL, lc[nf + 1]);
+	/* fetch threads: nodes split evenly, each node owned by EXACTLY ONE
+	 * fetch thread (per-node mid ring stays SP_ENQ). More fetch threads
+	 * than nodes → the extra ones idle (n_own=0); sharing a node would
+	 * make two SP producers on its mid ring, so n_own is never split */
+	static struct carg cg[RTE_MAX_LCORE];
+	uint32_t nb_nodes = rte_ub_ring_get_nb_nodes(h);
+	uint32_t cbase = nb_nodes / ncf, crem = nb_nodes % ncf;
+	for (uint32_t i = 0; i < ncf; i++) {
+		cg[i].n0 = (i < nb_nodes) ? i * cbase + RTE_MIN(i, crem) : 0;
+		cg[i].n_own = (i < nb_nodes) ? cbase + (i < crem) : 0;
+		rte_eal_remote_launch(collect_fetch_worker, &cg[i], lc[nf + i]);
+	}
+	rte_eal_remote_launch(collect_dispatch_worker, NULL, lc[nf + ncf]);
 
 	/* each sender holds BS mbufs for the whole run (TX ownership
 	 * transferred, local mbufs never returned) → pool = ns * BS.
@@ -504,7 +531,7 @@ int main(int argc, char **argv)
 			sa[s].nq_own = base + (s < rem);
 			sa[s].pkt_len = pkt_len;
 			sa[s].mp = mp;
-			rte_eal_remote_launch(sender, &sa[s], lc[nf + 2 + s]);
+			rte_eal_remote_launch(sender, &sa[s], lc[nf + ncf + 1 + s]);
 		}
 	} else {
 		/* more senders than queues: sender s shares queue s % tq */
@@ -514,7 +541,7 @@ int main(int argc, char **argv)
 			sa[s].nq_own = 1;
 			sa[s].pkt_len = pkt_len;
 			sa[s].mp = mp;
-			rte_eal_remote_launch(sender, &sa[s], lc[nf + 2 + s]);
+			rte_eal_remote_launch(sender, &sa[s], lc[nf + ncf + 1 + s]);
 		}
 	}
 
@@ -526,13 +553,13 @@ int main(int argc, char **argv)
 		g_running = 0;
 	}
 	for (uint32_t s = 0; s < ns; s++)
-		rte_eal_wait_lcore(lc[nf + 2 + s]);
+		rte_eal_wait_lcore(lc[nf + ncf + 1 + s]);
 
 	/* stop the flush/collect workers FIRST: shadow rings are SC_DEQ and
 	 * shm rings are SP_ENQ — a concurrent final flush from main would
 	 * corrupt the rings and lose packets */
 	g_running = 0;
-	for (uint32_t i = 0; i < nf + 2; i++)
+	for (uint32_t i = 0; i < nf + ncf + 1; i++)
 		rte_eal_wait_lcore(lc[i]);
 
 	/* final flush alone (bounded: gives up if the peer stopped) */

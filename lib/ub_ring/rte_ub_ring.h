@@ -232,6 +232,14 @@ int rte_ub_ring_get_peer_index(struct rte_ub_ring_handle *h,
 			       const char *hostname, uint32_t *idx);
 
 /**
+ * Get the number of nodes in the merged, deduplicated node list
+ * (valid merged node indexes are 0..nb_nodes-1; see
+ * rte_ub_ring_get_node_index()). Useful for splitting the node set
+ * across multiple collect_fetch threads.
+ */
+uint32_t rte_ub_ring_get_nb_nodes(struct rte_ub_ring_handle *h);
+
+/**
  * Get a node's hostname by node index (index in the merged,
  * deduplicated node list — see rte_ub_ring_get_node_index() /
  * rte_ub_ring_get_peer_index()). Unlike indexing the caller's own
@@ -332,20 +340,30 @@ void rte_ub_ring_return_burst(struct rte_ub_ring_handle *h, void **bufs,
 			      uint16_t nb);
 
 /**
- * Collect stage 1 (fetch): move buffers from the REMOTE return rings
- * into the local mid ring. Run on its own lcore — this is where all
- * the non-cacheable remote reads happen; everything else here is a
- * local SP enqueue. One 512-batch per return ring per call (bounded).
+ * Collect stage 1 (fetch): move buffers from ONE node's REMOTE return
+ * ring into that node's local mid ring (each node has its own mid ring,
+ * created by rte_ub_ring_enable_mpmc()). Run on its own lcore — this is
+ * where all the non-cacheable remote reads happen; everything else here
+ * is a local SP enqueue. One 512-batch per call (bounded).
  *
+ * Multiple fetch threads may run concurrently as long as every node's
+ * mid ring keeps EXACTLY ONE producer: the per-node mid ring is
+ * SP_ENQ|SC_DEQ, so split the node set across the fetch threads with no
+ * overlap (each node_index belongs to at most one fetch thread).
+ *
+ * @param h           handle from init
+ * @param node_index  merged node index whose return ring to fetch
  * @return number of buffers fetched (0 = idle)
  */
-uint64_t rte_ub_ring_collect_fetch(struct rte_ub_ring_handle *h);
+uint64_t rte_ub_ring_collect_fetch(struct rte_ub_ring_handle *h,
+				   uint32_t node_index);
 
 /**
- * Collect stage 2 (dispatch): SC-dequeue one batch from the local mid
- * ring and route the packed {pi, offset} elements into pi's local
+ * Collect stage 2 (dispatch): for every node's mid ring, SC-dequeue one
+ * 512-batch and route the packed {pi, offset} elements into pi's local
  * data ring (AS-IS — all rings share one element format). Pure local
- * work; run on its own lcore.
+ * work; run on its own lcore. Single-threaded: it is the only consumer
+ * of every mid ring.
  *
  * @return number of buffers dispatched (0 = idle)
  */
@@ -353,7 +371,8 @@ uint64_t rte_ub_ring_collect_dispatch(struct rte_ub_ring_handle *h);
 
 /**
  * Serial combined fetch+dispatch (e.g. for teardown). Requires
- * rte_ub_ring_enable_mpmc() — the mid ring lives with the shadow rings.
+ * rte_ub_ring_enable_mpmc() — the mid rings live with the shadow rings.
+ * Fetches every node's return ring once, then runs one dispatch pass.
  *
  * @return total number of buffers collected
  */

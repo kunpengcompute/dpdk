@@ -168,10 +168,12 @@ struct rte_ub_ring_handle {
 	 * full remote ring. Depth = UB_RING_FLUSH_BURST: one full burst's
 	 * unsent tail always fits. */
 	struct rte_ring **tx_stash;
-	/* collect pipeline mid ring (user only, SPSC): the fetch thread
-	 * SP-enqueues from the remote return rings, the dispatch thread
-	 * SC-dequeues and routes into the local data rings */
-	struct rte_ring *collect_mid;
+	/* collect pipeline mid rings (user only, one per node, SPSC): the
+	 * fetch thread(s) SP-enqueue from the remote return rings — each
+	 * node's mid ring has EXACTLY ONE producer (fetch threads split the
+	 * node set with no overlap) — and the single dispatch thread
+	 * SC-dequeues every mid ring and routes into the local data rings */
+	struct rte_ring **collect_mid;
 	bool mpmc_enabled;
 	uint32_t total_queues;
 	uint32_t queue_to_provider[UB_RING_MAX_QUEUES];
@@ -874,78 +876,93 @@ rte_ub_ring_free_elem_cached(struct rte_ub_ring_handle *h, void *elem)
 }
 
 uint64_t
-rte_ub_ring_collect_fetch(struct rte_ub_ring_handle *h)
+rte_ub_ring_collect_fetch(struct rte_ub_ring_handle *h, uint32_t node_index)
 {
-	if (!h || !h->collect_mid) return 0;
-	uint64_t total = 0;
-	/* stage 1: one 512-batch per remote return ring, one pass over
-	 * the actual nodes — bounded work per call so the caller's poll
-	 * loop keeps ticking. The remote (non-cacheable) reads stay in
-	 * this thread; everything else is a local SP enqueue */
-	for (uint32_t i = 0; i < h->nb_nodes; i++) {
-		struct rte_ring *rr = h->peers[i].return_ring;
-		if (!rr) continue;
-		void *elems[512];
-		uint16_t n = (uint16_t)rte_ring_dequeue_burst(rr, elems, 512, NULL);
-		if (n == 0)
-			continue;
-		uint16_t s = rte_ring_sp_enqueue_bulk(h->collect_mid, elems, n, NULL);
-		if (s < n)
-			UB_RING_LOSS_ADD("collect_fetch", n - s, "collect_mid full (PERM LOSS)");
-		total += s;
-		UB_RING_FLOW_N("collect_fetch", s);
-	}
-	return total;
+	if (!h || !h->collect_mid || node_index >= h->nb_nodes ||
+	    !h->collect_mid[node_index])
+		return 0;
+	/* stage 1 for ONE node: one 512-batch from that node's remote
+	 * return ring into its local mid ring — bounded work per call so
+	 * the caller's poll loop keeps ticking. The remote (non-cacheable)
+	 * reads stay in this thread; everything else is a local SP enqueue.
+	 * The caller (fetch thread) owns this node exclusively, so the mid
+	 * ring keeps its single-producer SP_ENQ contract. */
+	struct rte_ring *rr = h->peers[node_index].return_ring;
+	if (!rr)
+		return 0;
+	void *elems[512];
+	uint16_t n = (uint16_t)rte_ring_dequeue_burst(rr, elems, 512, NULL);
+	if (n == 0)
+		return 0;
+	uint16_t s = rte_ring_sp_enqueue_bulk(h->collect_mid[node_index],
+					      elems, n, NULL);
+	if (s < n)
+		UB_RING_LOSS_ADD("collect_fetch", n - s, "collect_mid full (PERM LOSS)");
+	UB_RING_FLOW_N("collect_fetch", s);
+	return s;
 }
 
 uint64_t
 rte_ub_ring_collect_dispatch(struct rte_ub_ring_handle *h)
 {
 	if (!h || !h->collect_mid || !h->data_rings) return 0;
-	/* stage 2: pure local work — SC-dequeue one batch from the mid
-	 * ring and route the packed {pi, offset} elements into pi's local
-	 * ring by slice: exclusive to the data ring, shared to the shared
-	 * ring, AS-IS (all rings share one element format) */
-	void *elems[512];
-	uint16_t n = (uint16_t)rte_ring_dequeue_burst(
-		h->collect_mid, elems, 512, NULL);
-	if (n == 0)
-		return 0;
-	uint16_t k = 0;
-	while (k < n) {
-		uint32_t pi = ub_ring_elem_get_node(elems[k]);
-		bool sh = elem_is_shared(h, elems[k]);
-		/* group consecutive same-(owner, slice) elements into one
-		 * bulk MP enqueue */
-		uint16_t run = 1;
-		while (k + run < n &&
-		       ub_ring_elem_get_node(elems[k + run]) == pi &&
-		       elem_is_shared(h, elems[k + run]) == sh)
-			run++;
-		struct rte_ring *r = sh ? (h->shared_rings ?
-			h->shared_rings[pi] : NULL) : h->data_rings[pi];
-		if (!r) {
-			UB_RING_LOG(ERR,
-				"collect_dispatch: no ring for pi=%u (leak!)",
-				pi);
-			k += run;
+	/* stage 2: pure local work — one 512-batch SC-dequeued from each
+	 * node's mid ring, routed into pi's local ring by slice: exclusive
+	 * to the data ring, shared to the shared ring, AS-IS (all rings
+	 * share one element format). Single-threaded: this thread is the
+	 * only consumer of every mid ring */
+	uint64_t total = 0;
+	for (uint32_t i = 0; i < h->nb_nodes; i++) {
+		struct rte_ring *mr = h->collect_mid[i];
+		if (!mr)
 			continue;
+		void *elems[512];
+		uint16_t n = (uint16_t)rte_ring_dequeue_burst(
+			mr, elems, 512, NULL);
+		if (n == 0)
+			continue;
+		uint16_t k = 0;
+		while (k < n) {
+			uint32_t pi = ub_ring_elem_get_node(elems[k]);
+			bool sh = elem_is_shared(h, elems[k]);
+			/* group consecutive same-(owner, slice) elements into one
+			 * bulk MP enqueue */
+			uint16_t run = 1;
+			while (k + run < n &&
+			       ub_ring_elem_get_node(elems[k + run]) == pi &&
+			       elem_is_shared(h, elems[k + run]) == sh)
+				run++;
+			struct rte_ring *r = sh ? (h->shared_rings ?
+				h->shared_rings[pi] : NULL) : h->data_rings[pi];
+			if (!r) {
+				UB_RING_LOG(ERR,
+					"collect_dispatch: no ring for pi=%u (leak!)",
+					pi);
+				k += run;
+				continue;
+			}
+			uint16_t s = rte_ring_mp_enqueue_bulk(r, &elems[k], run, NULL);
+			if (s < run)
+				UB_RING_LOSS_ADD("collect_dispatch", run - s, "ring full (PERM LOSS)");
+			k += run;
 		}
-		uint16_t s = rte_ring_mp_enqueue_bulk(r, &elems[k], run, NULL);
-		if (s < run)
-			UB_RING_LOSS_ADD("collect_dispatch", run - s, "ring full (PERM LOSS)");
-		k += run;
+		UB_RING_FLOW_N("collect_dispatch", n);
+		total += n;
 	}
-	UB_RING_FLOW_N("collect_dispatch", n);
-	return n;
+	return total;
 }
 
 uint64_t
 rte_ub_ring_collect(struct rte_ub_ring_handle *h)
 {
 	/* serial combined version (e.g. teardown): requires
-	 * rte_ub_ring_enable_mpmc() for the mid ring */
-	uint64_t n = rte_ub_ring_collect_fetch(h);
+	 * rte_ub_ring_enable_mpmc() for the mid rings. Fetches every
+	 * node's return ring once, then runs one dispatch pass */
+	if (!h || !h->collect_mid)
+		return 0;
+	uint64_t n = 0;
+	for (uint32_t i = 0; i < h->nb_nodes; i++)
+		n += rte_ub_ring_collect_fetch(h, i);
 	return n + rte_ub_ring_collect_dispatch(h);
 }
 
@@ -1018,14 +1035,28 @@ int rte_ub_ring_enable_mpmc(struct rte_ub_ring_handle *h) {
 			return -ENOMEM;
 		}
 	}
-	/* collect pipeline mid ring: SPSC, 1M deep — may hold the whole
-	 * in-flight set between the fetch and dispatch stages */
-	h->collect_mid = rte_ring_create("cmid", 1024*1024,
-		rte_socket_id(), RING_F_SP_ENQ | RING_F_SC_DEQ);
+	/* collect pipeline mid rings: one SPSC ring per node, 1M deep each —
+	 * may hold the whole in-flight set between the fetch and dispatch
+	 * stages. Each mid ring has EXACTLY ONE producer (the fetch thread
+	 * that owns the node; fetch threads split the node set with no
+	 * overlap) and ONE consumer (the single dispatch thread) */
+	h->collect_mid = rte_zmalloc(NULL,
+		h->nb_nodes * sizeof(struct rte_ring *), 0);
 	if (!h->collect_mid) {
-		UB_RING_LOG(ERR, "enable_mpmc: cmid create failed "
+		UB_RING_LOG(ERR, "enable_mpmc: cmid array alloc failed "
 			"(rte_errno=%d %s)", rte_errno, rte_strerror(rte_errno));
 		return -ENOMEM;
+	}
+	for (uint32_t i = 0; i < h->nb_nodes; i++) {
+		char n[64]; snprintf(n, 64, "cmid%u", i);
+		h->collect_mid[i] = rte_ring_create(n, 1024*1024,
+			rte_socket_id(), RING_F_SP_ENQ | RING_F_SC_DEQ);
+		if (!h->collect_mid[i]) {
+			UB_RING_LOG(ERR, "enable_mpmc: cmid%u create failed "
+				"(rte_errno=%d %s)", i, rte_errno,
+				rte_strerror(rte_errno));
+			return -ENOMEM;
+		}
 	}
 	h->mpmc_enabled = true; return 0;
 }
@@ -1139,6 +1170,7 @@ uint32_t rte_ub_ring_queue_to_provider(struct rte_ub_ring_handle *h, uint32_t q)
 { return (!h||q>=h->total_queues)?0:h->queue_to_provider[q]; }
 uint32_t rte_ub_ring_get_total_queues(struct rte_ub_ring_handle *h) { return h?h->total_queues:0; }
 int rte_ub_ring_get_node_index(struct rte_ub_ring_handle *h, uint32_t *i) { if(!h||!i)return -EINVAL;*i=h->my_node_index;return 0; }
+uint32_t rte_ub_ring_get_nb_nodes(struct rte_ub_ring_handle *h) { return h ? h->nb_nodes : 0; }
 int rte_ub_ring_get_peer_index(struct rte_ub_ring_handle *h, const char *hn, uint32_t *i)
 { if(!h||!hn||!i)return -EINVAL;for(uint32_t j=0;j<h->nb_nodes;j++){if(!strcmp(h->peers[j].node_name,hn)){*i=j;return 0;}}return -ENOENT; }
 int rte_ub_ring_get_node_name(struct rte_ub_ring_handle *h, uint32_t idx, char *buf, uint32_t len)
@@ -1160,6 +1192,6 @@ void rte_ub_ring_fini(struct rte_ub_ring_handle *h) {
 	if(h->shadow_tx){for(uint32_t q=0;q<h->total_queues;q++)rte_ring_free(h->shadow_tx[q]);rte_free(h->shadow_tx);}
 	if(h->shadow_rx){for(uint32_t q=0;q<h->total_queues;q++)rte_ring_free(h->shadow_rx[q]);rte_free(h->shadow_rx);}
 	if(h->tx_stash){for(uint32_t q=0;q<h->total_queues;q++)rte_ring_free(h->tx_stash[q]);rte_free(h->tx_stash);}
-	if(h->collect_mid)rte_ring_free(h->collect_mid);
+	if(h->collect_mid){for(uint32_t i=0;i<h->nb_nodes;i++)if(h->collect_mid[i])rte_ring_free(h->collect_mid[i]);rte_free(h->collect_mid);}
 	ubsmem_destroy_region(h->region_name);ubsmem_finalize();rte_free(h->rx_rings);rte_free(h->tx_rings);rte_free(h);
 }

@@ -29,7 +29,7 @@ shm 布局：`metadata → 2×nq 个 1M 深收发环 → return 环 → 数据�
 | 本地 data ring `data_{shm}` | user_init | **mx** 深，每 provider 1 个，元素=打包的 {pi,offset}（与其他环格式统一） | 0（**MP/MC**） | collect 线程 + sender 失败回退 free_buf（多个，MP） | n 个 sender 的 alloc_buf（多个，MC，经 per-lcore cache 批量取） |
 | shadow_tx `stx{q}` | enable_mpmc | 1M 深，每队列 | SC_DEQ（**MP/SC**） | n 个 sender（MP） | f 个 flush 线程（每队列唯一，SC） |
 | shadow_rx `srx{q}` | enable_mpmc | 1M 深，每队列 | SP_ENQ（**SP/MC**） | flush 线程（SP） | rx 线程（MC，**demo 未用**） |
-| collect mid 环 `cmid` | enable_mpmc | 1M 深 | SP_ENQ \| SC_DEQ（**SPSC**） | collect_fetch 线程（SP） | collect_dispatch 线程（SC） |
+| collect mid 环 `cmid{i}` | enable_mpmc | 1M 深，**每节点 1 个** | SP_ENQ \| SC_DEQ（**SPSC**） | collect_fetch 线程（**每环唯一**，SP，节点按 `--nf` 均分归属） | collect_dispatch 线程（唯一，SC，遍历所有环） |
 | tx mempool `tx` | client main | 32×n 个 mbuf，**cache=0** | MP/MC ring backend | —（不回收） | n 个 sender 启动时各取 32 个，持有全程 |
 
 ### 1.3 server 本地
@@ -42,18 +42,19 @@ shm 布局：`metadata → 2×nq 个 1M 深收发环 → return 环 → 数据�
 
 ## 2. 线程模型
 
-### 2.1 client（n senders / f flushes，需要 n+f+2 个 lcore）
+### 2.1 client（n senders / f flushes / c fetches，需要 n+f+c+1 个 lcore）
 
 | lcore | 线程 | 与 ring / mempool 的交互 |
 |---|---|---|
 | lc[0..f-1] | flush_worker × f | 每个 flush 线程循环自己分到的队列块（每队列**唯一归属**一个 flush 线程，`--f=N` 均分）：shadow_tx[q] SC 出队 → shm tx_ring[q] SP 入队。**demo 无收包，热路径不做 rx flush**（仅退出时一次性 flush_rx） |
-| lc[f] | collect_fetch_worker | 循环：各 provider 的 **远程** return 环 SC 出队（每环一批 512）→ 本地 mid 环 SP 入队——远程 non-cacheable 读集中在此线程 |
-| lc[f+1] | collect_dispatch_worker | 循环：mid 环 SC 出队（一批 512）→ 按元素内 pi 路由 → 对应本地 data ring MP 入队——纯本地工作 |
-| lc[f+2+s] | sender s | 启动：tx pool 取 32 个 mbuf；循环：data ring MC 出队（alloc_buf，经 per-lcore cache）→ enc 拷贝进 shm → shadow_tx[q] MP 入队；enc 失败：free_buf MP 入回 data ring |
+| lc[f..f+c-1] | collect_fetch_worker × c | 每个 fetch 线程循环自己分到的**节点块**（每节点唯一归属，`--nf=C` 均分）：该节点 **远程** return 环 SC 出队（一批 512）→ 该节点的本地 mid 环 SP 入队——远程 non-cacheable 读分散到 c 个线程 |
+| lc[f+c] | collect_dispatch_worker | 循环：**每个** mid 环 SC 出队（各一批 512）→ 按元素内 pi 路由 → 对应本地 data ring MP 入队——纯本地工作，唯一消费端 |
+| lc[f+c+1+s] | sender s | 启动：tx pool 取 32 个 mbuf；循环：data ring MC 出队（alloc_buf，经 per-lcore cache）→ enc 拷贝进 shm → shadow_tx[q] MP 入队；enc 失败：free_buf MP 入回 data ring |
 
-队列分配：
+队列 / 节点分配：
 - sender：ns ≤ tq 时连续均分（前 rem 个 sender 多拿一个队列，块内 RR）；ns > tq 时 sender s 共享队列 s % tq。
 - flush：f ≤ tq 时连续均分（前 rem 个 flush 线程多拿一个队列）；f > tq 时多余 flush 线程空转（nq_own=0）——每队列唯一归属，**不共享**（共享会破坏 shm tx_ring 的 SP 入队契约）。
+- fetch：c ≤ 节点数时连续均分（前 rem 个 fetch 线程多拿一个节点）；c > 节点数时多余 fetch 线程空转（n_own=0）——每节点唯一归属，**不共享**（共享会让两个 SP 生产者写同一 mid 环）。
 
 ### 2.2 server（m workers，需要 m+1 个 lcore）
 
@@ -69,8 +70,10 @@ title demo2 线程模型（client n senders / server m workers）
 package "Client（n+2 lcores）" {
   component "sender × n" as SND
   component "flush lcore ×f\n（每队列唯一归属）" as FL
-  component "collect lcore" as COL
+  component "collect fetch lcores ×c\n（每节点唯一归属）" as COL
+  component "collect dispatch lcore" as DIP
   component "local data ring\nMP/MC, 深度=mx" as LDR
+  component "mid ring{i}\nSP/SC, 1M, 每节点一个" as MID
   component "shadow_tx[q]\nMP/SC, 1M" as STX
   component "shadow_rx[q]\nSP/MC, 1M（demo 未用）" as SRX
   component "tx mempool\n32n mbuf, cache=0" as TMP
@@ -99,8 +102,10 @@ STXR --> WK : ④ recv_burst（SC 出队）
 WK --> DUM : ⑤ pktmbuf_free → 本核 cache → 溢出入 ring
 DUM --> DRN : ⑥ 直取 ring（绕 cache，SC）
 DRN --> RR : ⑥ 回退 128B 读归属头 → 打包 {pi,off} 入本节点 return 环（SP）
-RR --> COL : ⑦ collect（SC 出队）
-COL --> LDR : ⑦ 按元素内 pi 解码 → 对应 data ring MP 入队 → 回到 ①
+RR --> COL : ⑦ collect_fetch（SC 出队，远程读）
+COL --> MID : ⑦ SP 入该节点 mid 环
+MID --> DIP : ⑦ collect_dispatch（SC 出队，唯一消费端）
+DIP --> LDR : ⑦ 按元素内 pi 路由 → data ring MP 入队 → 回到 ①
 @enduml
 ```
 
@@ -119,8 +124,8 @@ participant "worker w" as W
 participant "dummy pool\nMP put / SC get" as D
 participant "drain lcore" as DR
 participant "return ring\nSP/SC" as RR
-participant "collect_fetch lcore" as C
-participant "mid ring\nSP/SC" as MID
+participant "collect_fetch lcore\n（该节点唯一生产者）" as C
+participant "mid ring{i}\nSP/SC, 每节点一个" as MID
 participant "collect_dispatch lcore" as DI
 
 S -> LDR : ① alloc_buf（MC 出队偏移量）
@@ -136,8 +141,8 @@ DR -> D : ⑥ 直取 ring（绕 cache，SC）
 DR -> DR : 回退 128B 读归属头 {pi,off}
 DR -> RR : return_burst（打包元素 SP 批量入本节点环）
 C -> RR : ⑦ collect_fetch（SC 出队，远程读）
-C -> MID : ⑦ SP 入 mid 环
-DI -> MID : ⑦ collect_dispatch（SC 出队，本地）
+C -> MID : ⑦ SP 入该节点 mid 环
+DI -> MID : ⑦ collect_dispatch（SC 出队，本地，遍历所有 mid 环）
 DI -> LDR : ⑦ 按元素内 pi 路由 → 对应 data ring MP 入队 → 回到 ①
 @enduml
 ```
@@ -164,7 +169,7 @@ DI -> LDR : ⑦ 按元素内 pi 路由 → 对应 data ring MP 入队 → 回到
 | 本地 data ring | MP/MC | collect 线程 + sender 失败回退（多个） | n senders（多个） | 必须 CAS，两侧都多线程 |
 | shadow_tx[q] | MP/SC | n senders（多个） | 每队列 1 个 flush 线程（唯一） | 入队 CAS，出队免锁 |
 | shadow_rx[q] | **SP/MC** | flush 线程（唯一） | rx 线程（多个，demo 无） | 入队免锁，出队 CAS |
-| collect mid 环 | **SP/SC** | collect_fetch（唯一） | collect_dispatch（唯一） | 两端均单线程 |
+| collect mid 环{i} | **SP/SC** | collect_fetch_i（每环唯一，节点按 `--nf` 均分） | collect_dispatch（唯一，遍历所有环） | 两端均单线程 |
 | dummy mempool ring | **MP put / SC get** | m workers 的 cache 溢出（多个） | drain 线程（唯一） | 入队 CAS，出队免锁 |
 | tx mempool ring | MP/MC | —（demo 不回收） | n senders 启动分配（多个） | CAS |
 

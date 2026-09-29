@@ -195,24 +195,29 @@ static int flush_worker(void *arg)
 }
 
 /* collect stage 1: move elements from the REMOTE return rings into the
- * local mid ring — all the non-cacheable remote reads stay here */
+ * local mid rings — all the non-cacheable remote reads stay here.
+ * Single fetch thread: walks every node, so each node's mid ring keeps
+ * its single SP producer */
 static int collect_fetch_worker(void *arg)
 {
 	(void)arg;
-	printf("[collect_fetch] lcore %u: returns only, sends to no queue\n",
-		rte_lcore_id());
+	uint32_t nb_nodes = rte_ub_ring_get_nb_nodes(g_h);
+	printf("[collect_fetch] lcore %u: fetch all %u nodes\n",
+		rte_lcore_id(), nb_nodes);
 	uint64_t hz = rte_get_tsc_hz(), last = rte_rdtsc();
 	uint64_t loops = 0, work = 0, fetched = 0;
 	while (g_running) {
+		uint64_t f = 0;
+		for (uint32_t i = 0; i < nb_nodes; i++)
+			f += rte_ub_ring_collect_fetch(g_h, i);
 		loops++;
-		uint64_t f = rte_ub_ring_collect_fetch(g_h);
 		work += f > 0;
 		fetched += f;
 
 		uint64_t now = rte_rdtsc();
 		if (now - last >= hz) {
 			printf("[poll collect_fetch] fetched %llu/s from provider "
-				"return rings -> mid ring | loops=%llu work=%llu "
+				"return rings -> mid rings | loops=%llu work=%llu "
 				"idle=%llu busy=%.1f%%\n",
 				(unsigned long long)fetched,
 				(unsigned long long)loops,
@@ -247,7 +252,7 @@ static int collect_dispatch_worker(void *arg)
 		uint64_t now = rte_rdtsc();
 		if (now - last >= hz) {
 			printf("[poll collect_dispatch] dispatched %llu/s from mid "
-				"-> provider data rings | loops=%llu work=%llu "
+				"rings -> provider data rings | loops=%llu work=%llu "
 				"idle=%llu busy=%.1f%%\n",
 				(unsigned long long)dispatched,
 				(unsigned long long)loops,
@@ -376,7 +381,7 @@ int main(int argc, char **argv)
 			mrc, rte_errno, rte_strerror(rte_errno));
 		return 1;
 	}
-	printf("MPMC pipeline OK (shadow_tx/shadow_rx/collect_mid created)\n");
+	printf("MPMC pipeline OK (shadow_tx/shadow_rx/collect_mid rings created)\n");
 
 	uint32_t tq = rte_ub_ring_get_total_queues(h);
 	if (tq == 0) {
