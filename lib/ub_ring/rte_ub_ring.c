@@ -1068,10 +1068,6 @@ uint16_t rte_ub_ring_mp_send_burst(struct rte_ub_ring_handle *h, uint32_t q,
 {
 	if (!h || !h->mpmc_enabled || q >= h->total_queues || !e || !n)
 		return 0;
-	if (rte_ring_free_count(h->shadow_tx[q]) < n) {
-		UB_RING_LOSS_ADD("mp_send_burst", n, "shadow_tx full (backpressure)");
-		return 0; /* fail-fast */
-	}
 	return (uint16_t)rte_ring_enqueue_burst(h->shadow_tx[q], e, n, NULL);
 }
 uint16_t rte_ub_ring_mc_recv_burst(struct rte_ub_ring_handle *h, uint32_t q, void **b, uint16_t n)

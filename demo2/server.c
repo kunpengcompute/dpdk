@@ -245,7 +245,7 @@ int main(int argc, char **argv)
 
 	struct rte_ub_ring_handle *h = rte_ub_ring_provider_init(
 		pn, nb_pn, un, nb_un, region[0], prefix[0],
-		4UL*1024*1024*1024, g_nq, 1024*1024, socket_id, numa_id,
+		256UL*1024*1024*1024, g_nq, 128*1024*1024, socket_id, numa_id,
 		shared);
 	if (!h) {
 		fprintf(stderr, "rte_ub_ring_provider_init FAILED: "
