@@ -23,6 +23,10 @@
  *      pn/un  = UB provider/user node names: comma-separated list or
  *               repeated --pn/--un (must match the server)
  *      region/prefix = ubsmem region name / shm name prefix (must match server)
+ *      On start, after printing every sender's queue assignment, the client
+ *      asks on stdin which senders to run (comma list like 0,2,3 / "all" /
+ *      <Enter> = all / "none" = none). Unselected senders are NOT launched.
+ *      EOF (stdin redirected) falls back to running all senders.
  */
 #include <stdio.h>
 #include <stdlib.h>
@@ -372,6 +376,74 @@ static int sender(void *a)
 	return 0;
 }
 
+/* print every sender's queue assignment, then ask on stdin which senders
+ * to launch. Accepts a comma-separated list of sender indices (e.g.
+ * "0,2,3"), "all" or <Enter> for every sender, "none" for zero. Invalid
+ * indices are ignored (and re-prompted if nothing valid was left).
+ * Fills run_s[] with the chosen sender indices; returns their count, or
+ * -1 on EOF (stdin unavailable — the caller then runs all senders). */
+static int prompt_select_senders(const struct sarg *sa, uint32_t ns,
+				 const unsigned int *lc, uint32_t lc0,
+				 uint32_t *run_s, uint32_t cap)
+{
+	uint32_t n_run = 0;
+	printf("\nSender assignment (send into the queues shown):\n");
+	for (uint32_t s = 0; s < ns; s++) {
+		printf("  sender %u [lcore %u]:", s, lc[lc0 + s]);
+		for (uint32_t i = 0; i < sa[s].nq_own; i++) {
+			uint32_t q = sa[s].q0 + i;
+			printf(" queue %u (provider %s local %u)",
+			       q, q_provider_name(q), q_local_index(q));
+		}
+		printf("\n");
+	}
+	while (1) {
+		printf("Select senders to run (comma list e.g. 0,2,3, "
+			"'all' or <Enter> = all, 'none' = none): ");
+		fflush(stdout);
+		char line[128];
+		if (!fgets(line, sizeof line, stdin))
+			return -1;
+		char *p = line;
+		while (*p == ' ' || *p == '\t')
+			p++;
+		size_t l = strlen(p);
+		while (l && (p[l - 1] == '\n' || p[l - 1] == '\r' ||
+			     p[l - 1] == ' ' || p[l - 1] == '\t'))
+			p[--l] = '\0';
+		n_run = 0;
+		if (l == 0 || strcmp(p, "all") == 0) {
+			for (uint32_t s = 0; s < ns && n_run < cap; s++)
+				run_s[n_run++] = s;
+			break;
+		}
+		if (strcmp(p, "none") == 0)
+			break;
+		int bad = 0;
+		char *save = NULL;
+		for (char *t = strtok_r(p, ",", &save); t;
+		     t = strtok_r(NULL, ",", &save)) {
+			char *end = NULL;
+			unsigned long v = strtoul(t, &end, 0);
+			if (*t == '\0' || *end != '\0' || v >= ns) {
+				bad = 1;
+				continue;
+			}
+			uint32_t s = (uint32_t)v, k;
+			for (k = 0; k < n_run; k++)
+				if (run_s[k] == s)
+					break;
+			if (k == n_run && n_run < cap)
+				run_s[n_run++] = s;
+		}
+		if (bad && n_run == 0)
+			printf("(no valid sender index — try again)\n");
+		else
+			break;
+	}
+	return (int)n_run;
+}
+
 int main(int argc, char **argv)
 {
 	uint32_t ns = app_opt_uint(&argc, argv, "--ns", 2);
@@ -485,6 +557,53 @@ int main(int argc, char **argv)
 
 	g_h = h; g_nb_q = tq;
 
+	/* each sender holds BS mbufs for the whole run (TX ownership
+	 * transferred, local mbufs never returned) → pool = ns * BS.
+	 * cache_size=0: senders allocate the whole batch once, and a
+	 * per-lcore cache would refill cache_size+1 objects and strand
+	 * them, starving the other senders */
+	uint32_t pool_n = ns * BS;
+	struct rte_mempool *mp = rte_pktmbuf_pool_create("tx", pool_n,
+		0, 0, RTE_MBUF_DEFAULT_BUF_SIZE, rte_socket_id());
+	if (!mp) { fprintf(stderr, "pool create fail\n"); return 1; }
+
+	/* build every sender's assignment first, print it, then let the
+	 * operator choose which senders to launch — unselected senders'
+	 * lcores simply never run */
+	struct sarg sa[RTE_MAX_LCORE];
+	if (ns <= tq) {
+		/* contiguous even split: first `rem` senders take one
+		 * extra queue, RR over the block */
+		uint32_t base = tq / ns, rem = tq % ns;
+		for (uint32_t s = 0; s < ns; s++) {
+			sa[s].pid = pid;
+			sa[s].q0 = s * base + RTE_MIN(s, rem);
+			sa[s].nq_own = base + (s < rem);
+			sa[s].pkt_len = pkt_len;
+			sa[s].mp = mp;
+		}
+	} else {
+		/* more senders than queues: sender s shares queue s % tq */
+		for (uint32_t s = 0; s < ns; s++) {
+			sa[s].pid = pid;
+			sa[s].q0 = s % tq;
+			sa[s].nq_own = 1;
+			sa[s].pkt_len = pkt_len;
+			sa[s].mp = mp;
+		}
+	}
+	uint32_t run_s[RTE_MAX_LCORE];
+	int n_run = prompt_select_senders(sa, ns, lc, nf + ncf + 1,
+					  run_s, RTE_MAX_LCORE);
+	if (n_run < 0) {
+		/* no stdin (e.g. redirected): keep the old behaviour */
+		n_run = (int)ns;
+		for (uint32_t s = 0; s < ns; s++)
+			run_s[s] = s;
+		printf("(stdin unavailable — running all %u senders)\n", ns);
+	}
+	printf("Running %d of %u senders\n", n_run, ns);
+
 	/* flush threads: queues split evenly, each queue owned by exactly
 	 * one flush thread (per-queue SP/SC preserved — see farg above).
 	 * More flush threads than queues → the extra ones idle (nq_own=0);
@@ -510,39 +629,10 @@ int main(int argc, char **argv)
 	}
 	rte_eal_remote_launch(collect_dispatch_worker, NULL, lc[nf + ncf]);
 
-	/* each sender holds BS mbufs for the whole run (TX ownership
-	 * transferred, local mbufs never returned) → pool = ns * BS.
-	 * cache_size=0: senders allocate the whole batch once, and a
-	 * per-lcore cache would refill cache_size+1 objects and strand
-	 * them, starving the other senders */
-	uint32_t pool_n = ns * BS;
-	struct rte_mempool *mp = rte_pktmbuf_pool_create("tx", pool_n,
-		0, 0, RTE_MBUF_DEFAULT_BUF_SIZE, rte_socket_id());
-	if (!mp) { fprintf(stderr, "pool create fail\n"); return 1; }
-
-	struct sarg sa[RTE_MAX_LCORE];
-	if (ns <= tq) {
-		/* contiguous even split: first `rem` senders take one
-		 * extra queue, RR over the block */
-		uint32_t base = tq / ns, rem = tq % ns;
-		for (uint32_t s = 0; s < ns; s++) {
-			sa[s].pid = pid;
-			sa[s].q0 = s * base + RTE_MIN(s, rem);
-			sa[s].nq_own = base + (s < rem);
-			sa[s].pkt_len = pkt_len;
-			sa[s].mp = mp;
-			rte_eal_remote_launch(sender, &sa[s], lc[nf + ncf + 1 + s]);
-		}
-	} else {
-		/* more senders than queues: sender s shares queue s % tq */
-		for (uint32_t s = 0; s < ns; s++) {
-			sa[s].pid = pid;
-			sa[s].q0 = s % tq;
-			sa[s].nq_own = 1;
-			sa[s].pkt_len = pkt_len;
-			sa[s].mp = mp;
-			rte_eal_remote_launch(sender, &sa[s], lc[nf + ncf + 1 + s]);
-		}
+	/* launch only the senders the operator selected */
+	for (int i = 0; i < n_run; i++) {
+		uint32_t s = run_s[i];
+		rte_eal_remote_launch(sender, &sa[s], lc[nf + ncf + 1 + s]);
 	}
 
 	/* run until the timer expires or Ctrl+C sets g_running = 0 */
@@ -552,8 +642,8 @@ int main(int argc, char **argv)
 			rte_delay_us_sleep(200000);
 		g_running = 0;
 	}
-	for (uint32_t s = 0; s < ns; s++)
-		rte_eal_wait_lcore(lc[nf + ncf + 1 + s]);
+	for (int i = 0; i < n_run; i++)
+		rte_eal_wait_lcore(lc[nf + ncf + 1 + run_s[i]]);
 
 	/* stop the flush/collect workers FIRST: shadow rings are SC_DEQ and
 	 * shm rings are SP_ENQ — a concurrent final flush from main would
