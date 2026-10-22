@@ -705,7 +705,16 @@ rte_ub_dsm_user_init(const struct rte_ub_dsm_user_cfg *cfg)
 	 * provider and a user process must not collide on "{prefix}_{host}" */
 	snprintf(nm, sizeof nm, "%s_e%u", cfg->common.shm_prefix, h->endpoint_index);
 	ubsmem_shmem_deallocate(nm);
-	rc = ubsmem_shmem_allocate_with_provider(NULL, nm, total, 0600,
+	/* the user's own small shm (meta + rings, no chunks) is provided by
+	 * this host — host_name is required; socket/numa/port unspecified
+	 * (UINT32_MAX) so ubsmem picks the local default topology */
+	ubs_mem_provider_t src_loc;
+	memset(&src_loc, 0, sizeof src_loc);
+	strncpy(src_loc.host_name, h->my_name, MAX_HOST_NAME_DESC_LENGTH - 1);
+	src_loc.socket_id = UINT32_MAX;
+	src_loc.numa_id = UINT32_MAX;
+	src_loc.port_id = UINT32_MAX;
+	rc = ubsmem_shmem_allocate_with_provider(&src_loc, nm, total, 0600,
 		UBSM_FLAG_ONLY_IMPORT_NONCACHE | UBSM_FLAG_WR_DELAY_COMP |
 		UBSM_FLAG_MMAP_HUGETLB_PMD);
 	if (rc) { UB_DSM_LOG(ERR, "alloc %s: %s(%d)", nm, ubs_strerror(rc), rc); goto fail_reg; }
