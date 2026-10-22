@@ -6,6 +6,7 @@
 #include <unistd.h>
 #include <errno.h>
 #include <inttypes.h>
+#include <sys/mman.h>
 
 #include <ubs_mem.h>
 
