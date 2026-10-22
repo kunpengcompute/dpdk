@@ -85,6 +85,12 @@ struct ub_dsm_metadata {
 	uint32_t resp_ring_esize;
 	uint32_t chunk_count;         /* mem chunks (provider only) */
 	uint32_t chunk_elt_size;      /* data element size (all endpoints share) */
+	uint32_t data_shared_ratio;   /* provider data-slice split (0..100): %% of
+				       * this provider's chunks that other endpoints
+				       * may borrow (shared slice). Written before
+				       * META_READY so the value users read is final.
+				       * ub_ring business, carried here because the dsm
+				       * meta is the shared contract struct */
 	/* region base offsets from shm base */
 	uint64_t rx_base;
 	uint64_t req_base;
@@ -142,6 +148,11 @@ struct rte_ub_dsm_provider_cfg {
 	uint32_t numa_id;             /* ubsmem numa for this shm */
 	uint32_t chunk_elt_size;      /* data element size (elt_size) */
 	uint32_t nb_chunks;           /* number of mem chunks */
+	uint32_t data_shared_ratio;   /* %% of this provider's chunks that other
+				       * endpoints may borrow (0..100). ub_ring
+				       * business, carried here so the value lands in
+				       * the shm meta before META_READY and every user
+				       * splits its slices identically. */
 };
 
 /* user-only config */
@@ -194,6 +205,21 @@ struct ub_dsm_metadata *rte_ub_dsm_meta(struct rte_ub_dsm_handle *h);
  * Get the shm base of this endpoint's own shm.
  */
 void *rte_ub_dsm_get_self_shm(struct rte_ub_dsm_handle *h);
+
+/**
+ * Mark this endpoint's data rings as ready (phase 2). ub_ring owns
+ * data-ring population, so it calls this AFTER its own rings are
+ * initialized; peers waiting in rte_ub_dsm_wait_all_data_ready() see
+ * the bit once it is set. The dsm init functions only complete phase 1
+ * (META_READY); they do NOT block on phase 2.
+ */
+void rte_ub_dsm_set_data_ready(struct rte_ub_dsm_handle *h);
+
+/**
+ * Wait until every peer endpoint has set DATA_RING_READY (phase 2).
+ * Returns 0 when all peers are ready, -1 on timeout (1800s).
+ */
+int rte_ub_dsm_wait_all_data_ready(struct rte_ub_dsm_handle *h);
 
 /**
  * Get a peer endpoint's info by endpoint index. Returns 0 on success,

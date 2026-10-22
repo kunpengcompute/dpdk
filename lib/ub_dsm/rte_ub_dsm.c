@@ -150,6 +150,36 @@ build_endpoints(const struct rte_ub_dsm_common_cfg *c,
 	return k;
 }
 
+/* Build the ubsmem region's HOST list: the deduplicated set of physical
+ * hosts from provider_nodes ∪ user_nodes (a host running both a provider
+ * and a user process appears exactly once — ubsmem regions list physical
+ * nodes, not process endpoints). The list is sorted for determinism. */
+static uint32_t
+build_region_hosts(const struct rte_ub_dsm_common_cfg *c,
+		   const char **sorted_pn, const char **sorted_un,
+		   char (*hosts)[UB_DSM_NAME_LEN])
+{
+	/* merge pn + un into one array, then sort + dedup */
+	const char **all = rte_malloc(NULL,
+		(c->nb_providers + c->nb_users) * sizeof(char *), 0);
+	if (!all)
+		return 0;
+	uint32_t k = 0;
+	for (uint32_t i = 0; i < c->nb_providers; i++)
+		all[k++] = sorted_pn[i];
+	for (uint32_t i = 0; i < c->nb_users; i++)
+		all[k++] = sorted_un[i];
+	sort_names(all, k);
+	uint32_t n = 0;
+	for (uint32_t i = 0; i < k; i++) {
+		if (n && !strcmp(hosts[n - 1], all[i]))
+			continue; /* dedup (sorted) */
+		snprintf(hosts[n++], UB_DSM_NAME_LEN, "%s", all[i]);
+	}
+	rte_free(all);
+	return n;
+}
+
 /* ring memory size for a given depth. All shm rings carry 8B packed
  * elements (rte_ring element = void*). The configurable element-size
  * feature (dsm generic) is reserved for a DPDK with rte_ring_init_elem;
@@ -202,7 +232,7 @@ static void
 dsm_write_meta(struct rte_ub_dsm_handle *h, const struct rte_ub_dsm_common_cfg *c,
 	       uint32_t nb_prov, uint32_t nb_users, uint32_t my_index,
 	       const char *my_host, uint32_t chunk_elt_size, uint32_t nb_chunks,
-	       uint64_t total_size)
+	       uint64_t total_size, uint32_t shared_ratio)
 {
 	struct ub_dsm_metadata *m = h->meta;
 	memset(m, 0, sizeof(*m));
@@ -224,6 +254,7 @@ dsm_write_meta(struct rte_ub_dsm_handle *h, const struct rte_ub_dsm_common_cfg *
 	m->resp_ring_esize = c->resp_ring_esize;
 	m->chunk_count = h->is_provider ? nb_chunks : 0;
 	m->chunk_elt_size = h->is_provider ? chunk_elt_size : 0;
+	m->data_shared_ratio = h->is_provider ? shared_ratio : 0;
 	{
 		uint64_t rx_off, req_off, resp_off, chunk_off;
 		layout_offsets(m, &rx_off, &req_off, &resp_off, &chunk_off);
@@ -285,11 +316,11 @@ wait_peer_meta(void *psh)
 	return -1;
 }
 
-/* wait for all peer shms to exist and be META_READY */
+/* wait for all peer shms to exist and be META_READY. Peers are looked
+ * up by their per-endpoint shm name {prefix}_e{endpoint_index}. */
 static int
 wait_all_peers_meta(struct rte_ub_dsm_handle *h,
-		    const struct rte_ub_dsm_common_cfg *c,
-		    const char **sorted_pn, const char **sorted_un)
+		    const struct rte_ub_dsm_common_cfg *c)
 {
 	char prefixed[UB_DSM_NAME_LEN];
 	for (int t = 0; t < UB_DSM_POLL_S * 20; t++) {
@@ -302,14 +333,8 @@ wait_all_peers_meta(struct rte_ub_dsm_handle *h,
 				ready++;
 				continue;
 			}
-			const char *host = NULL;
-			if (i < c->nb_providers)
-				host = sorted_pn[i];
-			else
-				host = sorted_un[i - c->nb_providers];
-			if (!host)
-				continue;
-			snprintf(prefixed, sizeof prefixed, "%s_%s", c->shm_prefix, host);
+			/* shm names are per-ENDPOINT: {prefix}_e{endpoint_index} */
+			snprintf(prefixed, sizeof prefixed, "%s_e%u", c->shm_prefix, i);
 			ubsmem_shmem_desc_t dl[64];
 			uint32_t dc = 64;
 			uint64_t ps = 0;
@@ -348,7 +373,24 @@ wait_all_peers_meta(struct rte_ub_dsm_handle *h,
 	return -1;
 }
 
-/* wait for every peer's DATA_RING_READY (phase 2) */
+/* ---- phase 2 (DATA_RING_READY) is driven by ub_ring, not by dsm init.
+ * dsm only provides the set + wait primitives: ub_ring sets its own bit
+ * after populating data rings, and waits for every peer's bit. This is
+ * the same two-phase shape as before, but the phase-2 trigger belongs
+ * to ub_ring because it is the layer that owns data-ring population.
+ * The dsm init functions therefore do NOT block on phase 2. ---- */
+
+void
+rte_ub_dsm_set_data_ready(struct rte_ub_dsm_handle *h)
+{
+	if (!h || !h->meta)
+		return;
+	h->meta->state |= UB_DSM_STATE_DATA_RING_READY;
+}
+
+/* wait for every peer's DATA_RING_READY (phase 2). All peers are already
+ * mapped (phase 1 done), so this only polls each peer shm's state bit.
+ * Returns 0 once all peers are ready, -1 on timeout. Self is excluded. */
 static int
 wait_all_peers_data_ready(struct rte_ub_dsm_handle *h)
 {
@@ -369,6 +411,17 @@ wait_all_peers_data_ready(struct rte_ub_dsm_handle *h)
 		usleep(UB_DSM_POLL_US);
 	}
 	return -1;
+}
+
+/* wait for every peer's DATA_RING_READY (phase 2). Returns 0 once all
+ * peers are ready, -1 on timeout. Self is excluded (we only wait for
+ * peers). */
+int
+rte_ub_dsm_wait_all_data_ready(struct rte_ub_dsm_handle *h)
+{
+	if (!h)
+		return -EINVAL;
+	return wait_all_peers_data_ready(h);
 }
 
 /* After all peers are META_READY, cache the peer ring pointers we need:
@@ -471,14 +524,21 @@ rte_ub_dsm_provider_init(const struct rte_ub_dsm_provider_cfg *cfg)
 
 	ubsmem_options_t o;
 	ubsmem_region_attributes_t a;
+	char reg_hosts[UB_DSM_MAX_ENDPOINTS][UB_DSM_NAME_LEN];
 	if ((rc = ubsmem_init_attributes(&o)) || (rc = ubsmem_initialize(&o))) {
 		UB_DSM_LOG(ERR, "ubsmem: %s(%d)", ubs_strerror(rc), rc);
 		goto fail_free_names;
 	}
+	uint32_t nb_reg_hosts = build_region_hosts(&cfg->common, sorted_pn, sorted_un,
+						   reg_hosts);
+	if (nb_reg_hosts == 0) {
+		UB_DSM_LOG(ERR, "region host list empty");
+		goto fail_ub;
+	}
 	memset(&a, 0, sizeof a);
-	a.host_num = h->nb_endpoints;
-	for (uint32_t i = 0; i < h->nb_endpoints; i++) {
-		strncpy(a.hosts[i].host_name, ep_names[i], MAX_HOST_NAME_DESC_LENGTH - 1);
+	a.host_num = (int)nb_reg_hosts;
+	for (uint32_t i = 0; i < nb_reg_hosts; i++) {
+		strncpy(a.hosts[i].host_name, reg_hosts[i], MAX_HOST_NAME_DESC_LENGTH - 1);
 		a.hosts[i].affinity = true;
 	}
 	rc = ubsmem_create_region(cfg->common.region, 0, &a);
@@ -488,7 +548,9 @@ rte_ub_dsm_provider_init(const struct rte_ub_dsm_provider_cfg *cfg)
 	}
 
 	char nm[128];
-	snprintf(nm, sizeof nm, "%s_%s", cfg->common.shm_prefix, h->my_name);
+	/* shm name is per-ENDPOINT (not per-host): a host running both a
+	 * provider and a user process must not collide on "{prefix}_{host}" */
+	snprintf(nm, sizeof nm, "%s_e%u", cfg->common.shm_prefix, h->endpoint_index);
 	ubsmem_shmem_deallocate(nm);
 	ubs_mem_provider_t src_loc;
 	strncpy(src_loc.host_name, h->my_name, MAX_HOST_NAME_DESC_LENGTH - 1);
@@ -508,7 +570,7 @@ rte_ub_dsm_provider_init(const struct rte_ub_dsm_provider_cfg *cfg)
 
 	dsm_write_meta(h, &cfg->common, cfg->common.nb_providers, cfg->common.nb_users,
 		       h->endpoint_index, h->my_name, cfg->chunk_elt_size,
-		       cfg->nb_chunks, total);
+		       cfg->nb_chunks, total, cfg->data_shared_ratio);
 	if (dsm_init_rings(h, &cfg->common) < 0) {
 		UB_DSM_LOG(ERR, "ring init failed");
 		goto fail_reg;
@@ -516,20 +578,17 @@ rte_ub_dsm_provider_init(const struct rte_ub_dsm_provider_cfg *cfg)
 	h->meta->state |= UB_DSM_STATE_META_READY;
 
 	/* phase 1: wait for all peers to be META_READY */
-	if (wait_all_peers_meta(h, &cfg->common, sorted_pn, sorted_un) < 0) {
+	if (wait_all_peers_meta(h, &cfg->common) < 0) {
 		UB_DSM_LOG(ERR, "phase1 timeout (peers never META_READY)");
 		goto fail_reg;
 	}
 	dsm_cache_peer_rings(h);
 
-	/* phase 2: wait for all peers DATA_RING_READY */
-	if (wait_all_peers_data_ready(h) < 0) {
-		UB_DSM_LOG(ERR, "phase2 timeout (peers never DATA_RING_READY)");
-		goto fail_reg;
-	}
-
+	/* phase 2 (DATA_RING_READY) is driven by ub_ring after it populates
+	 * data rings — see rte_ub_dsm_wait_all_data_ready(). dsm init stops
+	 * after phase 1. */
 	rte_free(sorted_pn); rte_free(sorted_un);
-	UB_DSM_LOG(INFO, "provider ready");
+	UB_DSM_LOG(INFO, "provider meta ready (phase2 by ub_ring)");
 	return h;
 
 fail_reg: ubsmem_destroy_region(cfg->common.region);
@@ -607,14 +666,21 @@ rte_ub_dsm_user_init(const struct rte_ub_dsm_user_cfg *cfg)
 
 	ubsmem_options_t o;
 	ubsmem_region_attributes_t a;
+	char reg_hosts[UB_DSM_MAX_ENDPOINTS][UB_DSM_NAME_LEN];
 	if ((rc = ubsmem_init_attributes(&o)) || (rc = ubsmem_initialize(&o))) {
 		UB_DSM_LOG(ERR, "ubsmem: %s(%d)", ubs_strerror(rc), rc);
 		goto fail_free_names;
 	}
+	uint32_t nb_reg_hosts = build_region_hosts(&cfg->common, sorted_pn, sorted_un,
+						   reg_hosts);
+	if (nb_reg_hosts == 0) {
+		UB_DSM_LOG(ERR, "region host list empty");
+		goto fail_ub;
+	}
 	memset(&a, 0, sizeof a);
-	a.host_num = h->nb_endpoints;
-	for (uint32_t i = 0; i < h->nb_endpoints; i++) {
-		strncpy(a.hosts[i].host_name, ep_names[i], MAX_HOST_NAME_DESC_LENGTH - 1);
+	a.host_num = (int)nb_reg_hosts;
+	for (uint32_t i = 0; i < nb_reg_hosts; i++) {
+		strncpy(a.hosts[i].host_name, reg_hosts[i], MAX_HOST_NAME_DESC_LENGTH - 1);
 		a.hosts[i].affinity = true;
 	}
 	rc = ubsmem_create_region(cfg->common.region, 0, &a);
@@ -624,7 +690,9 @@ rte_ub_dsm_user_init(const struct rte_ub_dsm_user_cfg *cfg)
 	}
 
 	char nm[128];
-	snprintf(nm, sizeof nm, "%s_%s", cfg->common.shm_prefix, h->my_name);
+	/* shm name is per-ENDPOINT (not per-host): a host running both a
+	 * provider and a user process must not collide on "{prefix}_{host}" */
+	snprintf(nm, sizeof nm, "%s_e%u", cfg->common.shm_prefix, h->endpoint_index);
 	ubsmem_shmem_deallocate(nm);
 	rc = ubsmem_shmem_allocate_with_provider(NULL, nm, total, 0600,
 		UBSM_FLAG_ONLY_IMPORT_NONCACHE | UBSM_FLAG_WR_DELAY_COMP |
@@ -638,7 +706,7 @@ rte_ub_dsm_user_init(const struct rte_ub_dsm_user_cfg *cfg)
 	h->meta = h->self_shm;
 
 	dsm_write_meta(h, &cfg->common, cfg->common.nb_providers, cfg->common.nb_users,
-		       h->endpoint_index, h->my_name, 0, 0, total);
+		       h->endpoint_index, h->my_name, 0, 0, total, 0);
 	if (dsm_init_rings(h, &cfg->common) < 0) {
 		UB_DSM_LOG(ERR, "ring init failed");
 		goto fail_reg;
@@ -646,20 +714,17 @@ rte_ub_dsm_user_init(const struct rte_ub_dsm_user_cfg *cfg)
 	h->meta->state |= UB_DSM_STATE_META_READY;
 
 	/* phase 1: wait for all peers to be META_READY */
-	if (wait_all_peers_meta(h, &cfg->common, sorted_pn, sorted_un) < 0) {
+	if (wait_all_peers_meta(h, &cfg->common) < 0) {
 		UB_DSM_LOG(ERR, "phase1 timeout (peers never META_READY)");
 		goto fail_reg;
 	}
 	dsm_cache_peer_rings(h);
 
-	/* phase 2: wait for all peers DATA_RING_READY */
-	if (wait_all_peers_data_ready(h) < 0) {
-		UB_DSM_LOG(ERR, "phase2 timeout (peers never DATA_RING_READY)");
-		goto fail_reg;
-	}
-
+	/* phase 2 (DATA_RING_READY) is driven by ub_ring after it populates
+	 * data rings — see rte_ub_dsm_wait_all_data_ready(). dsm init stops
+	 * after phase 1. */
 	rte_free(sorted_pn); rte_free(sorted_un);
-	UB_DSM_LOG(INFO, "user ready");
+	UB_DSM_LOG(INFO, "user meta ready (phase2 by ub_ring)");
 	return h;
 
 fail_reg: ubsmem_destroy_region(cfg->common.region);
@@ -751,7 +816,7 @@ void rte_ub_dsm_fini(struct rte_ub_dsm_handle *h)
 		ubsmem_shmem_unmap(h->self_shm, h->self_size);
 	if (h->is_provider) {
 		char nm[128];
-		snprintf(nm, sizeof nm, "%s_%s", h->shm_prefix, h->my_name);
+		snprintf(nm, sizeof nm, "%s_e%u", h->shm_prefix, h->endpoint_index);
 		ubsmem_shmem_deallocate(nm);
 	}
 	ubsmem_destroy_region(h->region_name);
