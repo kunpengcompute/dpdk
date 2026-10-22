@@ -1,0 +1,20 @@
+DPDK_25 {
+	global:
+
+	rte_ub_dsm_provider_init;
+	rte_ub_dsm_user_init;
+	rte_ub_dsm_get_endpoint_index;
+	rte_ub_dsm_get_nb_endpoints;
+	rte_ub_dsm_is_provider;
+	rte_ub_dsm_meta;
+	rte_ub_dsm_get_self_shm;
+	rte_ub_dsm_get_endpoint;
+	rte_ub_dsm_request_ring_to;
+	rte_ub_dsm_response_ring_to;
+	rte_ub_dsm_request_ring_from;
+	rte_ub_dsm_response_ring_from;
+	rte_ub_dsm_rx_ring;
+	rte_ub_dsm_fini;
+
+	local: *;
+};

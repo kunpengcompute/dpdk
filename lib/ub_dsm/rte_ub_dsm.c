@@ -1,0 +1,759 @@
+/* SPDX-License-Identifier: BSD-3-Clause */
+
+#include <stdlib.h>
+#include <string.h>
+#include <stdbool.h>
+#include <unistd.h>
+#include <errno.h>
+#include <inttypes.h>
+
+#include <ubs_mem.h>
+
+#include <rte_eal.h>
+#include <rte_log.h>
+#include <rte_malloc.h>
+#include <rte_errno.h>
+#include <rte_ring.h>
+
+#include <rte_ub_dsm.h>
+
+RTE_LOG_REGISTER_DEFAULT(ub_dsm_logtype, INFO);
+#define RTE_LOGTYPE_UB_DSM ub_dsm_logtype
+#define UB_DSM_LOG(level, ...) \
+	RTE_LOG_LINE_PREFIX(level, UB_DSM, "%s(): ", __func__, __VA_ARGS__)
+
+#define UB_DSM_POLL_US  50000
+/* total peer-init wait = UB_DSM_POLL_S seconds (S*20 polls of 50ms each) */
+#define UB_DSM_POLL_S   1800
+
+static const char *ubs_strerror(int rc)
+{
+	switch (rc) {
+	case UBSM_OK: return "OK";
+	case UBSM_ERR_PARAM_INVALID: return "PARAM_INVALID";
+	case UBSM_ERR_NOPERM: return "NOPERM";
+	case UBSM_ERR_MEMORY: return "MEMORY";
+	case UBSM_ERR_UNIMPL: return "UNIMPL";
+	case UBSM_CHECK_RESOURCE_ERROR: return "CHECK_RESOURCE_ERROR";
+	case UBSM_ERR_MEMLIB: return "MEMLIB";
+	case UBSM_ERR_NO_NEEDED: return "NO_NEEDED";
+	case UBSM_ERR_BUSY: return "BUSY";
+	case UBSM_ERR_NOT_FOUND: return "NOT_FOUND";
+	case UBSM_ERR_ALREADY_EXIST: return "ALREADY_EXIST";
+	case UBSM_ERR_MALLOC_FAIL: return "MALLOC_FAIL";
+	case UBSM_ERR_RECORD: return "RECORD";
+	case UBSM_ERR_IN_USING: return "IN_USING";
+	case UBSM_ERR_NOT_SUPPORTED: return "NOT_SUPPORTED";
+	case UBSM_ERR_NET: return "NET";
+	case UBSM_ERR_UBSE: return "UBSE";
+	case UBSM_ERR_OBMM: return "OBMM";
+	case UBSM_ERR_LOCK_NOT_SUPPORTED: return "LOCK_NOT_SUPPORTED";
+	case UBSM_ERR_LOCK_ALREADY_LOCKED: return "LOCK_ALREADY_LOCKED";
+	case UBSM_ERR_DLOCK: return "DLOCK";
+	case UBSM_ERR_BUFF: return "BUFF";
+	default: return "UNKNOWN";
+	}
+}
+
+struct rte_ub_dsm_handle {
+	uint32_t nb_endpoints;
+	uint32_t endpoint_index;      /* this endpoint's global index */
+	uint32_t is_provider;
+
+	/* own shm */
+	void     *self_shm;
+	uint64_t  self_size;
+	struct ub_dsm_metadata *meta;   /* == self_shm */
+
+	/* peer shms, indexed by endpoint_index */
+	struct rte_ub_dsm_endpoint peers[UB_DSM_MAX_ENDPOINTS];
+
+	/* cached layout pointers into own shm (request/response rings live
+	 * here — indexed by peer endpoint_index) */
+	struct rte_ring *self_req_rings[UB_DSM_MAX_ENDPOINTS];
+	struct rte_ring *self_resp_rings[UB_DSM_MAX_ENDPOINTS];
+	/* cached pointers into PEER shms (their request rings indexed by
+	 * our endpoint_index, their rx rings indexed by queue) */
+	struct rte_ring *peer_req_rings[UB_DSM_MAX_ENDPOINTS];
+	struct rte_ring *peer_resp_rings[UB_DSM_MAX_ENDPOINTS];
+
+	char region_name[UB_DSM_NAME_LEN];
+	char shm_prefix[UB_DSM_NAME_LEN];
+	char my_name[UB_DSM_NAME_LEN];
+};
+
+static int cmp_node(const void *a, const void *b)
+{
+	const char *sa = *(const char **)a, *sb = *(const char **)b;
+	if (!sa) return sb ? -1 : 0;
+	if (!sb) return 1;
+	return strcmp(sa, sb);
+}
+
+/* Sort a hostname list in place (qsort the caller's own array of
+ * pointers). Returns 0. */
+static void sort_names(const char **v, uint32_t n)
+{
+	qsort(v, n, sizeof(char *), cmp_node);
+}
+
+static int
+dsm_validate_cfg(const struct rte_ub_dsm_common_cfg *c)
+{
+	if (!c) return -EINVAL;
+	if (!c->provider_nodes || c->nb_providers == 0 ||
+	    c->nb_providers > UB_DSM_MAX_ENDPOINTS)
+		return -EINVAL;
+	if (!c->user_nodes || c->nb_users == 0 ||
+	    c->nb_users > UB_DSM_MAX_ENDPOINTS)
+		return -EINVAL;
+	if (!c->region || !c->shm_prefix)
+		return -EINVAL;
+	/* rx count may be 0 on the user side (demo2 configures 0), but the
+	 * depth must still be a power of two if count > 0 */
+	if (c->rx_ring_count > UB_DSM_MAX_QUEUES)
+		return -EINVAL;
+	if (c->rx_ring_count && !rte_is_power_of_2(c->rx_ring_depth))
+		return -EINVAL;
+	/* request/response ring depth must be power of two. Element size is
+	 * fixed at 8B on this branch (rte_ring element = void*); the
+	 * configurable-esize feature is reserved for DPDK with
+	 * rte_ring_init_elem, so reject any non-8 value now. */
+	if (!rte_is_power_of_2(c->req_ring_depth) || c->req_ring_esize != 8)
+		return -EINVAL;
+	if (!rte_is_power_of_2(c->resp_ring_depth) || c->resp_ring_esize != 8)
+		return -EINVAL;
+	return 0;
+}
+
+/* Build the global endpoint list: providers (sorted) then users (sorted).
+ * Fills ep_names[] (endpoint-index -> hostname) and returns the total
+ * endpoint count, or 0 on error. */
+static uint32_t
+build_endpoints(const struct rte_ub_dsm_common_cfg *c,
+		char (*ep_names)[UB_DSM_NAME_LEN],
+		const char **sorted_pn, const char **sorted_un)
+{
+	for (uint32_t i = 0; i < c->nb_providers; i++)
+		sorted_pn[i] = c->provider_nodes[i];
+	for (uint32_t i = 0; i < c->nb_users; i++)
+		sorted_un[i] = c->user_nodes[i];
+	sort_names(sorted_pn, c->nb_providers);
+	sort_names(sorted_un, c->nb_users);
+
+	uint32_t k = 0;
+	for (uint32_t i = 0; i < c->nb_providers; i++)
+		snprintf(ep_names[k++], UB_DSM_NAME_LEN, "%s", sorted_pn[i]);
+	for (uint32_t i = 0; i < c->nb_users; i++)
+		snprintf(ep_names[k++], UB_DSM_NAME_LEN, "%s", sorted_un[i]);
+	return k;
+}
+
+/* ring memory size for a given depth. All shm rings carry 8B packed
+ * elements (rte_ring element = void*). The configurable element-size
+ * feature (dsm generic) is reserved for a DPDK with rte_ring_init_elem;
+ * on this 24.11 branch every ring is 8B, so esize is fixed at 8 and
+ * only the depth matters. */
+static size_t
+ring_sz(uint32_t esize, uint32_t depth)
+{
+	(void)esize;
+	return (size_t)rte_ring_get_memsize(depth);
+}
+
+/* Layout helper: given the shm base and the metadata, compute the byte
+ * offset of each region. Fixed order: meta -> rx -> request -> response
+ * -> chunks. Returns the total bytes used (chunk area on provider). */
+static uint64_t
+layout_offsets(struct ub_dsm_metadata *m, uint64_t *rx_off, uint64_t *req_off,
+	       uint64_t *resp_off, uint64_t *chunk_off)
+{
+	uint64_t off = RTE_ALIGN_CEIL(sizeof(*m), 64);
+	*rx_off = off;
+	off += (uint64_t)m->rx_ring_count * ring_sz(m->rx_ring_esize, m->rx_ring_depth);
+	*req_off = off;
+	off += (uint64_t)m->req_ring_count * ring_sz(m->req_ring_esize, m->req_ring_depth);
+	*resp_off = off;
+	off += (uint64_t)m->resp_ring_count * ring_sz(m->resp_ring_esize, m->resp_ring_depth);
+	/* chunk region must start on a 128B boundary: data buffers live
+	 * here and the per-buffer ownership header needs 128B alignment */
+	off = RTE_ALIGN_CEIL(off, 128);
+	*chunk_off = off;
+	off += (uint64_t)m->chunk_count * m->chunk_elt_size;
+	return off;
+}
+
+/* Initialize one shm ring in place at base+off. Element size is fixed
+ * at 8B (rte_ring element = void*) on this branch — see ring_sz(). */
+static int
+init_shm_ring(void *base, uint64_t off, const char *name,
+	      uint32_t esize, uint32_t depth)
+{
+	(void)esize;
+	struct rte_ring *r = (struct rte_ring *)((char *)base + off);
+	if (rte_ring_init(r, name, depth, UB_DSM_RING_FLAGS) < 0)
+		return -1;
+	return 0;
+}
+
+/* Write this endpoint's own metadata (topology + region layout). */
+static void
+dsm_write_meta(struct rte_ub_dsm_handle *h, const struct rte_ub_dsm_common_cfg *c,
+	       uint32_t nb_prov, uint32_t nb_users, uint32_t my_index,
+	       const char *my_host, uint32_t chunk_elt_size, uint32_t nb_chunks,
+	       uint64_t total_size)
+{
+	struct ub_dsm_metadata *m = h->meta;
+	memset(m, 0, sizeof(*m));
+	m->magic = UB_DSM_MAGIC;
+	m->version = UB_DSM_VERSION;
+	m->nb_endpoints = nb_prov + nb_users;
+	m->nb_providers = nb_prov;
+	m->nb_users = nb_users;
+	m->endpoint_index = my_index;
+	m->is_provider = h->is_provider;
+	m->rx_ring_count = c->rx_ring_count;
+	m->rx_ring_depth = c->rx_ring_depth;
+	m->rx_ring_esize = 8; /* rx rings always carry packed elements */
+	m->req_ring_count = m->nb_endpoints; /* full mesh */
+	m->req_ring_depth = c->req_ring_depth;
+	m->req_ring_esize = c->req_ring_esize;
+	m->resp_ring_count = m->nb_endpoints;
+	m->resp_ring_depth = c->resp_ring_depth;
+	m->resp_ring_esize = c->resp_ring_esize;
+	m->chunk_count = h->is_provider ? nb_chunks : 0;
+	m->chunk_elt_size = h->is_provider ? chunk_elt_size : 0;
+	{
+		uint64_t rx_off, req_off, resp_off, chunk_off;
+		layout_offsets(m, &rx_off, &req_off, &resp_off, &chunk_off);
+		m->rx_base = rx_off;
+		m->req_base = req_off;
+		m->resp_base = resp_off;
+		m->chunk_base = chunk_off;
+	}
+	m->total_size = total_size;
+	m->state = 0;
+	strncpy(m->node_name, my_host, UB_DSM_NAME_LEN - 1);
+}
+
+/* Initialize all rings inside own shm (rx + request + response). */
+static int
+dsm_init_rings(struct rte_ub_dsm_handle *h, const struct rte_ub_dsm_common_cfg *c)
+{
+	struct ub_dsm_metadata *m = h->meta;
+	char nm[64];
+
+	for (uint32_t q = 0; q < m->rx_ring_count; q++) {
+		snprintf(nm, sizeof nm, "rx%u", q);
+		if (init_shm_ring(h->self_shm, m->rx_base + q * ring_sz(m->rx_ring_esize, m->rx_ring_depth),
+				  nm, m->rx_ring_esize, m->rx_ring_depth) < 0)
+			return -1;
+	}
+	for (uint32_t i = 0; i < m->req_ring_count; i++) {
+		snprintf(nm, sizeof nm, "req%u", i);
+		if (init_shm_ring(h->self_shm, m->req_base + i * ring_sz(m->req_ring_esize, m->req_ring_depth),
+				  nm, m->req_ring_esize, m->req_ring_depth) < 0)
+			return -1;
+		/* cache the ring pointers for the "from" direction */
+		h->self_req_rings[i] = (struct rte_ring *)((char *)h->self_shm +
+			m->req_base + i * ring_sz(m->req_ring_esize, m->req_ring_depth));
+	}
+	for (uint32_t i = 0; i < m->resp_ring_count; i++) {
+		snprintf(nm, sizeof nm, "resp%u", i);
+		if (init_shm_ring(h->self_shm, m->resp_base + i * ring_sz(m->resp_ring_esize, m->resp_ring_depth),
+				  nm, m->resp_ring_esize, m->resp_ring_depth) < 0)
+			return -1;
+		h->self_resp_rings[i] = (struct rte_ring *)((char *)h->self_shm +
+			m->resp_base + i * ring_sz(m->resp_ring_esize, m->resp_ring_depth));
+	}
+	return 0;
+}
+
+/* wait for a peer shm to exist + be META_READY (phase 1) */
+static int
+wait_peer_meta(void *psh)
+{
+	struct ub_dsm_metadata *m = psh;
+	for (int i = 0; i < UB_DSM_POLL_S * 20; i++) {
+		if (m->magic == UB_DSM_MAGIC &&
+		    m->version == UB_DSM_VERSION &&
+		    (m->state & UB_DSM_STATE_META_READY))
+			return 0;
+		usleep(UB_DSM_POLL_US);
+	}
+	return -1;
+}
+
+/* wait for all peer shms to exist and be META_READY */
+static int
+wait_all_peers_meta(struct rte_ub_dsm_handle *h,
+		    const struct rte_ub_dsm_common_cfg *c,
+		    const char **sorted_pn, const char **sorted_un)
+{
+	char prefixed[UB_DSM_NAME_LEN];
+	for (int t = 0; t < UB_DSM_POLL_S * 20; t++) {
+		uint32_t ready = 0;
+		for (uint32_t i = 0; i < h->nb_endpoints; i++) {
+			if (i == h->endpoint_index)
+				continue;
+			struct rte_ub_dsm_endpoint *ep = &h->peers[i];
+			if (ep->shm_base) {
+				ready++;
+				continue;
+			}
+			const char *host = NULL;
+			if (i < c->nb_providers)
+				host = sorted_pn[i];
+			else
+				host = sorted_un[i - c->nb_providers];
+			if (!host)
+				continue;
+			snprintf(prefixed, sizeof prefixed, "%s_%s", c->shm_prefix, host);
+			ubsmem_shmem_desc_t dl[64];
+			uint32_t dc = 64;
+			uint64_t ps = 0;
+			if (ubsmem_shmem_list_lookup(c->shm_prefix, dl, &dc) != UBSM_OK)
+				continue;
+			for (uint32_t k = 0; k < dc; k++)
+				if (!strcmp(dl[k].name, prefixed)) { ps = dl[k].size; break; }
+			if (!ps)
+				continue;
+			void *psh = NULL;
+			if (ubsmem_shmem_map(NULL, ps, PROT_READ | PROT_WRITE,
+					     MAP_SHARED, prefixed, 0, &psh))
+				continue;
+			if (wait_peer_meta(psh) < 0) {
+				ubsmem_shmem_unmap(psh, ps);
+				continue;
+			}
+			ep->shm_base = psh;
+			ep->total_size = ps;
+			struct ub_dsm_metadata *pm = psh;
+			ep->endpoint_index = pm->endpoint_index;
+			ep->is_provider = pm->is_provider;
+			ep->nb_queues = pm->rx_ring_count;
+			ep->req_ring_esize = pm->req_ring_esize;
+			ep->resp_ring_esize = pm->resp_ring_esize;
+			ep->chunk_elt_size = pm->chunk_elt_size;
+			strncpy(ep->node_name, pm->node_name, UB_DSM_NAME_LEN - 1);
+			UB_DSM_LOG(INFO, "peer %u = %s (ep=%u %s)", i, prefixed,
+				ep->endpoint_index, ep->is_provider ? "P" : "U");
+			ready++;
+		}
+		if (ready == h->nb_endpoints - 1)
+			return 0;
+		usleep(UB_DSM_POLL_US);
+	}
+	return -1;
+}
+
+/* wait for every peer's DATA_RING_READY (phase 2) */
+static int
+wait_all_peers_data_ready(struct rte_ub_dsm_handle *h)
+{
+	for (int t = 0; t < UB_DSM_POLL_S * 20; t++) {
+		uint32_t ready = 0;
+		for (uint32_t i = 0; i < h->nb_endpoints; i++) {
+			if (i == h->endpoint_index)
+				continue;
+			struct rte_ub_dsm_endpoint *ep = &h->peers[i];
+			if (!ep->shm_base)
+				continue;
+			struct ub_dsm_metadata *pm = ep->shm_base;
+			if (pm->state & UB_DSM_STATE_DATA_RING_READY)
+				ready++;
+		}
+		if (ready == h->nb_endpoints - 1)
+			return 0;
+		usleep(UB_DSM_POLL_US);
+	}
+	return -1;
+}
+
+/* After all peers are META_READY, cache the peer ring pointers we need:
+ * their request rings at our endpoint_index (we write them), their
+ * response rings at our endpoint_index (we write replies), and on a
+ * provider, our OWN request ring slots are read by users. */
+static void
+dsm_cache_peer_rings(struct rte_ub_dsm_handle *h)
+{
+	struct ub_dsm_metadata *m = h->meta;
+	for (uint32_t i = 0; i < h->nb_endpoints; i++) {
+		struct rte_ub_dsm_endpoint *ep = &h->peers[i];
+		if (!ep->shm_base)
+			continue;
+		struct ub_dsm_metadata *pm = ep->shm_base;
+		/* peer's request_ring[my_index] : we write requests to peer */
+		ep->req_ring_esize = pm->req_ring_esize;
+		h->peer_req_rings[i] = (struct rte_ring *)((char *)ep->shm_base +
+			pm->req_base + h->endpoint_index * ring_sz(pm->req_ring_esize, pm->req_ring_depth));
+		/* peer's response_ring[my_index] : we write replies to peer */
+		ep->resp_ring_esize = pm->resp_ring_esize;
+		h->peer_resp_rings[i] = (struct rte_ring *)((char *)ep->shm_base +
+			pm->resp_base + h->endpoint_index * ring_sz(pm->resp_ring_esize, pm->resp_ring_depth));
+	}
+	(void)m;
+}
+
+/* ---- Provider ---- */
+
+struct rte_ub_dsm_handle *
+rte_ub_dsm_provider_init(const struct rte_ub_dsm_provider_cfg *cfg)
+{
+	int rc;
+	if (dsm_validate_cfg(&cfg->common) < 0) {
+		UB_DSM_LOG(ERR, "bad provider cfg");
+		rte_errno = EINVAL;
+		return NULL;
+	}
+	if (cfg->chunk_elt_size == 0 || cfg->nb_chunks == 0) {
+		UB_DSM_LOG(ERR, "provider requires elt_size + nb_chunks");
+		rte_errno = EINVAL;
+		return NULL;
+	}
+
+	struct rte_ub_dsm_handle *h = rte_zmalloc(NULL, sizeof(*h), 0);
+	if (!h) return NULL;
+	h->is_provider = 1;
+	snprintf(h->region_name, UB_DSM_NAME_LEN, "%s", cfg->common.region);
+	snprintf(h->shm_prefix, UB_DSM_NAME_LEN, "%s", cfg->common.shm_prefix);
+	if (gethostname(h->my_name, sizeof h->my_name)) goto fail;
+	/* self must be in provider_nodes */
+	int self_found = 0;
+	for (uint32_t i = 0; i < cfg->common.nb_providers; i++)
+		if (!strcmp(cfg->common.provider_nodes[i], h->my_name)) { self_found = 1; break; }
+	if (!self_found) {
+		UB_DSM_LOG(ERR, "this node '%s' not in provider_nodes", h->my_name);
+		rte_errno = EINVAL;
+		goto fail;
+	}
+
+	char ep_names[UB_DSM_MAX_ENDPOINTS][UB_DSM_NAME_LEN];
+	const char **sorted_pn = rte_malloc(NULL,
+		cfg->common.nb_providers * sizeof(char *), 0);
+	const char **sorted_un = rte_malloc(NULL,
+		cfg->common.nb_users * sizeof(char *), 0);
+	if (!sorted_pn || !sorted_un) { rte_free(sorted_pn); rte_free(sorted_un); goto fail; }
+	h->nb_endpoints = build_endpoints(&cfg->common, ep_names, sorted_pn, sorted_un);
+	if (h->nb_endpoints == 0 || h->nb_endpoints > UB_DSM_MAX_ENDPOINTS) {
+		rte_free(sorted_pn); rte_free(sorted_un); goto fail;
+	}
+	/* my endpoint index = position in the sorted provider list */
+	h->endpoint_index = UINT32_MAX;
+	for (uint32_t i = 0; i < cfg->common.nb_providers; i++)
+		if (!strcmp(sorted_pn[i], h->my_name)) { h->endpoint_index = i; break; }
+	if (h->endpoint_index >= h->nb_endpoints) {
+		rte_free(sorted_pn); rte_free(sorted_un); goto fail;
+	}
+
+	/* compute total shm size = meta + rx + request + response + chunks */
+	struct ub_dsm_metadata m0;
+	memset(&m0, 0, sizeof m0);
+	m0.rx_ring_count = cfg->common.rx_ring_count;
+	m0.rx_ring_depth = cfg->common.rx_ring_depth;
+	m0.rx_ring_esize = 8;
+	m0.req_ring_count = h->nb_endpoints;
+	m0.req_ring_depth = cfg->common.req_ring_depth;
+	m0.req_ring_esize = cfg->common.req_ring_esize;
+	m0.resp_ring_count = h->nb_endpoints;
+	m0.resp_ring_depth = cfg->common.resp_ring_depth;
+	m0.resp_ring_esize = cfg->common.resp_ring_esize;
+	m0.chunk_count = cfg->nb_chunks;
+	m0.chunk_elt_size = cfg->chunk_elt_size;
+	uint64_t rx_off, req_off, resp_off, chunk_off;
+	uint64_t total = layout_offsets(&m0, &rx_off, &req_off, &resp_off, &chunk_off);
+
+	UB_DSM_LOG(INFO, "provider %s ep=%u/%u rx=%u req=%u resp=%u chunks=%u total=%" PRIu64,
+		h->my_name, h->endpoint_index, h->nb_endpoints,
+		cfg->common.rx_ring_count, h->nb_endpoints, h->nb_endpoints,
+		cfg->nb_chunks, total);
+
+	ubsmem_options_t o;
+	ubsmem_region_attributes_t a;
+	if ((rc = ubsmem_init_attributes(&o)) || (rc = ubsmem_initialize(&o))) {
+		UB_DSM_LOG(ERR, "ubsmem: %s(%d)", ubs_strerror(rc), rc);
+		goto fail_free_names;
+	}
+	memset(&a, 0, sizeof a);
+	a.host_num = h->nb_endpoints;
+	for (uint32_t i = 0; i < h->nb_endpoints; i++) {
+		strncpy(a.hosts[i].host_name, ep_names[i], MAX_HOST_NAME_DESC_LENGTH - 1);
+		a.hosts[i].affinity = true;
+	}
+	rc = ubsmem_create_region(cfg->common.region, 0, &a);
+	if (rc != UBSM_OK && rc != UBSM_ERR_ALREADY_EXIST) {
+		UB_DSM_LOG(ERR, "region: %s(%d)", ubs_strerror(rc), rc);
+		goto fail_ub;
+	}
+
+	char nm[128];
+	snprintf(nm, sizeof nm, "%s_%s", cfg->common.shm_prefix, h->my_name);
+	ubsmem_shmem_deallocate(nm);
+	ubs_mem_provider_t src_loc;
+	strncpy(src_loc.host_name, h->my_name, MAX_HOST_NAME_DESC_LENGTH - 1);
+	src_loc.socket_id = cfg->socket_id;
+	src_loc.numa_id = cfg->numa_id;
+	src_loc.port_id = UINT32_MAX;
+	rc = ubsmem_shmem_allocate_with_provider(&src_loc, nm, total, 0600,
+		UBSM_FLAG_ONLY_IMPORT_NONCACHE | UBSM_FLAG_WR_DELAY_COMP |
+		UBSM_FLAG_MMAP_HUGETLB_PMD);
+	if (rc) { UB_DSM_LOG(ERR, "alloc %s: %s(%d)", nm, ubs_strerror(rc), rc); goto fail_reg; }
+	rc = ubsmem_shmem_map(NULL, total, PROT_READ | PROT_WRITE, MAP_SHARED,
+			      nm, 0, &h->self_shm);
+	if (rc) { UB_DSM_LOG(ERR, "map %s: %s(%d)", nm, ubs_strerror(rc), rc); goto fail_reg; }
+	h->self_size = total;
+	memset(h->self_shm, 0, total);
+	h->meta = h->self_shm;
+
+	dsm_write_meta(h, &cfg->common, cfg->common.nb_providers, cfg->common.nb_users,
+		       h->endpoint_index, h->my_name, cfg->chunk_elt_size,
+		       cfg->nb_chunks, total);
+	if (dsm_init_rings(h, &cfg->common) < 0) {
+		UB_DSM_LOG(ERR, "ring init failed");
+		goto fail_reg;
+	}
+	h->meta->state |= UB_DSM_STATE_META_READY;
+
+	/* phase 1: wait for all peers to be META_READY */
+	if (wait_all_peers_meta(h, &cfg->common, sorted_pn, sorted_un) < 0) {
+		UB_DSM_LOG(ERR, "phase1 timeout (peers never META_READY)");
+		goto fail_reg;
+	}
+	dsm_cache_peer_rings(h);
+
+	/* phase 2: wait for all peers DATA_RING_READY */
+	if (wait_all_peers_data_ready(h) < 0) {
+		UB_DSM_LOG(ERR, "phase2 timeout (peers never DATA_RING_READY)");
+		goto fail_reg;
+	}
+
+	rte_free(sorted_pn); rte_free(sorted_un);
+	UB_DSM_LOG(INFO, "provider ready");
+	return h;
+
+fail_reg: ubsmem_destroy_region(cfg->common.region);
+fail_ub: ubsmem_finalize();
+fail_free_names: rte_free(sorted_pn); rte_free(sorted_un);
+fail: rte_free(h); return NULL;
+}
+
+/* ---- User ---- */
+
+struct rte_ub_dsm_handle *
+rte_ub_dsm_user_init(const struct rte_ub_dsm_user_cfg *cfg)
+{
+	int rc;
+	if (dsm_validate_cfg(&cfg->common) < 0) {
+		UB_DSM_LOG(ERR, "bad user cfg");
+		rte_errno = EINVAL;
+		return NULL;
+	}
+
+	struct rte_ub_dsm_handle *h = rte_zmalloc(NULL, sizeof(*h), 0);
+	if (!h) return NULL;
+	h->is_provider = 0;
+	snprintf(h->region_name, UB_DSM_NAME_LEN, "%s", cfg->common.region);
+	snprintf(h->shm_prefix, UB_DSM_NAME_LEN, "%s", cfg->common.shm_prefix);
+	if (gethostname(h->my_name, sizeof h->my_name)) goto fail;
+	/* self must be in user_nodes */
+	int self_found = 0;
+	for (uint32_t i = 0; i < cfg->common.nb_users; i++)
+		if (!strcmp(cfg->common.user_nodes[i], h->my_name)) { self_found = 1; break; }
+	if (!self_found) {
+		UB_DSM_LOG(ERR, "this node '%s' not in user_nodes", h->my_name);
+		rte_errno = EINVAL;
+		goto fail;
+	}
+
+	char ep_names[UB_DSM_MAX_ENDPOINTS][UB_DSM_NAME_LEN];
+	const char **sorted_pn = rte_malloc(NULL,
+		cfg->common.nb_providers * sizeof(char *), 0);
+	const char **sorted_un = rte_malloc(NULL,
+		cfg->common.nb_users * sizeof(char *), 0);
+	if (!sorted_pn || !sorted_un) { rte_free(sorted_pn); rte_free(sorted_un); goto fail; }
+	h->nb_endpoints = build_endpoints(&cfg->common, ep_names, sorted_pn, sorted_un);
+	if (h->nb_endpoints == 0 || h->nb_endpoints > UB_DSM_MAX_ENDPOINTS) {
+		rte_free(sorted_pn); rte_free(sorted_un); goto fail;
+	}
+	/* my endpoint index = nb_providers + position in sorted user list */
+	h->endpoint_index = cfg->common.nb_providers;
+	for (uint32_t i = 0; i < cfg->common.nb_users; i++)
+		if (!strcmp(sorted_un[i], h->my_name)) { h->endpoint_index = cfg->common.nb_providers + i; break; }
+	if (h->endpoint_index >= h->nb_endpoints) {
+		rte_free(sorted_pn); rte_free(sorted_un); goto fail;
+	}
+
+	/* user shm has NO chunks */
+	struct ub_dsm_metadata m0;
+	memset(&m0, 0, sizeof m0);
+	m0.rx_ring_count = cfg->common.rx_ring_count;
+	m0.rx_ring_depth = cfg->common.rx_ring_depth;
+	m0.rx_ring_esize = 8;
+	m0.req_ring_count = h->nb_endpoints;
+	m0.req_ring_depth = cfg->common.req_ring_depth;
+	m0.req_ring_esize = cfg->common.req_ring_esize;
+	m0.resp_ring_count = h->nb_endpoints;
+	m0.resp_ring_depth = cfg->common.resp_ring_depth;
+	m0.resp_ring_esize = cfg->common.resp_ring_esize;
+	m0.chunk_count = 0;
+	m0.chunk_elt_size = 0;
+	uint64_t rx_off, req_off, resp_off, chunk_off;
+	uint64_t total = layout_offsets(&m0, &rx_off, &req_off, &resp_off, &chunk_off);
+
+	UB_DSM_LOG(INFO, "user %s ep=%u/%u rx=%u total=%" PRIu64,
+		h->my_name, h->endpoint_index, h->nb_endpoints,
+		cfg->common.rx_ring_count, total);
+
+	ubsmem_options_t o;
+	ubsmem_region_attributes_t a;
+	if ((rc = ubsmem_init_attributes(&o)) || (rc = ubsmem_initialize(&o))) {
+		UB_DSM_LOG(ERR, "ubsmem: %s(%d)", ubs_strerror(rc), rc);
+		goto fail_free_names;
+	}
+	memset(&a, 0, sizeof a);
+	a.host_num = h->nb_endpoints;
+	for (uint32_t i = 0; i < h->nb_endpoints; i++) {
+		strncpy(a.hosts[i].host_name, ep_names[i], MAX_HOST_NAME_DESC_LENGTH - 1);
+		a.hosts[i].affinity = true;
+	}
+	rc = ubsmem_create_region(cfg->common.region, 0, &a);
+	if (rc != UBSM_OK && rc != UBSM_ERR_ALREADY_EXIST) {
+		UB_DSM_LOG(ERR, "region: %s(%d)", ubs_strerror(rc), rc);
+		goto fail_ub;
+	}
+
+	char nm[128];
+	snprintf(nm, sizeof nm, "%s_%s", cfg->common.shm_prefix, h->my_name);
+	ubsmem_shmem_deallocate(nm);
+	rc = ubsmem_shmem_allocate_with_provider(NULL, nm, total, 0600,
+		UBSM_FLAG_ONLY_IMPORT_NONCACHE | UBSM_FLAG_WR_DELAY_COMP |
+		UBSM_FLAG_MMAP_HUGETLB_PMD);
+	if (rc) { UB_DSM_LOG(ERR, "alloc %s: %s(%d)", nm, ubs_strerror(rc), rc); goto fail_reg; }
+	rc = ubsmem_shmem_map(NULL, total, PROT_READ | PROT_WRITE, MAP_SHARED,
+			      nm, 0, &h->self_shm);
+	if (rc) { UB_DSM_LOG(ERR, "map %s: %s(%d)", nm, ubs_strerror(rc), rc); goto fail_reg; }
+	h->self_size = total;
+	memset(h->self_shm, 0, total);
+	h->meta = h->self_shm;
+
+	dsm_write_meta(h, &cfg->common, cfg->common.nb_providers, cfg->common.nb_users,
+		       h->endpoint_index, h->my_name, 0, 0, total);
+	if (dsm_init_rings(h, &cfg->common) < 0) {
+		UB_DSM_LOG(ERR, "ring init failed");
+		goto fail_reg;
+	}
+	h->meta->state |= UB_DSM_STATE_META_READY;
+
+	/* phase 1: wait for all peers to be META_READY */
+	if (wait_all_peers_meta(h, &cfg->common, sorted_pn, sorted_un) < 0) {
+		UB_DSM_LOG(ERR, "phase1 timeout (peers never META_READY)");
+		goto fail_reg;
+	}
+	dsm_cache_peer_rings(h);
+
+	/* phase 2: wait for all peers DATA_RING_READY */
+	if (wait_all_peers_data_ready(h) < 0) {
+		UB_DSM_LOG(ERR, "phase2 timeout (peers never DATA_RING_READY)");
+		goto fail_reg;
+	}
+
+	rte_free(sorted_pn); rte_free(sorted_un);
+	UB_DSM_LOG(INFO, "user ready");
+	return h;
+
+fail_reg: ubsmem_destroy_region(cfg->common.region);
+fail_ub: ubsmem_finalize();
+fail_free_names: rte_free(sorted_pn); rte_free(sorted_un);
+fail: rte_free(h); return NULL;
+}
+
+/* ---- Accessors ---- */
+
+uint32_t rte_ub_dsm_get_endpoint_index(struct rte_ub_dsm_handle *h)
+{ return h ? h->endpoint_index : UINT32_MAX; }
+
+uint32_t rte_ub_dsm_get_nb_endpoints(struct rte_ub_dsm_handle *h)
+{ return h ? h->nb_endpoints : 0; }
+
+int rte_ub_dsm_is_provider(struct rte_ub_dsm_handle *h)
+{ return h ? (int)h->is_provider : -1; }
+
+struct ub_dsm_metadata *rte_ub_dsm_meta(struct rte_ub_dsm_handle *h)
+{ return h ? h->meta : NULL; }
+
+void *rte_ub_dsm_get_self_shm(struct rte_ub_dsm_handle *h)
+{ return h ? h->self_shm : NULL; }
+
+int rte_ub_dsm_get_endpoint(struct rte_ub_dsm_handle *h, uint32_t ep,
+			    struct rte_ub_dsm_endpoint *out)
+{
+	if (!h || ep >= h->nb_endpoints || !out) return -EINVAL;
+	struct rte_ub_dsm_endpoint *p = &h->peers[ep];
+	if (!p->shm_base) return -EINVAL;
+	*out = *p;
+	return 0;
+}
+
+/* request ring in PEER's shm at our endpoint_index (we write it) */
+struct rte_ring *
+rte_ub_dsm_request_ring_to(struct rte_ub_dsm_handle *h, uint32_t peer)
+{
+	if (!h || peer >= h->nb_endpoints) return NULL;
+	return h->peer_req_rings[peer];
+}
+
+/* response ring in PEER's shm at our endpoint_index (we write replies) */
+struct rte_ring *
+rte_ub_dsm_response_ring_to(struct rte_ub_dsm_handle *h, uint32_t peer)
+{
+	if (!h || peer >= h->nb_endpoints) return NULL;
+	return h->peer_resp_rings[peer];
+}
+
+/* request ring in OUR shm at peer's endpoint_index (they write requests) */
+struct rte_ring *
+rte_ub_dsm_request_ring_from(struct rte_ub_dsm_handle *h, uint32_t peer)
+{
+	if (!h || peer >= h->nb_endpoints) return NULL;
+	return h->self_req_rings[peer];
+}
+
+/* response ring in OUR shm at peer's endpoint_index (they write replies) */
+struct rte_ring *
+rte_ub_dsm_response_ring_from(struct rte_ub_dsm_handle *h, uint32_t peer)
+{
+	if (!h || peer >= h->nb_endpoints) return NULL;
+	return h->self_resp_rings[peer];
+}
+
+struct rte_ring *
+rte_ub_dsm_rx_ring(struct rte_ub_dsm_handle *h, uint32_t peer, uint32_t sq)
+{
+	if (!h || peer >= h->nb_endpoints) return NULL;
+	struct rte_ub_dsm_endpoint *ep = &h->peers[peer];
+	if (!ep->shm_base || sq >= ep->nb_queues) return NULL;
+	struct ub_dsm_metadata *pm = ep->shm_base;
+	return (struct rte_ring *)((char *)ep->shm_base +
+		pm->rx_base + (uint64_t)sq * ring_sz(pm->rx_ring_esize, pm->rx_ring_depth));
+}
+
+void rte_ub_dsm_fini(struct rte_ub_dsm_handle *h)
+{
+	if (!h) return;
+	for (uint32_t i = 0; i < h->nb_endpoints; i++) {
+		if (i == h->endpoint_index)
+			continue;
+		if (h->peers[i].shm_base)
+			ubsmem_shmem_unmap(h->peers[i].shm_base, h->peers[i].total_size);
+	}
+	if (h->self_shm)
+		ubsmem_shmem_unmap(h->self_shm, h->self_size);
+	if (h->is_provider) {
+		char nm[128];
+		snprintf(nm, sizeof nm, "%s_%s", h->shm_prefix, h->my_name);
+		ubsmem_shmem_deallocate(nm);
+	}
+	ubsmem_destroy_region(h->region_name);
+	ubsmem_finalize();
+	rte_free(h);
+}
