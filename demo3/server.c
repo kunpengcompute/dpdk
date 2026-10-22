@@ -259,10 +259,29 @@ int main(int argc, char **argv)
 		g_nq, g_nq, duration ? "timed" : "Ctrl+C to stop",
 		region[0], prefix[0], socket_id, numa_id, shared, pns, uns);
 
-	g_h = rte_ub_ring_provider_init(
-		pn, nb_pn, un, nb_un, region[0], prefix[0],
-		4UL * 1024 * 1024 * 1024, g_nq, 1024 * 1024,
-		socket_id, numa_id, shared);
+	/* provider cfg: common geometry + provider-only shm/chunk fields.
+	 * 4GB total / 1MB chunk = 4096 chunks. rx_ring_count = g_nq. */
+	struct rte_ub_dsm_provider_cfg pc;
+	memset(&pc, 0, sizeof pc);
+	pc.common.provider_nodes = pn;
+	pc.common.nb_providers = (uint32_t)nb_pn;
+	pc.common.user_nodes = un;
+	pc.common.nb_users = (uint32_t)nb_un;
+	pc.common.region = region[0];
+	pc.common.shm_prefix = prefix[0];
+	pc.common.rx_ring_count = g_nq;
+	pc.common.rx_ring_depth = 1024 * 1024;
+	pc.common.req_ring_esize = 8;
+	pc.common.req_ring_depth = 1024;
+	pc.common.resp_ring_esize = 8;
+	pc.common.resp_ring_depth = 1024;
+	pc.socket_id = socket_id;
+	pc.numa_id = numa_id;
+	pc.chunk_elt_size = 1024 * 1024;
+	pc.nb_chunks = 4096;
+	pc.data_shared_ratio = shared;
+
+	g_h = rte_ub_ring_provider_init(&pc);
 	if (!g_h) {
 		fprintf(stderr, "rte_ub_ring_provider_init FAILED\n");
 		return 1;

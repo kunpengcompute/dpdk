@@ -103,7 +103,7 @@ printf '%s\n' \
     "  demo2: cd $DEMO_BUILD_DIR; ./server --no-huge -l 1-6 --nq=4 [--pn=master] [--un=worker1] [--time=10]" \
     "         ./client --no-huge -l 1-6 --ns=2 --pktlen=500 [--pn=master] [--un=worker1] [--time=10]" \
     "  demo3: cd $DEMO3_BUILD_DIR; ./server --no-huge -l 1-6 --nq=4 [--pn=master] [--un=worker1] [--time=10]" \
-    "         ./client --no-huge -l 1-6 --ns=2 --elt=128 [--pn=master] [--un=worker1] [--time=10]" \
+    "         ./client --no-huge -l 1-6 --ns=2 [--pn=master] [--un=worker1] [--time=10]" \
     "" \
     "Debug (break e.g. vdev_probe_all_drivers / rte_eth_ub_ring_attach):" \
     "  gdb --args $DEMO_BUILD_DIR/server --no-huge -l 1-6 --nq=4 --pn=master --un=worker1 --time=5" \

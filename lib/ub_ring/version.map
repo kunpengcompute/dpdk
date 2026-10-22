@@ -8,8 +8,6 @@ DPDK_25 {
 	rte_ub_ring_return_buf;
 	rte_ub_ring_return_burst;
 	rte_ub_ring_collect;
-	rte_ub_ring_collect_dispatch;
-	rte_ub_ring_collect_fetch;
 	rte_ub_ring_get_node_name;
 	rte_ub_ring_fini;
 	rte_ub_ring_get_data_buf_area;
@@ -26,10 +24,8 @@ DPDK_25 {
 	rte_ub_ring_user_init;
 	rte_ub_ring_enable_mpmc;
 	rte_ub_ring_is_mpmc_enabled;
-	rte_ub_ring_flush_rx;
 	rte_ub_ring_flush_tx;
 	rte_ub_ring_flush_tx_all;
-	rte_ub_ring_mc_recv_burst;
 	rte_ub_ring_mp_send_burst;
 	rte_ub_ring_send_burst;
 

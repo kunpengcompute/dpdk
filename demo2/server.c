@@ -133,7 +133,7 @@ static int drain_worker(void *a)
 
 		uint64_t now = rte_rdtsc();
 		if (now - last >= hz) {
-			printf("[poll drain] returned %llu/s to own return ring "
+			printf("[poll drain] returned %llu/s to user's request ring "
 				"(client collect pulls it) | loops=%llu work=%llu "
 				"idle=%llu busy=%.1f%%\n",
 				(unsigned long long)returned,
@@ -243,10 +243,31 @@ int main(int argc, char **argv)
 		g_nq, g_nq, duration ? "timed" : "Ctrl+C to stop",
 		region[0], prefix[0], socket_id, numa_id, shared, pns, uns);
 
-	struct rte_ub_ring_handle *h = rte_ub_ring_provider_init(
-		pn, nb_pn, un, nb_un, region[0], prefix[0],
-		256UL*1024*1024*1024, g_nq, 128*1024*1024, socket_id, numa_id,
-		shared);
+	/* provider cfg: common geometry + provider-only shm/chunk fields.
+	 * 256GB total / 128MB chunk = 2048 chunks. rx_ring_count = g_nq
+	 * (this provider's receive queues, served by g_nq workers).
+	 * request/response rings are full-mesh N slots in EVERY shm. */
+	struct rte_ub_dsm_provider_cfg pc;
+	memset(&pc, 0, sizeof pc);
+	pc.common.provider_nodes = pn;
+	pc.common.nb_providers = (uint32_t)nb_pn;
+	pc.common.user_nodes = un;
+	pc.common.nb_users = (uint32_t)nb_un;
+	pc.common.region = region[0];
+	pc.common.shm_prefix = prefix[0];
+	pc.common.rx_ring_count = g_nq;
+	pc.common.rx_ring_depth = 1024 * 1024;
+	pc.common.req_ring_esize = 8;
+	pc.common.req_ring_depth = 1024;
+	pc.common.resp_ring_esize = 8;
+	pc.common.resp_ring_depth = 1024;
+	pc.socket_id = socket_id;
+	pc.numa_id = numa_id;
+	pc.chunk_elt_size = 128 * 1024 * 1024;
+	pc.nb_chunks = 2048;
+	pc.data_shared_ratio = shared;
+
+	struct rte_ub_ring_handle *h = rte_ub_ring_provider_init(&pc);
 	if (!h) {
 		fprintf(stderr, "rte_ub_ring_provider_init FAILED: "
 			"rte_errno=%d (%s) — is the user node up?\n",

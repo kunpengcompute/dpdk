@@ -444,7 +444,7 @@ static uint16_t eth_rx(void *q, struct rte_mbuf **b, uint16_t nb) {
 	/* freed mbufs are drained back to the providers by the app's own
 	 * lcore calling rte_eth_ub_ring_drain() — not on the RX path */
 	void *raw[UB_RING_ETH_MAX_BURST];
-	uint16_t n=rte_ub_ring_is_mpmc_enabled(h)?rte_ub_ring_mc_recv_burst(h,rq->queue_id,raw,RTE_MIN(nb,UB_RING_ETH_MAX_BURST)):rte_ub_ring_recv_burst(h,rq->queue_id,raw,RTE_MIN(nb,UB_RING_ETH_MAX_BURST));
+	uint16_t n=rte_ub_ring_recv_burst(h,rq->queue_id,raw,RTE_MIN(nb,UB_RING_ETH_MAX_BURST));
 	/* raw[] carries PACKED {pi, offset} elements — dec() decodes them.
 	 * Prefetch the NEXT element's data lines while decoding the current
 	 * one: the header lines are cold (the peer's remote write

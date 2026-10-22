@@ -2,7 +2,7 @@
 
 sources = files('rte_ub_ring.c')
 headers = files('rte_ub_ring.h')
-deps += 'ring'
+deps += ['ring', 'ub_dsm']
 
 # data-path flow-trace logging: debug builds only
 if get_option('buildtype').startswith('debug')
