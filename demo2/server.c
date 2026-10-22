@@ -244,9 +244,11 @@ int main(int argc, char **argv)
 		region[0], prefix[0], socket_id, numa_id, shared, pns, uns);
 
 	/* provider cfg: common geometry + provider-only shm/chunk fields.
-	 * 256GB total / 128MB chunk = 2048 chunks. rx_ring_count = g_nq
-	 * (this provider's receive queues, served by g_nq workers).
-	 * request/response rings are full-mesh N slots in EVERY shm. */
+	 * 4GB total / 1MB chunk = 4096 chunks (kept small so the shm fits the
+	 * 8GB-per-provider budget on the small verification server).
+	 * rx_ring_count = g_nq (this provider's receive queues, served by
+	 * g_nq workers). request/response rings are full-mesh N slots in
+	 * EVERY shm. */
 	struct rte_ub_dsm_provider_cfg pc;
 	memset(&pc, 0, sizeof pc);
 	pc.common.provider_nodes = pn;
@@ -263,8 +265,8 @@ int main(int argc, char **argv)
 	pc.common.resp_ring_depth = 1024;
 	pc.socket_id = socket_id;
 	pc.numa_id = numa_id;
-	pc.chunk_elt_size = 128 * 1024 * 1024;
-	pc.nb_chunks = 2048;
+	pc.chunk_elt_size = 1024 * 1024;
+	pc.nb_chunks = 4096;
 	pc.data_shared_ratio = shared;
 
 	struct rte_ub_ring_handle *h = rte_ub_ring_provider_init(&pc);
