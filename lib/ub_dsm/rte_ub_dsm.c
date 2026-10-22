@@ -27,6 +27,11 @@ RTE_LOG_REGISTER_DEFAULT(ub_dsm_logtype, INFO);
 /* total peer-init wait = UB_DSM_POLL_S seconds (S*20 polls of 50ms each) */
 #define UB_DSM_POLL_S   1800
 
+/* ubsmem shm allocation requires the size to be aligned to 4 MB (see
+ * ubs_mem.h: "aligned to 4 MB"). The dsm shm carries meta + rings +
+ * (provider) chunks; round the total up so the SDK accepts it. */
+#define UB_DSM_SHM_ALIGN  (4U * 1024 * 1024)
+
 static const char *ubs_strerror(int rc)
 {
 	switch (rc) {
@@ -516,6 +521,9 @@ rte_ub_dsm_provider_init(const struct rte_ub_dsm_provider_cfg *cfg)
 	m0.chunk_elt_size = cfg->chunk_elt_size;
 	uint64_t rx_off, req_off, resp_off, chunk_off;
 	uint64_t total = layout_offsets(&m0, &rx_off, &req_off, &resp_off, &chunk_off);
+	/* ubsmem requires 4MB-aligned shm size — round up so the SDK
+	 * accepts the allocation (see UB_DSM_SHM_ALIGN) */
+	total = RTE_ALIGN_CEIL(total, UB_DSM_SHM_ALIGN);
 
 	UB_DSM_LOG(INFO, "provider %s ep=%u/%u rx=%u req=%u resp=%u chunks=%u total=%" PRIu64,
 		h->my_name, h->endpoint_index, h->nb_endpoints,
@@ -659,6 +667,9 @@ rte_ub_dsm_user_init(const struct rte_ub_dsm_user_cfg *cfg)
 	m0.chunk_elt_size = 0;
 	uint64_t rx_off, req_off, resp_off, chunk_off;
 	uint64_t total = layout_offsets(&m0, &rx_off, &req_off, &resp_off, &chunk_off);
+	/* ubsmem requires 4MB-aligned shm size — round up so the SDK
+	 * accepts the allocation (see UB_DSM_SHM_ALIGN) */
+	total = RTE_ALIGN_CEIL(total, UB_DSM_SHM_ALIGN);
 
 	UB_DSM_LOG(INFO, "user %s ep=%u/%u rx=%u total=%" PRIu64,
 		h->my_name, h->endpoint_index, h->nb_endpoints,
