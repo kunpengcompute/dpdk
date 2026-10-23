@@ -454,7 +454,7 @@ int main(int argc, char **argv)
 	cc.rx_ring_count = 0;   /* user side: demo2 configures 0 rx rings */
 	cc.rx_ring_depth = 0;
 	cc.req_ring_esize = 8;  /* bare packed {pi, offset} 8B elements */
-	cc.req_ring_depth = 1024;
+	cc.req_ring_depth = 16UL * 1024 * 1024;
 	cc.resp_ring_esize = 8;
 	cc.resp_ring_depth = 1024;
 	struct rte_ub_dsm_user_cfg uc;
