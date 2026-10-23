@@ -298,8 +298,7 @@ layout_add_rings(uint64_t *off, uint32_t count, uint32_t esize, uint32_t depth)
  * per-chunk layout: a private header (UB_DSM_CHUNK_HDR_SIZE) followed by
  * the element area, rounded up so every chunk - and therefore every
  * element - starts on a 64B boundary. cfg.chunk_elt_size itself stays
- * the app-visible size, so mbuf users can size their rx mempool with the
- * same number and raw users can use any non-zero element size. */
+ * the app-visible size; the layer above owns its meaning. */
 static uint32_t
 chunk_stride_of(uint32_t elt_size)
 {
@@ -792,7 +791,7 @@ rte_ub_dsm_provider_init(const struct rte_ub_dsm_provider_cfg *cfg)
 	total = RTE_ALIGN_CEIL(total, UB_DSM_SHM_ALIGN);
 
 	UB_DSM_LOG(INFO, "provider %s ep=%u/%u rx=%u req=%u resp=%u chunks=%u "
-		"mbuf=%u stride=%u total=%" PRIu64,
+		"elt=%u stride=%u total=%" PRIu64,
 		h->my_name, h->endpoint_index, h->nb_endpoints,
 		cfg->common.rx_ring_count, h->nb_endpoints, h->nb_endpoints,
 		cfg->nb_chunks, cfg->chunk_elt_size, chunk_stride, total);

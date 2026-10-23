@@ -63,8 +63,8 @@ extern "C" {
 
 /* Per-chunk layout owned by ub_dsm: every chunk starts with a private
  * header (ub_ring uses its first 8B for the {node_index, offset}
- * ownership word) and the mbuf area follows, aligned to 64B so that a
- * whole mbuf starts on a cacheline boundary. */
+ * ownership word) and the application element area follows, aligned to
+ * 64B so that every element starts on a cacheline boundary. */
 #define UB_DSM_CHUNK_HDR_SIZE 64
 #define UB_DSM_CHUNK_ALIGN    64
 
@@ -99,11 +99,9 @@ struct ub_dsm_metadata {
 	uint32_t resp_ring_depth;
 	uint32_t resp_ring_esize;
 	uint32_t chunk_count;         /* mem chunks (provider only) */
-	uint32_t chunk_elt_size;      /* application element size configured for
-				       * one chunk. For PMD/mbuf users this is
-				       * sizeof(struct rte_mbuf) + priv_size +
-				       * data_room_size; raw users (demo3) may
-				       * advertise any non-zero buffer size. */
+	uint32_t chunk_elt_size;      /* opaque application element size
+				       * configured for one chunk; the layer
+				       * above owns its meaning. */
 	uint32_t chunk_stride;        /* real internal stride of one chunk:
 				       * UB_DSM_CHUNK_HDR_SIZE +
 				       * ALIGN(chunk_elt_size, 64). ub_ring
@@ -139,8 +137,7 @@ struct rte_ub_dsm_endpoint {
 	uint32_t req_ring_esize;
 	uint32_t resp_ring_esize;
 	uint32_t chunk_elt_size;      /* application element size advertised
-				       * in the metadata (mbuf size for PMD
-				       * users) */
+				       * in the metadata (opaque) */
 	uint32_t chunk_stride;        /* real internal chunk stride */
 	uint64_t total_size;
 	char     node_name[UB_DSM_NAME_LEN];
@@ -172,11 +169,9 @@ struct rte_ub_dsm_provider_cfg {
 	struct rte_ub_dsm_common_cfg common;
 	uint32_t socket_id;           /* ubsmem socket for this shm */
 	uint32_t numa_id;             /* ubsmem numa for this shm */
-	uint32_t chunk_elt_size;      /* size of one application element. For
-				       * mbuf users: sizeof(struct rte_mbuf) +
-				       * priv_size + rte_pktmbuf_data_room_size()
-				       * of the user's rx mempool. ub_dsm adds its
-				       * own UB_DSM_CHUNK_HDR_SIZE and 64B
+	uint32_t chunk_elt_size;      /* opaque size of one application
+				       * element. ub_dsm adds its own
+				       * UB_DSM_CHUNK_HDR_SIZE and 64B
 				       * alignment internally to get the real
 				       * chunk stride in the shm metadata. */
 	uint32_t nb_chunks;           /* number of mem chunks; >= 2 and a

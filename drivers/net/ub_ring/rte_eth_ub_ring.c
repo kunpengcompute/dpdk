@@ -86,10 +86,10 @@ RTE_LOG_REGISTER_DEFAULT(ub_ring_eth_logtype, INFO);
 struct ub_ring_eth_internals;
 struct ub_ring_eth_queue {
 	uint32_t queue_id, provider_index;
-	/* cached at setup: wire_elt_size is the provider's real dsm chunk
-	 * stride (header + 64B-aligned mbuf area). It is identical across
-	 * providers in the demo, but it is cached per queue so the hot
-	 * path never looks it up. */
+	/* cached at setup: wire_elt_size is this queue's target provider's
+	 * real dsm chunk stride (header + 64B-aligned element area). All
+	 * providers share the same chunk geometry, so a cross-provider
+	 * borrow reuses this cached value. */
 	uint32_t wire_elt_size;
 	struct ub_ring_eth_internals *internals;
 	/* the app mempool passed to rte_eth_dev_rx_queue_setup() — recorded
@@ -105,9 +105,10 @@ struct ub_ring_eth_internals {
 	struct rte_mempool *dummy_pool;
 	/* per-endpoint locality table: local_node[i] is true when endpoint i
 	 * runs on THIS physical node (ub_ring compares the endpoint's
-	 * node_name with our own). The copy/borrow decisions key off the
-	 * node that backs the wire buffer, not the endpoint id. Cached once
-	 * at attach — no strcmp on the hot path. */
+	 * node_name with our own). RX copy decisions key off the node that
+	 * backs the wire buffer. Cached once at attach — no strcmp on the
+	 * hot path. TX borrowing no longer uses this table: all providers
+	 * share one chunk geometry and any of them may be borrowed. */
 	bool local_node[UB_RING_MAX_NODES];
 	struct rte_ether_addr address;
 	/* PMD wire-format toggle (TX path): when false (default) the
@@ -175,40 +176,33 @@ static void *enc(struct rte_mbuf *m, uint32_t pi_pref,
 
 	/*
 	 * Try the target provider's EXCLUSIVE slice first, then its SHARED
-	 * slice (buffers it marked borrowable at init), then any OTHER
-	 * provider's shared slice — but only providers on THIS node
-	 * (local_node), so the borrowed buffer write and its eventual
-	 * return both stay local. The chosen provider index is packed into
-	 * the returned element.
+	 * slice (buffers it marked borrowable at init). If both are empty,
+	 * borrow any OTHER provider's shared slice: a hot queue sending to B
+	 * may therefore borrow A/C/D's shared buffers.
 	 *
-	 * wire_elt_size is cached at queue setup; avail is the mbuf area
-	 * after the chunk header.
+	 * All providers in a ub_ring instance must advertise the same chunk
+	 * geometry, so a borrowed buffer has the same capacity as the
+	 * target. The chosen provider index is packed into the returned
+	 * element, so the receiver and collect path route the buffer back to
+	 * its owner.
 	 */
 	uint32_t pi = pi_pref;
 	void *buf = NULL;
-	if (avail >= need)
-		buf = rte_ub_ring_alloc_buf(h, pi);
-	if (!buf && avail >= need)
+
+	if (avail < need)
+		return NULL;
+	buf = rte_ub_ring_alloc_buf(h, pi);
+	if (!buf)
 		buf = rte_ub_ring_alloc_buf_shared(h, pi);
 	if (!buf) {
-		/* borrow policy keys off the NODE, not the endpoint id (same
-		 * rule as dec()): only a provider on THIS node is worth borrowing
-		 * from — its buffer write stays a local write and its return path
-		 * stays local. A remote provider's shared slice would mean
-		 * a remote buffer write (the very cost the local loop avoids), so
-		 * it is never borrowed. The target provider's own exclusive/
-		 * shared slices were already tried above. */
 		for (uint32_t c = 0; c < UB_RING_MAX_NODES; c++) {
-			uint32_t esz;
-			if (c == pi_pref || !in->local_node[c])
-				continue;
-			/* cold path: skip nodes without a data ring */
-			esz = rte_ub_ring_get_data_elt_size(h, c);
-			if (esz <= UB_RING_BUF_HDR_SIZE ||
-			    esz - UB_RING_BUF_HDR_SIZE < need)
+			if (c == pi_pref)
 				continue;
 			buf = rte_ub_ring_alloc_buf_shared(h, c);
-			if (buf) { pi = c; break; }
+			if (buf) {
+				pi = c;
+				break;
+			}
 		}
 	}
 	if (!buf) return NULL;
@@ -218,7 +212,11 @@ static void *enc(struct rte_mbuf *m, uint32_t pi_pref,
 	 * shm header's next field must carry, so no re-pack here */
 	void *child = NULL;
 	if (m->next) {
-		child = enc(m->next, pi, rq);
+		/* Keep the child on the queue's target provider: the parent
+		 * may have borrowed pi's SHARED slice, and passing pi down
+		 * would make the child try pi's EXCLUSIVE slice too. Mixed
+		 * owners are fine; each element carries its own pi. */
+		child = enc(m->next, rq->provider_index, rq);
 		if (!child) { rte_ub_ring_free_buf(h, buf); return NULL; }
 	}
 
@@ -677,9 +675,9 @@ static int eth_rxq(struct rte_eth_dev *d, uint16_t q, uint16_t nb __rte_unused,
 		 * data_off >= RTE_PKTMBUF_HEADROOM for pool mbufs, so the
 		 * copy into a local mbuf always fits — dec() keeps no
 		 * per-packet capacity check. */
-		uint32_t wesz = rte_ub_ring_get_data_elt_size(in->ub_ring_h,
+		uint32_t wesz = rte_ub_ring_get_data_elt_stride(in->ub_ring_h,
 				rq->provider_index);
-		uint32_t msz = rte_ub_ring_get_data_mbuf_size(in->ub_ring_h,
+		uint32_t msz = rte_ub_ring_get_data_elt_size(in->ub_ring_h,
 				rq->provider_index);
 		uint32_t hdr = (uint32_t)sizeof(struct rte_mbuf) +
 			rte_pktmbuf_priv_size(p);
@@ -722,7 +720,7 @@ static int eth_txq(struct rte_eth_dev *d, uint16_t q, uint16_t nb __rte_unused,
 	}
 	tq->queue_id = q;
 	tq->provider_index = rte_ub_ring_queue_to_provider(in->ub_ring_h, q);
-	tq->wire_elt_size = rte_ub_ring_get_data_elt_size(in->ub_ring_h,
+	tq->wire_elt_size = rte_ub_ring_get_data_elt_stride(in->ub_ring_h,
 			tq->provider_index);
 	tq->internals = in;
 	d->data->tx_queues[q] = tq;
@@ -770,12 +768,11 @@ vdev_probe(struct rte_vdev_device *vdev)
 	 * The user side has no dummy pool; its RX path always copies into
 	 * the application mempool. */
 	in->dummy_pool = in->is_provider ? mkp(h) : NULL;
-	/* cache which endpoints are backed by THIS node. The copy/borrow
-	 * decisions in dec()/enc() key off the node that owns the wire
-	 * buffer, not the endpoint id — a local provider is fast
-	 * (zero-copy + fast return path), a remote one triggers the RX
-	 * copy. One comparison per peer here, then the hot path only
-	 * reads the table. */
+	/* cache which endpoints are backed by THIS node. dec() uses the
+	 * table to decide between zero-copy and RX copy. TX borrowing does
+	 * not need locality: all providers share one chunk geometry. One
+	 * comparison per peer here, then the hot path only reads the
+	 * table. */
 	for (uint32_t i = 0; i < rte_ub_ring_get_nb_nodes(h); i++)
 		in->local_node[i] = rte_ub_ring_node_is_local(h, i) > 0;
 	in->use_headroom = false; /* default wire format: payload packed
@@ -799,12 +796,12 @@ vdev_probe(struct rte_vdev_device *vdev)
 		in->rx_queues[i].queue_id = i;
 		in->rx_queues[i].provider_index = pi;
 		in->rx_queues[i].wire_elt_size =
-			rte_ub_ring_get_data_elt_size(h, pi);
+			rte_ub_ring_get_data_elt_stride(h, pi);
 		in->rx_queues[i].internals = in;
 		in->tx_queues[i].queue_id = i;
 		in->tx_queues[i].provider_index = pi;
 		in->tx_queues[i].wire_elt_size =
-			rte_ub_ring_get_data_elt_size(h, pi);
+			rte_ub_ring_get_data_elt_stride(h, pi);
 		in->tx_queues[i].internals = in;
 	}
 	struct rte_eth_dev *ed = rte_eth_dev_allocate(dn);

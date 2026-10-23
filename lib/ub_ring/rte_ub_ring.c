@@ -75,17 +75,21 @@ RTE_LOG_REGISTER_DEFAULT(ub_ring_logtype, INFO);
 	} \
 } while (0)
 
-/* per-lcore alloc cache: each lcore's cache is touched by exactly one
- * thread — no locks needed. The shared MP/MC data ring is accessed
- * only for bulk refills via MC dequeue (CAS), the single
- * cross-thread synchronization point — same pattern as a per-lcore
- * object cache.
+/* per-lcore alloc cache for the EXCLUSIVE slice: each lcore's cache is
+ * touched by exactly one thread — no locks needed. The exclusive MP/MC
+ * data ring is accessed only for bulk refills via MC dequeue (CAS), the
+ * single cross-thread synchronization point — same pattern as a
+ * per-lcore object cache.
  * Capacity is 2x the refill size: a full refill (512) plus one TX
  * burst's failed returns (<=512 by burst contract) always fit, so the
  * TX failure path can return elements to the cache without ever
- * overflowing — no data-ring round trip on backpressure. */
-#define UB_RING_ALLOC_CACHE_SIZE 1024 /* total per-lcore slots */
-#define UB_RING_ALLOC_REFILL      512  /* bulk MC pull per refill */
+ * overflowing — no data-ring round trip on backpressure.
+ * The SHARED slice intentionally has no per-lcore cache: shared buffers
+ * may be borrowed by queues that never target the owning provider, so a
+ * private cache can strand them. rte_ub_ring_alloc_buf_shared() takes one
+ * element directly from the shared ring per call. */
+#define UB_RING_ALLOC_CACHE_SIZE 1024 /* exclusive per-lcore slots */
+#define UB_RING_ALLOC_REFILL      512  /* exclusive bulk MC pull */
 /* flush_tx per-pass batch (shadow_tx dequeue + rx_ring enqueue).
  * Also the depth of each per-queue tx_stash ring (created in
  * enable_mpmc) — a full batch's unsent tail is stashed there. */
@@ -107,8 +111,8 @@ struct rte_ub_ring_handle {
 		uint32_t         is_provider;
 		uint32_t         nb_queues;      /* provider rx_ring count */
 		void            *chunk_base;     /* provider chunk (buffer) region */
-		uint32_t         chunk_elt_size; /* app mbuf size (rte_mbuf + priv
-						  * + data room) */
+		uint32_t         chunk_elt_size; /* application element size
+						  * advertised by the provider */
 		uint32_t         chunk_stride;   /* real dsm chunk stride incl.
 						  * header + 64B alignment */
 		uint32_t         chunk_count;    /* number of chunks */
@@ -133,10 +137,9 @@ struct rte_ub_ring_handle {
 	 * shared ratio */
 	struct rte_ring **shared_rings;
 
-	/* per-lcore alloc caches (user only, one per provider) */
+	/* per-lcore alloc caches for the exclusive slice (user only,
+	 * one per provider) */
 	struct alloc_cache *alloc_caches[UB_RING_MAX_NODES];
-	/* per-lcore caches for the shared slices (user only) */
-	struct alloc_cache *shared_caches[UB_RING_MAX_NODES];
 
 	/* data-plane rx rings, indexed by global queue id:
 	 *  - user: the provider's rx ring = this endpoint's local tx view
@@ -237,11 +240,10 @@ rte_ub_ring_provider_init(const struct rte_ub_dsm_provider_cfg *cfg)
 		return NULL;
 	}
 
-	/* cfg.chunk_elt_size is the application element size (mbuf size
-	 * for PMD users, raw buffer size for demo3). ub_dsm adds its own
-	 * chunk header + alignment internally and publishes the real stride
-	 * in its metadata; ub_ring only reads that stride back, so the two
-	 * layers cannot disagree. */
+	/* cfg.chunk_elt_size is the opaque application element size.
+	 * ub_dsm adds its own chunk header + alignment internally and
+	 * publishes the real stride in its metadata; ub_ring only reads
+	 * that stride back, so the two layers cannot disagree. */
 	struct rte_ub_dsm_handle *dsm = rte_ub_dsm_provider_init(cfg);
 	if (!dsm)
 		return NULL;
@@ -349,7 +351,7 @@ rte_ub_ring_provider_init(const struct rte_ub_dsm_provider_cfg *cfg)
 	}
 
 	UB_RING_LOG(INFO, "provider done: ep=%u/%u q=%u chunks=%u "
-		"mbuf=%u stride=%u",
+		"elt=%u stride=%u",
 		h->my_index, h->nb_endpoints, nq, cfg->nb_chunks,
 		cfg->chunk_elt_size, self_m->chunk_stride);
 	return h;
@@ -362,18 +364,20 @@ rte_ub_ring_provider_init(const struct rte_ub_dsm_provider_cfg *cfg)
  * region (not a provider / not ready). */
 static int
 cache_provider_chunks(struct rte_ub_ring_handle *h, uint32_t ep_idx,
-		      struct rte_ub_dsm_endpoint *ep, uint32_t *mbuf_out,
+		      struct rte_ub_dsm_endpoint *ep, uint32_t *elt_out,
 		      uint32_t *stride_out, uint32_t *count_out, void **base_out)
 {
 	struct ub_dsm_metadata *pm = ep->shm_base;
+	uint32_t elt, stride;
+
 	if (!pm || pm->chunk_count < 2)
 		return -1;
-	uint32_t mbuf = pm->chunk_elt_size;
-	uint32_t stride = pm->chunk_stride;
-	/* App-visible size and real stride are separate values: the chunk
-	 * prefix is UB_RING_BUF_HDR_SIZE bytes and the stride must leave
-	 * room for the whole mbuf after it. */
-	if (mbuf == 0 || stride < (uint64_t)mbuf + UB_RING_BUF_HDR_SIZE ||
+	elt = pm->chunk_elt_size;
+	stride = pm->chunk_stride;
+	/* App-visible element size and real stride are separate values:
+	 * the chunk prefix is UB_RING_BUF_HDR_SIZE bytes and the stride
+	 * must leave room for the whole element after it. */
+	if (elt == 0 || stride < (uint64_t)elt + UB_RING_BUF_HDR_SIZE ||
 	    stride % UB_DSM_CHUNK_ALIGN != 0)
 		return -1;
 	if (pm->chunk_count > RTE_RING_SZ_MASK / 2 ||
@@ -382,10 +386,10 @@ cache_provider_chunks(struct rte_ub_ring_handle *h, uint32_t ep_idx,
 	if (pm->data_shared_ratio > 100)
 		return -1;
 	h->peers[ep_idx].chunk_base = (char *)ep->shm_base + pm->chunk_base;
-	h->peers[ep_idx].chunk_elt_size = mbuf;
+	h->peers[ep_idx].chunk_elt_size = elt;
 	h->peers[ep_idx].chunk_stride = stride;
 	h->peers[ep_idx].chunk_count = pm->chunk_count;
-	if (mbuf_out) *mbuf_out = mbuf;
+	if (elt_out) *elt_out = elt;
 	if (stride_out) *stride_out = stride;
 	if (count_out) *count_out = pm->chunk_count;
 	if (base_out) *base_out = h->peers[ep_idx].chunk_base;
@@ -456,12 +460,13 @@ rte_ub_ring_user_init(const struct rte_ub_dsm_user_cfg *cfg)
 	}
 
 	/* for every PROVIDER endpoint: resolve its chunk region from the
-	 * provider shm meta (mbuf size / real stride / count live there —
+	 * provider shm meta (element size / real stride / count live there —
 	 * the user does NOT pass them), create the local data ring
 	 * (exclusive slice) and shared ring (shared slice), populate every
 	 * chunk. */
 	uint32_t nb_prov = 0;
 	uint32_t pi_arr[UB_RING_MAX_NODES], pq_arr[UB_RING_MAX_NODES];
+	uint32_t first_elt = 0, first_stride = 0;
 	for (uint32_t i = 0; i < h->nb_endpoints; i++) {
 		if (i == h->my_index)
 			continue;
@@ -470,15 +475,27 @@ rte_ub_ring_user_init(const struct rte_ub_dsm_user_cfg *cfg)
 			continue;
 		if (!ep.is_provider)
 			continue;
-		uint32_t mbuf_sz, stride, mx;
+		uint32_t elt_sz, stride, mx;
 		void *ba;
-		if (cache_provider_chunks(h, i, &ep, &mbuf_sz, &stride, &mx,
+		if (cache_provider_chunks(h, i, &ep, &elt_sz, &stride, &mx,
 					  &ba) < 0) {
 			UB_RING_LOG(ERR, "provider %u: no chunk region "
-				"(mbuf=%u stride=%u count=%u)", i,
+				"(elt=%u stride=%u count=%u)", i,
 				h->peers[i].chunk_elt_size,
 				h->peers[i].chunk_stride,
 				h->peers[i].chunk_count);
+			goto fail;
+		}
+		/* All providers must expose the same chunk geometry: a TX
+		 * queue may borrow any provider's shared slice, so the
+		 * target's cached stride is valid for every allocation. */
+		if (first_elt == 0) {
+			first_elt = elt_sz;
+			first_stride = stride;
+		} else if (elt_sz != first_elt || stride != first_stride) {
+			UB_RING_LOG(ERR, "provider %u chunk geometry mismatch: "
+				"elt=%u stride=%u, expected elt=%u stride=%u",
+				i, elt_sz, stride, first_elt, first_stride);
 			goto fail;
 		}
 		uint32_t pi = ep.endpoint_index;
@@ -510,12 +527,6 @@ rte_ub_ring_user_init(const struct rte_ub_dsm_user_cfg *cfg)
 			RTE_MAX_LCORE * sizeof(struct alloc_cache), 0);
 		if (!h->alloc_caches[pi]) {
 			UB_RING_LOG(ERR, "alloc cache fail");
-			goto fail;
-		}
-		h->shared_caches[pi] = rte_zmalloc(NULL,
-			RTE_MAX_LCORE * sizeof(struct alloc_cache), 0);
-		if (!h->shared_caches[pi]) {
-			UB_RING_LOG(ERR, "shared cache fail");
 			goto fail;
 		}
 
@@ -557,9 +568,9 @@ rte_ub_ring_user_init(const struct rte_ub_dsm_user_cfg *cfg)
 					((uint64_t)idx + k) * (uint64_t)stride);
 			rte_ring_enqueue_burst(h->shared_rings[pi], e, n, NULL);
 		}
-		UB_RING_LOG(INFO, "data ring ep%u: %u bufs mbuf=%u stride=%u "
+		UB_RING_LOG(INFO, "data ring ep%u: %u bufs elt=%u stride=%u "
 			"ratio=%u%% (excl=%" PRIu64 ")",
-			pi, mx, mbuf_sz, stride, ratio, n_excl);
+			pi, mx, elt_sz, stride, ratio, n_excl);
 	}
 	if (nb_prov == 0) {
 		UB_RING_LOG(ERR, "no provider endpoints found (pn/un mismatch?)");
@@ -670,25 +681,21 @@ rte_ub_ring_alloc_buf_shared(struct rte_ub_ring_handle *h, uint32_t pi)
 	if (!h || pi >= UB_RING_MAX_NODES || !h->shared_rings ||
 	    !h->shared_rings[pi])
 		return NULL;
-	uint32_t lcore = rte_lcore_id();
-	if (lcore >= RTE_MAX_LCORE) {
-		UB_RING_LOG(ERR, "alloc_buf_shared called from non-EAL lcore");
-		rte_errno = EINVAL;
+	/* No per-lcore shared cache: take one element directly from the
+	 * shared ring. Shared buffers are borrowed by queues that may never
+	 * target this provider again, so a private cache could keep them
+	 * stranded. One CAS per borrowed buffer is acceptable on this
+	 * fallback path. */
+	void *e = NULL;
+
+	if (rte_ring_mc_dequeue(h->shared_rings[pi], &e) != 0) {
+		/* Expected during the multi-provider fallback scan: the
+		 * caller may still borrow from another provider. Not a loss. */
+		UB_RING_FLOW_WARN("alloc_buf_shared: provider %u shared "
+			"ring empty", pi);
 		return NULL;
 	}
-	struct alloc_cache *c = &h->shared_caches[pi][lcore];
-	if (c->len == 0) {
-		/* same lazy refill as alloc_buf, from the shared slice */
-		uint32_t n = rte_ring_mc_dequeue_burst(h->shared_rings[pi],
-			c->offs, UB_RING_ALLOC_REFILL, NULL);
-		if (n == 0) {
-			UB_RING_LOSS_ADD("alloc_buf_shared", 1, "shared ring empty");
-			return NULL;
-		}
-		c->len = n;
-		UB_RING_FLOW_N("alloc_buf_shared", n);
-	}
-	void *e = c->offs[--c->len];
+	UB_RING_FLOW_N("alloc_buf_shared", 1);
 	return ub_ring_buf_ptr(h->peers[pi].chunk_base,
 		ub_ring_elem_get_offset(e));
 }
@@ -827,26 +834,43 @@ rte_ub_ring_free_buf(struct rte_ub_ring_handle *h, void *buf)
 	}
 }
 
-/* Return a FINAL packed {pi, offset} element to THIS lcore's alloc
- * cache — no 64B header read, the element already carries pi. Used
- * by failure paths: freshly packed elements go straight back to this
- * lcore's cache, so the next alloc_buf reuses them without a ring
- * round trip. The cache never overflows by design. */
+/* Return a FINAL packed {pi, offset} element to the right free list:
+ * exclusive -> this lcore's alloc cache; shared -> the shared ring.
+ * No 64B header read, the element already carries pi. Used by failure
+ * paths: freshly packed elements go straight back without a data-ring
+ * round trip on the exclusive fast path. */
 void
 rte_ub_ring_free_elem_cached(struct rte_ub_ring_handle *h, void *elem)
 {
 	if (!h || !elem)
 		return;
 	uint32_t pi = ub_ring_elem_get_node(elem);
-	/* the element goes back to the cache of ITS slice (exclusive →
-	 * alloc_caches, shared → shared_caches), so a shared element can
-	 * never pollute the exclusive caches */
 	bool sh = elem_is_shared(h, elem);
-	struct alloc_cache **caches = sh ? h->shared_caches : h->alloc_caches;
-	if (!h->data_rings || !h->data_rings[pi] ||
-	    !caches || !caches[pi]) {
-		/* no local data ring/cache (e.g. provider role): fall back
-		 * to the header-based free path */
+
+	if (!h->data_rings || !h->data_rings[pi]) {
+		/* no local data ring (e.g. provider role): fall back to the
+		 * header-based free path */
+		void *buf = ub_ring_buf_ptr(
+			rte_ub_ring_get_data_buf_area(h, pi),
+			ub_ring_elem_get_offset(elem));
+		rte_ub_ring_free_buf(h, buf);
+		return;
+	}
+
+	/* Shared elements go straight back to the shared ring. There is no
+	 * per-lcore shared cache, so a borrowed buffer cannot be stranded
+	 * on a lcore that no longer targets its owner. */
+	if (sh) {
+		struct rte_ring *r = h->shared_rings ? h->shared_rings[pi] : NULL;
+
+		if (!r || rte_ring_mp_enqueue_bulk(r, &elem, 1, NULL) != 1)
+			UB_RING_LOSS_ADD("free_elem_cached", 1,
+				"shared ring full");
+		return;
+	}
+
+	/* Exclusive elements keep the per-lcore fast path. */
+	if (!h->alloc_caches || !h->alloc_caches[pi]) {
 		void *buf = ub_ring_buf_ptr(
 			rte_ub_ring_get_data_buf_area(h, pi),
 			ub_ring_elem_get_offset(elem));
@@ -863,13 +887,15 @@ rte_ub_ring_free_elem_cached(struct rte_ub_ring_handle *h, void *elem)
 		rte_ub_ring_free_buf(h, buf);
 		return;
 	}
-	struct alloc_cache *c = &caches[pi][lcore];
+	struct alloc_cache *c = &h->alloc_caches[pi][lcore];
 	if (c->len >= UB_RING_ALLOC_CACHE_SIZE) {
-		/* unreachable by design (see capacity note above) — guard
-		 * kept so an invariant break surfaces loudly instead of
-		 * writing out of bounds */
-		UB_RING_LOG(ERR, "alloc cache overflow pi=%u len=%u",
-			pi, c->len);
+		/* The exclusive cache should not overflow by design; if it
+		 * does, return the element to the data ring instead of
+		 * dropping it. */
+		if (rte_ring_mp_enqueue_bulk(h->data_rings[pi], &elem, 1,
+					     NULL) != 1)
+			UB_RING_LOSS_ADD("free_elem_cached", 1,
+				"data ring full");
 		return;
 	}
 	c->offs[c->len++] = elem;
@@ -938,14 +964,14 @@ uint32_t rte_ub_ring_get_data_elt_size(struct rte_ub_ring_handle *h, uint32_t pi
 {
 	if (!h || pi >= UB_RING_MAX_NODES)
 		return 0;
-	return h->peers[pi].chunk_stride;
+	return h->peers[pi].chunk_elt_size;
 }
 
-uint32_t rte_ub_ring_get_data_mbuf_size(struct rte_ub_ring_handle *h, uint32_t pi)
+uint32_t rte_ub_ring_get_data_elt_stride(struct rte_ub_ring_handle *h, uint32_t pi)
 {
 	if (!h || pi >= UB_RING_MAX_NODES)
 		return 0;
-	return h->peers[pi].chunk_elt_size;
+	return h->peers[pi].chunk_stride;
 }
 
 void *rte_ub_ring_get_data_buf_area(struct rte_ub_ring_handle *h, uint32_t pi)
@@ -1199,8 +1225,8 @@ int rte_ub_ring_node_is_local(struct rte_ub_ring_handle *h, uint32_t idx)
 		return -EINVAL;
 	/* node_name is the hostname written by ub_dsm on both sides, so
 	 * comparing it with our own entry is the "same physical node"
-	 * test. The PMD caches the result once at attach, never on the
-	 * hot path. */
+	 * test. The result is stable for the handle lifetime, so callers
+	 * may cache it instead of comparing on a hot path. */
 	return strcmp(h->peers[idx].node_name,
 		      h->peers[h->my_index].node_name) == 0;
 }
@@ -1243,10 +1269,8 @@ void rte_ub_ring_fini(struct rte_ub_ring_handle *h)
 				rte_ring_free(h->shared_rings[i]);
 		rte_free(h->shared_rings);
 	}
-	for (uint32_t i = 0; i < UB_RING_MAX_NODES; i++) {
+	for (uint32_t i = 0; i < UB_RING_MAX_NODES; i++)
 		rte_free(h->alloc_caches[i]);
-		rte_free(h->shared_caches[i]);
-	}
 	if (h->shadow_tx) {
 		for (uint32_t q = 0; q < h->total_queues; q++)
 			rte_ring_free(h->shadow_tx[q]);

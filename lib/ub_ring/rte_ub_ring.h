@@ -27,7 +27,7 @@
  *    ring; the user's single collect lcore reads its own request rings
  *    and routes the packed elements back into the per-provider data rings
  *
- * No mbuf or mempool — that is Layer 3's responsibility.
+ * No packet-buffer semantics — those belong to the layer above.
  */
 
 #include <stdint.h>
@@ -141,14 +141,11 @@ enum ub_ring_role {
  * own rx rings are live and every peer has set its own bit.
  *
  * The provider owns the chunk (buffer) region. chunk_elt_size is the
- * size of one application element. For PMD/mbuf users it is
- * sizeof(struct rte_mbuf) + priv_size + data_room_size (the same value
- * rte_pktmbuf_pool_create() turns into its element size, before
- * mempool-internal alignment); raw users may advertise any non-zero
- * buffer size. ub_dsm adds its own chunk header and 64B alignment
- * internally and publishes the real stride in the shm meta, so every
- * user reads the same value. A user whose rx mbuf geometry matches
- * chunk_elt_size satisfies the PMD's static capacity check exactly.
+ * size of one application element; ub_ring treats it as opaque and the
+ * layer above owns its meaning. ub_dsm adds its own chunk header and
+ * 64B alignment internally and publishes the real stride in the shm
+ * meta, so every user reads the same value. All providers in one
+ * instance must advertise the same chunk_elt_size and stride.
  * nb_chunks is the buffer count; it must
  * be at least 2 and a power of two because it is also the local data
  * ring depth (element 0 is reserved as the NULL terminator).
@@ -185,6 +182,10 @@ rte_ub_ring_provider_init(const struct rte_ub_dsm_provider_cfg *cfg);
  *    shared rings (shared slice), populating every provider's chunks
  *  - maps every provider's rx rings as the local tx view
  *  - completes the phase-2 handshake
+ *
+ * All providers must advertise the same chunk_elt_size/chunk_stride;
+ * initialization fails on a geometry mismatch, because a TX queue may
+ * borrow any provider's shared slice.
  *
  * Exactly one user endpoint is supported. Its own rx_ring_count may be
  * 0 (demo2 configures 0); it reads each provider's queue count from its
@@ -265,8 +266,10 @@ void *rte_ub_ring_alloc_buf(struct rte_ub_ring_handle *h,
 
 /**
  * Allocate a buffer from a provider's SHARED slice (user only) — the
- * slice any TX path may borrow from. Returns NULL when the provider's
- * shared slice is empty (e.g. the provider set shared ratio 0).
+ * slice any TX path may borrow from. There is no per-lcore shared cache:
+ * one element is taken directly from the shared ring per call. Returns
+ * NULL when the provider's shared slice is empty (e.g. the provider set
+ * shared ratio 0).
  */
 void *rte_ub_ring_alloc_buf_shared(struct rte_ub_ring_handle *h,
 				   uint32_t provider_node_index);
@@ -278,9 +281,11 @@ void *rte_ub_ring_alloc_buf_shared(struct rte_ub_ring_handle *h,
 void rte_ub_ring_free_buf(struct rte_ub_ring_handle *h, void *buf);
 
 /**
- * Return a FINAL packed {pi, offset} element to this lcore's alloc
- * cache (user side). No 64B header read — the element already carries
- * the owning pi. The cache never overflows by design.
+ * Return a FINAL packed {pi, offset} element to the appropriate free
+ * list (user side). No 64B header read — the element already carries
+ * the owning pi. Exclusive elements go to this lcore's alloc cache;
+ * shared elements go directly back to the shared ring (there is no
+ * shared cache).
  */
 void rte_ub_ring_free_elem_cached(struct rte_ub_ring_handle *h,
 				  void *elem);
@@ -315,23 +320,20 @@ void rte_ub_ring_return_burst(struct rte_ub_ring_handle *h, void **bufs,
 uint64_t rte_ub_ring_collect(struct rte_ub_ring_handle *h);
 
 /**
- * Get the data element size for a provider's chunk region: the real
- * internal stride ub_dsm uses (UB_DSM_CHUNK_HDR_SIZE + the 64B-aligned
- * mbuf area). This is the value to use for pointer arithmetic, NOT the
- * app-visible mbuf size.
+ * Get the application element size a provider advertised (the value
+ * passed to ub_dsm as chunk_elt_size). ub_ring treats it as an opaque
+ * byte count; the layer above owns its meaning.
  */
 uint32_t rte_ub_ring_get_data_elt_size(struct rte_ub_ring_handle *h,
 				       uint32_t provider_node_index);
 
 /**
- * Get the application element size a provider advertised (the value the
- * app passed to ub_dsm as chunk_elt_size). For mbuf users this is
- * sizeof(struct rte_mbuf) + priv_size + data_room_size; the app's rx
- * mempool geometry should produce the same value, i.e.
- * sizeof(rte_mbuf) + priv_size + rte_pktmbuf_data_room_size() == this.
+ * Get the real internal chunk stride ub_dsm uses
+ * (UB_DSM_CHUNK_HDR_SIZE + the 64B-aligned element area). This is the
+ * value to use for pointer arithmetic.
  */
-uint32_t rte_ub_ring_get_data_mbuf_size(struct rte_ub_ring_handle *h,
-					uint32_t provider_node_index);
+uint32_t rte_ub_ring_get_data_elt_stride(struct rte_ub_ring_handle *h,
+					 uint32_t provider_node_index);
 
 /**
  * Get a provider's chunk region base address (== its data buffer area).

@@ -55,8 +55,7 @@ metadata
 provider 的 chunk 区域按 `chunk_stride` 切分：
 
 ```text
-chunk_elt_size : 应用可见的 mbuf/raw buffer 大小
-                 (sizeof(rte_mbuf) + priv_size + data_room_size)
+chunk_elt_size : 应用可见的 buffer 大小（ub_ring 不解释其内容）
 chunk_stride   : UB_DSM_CHUNK_HDR_SIZE + ALIGN(chunk_elt_size, 64)
 ```
 
@@ -76,8 +75,8 @@ chunk_stride   : UB_DSM_CHUNK_HDR_SIZE + ALIGN(chunk_elt_size, 64)
 - ring 中传递的元素统一打包为 `node_index << 56 | offset`；0 保留为 NULL
   终止符，所以每个 provider 的 chunk 0 不使用。
 - `chunk_elt_size` 不是 stride。PMD 做容量判断时必须使用
-  `chunk_stride - 64`（`rte_ub_ring_get_data_elt_size()` 返回 stride，
-  `rte_ub_ring_get_data_mbuf_size()` 返回应用 mbuf 大小）。
+  `chunk_stride - 64`（`rte_ub_ring_get_data_elt_stride()` 返回 stride，
+  `rte_ub_ring_get_data_elt_size()` 返回应用元素大小）。
 
 ## 4. ring 清单
 
@@ -106,8 +105,16 @@ chunk_stride   : UB_DSM_CHUNK_HDR_SIZE + ALIGN(chunk_elt_size, 64)
 
 - `data_e<pi>` 是 provider `pi` 的 exclusive slice 空闲表。
 - `shrd_e<pi>` 是 provider `pi` 的 shared slice 空闲表，供其他 TX 路径借用。
-- 每个 lcore 对每个 provider 还有一份 `alloc_cache` / `shared_cache`，
-  通过 `rte_ring_mc_dequeue_burst()` 批量 refill，减少 ring CAS。
+- 每个 lcore 对每个 provider 只有一份 `alloc_cache`，只缓存 exclusive
+  元素，通过 `rte_ring_mc_dequeue_burst()` 批量 refill。
+- shared 没有 per-lcore cache：`alloc_buf_shared()` 每次用
+  `rte_ring_mc_dequeue()` 直接从 `shrd_e<pi>` 取一个元素，
+  `free_elem_cached()` 的 shared 分支也直接一个元素回 shared ring，
+  避免借来的 buffer 搁浅在不相关的 lcore 上。
+- PMD 借用顺序：目标 provider 的 exclusive -> 目标 provider 的 shared
+  -> 其他任意 provider 的 shared。所有 provider 的 chunk 几何必须一致，
+  因此借用时不再逐个比较 stride；每个节点只有一个 provider，也不需要
+  本地/远端优先级。
 - `stx<q>` 与 `stash<q>` 都只由每 queue 唯一的 flush 线程消费。
 
 ### 4.3 dummy mempool / 应用 RX mempool
@@ -203,7 +210,7 @@ buffer 所有权：
 
 | 阶段 | 位置 | 持有者 |
 |---|---|---|
-| 空闲 | `data_e`/`shrd_e` 或 per-lcore cache | user |
+| 空闲 | `data_e`/`shrd_e`，exclusive 还可能在 per-lcore alloc cache | user |
 | 发送中 | `stx` -> provider `rx` | user -> provider |
 | 处理中 | provider worker 的 mbuf | provider |
 | 归还中 | dummy pool -> user `request` | provider -> user |
@@ -242,6 +249,8 @@ buffer 所有权：
 - `nb_chunks >= 2`、2 的幂、且不超过 DPDK ring 上限的一半（`shadow_tx`
   深度是 2×chunk count）；
 - `chunk_elt_size > 0`，`chunk_stride == 64 + ALIGN(chunk_elt_size, 64)`；
+- 所有 provider 的 `chunk_elt_size` / `chunk_stride` 必须一致（`user_init`
+  校验；跨 provider 借用依赖这一点）；
 - `data_shared_ratio` 在 `[0,100]`；
 - 总队列数 `tq <= UB_RING_MAX_QUEUES`；
 - request/response/rx ring 的 depth 是 `[2, RTE_RING_SZ_MASK]` 内的 2 的幂。
