@@ -11,6 +11,7 @@
 #include <ubs_mem.h>
 
 #include <rte_eal.h>
+#include <rte_common.h>
 #include <rte_log.h>
 #include <rte_malloc.h>
 #include <rte_errno.h>
@@ -119,10 +120,9 @@ struct rte_ub_ring_handle {
 		char             node_name[UB_DSM_NAME_LEN];
 	} peers[UB_RING_MAX_NODES];
 
-	/* the user endpoint this provider returns buffers to (the request
-	 * ring slot [our endpoint index] in that user's shm). Resolved at
-	 * provider init: the first user endpoint — demo2 topology is 1 user
-	 * + N providers, so this is unambiguous there. */
+	/* the single user endpoint this provider returns buffers to (the
+	 * request-ring slot [our endpoint index] in that user's shm).
+	 * Resolved at provider init after validating nb_users == 1. */
 	uint32_t return_user_ep;
 
 	/* local data rings (user only, one per provider): free-lists of
@@ -156,7 +156,7 @@ struct rte_ub_ring_handle {
 	uint32_t total_queues;
 	uint32_t queue_to_provider[UB_RING_MAX_QUEUES];
 	uint32_t provider_base_qid[UB_RING_MAX_NODES];
-	char region_name[UB_DSM_NAME_LEN], shm_prefix[UB_DSM_NAME_LEN];
+	char region_name[UB_DSM_NAME_LEN], shm_prefix[UB_DSM_SHM_NAME_LEN];
 };
 
 /* this endpoint's own shm rx ring [sq] (provider reads it; self is not
@@ -198,7 +198,20 @@ elem_is_shared(struct rte_ub_ring_handle *h, void *elem)
 struct rte_ub_ring_handle *
 rte_ub_ring_provider_init(const struct rte_ub_dsm_provider_cfg *cfg)
 {
-	if (!cfg || !cfg->common.provider_nodes) {
+	if (!cfg || !cfg->common.provider_nodes ||
+	    !cfg->common.user_nodes) {
+		rte_errno = EINVAL;
+		return NULL;
+	}
+	if (cfg->common.nb_users != UB_RING_MAX_USERS) {
+		UB_RING_LOG(ERR, "ub_ring supports exactly %u user endpoint "
+			"(got nb_users=%u)", UB_RING_MAX_USERS,
+			cfg->common.nb_users);
+		rte_errno = EINVAL;
+		return NULL;
+	}
+	if (cfg->common.rx_ring_count == 0) {
+		UB_RING_LOG(ERR, "provider rx_ring_count must be > 0");
 		rte_errno = EINVAL;
 		return NULL;
 	}
@@ -208,11 +221,27 @@ rte_ub_ring_provider_init(const struct rte_ub_dsm_provider_cfg *cfg)
 		rte_errno = EINVAL;
 		return NULL;
 	}
+	if (cfg->chunk_elt_size == 0) {
+		UB_RING_LOG(ERR, "chunk_elt_size must be > 0");
+		rte_errno = EINVAL;
+		return NULL;
+	}
+	/* nb_chunks is the local data-ring depth and element 0 is reserved,
+	 * so the minimum is 2. The 2x shadow ring also has to fit the DPDK
+	 * ring limit. */
+	if (cfg->nb_chunks < 2 || !rte_is_power_of_2(cfg->nb_chunks) ||
+	    cfg->nb_chunks > RTE_RING_SZ_MASK / 2) {
+		UB_RING_LOG(ERR, "nb_chunks=%u must be a power of two in "
+			"[2, %u]", cfg->nb_chunks, RTE_RING_SZ_MASK / 2);
+		rte_errno = EINVAL;
+		return NULL;
+	}
 
-	/* cfg.chunk_elt_size is the app mbuf size (rte_mbuf + priv + data
-	 * room). ub_dsm adds its own chunk header + alignment internally
-	 * and publishes the real stride in its metadata; ub_ring only
-	 * reads that stride back, so the two layers cannot disagree. */
+	/* cfg.chunk_elt_size is the application element size (mbuf size
+	 * for PMD users, raw buffer size for demo3). ub_dsm adds its own
+	 * chunk header + alignment internally and publishes the real stride
+	 * in its metadata; ub_ring only reads that stride back, so the two
+	 * layers cannot disagree. */
 	struct rte_ub_dsm_handle *dsm = rte_ub_dsm_provider_init(cfg);
 	if (!dsm)
 		return NULL;
@@ -226,8 +255,10 @@ rte_ub_ring_provider_init(const struct rte_ub_dsm_provider_cfg *cfg)
 	h->role = UB_RING_ROLE_PROVIDER;
 	h->my_index = rte_ub_dsm_get_endpoint_index(dsm);
 	h->nb_endpoints = rte_ub_dsm_get_nb_endpoints(dsm);
-	snprintf(h->region_name, UB_DSM_NAME_LEN, "%s", cfg->common.region);
-	snprintf(h->shm_prefix, UB_DSM_NAME_LEN, "%s", cfg->common.shm_prefix);
+	snprintf(h->region_name, sizeof(h->region_name), "%s",
+		 cfg->common.region);
+	snprintf(h->shm_prefix, sizeof(h->shm_prefix), "%s",
+		 cfg->common.shm_prefix);
 
 	/* cache every endpoint's chunk/queue info from its shm meta. Self
 	 * is read from own meta (peers[] has no self slot). */
@@ -265,8 +296,8 @@ rte_ub_ring_provider_init(const struct rte_ub_dsm_provider_cfg *cfg)
 			ep.is_provider ? "P" : "U", ep.nb_queues, pm->chunk_count);
 	}
 
-	/* resolve the user endpoint this provider returns buffers to: the
-	 * first user endpoint. demo2 = 1 user + N providers. */
+	/* exactly one user is enforced above; resolve its endpoint index.
+	 * Every provider returns buffers to this user's request-ring slot. */
 	h->return_user_ep = UB_RING_MAX_NODES;
 	for (uint32_t i = 0; i < h->nb_endpoints; i++) {
 		if (!h->peers[i].is_provider) {
@@ -284,6 +315,13 @@ rte_ub_ring_provider_init(const struct rte_ub_dsm_provider_cfg *cfg)
 
 	/* this provider's data-plane rx view = its own rx rings */
 	uint32_t nq = h->peers[h->my_index].nb_queues;
+	if (nq == 0 || nq > UB_RING_MAX_QUEUES) {
+		UB_RING_LOG(ERR, "invalid provider queue count %u", nq);
+		rte_ub_dsm_fini(dsm);
+		rte_free(h);
+		rte_errno = EINVAL;
+		return NULL;
+	}
 	h->total_queues = nq;
 	h->rx_rings = rte_malloc(NULL, nq * sizeof(void *), 0);
 	if (!h->rx_rings) {
@@ -328,11 +366,20 @@ cache_provider_chunks(struct rte_ub_ring_handle *h, uint32_t ep_idx,
 		      uint32_t *stride_out, uint32_t *count_out, void **base_out)
 {
 	struct ub_dsm_metadata *pm = ep->shm_base;
-	if (!pm || pm->chunk_count == 0)
+	if (!pm || pm->chunk_count < 2)
 		return -1;
 	uint32_t mbuf = pm->chunk_elt_size;
 	uint32_t stride = pm->chunk_stride;
-	if (mbuf == 0 || stride == 0)
+	/* App-visible size and real stride are separate values: the chunk
+	 * prefix is UB_RING_BUF_HDR_SIZE bytes and the stride must leave
+	 * room for the whole mbuf after it. */
+	if (mbuf == 0 || stride < (uint64_t)mbuf + UB_RING_BUF_HDR_SIZE ||
+	    stride % UB_DSM_CHUNK_ALIGN != 0)
+		return -1;
+	if (pm->chunk_count > RTE_RING_SZ_MASK / 2 ||
+	    !rte_is_power_of_2(pm->chunk_count))
+		return -1;
+	if (pm->data_shared_ratio > 100)
 		return -1;
 	h->peers[ep_idx].chunk_base = (char *)ep->shm_base + pm->chunk_base;
 	h->peers[ep_idx].chunk_elt_size = mbuf;
@@ -348,7 +395,15 @@ cache_provider_chunks(struct rte_ub_ring_handle *h, uint32_t ep_idx,
 struct rte_ub_ring_handle *
 rte_ub_ring_user_init(const struct rte_ub_dsm_user_cfg *cfg)
 {
-	if (!cfg || !cfg->common.provider_nodes) {
+	if (!cfg || !cfg->common.provider_nodes ||
+	    !cfg->common.user_nodes) {
+		rte_errno = EINVAL;
+		return NULL;
+	}
+	if (cfg->common.nb_users != UB_RING_MAX_USERS) {
+		UB_RING_LOG(ERR, "ub_ring supports exactly %u user endpoint "
+			"(got nb_users=%u)", UB_RING_MAX_USERS,
+			cfg->common.nb_users);
 		rte_errno = EINVAL;
 		return NULL;
 	}
@@ -366,8 +421,10 @@ rte_ub_ring_user_init(const struct rte_ub_dsm_user_cfg *cfg)
 	h->role = UB_RING_ROLE_USER;
 	h->my_index = rte_ub_dsm_get_endpoint_index(dsm);
 	h->nb_endpoints = rte_ub_dsm_get_nb_endpoints(dsm);
-	snprintf(h->region_name, UB_DSM_NAME_LEN, "%s", cfg->common.region);
-	snprintf(h->shm_prefix, UB_DSM_NAME_LEN, "%s", cfg->common.shm_prefix);
+	snprintf(h->region_name, sizeof(h->region_name), "%s",
+		 cfg->common.region);
+	snprintf(h->shm_prefix, sizeof(h->shm_prefix), "%s",
+		 cfg->common.shm_prefix);
 
 	/* cache every endpoint's info from its shm meta (self included) */
 	struct ub_dsm_metadata *self_m = rte_ub_dsm_meta(dsm);
@@ -509,12 +566,30 @@ rte_ub_ring_user_init(const struct rte_ub_dsm_user_cfg *cfg)
 		rte_errno = EINVAL;
 		goto fail;
 	}
+	if (nb_prov != cfg->common.nb_providers) {
+		UB_RING_LOG(ERR, "only %u/%u provider endpoints resolved",
+			nb_prov, cfg->common.nb_providers);
+		rte_errno = EINVAL;
+		goto fail;
+	}
 
 	/* data-plane tx view: global queue id = provider order x subqueue.
 	 * Each entry is the provider's rx ring (what this user writes). */
 	uint32_t tq = 0;
-	for (uint32_t p = 0; p < nb_prov; p++)
+	for (uint32_t p = 0; p < nb_prov; p++) {
+		if (pq_arr[p] > UB_RING_MAX_QUEUES - tq) {
+			UB_RING_LOG(ERR, "total queues exceed %u",
+				UB_RING_MAX_QUEUES);
+			rte_errno = EINVAL;
+			goto fail;
+		}
 		tq += pq_arr[p];
+	}
+	if (tq == 0) {
+		UB_RING_LOG(ERR, "providers expose no data-plane queues");
+		rte_errno = EINVAL;
+		goto fail;
+	}
 	h->total_queues = tq;
 	h->rx_rings = rte_malloc(NULL, tq * sizeof(void *), 0);
 	if (!h->rx_rings) {
@@ -537,6 +612,7 @@ rte_ub_ring_user_init(const struct rte_ub_dsm_user_cfg *cfg)
 	rte_ub_dsm_set_data_ready(dsm);
 	if (rte_ub_dsm_wait_all_data_ready(dsm) < 0) {
 		UB_RING_LOG(ERR, "phase2 timeout (peers never DATA_RING_READY)");
+		rte_errno = ETIMEDOUT;
 		goto fail;
 	}
 
@@ -557,7 +633,13 @@ rte_ub_ring_alloc_buf(struct rte_ub_ring_handle *h, uint32_t pi)
 	if (!h || pi >= UB_RING_MAX_NODES || !h->data_rings ||
 	    !h->data_rings[pi])
 		return NULL;
-	struct alloc_cache *c = &h->alloc_caches[pi][rte_lcore_id()];
+	uint32_t lcore = rte_lcore_id();
+	if (lcore >= RTE_MAX_LCORE) {
+		UB_RING_LOG(ERR, "alloc_buf called from non-EAL lcore");
+		rte_errno = EINVAL;
+		return NULL;
+	}
+	struct alloc_cache *c = &h->alloc_caches[pi][lcore];
 	if (c->len == 0) {
 		/* lazy fill: bulk-refill only when this lcore's cache runs
 		 * dry — one MC dequeue per 512 allocations instead of one
@@ -588,7 +670,13 @@ rte_ub_ring_alloc_buf_shared(struct rte_ub_ring_handle *h, uint32_t pi)
 	if (!h || pi >= UB_RING_MAX_NODES || !h->shared_rings ||
 	    !h->shared_rings[pi])
 		return NULL;
-	struct alloc_cache *c = &h->shared_caches[pi][rte_lcore_id()];
+	uint32_t lcore = rte_lcore_id();
+	if (lcore >= RTE_MAX_LCORE) {
+		UB_RING_LOG(ERR, "alloc_buf_shared called from non-EAL lcore");
+		rte_errno = EINVAL;
+		return NULL;
+	}
+	struct alloc_cache *c = &h->shared_caches[pi][lcore];
 	if (c->len == 0) {
 		/* same lazy refill as alloc_buf, from the shared slice */
 		uint32_t n = rte_ring_mc_dequeue_burst(h->shared_rings[pi],
@@ -765,7 +853,17 @@ rte_ub_ring_free_elem_cached(struct rte_ub_ring_handle *h, void *elem)
 		rte_ub_ring_free_buf(h, buf);
 		return;
 	}
-	struct alloc_cache *c = &caches[pi][rte_lcore_id()];
+	uint32_t lcore = rte_lcore_id();
+	if (lcore >= RTE_MAX_LCORE) {
+		/* Non-EAL thread: no per-lcore cache slot. Fall back to the
+		 * ring path, which is safe from any thread. */
+		void *buf = ub_ring_buf_ptr(
+			rte_ub_ring_get_data_buf_area(h, pi),
+			ub_ring_elem_get_offset(elem));
+		rte_ub_ring_free_buf(h, buf);
+		return;
+	}
+	struct alloc_cache *c = &caches[pi][lcore];
 	if (c->len >= UB_RING_ALLOC_CACHE_SIZE) {
 		/* unreachable by design (see capacity note above) — guard
 		 * kept so an invariant break surfaces loudly instead of
@@ -919,6 +1017,12 @@ int rte_ub_ring_enable_mpmc(struct rte_ub_ring_handle *h)
 		 * lcore dequeues) */
 		uint32_t stx_depth = 2u *
 			h->peers[h->queue_to_provider[q]].chunk_count;
+		if (stx_depth < 2 || stx_depth > RTE_RING_SZ_MASK ||
+		    !rte_is_power_of_2(stx_depth)) {
+			UB_RING_LOG(ERR, "enable_mpmc: invalid shadow_tx "
+				"depth %u for queue %u", stx_depth, q);
+			return -EINVAL;
+		}
 		char n[64];
 		snprintf(n, 64, "stx%u", q);
 		h->shadow_tx[q] = rte_ring_create(n, stx_depth, rte_socket_id(),
@@ -991,9 +1095,12 @@ uint64_t rte_ub_ring_flush_tx(struct rte_ub_ring_handle *h, uint32_t q)
 		return moved + s;
 	}
 
-	/* round 2: stash drained, dequeue a fresh batch and push it */
+	/* round 2: stash drained, dequeue a fresh batch and push it.
+	 * Keep one slot free in the batch: rte_ring_create(1024) has a
+	 * usable capacity of 1023, so a full 1024-element batch could not
+	 * be stashed back if the rx ring accepted nothing. */
 	uint16_t n = (uint16_t)rte_ring_dequeue_burst(h->shadow_tx[q],
-		(void **)elems, UB_RING_FLUSH_BURST, NULL);
+		(void **)elems, UB_RING_FLUSH_BURST - 1, NULL);
 	if (n == 0)
 		return moved;
 	uint16_t s = (uint16_t)rte_ring_enqueue_burst(h->rx_rings[q],
@@ -1001,8 +1108,8 @@ uint64_t rte_ub_ring_flush_tx(struct rte_ub_ring_handle *h, uint32_t q)
 	if (s < n) {
 		/* real ring full — hold the unsent tail in the per-queue
 		 * stash and retry it next round (no shadow rollback). The
-		 * stash is empty here (round-2 precondition) and its depth
-		 * UB_RING_FLUSH_BURST >= n - s, so this cannot fail */
+		 * stash is empty here (round-2 precondition) and can hold
+		 * UB_RING_FLUSH_BURST - 1 elements, so this cannot fail. */
 		rte_ring_enqueue_burst(stash, elems + s, n - s, NULL);
 	}
 	if (s)
@@ -1049,6 +1156,8 @@ int rte_ub_ring_get_queue_mapping(struct rte_ub_ring_handle *h, uint32_t pi,
 	    sq >= h->peers[pi].nb_queues)
 		return -EINVAL;
 	uint32_t q = h->provider_base_qid[pi] + sq;
+	if (q >= h->total_queues)
+		return -EINVAL;
 	*tx = q;
 	*rx = q;
 	return 0;

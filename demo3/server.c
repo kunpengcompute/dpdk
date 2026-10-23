@@ -4,18 +4,20 @@
  * Counterpart of client.c. Each worker SC-dequeues raw 8B elements
  * {pi<<56 | offset} off its shm rx ring, decodes the offset back to the
  * buffer pointer (ub_ring_buf_ptr — the data region was never written,
- * only the 128B ownership header exists), and hands the pointer to a
+ * only the 64B ownership header exists), and hands the pointer to a
  * local "to-return" ring (ret_stage, MP/SC). The drain lcore is the
- * ONLY thread that calls return_burst — the shm return ring is SPSC, so
- * all worker returns funnel through ret_stage to keep a single SP
+ * ONLY thread that calls return_burst — the user request ring is SPSC,
+ * so all worker returns funnel through ret_stage to keep a single SP
  * producer. No ethdev, no mbuf, no mempool.
  *
  * Run: ./server --no-huge -l 1-6 --nq=4 [--region=r] [--prefix=p]
- *      [--socket=n] [--numa=n] [--pn=a,b] [--un=c,d] [--time=10]
+ *      [--socket=n] [--numa=n] [--pn=a,b] [--un=c] [--time=10]
  *      nq     = number of queues/workers (needs nq+1 lcores: workers+drain)
  *      region/prefix = ubsmem region name / shm name prefix (must match client)
  *      socket/numa = ubsmem socket/numa id for this node's shm allocation
- *      pn/un  = UB provider/user node names (must match the client)
+ *      pn/un  = UB provider/user node names: --pn is a comma-separated
+ *               list (one provider per physical host); --un must name
+ *               exactly one user endpoint (must match the client)
  *      time   = run duration in seconds (0 = run until Ctrl+C)
  */
 #include <stdio.h>
@@ -24,6 +26,8 @@
 #include <signal.h>
 #include <unistd.h>
 #include <rte_eal.h>
+#include <rte_bitops.h>
+#include <rte_common.h>
 #include <rte_launch.h>
 #include <rte_cycles.h>
 #include <rte_errno.h>
@@ -107,7 +111,7 @@ static void join_names(char *buf, size_t sz, const char **v, int n)
 /* worker w owns queue w (SC dequeue on the shm rx ring). It decodes each
  * raw element back to the owning buffer pointer and MP-enqueues it into
  * the shared ret_stage ring; the drain lcore is the single return_burst
- * producer (the shm return ring is SPSC). Enqueue returns are always
+ * producer (the user request ring is SPSC). Enqueue returns are always
  * consumed — a full ret_stage just backs the worker off, nothing drops. */
 struct targ { uint32_t qid; struct rte_ring *ret_stage; };
 
@@ -171,8 +175,8 @@ static int worker(void *a)
 }
 
 /* the ONLY return_burst caller: SC-dequeues a batch of returned buffer
- * pointers off ret_stage and hands them to the shm return ring with one
- * bulk SP enqueue. return_burst reads each buffer's 128B ownership
+ * pointers off ret_stage and hands them to the user request ring with
+ * one bulk SP enqueue. return_burst reads each buffer's 64B ownership
  * header (written by the client's user_init) and packs the element —
  * the data region itself is never touched. */
 struct darg { struct rte_ring *ret_stage; };
@@ -195,7 +199,7 @@ static int drain_worker(void *a)
 
 		uint64_t now = rte_rdtsc();
 		if (now - last >= hz) {
-			printf("[poll drain] returned %llu/s to own return ring "
+			printf("[poll drain] returned %llu/s to user request ring "
 				"(client collect pulls it) | loops=%llu work=%llu "
 				"idle=%llu busy=%.1f%%\n",
 				(unsigned long long)returned,
@@ -260,8 +264,10 @@ int main(int argc, char **argv)
 		region[0], prefix[0], socket_id, numa_id, shared, pns, uns);
 
 	/* provider cfg: common geometry + provider-only shm/chunk fields.
-	 * chunk_elt_size = the app mbuf size; ub_dsm adds its own chunk
-	 * header and 64B alignment internally. rx_ring_count = g_nq. */
+	 * demo3 only moves the 8B ownership word, never mbuf data. Keep a
+	 * large raw element (1MB) so the 4GB region has a small, power-of-2
+	 * chunk count and therefore small local ring depths. chunk_stride
+	 * is computed by ub_dsm as 64 + ALIGN(1MB, 64). rx_ring_count = g_nq. */
 	struct rte_ub_dsm_provider_cfg pc;
 	memset(&pc, 0, sizeof pc);
 	pc.common.provider_nodes = pn;
@@ -278,7 +284,7 @@ int main(int argc, char **argv)
 	pc.common.resp_ring_depth = 1024;
 	pc.socket_id = socket_id;
 	pc.numa_id = numa_id;
-	pc.chunk_elt_size = 1024 * 1024; /* app mbuf size (raw demo3 buffers) */
+	pc.chunk_elt_size = 1024 * 1024; /* raw demo3 element size, not an mbuf */
 	pc.nb_chunks = 4096;
 	pc.data_shared_ratio = shared;
 
@@ -294,6 +300,13 @@ int main(int argc, char **argv)
 	uint32_t mx = rte_ub_ring_get_total_bufs(g_h);
 	if (!mx) {
 		fprintf(stderr, "no data ring resolved (client not up?)\n");
+		return 1;
+	}
+	/* rte_ring_create() needs a power-of-two depth; with multiple
+	 * providers the sum of chunk counts need not be one. */
+	mx = rte_align32pow2(mx);
+	if (mx < 2 || mx > RTE_RING_SZ_MASK) {
+		fprintf(stderr, "bad ret_stage depth %u\n", mx);
 		return 1;
 	}
 	struct rte_ring *ret_stage = rte_ring_create("ret_stage", mx,
@@ -326,8 +339,8 @@ int main(int argc, char **argv)
 	rte_eal_wait_lcore(lc[0]);
 
 	/* drain whatever the workers left in ret_stage; the client may have
-	 * stopped collecting, in which case the shm return ring tail is lost
-	 * at fini — same residual semantics as demo2, run-time unaffected */
+	 * stopped collecting, in which case the user request-ring tail is
+	 * lost at fini — same residual semantics as demo2, run-time unaffected */
 	void *bufs[512];
 	uint64_t leftover = 0;
 	uint16_t n;

@@ -85,7 +85,7 @@ struct rte_ub_dsm_handle {
 	struct rte_ring *peer_resp_rings[UB_DSM_MAX_ENDPOINTS];
 
 	char region_name[UB_DSM_NAME_LEN];
-	char shm_prefix[UB_DSM_NAME_LEN];
+	char shm_prefix[UB_DSM_SHM_NAME_LEN];
 	char my_name[UB_DSM_NAME_LEN];
 };
 
@@ -104,41 +104,112 @@ static void sort_names(const char **v, uint32_t n)
 	qsort(v, n, sizeof(char *), cmp_node);
 }
 
+/* Validate one hostname list. Duplicates are rejected: endpoint identity
+ * is the hostname, so two providers (or two users) on the same physical
+ * host would resolve to the same endpoint_index. A provider and a user
+ * may still share a host because they live in different lists. */
+static int
+dsm_validate_names(const char **names, uint32_t n, const char *what)
+{
+	for (uint32_t i = 0; i < n; i++) {
+		if (!names[i] || names[i][0] == '\0') {
+			UB_DSM_LOG(ERR, "%s[%u] is empty", what, i);
+			return -EINVAL;
+		}
+		if (strlen(names[i]) >= UB_DSM_NAME_LEN) {
+			UB_DSM_LOG(ERR, "%s[%u] too long (max %u)",
+				what, i, UB_DSM_NAME_LEN - 1);
+			return -EINVAL;
+		}
+		for (uint32_t j = 0; j < i; j++) {
+			if (!strcmp(names[i], names[j])) {
+				UB_DSM_LOG(ERR, "duplicate %s '%s': one endpoint "
+					"per physical host", what, names[i]);
+				return -EINVAL;
+			}
+		}
+	}
+	return 0;
+}
+
+static int
+dsm_validate_depth(uint32_t depth, const char *what)
+{
+	/* count-1 is the usable capacity, so depth 1 is useless */
+	if (depth < 2 || depth > RTE_RING_SZ_MASK ||
+	    !rte_is_power_of_2(depth)) {
+		UB_DSM_LOG(ERR, "%s depth %u must be a power of two in [2, %u]",
+			what, depth, RTE_RING_SZ_MASK);
+		return -EINVAL;
+	}
+	return 0;
+}
+
 static int
 dsm_validate_cfg(const struct rte_ub_dsm_common_cfg *c)
 {
-	if (!c) return -EINVAL;
+	if (!c)
+		return -EINVAL;
 	if (!c->provider_nodes || c->nb_providers == 0 ||
 	    c->nb_providers > UB_DSM_MAX_ENDPOINTS)
 		return -EINVAL;
 	if (!c->user_nodes || c->nb_users == 0 ||
 	    c->nb_users > UB_DSM_MAX_ENDPOINTS)
 		return -EINVAL;
-	if (!c->region || !c->shm_prefix)
+	/* endpoint arrays and endpoint_index are bounded by MAX_ENDPOINTS */
+	if ((uint64_t)c->nb_providers + c->nb_users > UB_DSM_MAX_ENDPOINTS) {
+		UB_DSM_LOG(ERR, "too many endpoints: %u providers + %u users "
+			"(max %u)", c->nb_providers, c->nb_users,
+			UB_DSM_MAX_ENDPOINTS);
 		return -EINVAL;
+	}
+	if (dsm_validate_names(c->provider_nodes, c->nb_providers,
+			       "provider_nodes") < 0 ||
+	    dsm_validate_names(c->user_nodes, c->nb_users,
+			       "user_nodes") < 0)
+		return -EINVAL;
+	if (!c->region || c->region[0] == '\0' ||
+	    strlen(c->region) >= UB_DSM_NAME_LEN) {
+		UB_DSM_LOG(ERR, "region name must be non-empty and shorter "
+			"than %u", UB_DSM_NAME_LEN);
+		return -EINVAL;
+	}
+	if (!c->shm_prefix || c->shm_prefix[0] == '\0' ||
+	    strlen(c->shm_prefix) + sizeof("_e") + 10 >
+		    UB_DSM_SHM_NAME_LEN) {
+		UB_DSM_LOG(ERR, "shm_prefix must be non-empty and leave room "
+			"for the endpoint suffix (max %zu)",
+			UB_DSM_SHM_NAME_LEN - sizeof("_e") - 10);
+		return -EINVAL;
+	}
 	/* rx count may be 0 on the user side (demo2 configures 0), but the
-	 * depth must still be a power of two if count > 0 */
-	if (c->rx_ring_count > UB_DSM_MAX_QUEUES)
+	 * depth must still be a valid ring depth if count > 0 */
+	if (c->rx_ring_count > UB_DSM_MAX_QUEUES) {
+		UB_DSM_LOG(ERR, "rx_ring_count %u exceeds %u",
+			c->rx_ring_count, UB_DSM_MAX_QUEUES);
 		return -EINVAL;
-	if (c->rx_ring_count && !rte_is_power_of_2(c->rx_ring_depth))
+	}
+	if (c->rx_ring_count &&
+	    dsm_validate_depth(c->rx_ring_depth, "rx_ring") < 0)
 		return -EINVAL;
-	/* request/response ring depth must be power of two. Element size is
-	 * fixed at 8B on this branch (rte_ring element = void*); the
+	/* request/response ring depth must be valid. Element size is fixed
+	 * at 8B on this branch (rte_ring element = void*); the
 	 * configurable-esize feature is reserved for DPDK with
 	 * rte_ring_init_elem, so reject any non-8 value now. */
-	if (!rte_is_power_of_2(c->req_ring_depth) || c->req_ring_esize != 8)
+	if (c->req_ring_esize != 8 ||
+	    dsm_validate_depth(c->req_ring_depth, "req_ring") < 0)
 		return -EINVAL;
-	if (!rte_is_power_of_2(c->resp_ring_depth) || c->resp_ring_esize != 8)
+	if (c->resp_ring_esize != 8 ||
+	    dsm_validate_depth(c->resp_ring_depth, "resp_ring") < 0)
 		return -EINVAL;
 	return 0;
 }
 
 /* Build the global endpoint list: providers (sorted) then users (sorted).
- * Fills ep_names[] (endpoint-index -> hostname) and returns the total
- * endpoint count, or 0 on error. */
+ * Endpoint index is the position in this list, so every endpoint must
+ * receive the same name set. */
 static uint32_t
 build_endpoints(const struct rte_ub_dsm_common_cfg *c,
-		char (*ep_names)[UB_DSM_NAME_LEN],
 		const char **sorted_pn, const char **sorted_un)
 {
 	for (uint32_t i = 0; i < c->nb_providers; i++)
@@ -147,13 +218,7 @@ build_endpoints(const struct rte_ub_dsm_common_cfg *c,
 		sorted_un[i] = c->user_nodes[i];
 	sort_names(sorted_pn, c->nb_providers);
 	sort_names(sorted_un, c->nb_users);
-
-	uint32_t k = 0;
-	for (uint32_t i = 0; i < c->nb_providers; i++)
-		snprintf(ep_names[k++], UB_DSM_NAME_LEN, "%s", sorted_pn[i]);
-	for (uint32_t i = 0; i < c->nb_users; i++)
-		snprintf(ep_names[k++], UB_DSM_NAME_LEN, "%s", sorted_un[i]);
-	return k;
+	return c->nb_providers + c->nb_users;
 }
 
 /* Build the ubsmem region's HOST list: the deduplicated set of physical
@@ -180,6 +245,10 @@ build_region_hosts(const struct rte_ub_dsm_common_cfg *c,
 	for (uint32_t i = 0; i < k; i++) {
 		if (n && !strcmp(hosts[n - 1], all[i]))
 			continue; /* dedup (sorted) */
+		if (n >= UB_DSM_MAX_ENDPOINTS) {
+			rte_free(all);
+			return 0;
+		}
 		snprintf(hosts[n++], UB_DSM_NAME_LEN, "%s", all[i]);
 	}
 	rte_free(all);
@@ -194,19 +263,47 @@ build_region_hosts(const struct rte_ub_dsm_common_cfg *c,
 static size_t
 ring_sz(uint32_t esize, uint32_t depth)
 {
+	ssize_t sz;
+
 	(void)esize;
-	return (size_t)rte_ring_get_memsize(depth);
+	sz = rte_ring_get_memsize(depth);
+	if (sz <= 0)
+		return 0;
+	return (size_t)sz;
 }
 
-/* Real chunk stride for an app mbuf size. The dsm owns the per-chunk
- * layout: a private header (UB_DSM_CHUNK_HDR_SIZE) followed by the mbuf
- * area, rounded up so every chunk - and therefore every mbuf - starts
- * on a 64B boundary. cfg.chunk_elt_size itself stays the app-visible
- * mbuf size, so users can size their rx mempool with the same number. */
-static uint32_t
-chunk_stride_of(uint32_t mbuf_size)
+/* Add count rings of the given geometry to *off. Returns 0 on success,
+ * -1 on overflow or invalid geometry. */
+static int
+layout_add_rings(uint64_t *off, uint32_t count, uint32_t esize, uint32_t depth)
 {
-	uint64_t stride = RTE_ALIGN_CEIL((uint64_t)mbuf_size,
+	size_t rsz;
+	uint64_t bytes;
+
+	if (count == 0)
+		return 0;
+	rsz = ring_sz(esize, depth);
+	if (rsz == 0)
+		return -1;
+	if ((uint64_t)count > UINT64_MAX / (uint64_t)rsz)
+		return -1;
+	bytes = (uint64_t)count * (uint64_t)rsz;
+	if (bytes > UINT64_MAX - *off)
+		return -1;
+	*off += bytes;
+	return 0;
+}
+
+/* Real chunk stride for an application element size. The dsm owns the
+ * per-chunk layout: a private header (UB_DSM_CHUNK_HDR_SIZE) followed by
+ * the element area, rounded up so every chunk - and therefore every
+ * element - starts on a 64B boundary. cfg.chunk_elt_size itself stays
+ * the app-visible size, so mbuf users can size their rx mempool with the
+ * same number and raw users can use any non-zero element size. */
+static uint32_t
+chunk_stride_of(uint32_t elt_size)
+{
+	uint64_t stride = RTE_ALIGN_CEIL((uint64_t)elt_size,
 					 UB_DSM_CHUNK_ALIGN);
 
 	stride += UB_DSM_CHUNK_HDR_SIZE;
@@ -217,24 +314,40 @@ chunk_stride_of(uint32_t mbuf_size)
 
 /* Layout helper: given the shm base and the metadata, compute the byte
  * offset of each region. Fixed order: meta -> rx -> request -> response
- * -> chunks. Returns the total bytes used (chunk area on provider). */
+ * -> chunks. Returns the total bytes used (chunk area on provider), or 0
+ * on overflow/invalid geometry. */
 static uint64_t
 layout_offsets(struct ub_dsm_metadata *m, uint64_t *rx_off, uint64_t *req_off,
 	       uint64_t *resp_off, uint64_t *chunk_off)
 {
 	uint64_t off = RTE_ALIGN_CEIL(sizeof(*m), 64);
+	uint64_t bytes;
+
 	*rx_off = off;
-	off += (uint64_t)m->rx_ring_count * ring_sz(m->rx_ring_esize, m->rx_ring_depth);
+	if (layout_add_rings(&off, m->rx_ring_count, m->rx_ring_esize,
+			     m->rx_ring_depth) < 0)
+		return 0;
 	*req_off = off;
-	off += (uint64_t)m->req_ring_count * ring_sz(m->req_ring_esize, m->req_ring_depth);
+	if (layout_add_rings(&off, m->req_ring_count, m->req_ring_esize,
+			     m->req_ring_depth) < 0)
+		return 0;
 	*resp_off = off;
-	off += (uint64_t)m->resp_ring_count * ring_sz(m->resp_ring_esize, m->resp_ring_depth);
+	if (layout_add_rings(&off, m->resp_ring_count, m->resp_ring_esize,
+			     m->resp_ring_depth) < 0)
+		return 0;
 	/* chunk region must start on a 128B boundary: data buffers live
 	 * here and the per-buffer ownership header needs 128B alignment */
 	off = RTE_ALIGN_CEIL(off, 128);
 	*chunk_off = off;
-	off += (uint64_t)m->chunk_count * m->chunk_stride;
-	return off;
+	if (m->chunk_count == 0)
+		return off;
+	if (m->chunk_stride == 0 ||
+	    (uint64_t)m->chunk_count > UINT64_MAX / m->chunk_stride)
+		return 0;
+	bytes = (uint64_t)m->chunk_count * m->chunk_stride;
+	if (bytes > UINT64_MAX - off)
+		return 0;
+	return off + bytes;
 }
 
 /* Initialize one shm ring in place at base+off. Element size is fixed
@@ -341,13 +454,98 @@ wait_peer_meta(void *psh)
 	return -1;
 }
 
+/* Validate a mapped peer's metadata against the local topology. The shm
+ * name identifies the endpoint, but the payload must agree with it;
+ * otherwise a stale or mismatched shm could make both sides index
+ * different ring slots. */
+static int
+dsm_check_peer_meta(const struct rte_ub_dsm_common_cfg *c, uint32_t index,
+		    const struct ub_dsm_metadata *pm, uint64_t shm_size)
+{
+	uint32_t nb_ep = c->nb_providers + c->nb_users;
+	uint32_t expected_stride;
+	bool is_provider = index < c->nb_providers;
+	struct ub_dsm_metadata tmp;
+	uint64_t rx_off, req_off, resp_off, chunk_off, used;
+
+	if (pm->endpoint_index != index ||
+	    pm->nb_endpoints != nb_ep ||
+	    pm->nb_providers != c->nb_providers ||
+	    pm->nb_users != c->nb_users ||
+	    pm->is_provider != (is_provider ? 1U : 0U) ||
+	    pm->req_ring_count != nb_ep ||
+	    pm->resp_ring_count != nb_ep ||
+	    pm->total_size < sizeof(*pm) || pm->total_size > shm_size ||
+	    memchr(pm->node_name, '\0', sizeof(pm->node_name)) == NULL) {
+		UB_DSM_LOG(ERR, "peer %u metadata does not match topology "
+			"(ep=%u/%u P=%u U=%u is_p=%u req=%u resp=%u size=%" PRIu64
+			"/%" PRIu64 ")", index, pm->endpoint_index,
+			pm->nb_endpoints, pm->nb_providers, pm->nb_users,
+			pm->is_provider, pm->req_ring_count,
+			pm->resp_ring_count, pm->total_size, shm_size);
+		return -1;
+	}
+	if (pm->rx_ring_count > UB_DSM_MAX_QUEUES ||
+	    (pm->rx_ring_count &&
+	     (pm->rx_ring_depth < 2 || pm->rx_ring_depth > RTE_RING_SZ_MASK ||
+	      !rte_is_power_of_2(pm->rx_ring_depth))) ||
+	    pm->req_ring_esize != 8 || pm->resp_ring_esize != 8 ||
+	    pm->req_ring_depth < 2 || pm->req_ring_depth > RTE_RING_SZ_MASK ||
+	    !rte_is_power_of_2(pm->req_ring_depth) ||
+	    pm->resp_ring_depth < 2 || pm->resp_ring_depth > RTE_RING_SZ_MASK ||
+	    !rte_is_power_of_2(pm->resp_ring_depth)) {
+		UB_DSM_LOG(ERR, "peer %u has invalid ring geometry", index);
+		return -1;
+	}
+	if (is_provider) {
+		expected_stride = chunk_stride_of(pm->chunk_elt_size);
+		if (pm->chunk_count < 2 || pm->chunk_elt_size == 0 ||
+		    expected_stride == 0 ||
+		    pm->chunk_stride != expected_stride ||
+		    !rte_is_power_of_2(pm->chunk_count) ||
+		    pm->data_shared_ratio > 100) {
+			UB_DSM_LOG(ERR, "peer %u has invalid chunk geometry "
+				"(chunks=%u elt=%u stride=%u/%u ratio=%u)",
+				index, pm->chunk_count, pm->chunk_elt_size,
+				pm->chunk_stride, expected_stride,
+				pm->data_shared_ratio);
+			return -1;
+		}
+		if (pm->chunk_count > RTE_RING_SZ_MASK / 2) {
+			UB_DSM_LOG(ERR, "peer %u chunk count %u is too large",
+				index, pm->chunk_count);
+			return -1;
+		}
+	} else if (pm->chunk_count != 0 || pm->chunk_elt_size != 0 ||
+		   pm->chunk_stride != 0 || pm->data_shared_ratio != 0) {
+		UB_DSM_LOG(ERR, "user peer %u advertises chunk geometry",
+			index);
+		return -1;
+	}
+
+	/* Recompute the layout from the metadata and compare the advertised
+	 * offsets. This also catches an overflowed chunk count/stride and a
+	 * stale region layout. total_size is 4MB-aligned, so the slack must
+	 * be smaller than one alignment unit. */
+	tmp = *pm;
+	used = layout_offsets(&tmp, &rx_off, &req_off, &resp_off, &chunk_off);
+	if (used == 0 || pm->total_size < used ||
+	    pm->total_size - used >= UB_DSM_SHM_ALIGN ||
+	    pm->rx_base != rx_off || pm->req_base != req_off ||
+	    pm->resp_base != resp_off || pm->chunk_base != chunk_off) {
+		UB_DSM_LOG(ERR, "peer %u has invalid region layout", index);
+		return -1;
+	}
+	return 0;
+}
+
 /* wait for all peer shms to exist and be META_READY. Peers are looked
  * up by their per-endpoint shm name {prefix}_e{endpoint_index}. */
 static int
 wait_all_peers_meta(struct rte_ub_dsm_handle *h,
 		    const struct rte_ub_dsm_common_cfg *c)
 {
-	char prefixed[UB_DSM_NAME_LEN];
+	char prefixed[UB_DSM_SHM_NAME_LEN];
 	for (int t = 0; t < UB_DSM_POLL_S * 20; t++) {
 		uint32_t ready = 0;
 		for (uint32_t i = 0; i < h->nb_endpoints; i++) {
@@ -360,8 +558,8 @@ wait_all_peers_meta(struct rte_ub_dsm_handle *h,
 			}
 			/* shm names are per-ENDPOINT: {prefix}_e{endpoint_index} */
 			snprintf(prefixed, sizeof prefixed, "%s_e%u", c->shm_prefix, i);
-			ubsmem_shmem_desc_t dl[64];
-			uint32_t dc = 64;
+			ubsmem_shmem_desc_t dl[UB_DSM_MAX_ENDPOINTS];
+			uint32_t dc = RTE_DIM(dl);
 			uint64_t ps = 0;
 			if (ubsmem_shmem_list_lookup(c->shm_prefix, dl, &dc) != UBSM_OK)
 				continue;
@@ -376,6 +574,11 @@ wait_all_peers_meta(struct rte_ub_dsm_handle *h,
 			if (wait_peer_meta(psh) < 0) {
 				ubsmem_shmem_unmap(psh, ps);
 				continue;
+			}
+			if (dsm_check_peer_meta(c, i, psh, ps) < 0) {
+				ubsmem_shmem_unmap(psh, ps);
+				rte_errno = EINVAL;
+				return -1;
 			}
 			ep->shm_base = psh;
 			ep->total_size = ps;
@@ -457,12 +660,17 @@ rte_ub_dsm_wait_all_data_ready(struct rte_ub_dsm_handle *h)
 static void
 dsm_cache_peer_rings(struct rte_ub_dsm_handle *h)
 {
-	struct ub_dsm_metadata *m = h->meta;
 	for (uint32_t i = 0; i < h->nb_endpoints; i++) {
 		struct rte_ub_dsm_endpoint *ep = &h->peers[i];
 		if (!ep->shm_base)
 			continue;
 		struct ub_dsm_metadata *pm = ep->shm_base;
+		if (h->endpoint_index >= pm->req_ring_count ||
+		    h->endpoint_index >= pm->resp_ring_count) {
+			UB_DSM_LOG(ERR, "peer %u has no ring slot for endpoint %u",
+				i, h->endpoint_index);
+			continue;
+		}
 		/* peer's request_ring[my_index] : we write requests to peer */
 		ep->req_ring_esize = pm->req_ring_esize;
 		h->peer_req_rings[i] = (struct rte_ring *)((char *)ep->shm_base +
@@ -472,7 +680,6 @@ dsm_cache_peer_rings(struct rte_ub_dsm_handle *h)
 		h->peer_resp_rings[i] = (struct rte_ring *)((char *)ep->shm_base +
 			pm->resp_base + h->endpoint_index * ring_sz(pm->resp_ring_esize, pm->resp_ring_depth));
 	}
-	(void)m;
 }
 
 /* ---- Provider ---- */
@@ -481,19 +688,42 @@ struct rte_ub_dsm_handle *
 rte_ub_dsm_provider_init(const struct rte_ub_dsm_provider_cfg *cfg)
 {
 	int rc;
+	if (!cfg) {
+		rte_errno = EINVAL;
+		return NULL;
+	}
 	if (dsm_validate_cfg(&cfg->common) < 0) {
 		UB_DSM_LOG(ERR, "bad provider cfg");
 		rte_errno = EINVAL;
 		return NULL;
 	}
-	if (cfg->chunk_elt_size == 0 || cfg->nb_chunks == 0) {
-		UB_DSM_LOG(ERR, "provider requires mbuf size + nb_chunks");
+	if (cfg->chunk_elt_size == 0 || cfg->nb_chunks < 2) {
+		UB_DSM_LOG(ERR, "provider requires element size > 0 and "
+			"nb_chunks >= 2 (element 0 is reserved)");
+		rte_errno = EINVAL;
+		return NULL;
+	}
+	if (!rte_is_power_of_2(cfg->nb_chunks)) {
+		UB_DSM_LOG(ERR, "nb_chunks %u must be a power of two",
+			cfg->nb_chunks);
+		rte_errno = EINVAL;
+		return NULL;
+	}
+	if (cfg->nb_chunks > RTE_RING_SZ_MASK / 2) {
+		UB_DSM_LOG(ERR, "nb_chunks %u is too large (max %u)",
+			cfg->nb_chunks, RTE_RING_SZ_MASK / 2);
+		rte_errno = EINVAL;
+		return NULL;
+	}
+	if (cfg->data_shared_ratio > 100) {
+		UB_DSM_LOG(ERR, "data_shared_ratio %u must be in [0, 100]",
+			cfg->data_shared_ratio);
 		rte_errno = EINVAL;
 		return NULL;
 	}
 	uint32_t chunk_stride = chunk_stride_of(cfg->chunk_elt_size);
 	if (chunk_stride == 0) {
-		UB_DSM_LOG(ERR, "bad chunk mbuf size %u", cfg->chunk_elt_size);
+		UB_DSM_LOG(ERR, "bad chunk element size %u", cfg->chunk_elt_size);
 		rte_errno = EINVAL;
 		return NULL;
 	}
@@ -501,9 +731,12 @@ rte_ub_dsm_provider_init(const struct rte_ub_dsm_provider_cfg *cfg)
 	struct rte_ub_dsm_handle *h = rte_zmalloc(NULL, sizeof(*h), 0);
 	if (!h) return NULL;
 	h->is_provider = 1;
-	snprintf(h->region_name, UB_DSM_NAME_LEN, "%s", cfg->common.region);
-	snprintf(h->shm_prefix, UB_DSM_NAME_LEN, "%s", cfg->common.shm_prefix);
+	snprintf(h->region_name, sizeof(h->region_name), "%s",
+		 cfg->common.region);
+	snprintf(h->shm_prefix, sizeof(h->shm_prefix), "%s",
+		 cfg->common.shm_prefix);
 	if (gethostname(h->my_name, sizeof h->my_name)) goto fail;
+	h->my_name[sizeof(h->my_name) - 1] = '\0';
 	/* self must be in provider_nodes */
 	int self_found = 0;
 	for (uint32_t i = 0; i < cfg->common.nb_providers; i++)
@@ -514,13 +747,12 @@ rte_ub_dsm_provider_init(const struct rte_ub_dsm_provider_cfg *cfg)
 		goto fail;
 	}
 
-	char ep_names[UB_DSM_MAX_ENDPOINTS][UB_DSM_NAME_LEN];
 	const char **sorted_pn = rte_malloc(NULL,
 		cfg->common.nb_providers * sizeof(char *), 0);
 	const char **sorted_un = rte_malloc(NULL,
 		cfg->common.nb_users * sizeof(char *), 0);
 	if (!sorted_pn || !sorted_un) { rte_free(sorted_pn); rte_free(sorted_un); goto fail; }
-	h->nb_endpoints = build_endpoints(&cfg->common, ep_names, sorted_pn, sorted_un);
+	h->nb_endpoints = build_endpoints(&cfg->common, sorted_pn, sorted_un);
 	if (h->nb_endpoints == 0 || h->nb_endpoints > UB_DSM_MAX_ENDPOINTS) {
 		rte_free(sorted_pn); rte_free(sorted_un); goto fail;
 	}
@@ -549,6 +781,12 @@ rte_ub_dsm_provider_init(const struct rte_ub_dsm_provider_cfg *cfg)
 	m0.chunk_stride = chunk_stride;
 	uint64_t rx_off, req_off, resp_off, chunk_off;
 	uint64_t total = layout_offsets(&m0, &rx_off, &req_off, &resp_off, &chunk_off);
+	if (total == 0 || total > UINT64_MAX - (UB_DSM_SHM_ALIGN - 1)) {
+		UB_DSM_LOG(ERR, "shm layout overflow (chunks=%u stride=%u)",
+			cfg->nb_chunks, chunk_stride);
+		rte_errno = EOVERFLOW;
+		goto fail_free_names;
+	}
 	/* ubsmem requires 4MB-aligned shm size — round up so the SDK
 	 * accepts the allocation (see UB_DSM_SHM_ALIGN) */
 	total = RTE_ALIGN_CEIL(total, UB_DSM_SHM_ALIGN);
@@ -584,12 +822,13 @@ rte_ub_dsm_provider_init(const struct rte_ub_dsm_provider_cfg *cfg)
 		goto fail_ub;
 	}
 
-	char nm[128];
+	char nm[UB_DSM_SHM_NAME_LEN];
 	/* shm name is per-ENDPOINT (not per-host): a host running both a
-	 * provider and a user process must not collide on "{prefix}_{host}" */
+	 * provider and a user process must not collide on "{prefix}_e{index}" */
 	snprintf(nm, sizeof nm, "%s_e%u", cfg->common.shm_prefix, h->endpoint_index);
 	ubsmem_shmem_deallocate(nm);
 	ubs_mem_provider_t src_loc;
+	memset(&src_loc, 0, sizeof src_loc);
 	strncpy(src_loc.host_name, h->my_name, MAX_HOST_NAME_DESC_LENGTH - 1);
 	src_loc.socket_id = cfg->socket_id;
 	src_loc.numa_id = cfg->numa_id;
@@ -641,6 +880,10 @@ struct rte_ub_dsm_handle *
 rte_ub_dsm_user_init(const struct rte_ub_dsm_user_cfg *cfg)
 {
 	int rc;
+	if (!cfg) {
+		rte_errno = EINVAL;
+		return NULL;
+	}
 	if (dsm_validate_cfg(&cfg->common) < 0) {
 		UB_DSM_LOG(ERR, "bad user cfg");
 		rte_errno = EINVAL;
@@ -650,9 +893,12 @@ rte_ub_dsm_user_init(const struct rte_ub_dsm_user_cfg *cfg)
 	struct rte_ub_dsm_handle *h = rte_zmalloc(NULL, sizeof(*h), 0);
 	if (!h) return NULL;
 	h->is_provider = 0;
-	snprintf(h->region_name, UB_DSM_NAME_LEN, "%s", cfg->common.region);
-	snprintf(h->shm_prefix, UB_DSM_NAME_LEN, "%s", cfg->common.shm_prefix);
+	snprintf(h->region_name, sizeof(h->region_name), "%s",
+		 cfg->common.region);
+	snprintf(h->shm_prefix, sizeof(h->shm_prefix), "%s",
+		 cfg->common.shm_prefix);
 	if (gethostname(h->my_name, sizeof h->my_name)) goto fail;
+	h->my_name[sizeof(h->my_name) - 1] = '\0';
 	/* self must be in user_nodes */
 	int self_found = 0;
 	for (uint32_t i = 0; i < cfg->common.nb_users; i++)
@@ -663,13 +909,12 @@ rte_ub_dsm_user_init(const struct rte_ub_dsm_user_cfg *cfg)
 		goto fail;
 	}
 
-	char ep_names[UB_DSM_MAX_ENDPOINTS][UB_DSM_NAME_LEN];
 	const char **sorted_pn = rte_malloc(NULL,
 		cfg->common.nb_providers * sizeof(char *), 0);
 	const char **sorted_un = rte_malloc(NULL,
 		cfg->common.nb_users * sizeof(char *), 0);
 	if (!sorted_pn || !sorted_un) { rte_free(sorted_pn); rte_free(sorted_un); goto fail; }
-	h->nb_endpoints = build_endpoints(&cfg->common, ep_names, sorted_pn, sorted_un);
+	h->nb_endpoints = build_endpoints(&cfg->common, sorted_pn, sorted_un);
 	if (h->nb_endpoints == 0 || h->nb_endpoints > UB_DSM_MAX_ENDPOINTS) {
 		rte_free(sorted_pn); rte_free(sorted_un); goto fail;
 	}
@@ -698,6 +943,11 @@ rte_ub_dsm_user_init(const struct rte_ub_dsm_user_cfg *cfg)
 	m0.chunk_stride = 0;
 	uint64_t rx_off, req_off, resp_off, chunk_off;
 	uint64_t total = layout_offsets(&m0, &rx_off, &req_off, &resp_off, &chunk_off);
+	if (total == 0 || total > UINT64_MAX - (UB_DSM_SHM_ALIGN - 1)) {
+		UB_DSM_LOG(ERR, "shm layout overflow");
+		rte_errno = EOVERFLOW;
+		goto fail_free_names;
+	}
 	/* ubsmem requires 4MB-aligned shm size — round up so the SDK
 	 * accepts the allocation (see UB_DSM_SHM_ALIGN) */
 	total = RTE_ALIGN_CEIL(total, UB_DSM_SHM_ALIGN);
@@ -731,9 +981,9 @@ rte_ub_dsm_user_init(const struct rte_ub_dsm_user_cfg *cfg)
 		goto fail_ub;
 	}
 
-	char nm[128];
+	char nm[UB_DSM_SHM_NAME_LEN];
 	/* shm name is per-ENDPOINT (not per-host): a host running both a
-	 * provider and a user process must not collide on "{prefix}_{host}" */
+	 * provider and a user process must not collide on "{prefix}_e{index}" */
 	snprintf(nm, sizeof nm, "%s_e%u", cfg->common.shm_prefix, h->endpoint_index);
 	ubsmem_shmem_deallocate(nm);
 	/* the user's own small shm (meta + rings, no chunks) is provided by
@@ -866,7 +1116,7 @@ void rte_ub_dsm_fini(struct rte_ub_dsm_handle *h)
 	if (h->self_shm)
 		ubsmem_shmem_unmap(h->self_shm, h->self_size);
 	if (h->is_provider) {
-		char nm[128];
+		char nm[UB_DSM_SHM_NAME_LEN];
 		snprintf(nm, sizeof nm, "%s_e%u", h->shm_prefix, h->endpoint_index);
 		ubsmem_shmem_deallocate(nm);
 	}

@@ -2,14 +2,15 @@
  * Server — N workers (one per queue) + 1 drain lcore, continuous RX
  * with per-second rate output on every worker.
  * Run: ./server --no-huge -l 1-6 --nq=4 [--region=r] [--prefix=p]
- *      [--socket=n] [--numa=n] [--pn=a,b] [--un=c,d] [--time=10]
+ *      [--socket=n] [--numa=n] [--pn=a,b] [--un=c] [--time=10]
  *      nq   = number of queues/workers (needs nq+1 lcores: workers+drain)
  *      region/prefix = ubsmem region name / shm name prefix (must match client)
  *      socket/numa = ubsmem socket/numa id for this node's shm allocation
  *      shared = %% of this provider's buffers other nodes may borrow
  *               (0..100, default 0 = all exclusive)
- *      pn/un = UB provider/user node names: comma-separated list or
- *              repeated --pn/--un (must match the client)
+ *      pn/un = UB provider/user node names: --pn is a comma-separated
+ *              list (one provider per physical host); --un must name
+ *              exactly one user endpoint (must match the client)
  *      time = run duration in seconds (0 = run until Ctrl+C)
  */
 #include <stdio.h>
@@ -116,7 +117,7 @@ static void join_names(char *buf, size_t sz, const char **v, int n)
 
 struct targ { int pid; uint32_t qid; };
 
-/* drain the dummy pool back to the providers' return rings on its own
+/* drain the dummy pool back to the user's request ring on its own
  * lcore: workers free into per-lcore caches and only the overflow
  * reaches the ring, so this loop is what keeps buffers flowing back
  * to the client */

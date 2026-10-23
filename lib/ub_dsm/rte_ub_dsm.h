@@ -33,6 +33,11 @@
  *   - A's response_ring[j] = the slot process j writes when replying to
  *                            A (j -> A); A reads its own response_ring
  * Each slot has exactly one producer and one consumer (SP/SC).
+ *
+ * Note: ub_ring currently uses the request-ring slots as the
+ * provider->user return channel and does not use the response rings.
+ * The response-ring fields remain part of the shared layout so future
+ * request/response users can attach to the same metadata version.
  */
 
 #include <stdint.h>
@@ -52,6 +57,9 @@ extern "C" {
 #define UB_DSM_MAGIC         0x554442534D444E47ULL  /* "UBSMDNG" */
 #define UB_DSM_VERSION       0x00010001
 #define UB_DSM_NAME_LEN      64
+/* shm name = "<prefix>_e<endpoint_index>"; leave room for the
+ * suffix and the terminating NUL. */
+#define UB_DSM_SHM_NAME_LEN  128
 
 /* Per-chunk layout owned by ub_dsm: every chunk starts with a private
  * header (ub_ring uses its first 8B for the {node_index, offset}
@@ -91,11 +99,11 @@ struct ub_dsm_metadata {
 	uint32_t resp_ring_depth;
 	uint32_t resp_ring_esize;
 	uint32_t chunk_count;         /* mem chunks (provider only) */
-	uint32_t chunk_elt_size;      /* app mbuf size configured for one chunk:
+	uint32_t chunk_elt_size;      /* application element size configured for
+				       * one chunk. For PMD/mbuf users this is
 				       * sizeof(struct rte_mbuf) + priv_size +
-				       * data_room_size. Size the rx mempool
-				       * geometry with the same value (the pool
-				       * then rounds its element up itself). */
+				       * data_room_size; raw users (demo3) may
+				       * advertise any non-zero buffer size. */
 	uint32_t chunk_stride;        /* real internal stride of one chunk:
 				       * UB_DSM_CHUNK_HDR_SIZE +
 				       * ALIGN(chunk_elt_size, 64). ub_ring
@@ -130,8 +138,9 @@ struct rte_ub_dsm_endpoint {
 					 * provider exposes) */
 	uint32_t req_ring_esize;
 	uint32_t resp_ring_esize;
-	uint32_t chunk_elt_size;      /* mbuf size the app should use for its
-				       * rx mempool (see metadata) */
+	uint32_t chunk_elt_size;      /* application element size advertised
+				       * in the metadata (mbuf size for PMD
+				       * users) */
 	uint32_t chunk_stride;        /* real internal chunk stride */
 	uint64_t total_size;
 	char     node_name[UB_DSM_NAME_LEN];
@@ -149,7 +158,7 @@ struct rte_ub_dsm_common_cfg {
 	const char **user_nodes;      /* user endpoint hostnames */
 	uint32_t     nb_users;
 	const char  *region;          /* ubsmem region name */
-	const char  *shm_prefix;      /* shm name prefix "{prefix}_{host}" */
+	const char  *shm_prefix;      /* shm name prefix "{prefix}_e{endpoint}" */
 	uint32_t     rx_ring_count;   /* rx rings in this endpoint's shm */
 	uint32_t     rx_ring_depth;   /* must be power of 2 */
 	uint32_t     req_ring_esize;  /* request ring element size (demo2: 8) */
@@ -163,14 +172,15 @@ struct rte_ub_dsm_provider_cfg {
 	struct rte_ub_dsm_common_cfg common;
 	uint32_t socket_id;           /* ubsmem socket for this shm */
 	uint32_t numa_id;             /* ubsmem numa for this shm */
-	uint32_t chunk_elt_size;      /* size of one app mbuf, i.e.
-				       * sizeof(struct rte_mbuf) + priv_size +
-				       * rte_pktmbuf_data_room_size() of the
-				       * user's rx mempool. ub_dsm adds its own
-				       * UB_DSM_CHUNK_HDR_SIZE and 64B alignment
-				       * internally to get the real chunk stride
-				       * advertised in the shm metadata. */
-	uint32_t nb_chunks;           /* number of mem chunks */
+	uint32_t chunk_elt_size;      /* size of one application element. For
+				       * mbuf users: sizeof(struct rte_mbuf) +
+				       * priv_size + rte_pktmbuf_data_room_size()
+				       * of the user's rx mempool. ub_dsm adds its
+				       * own UB_DSM_CHUNK_HDR_SIZE and 64B
+				       * alignment internally to get the real
+				       * chunk stride in the shm metadata. */
+	uint32_t nb_chunks;           /* number of mem chunks; >= 2 and a
+				       * power of two (chunk 0 is reserved) */
 	uint32_t data_shared_ratio;   /* %% of this provider's chunks that other
 				       * endpoints may borrow (0..100). ub_ring
 				       * business, carried here so the value lands in
@@ -191,8 +201,15 @@ struct rte_ub_dsm_user_cfg {
 
 /**
  * Provider init. Allocates this endpoint's shm (with mem chunks), lays
- * out all rings, writes metadata, registers in bootstrap, waits for
- * all peer shms (phase 1) and all DATA_RING_READY (phase 2).
+ * out all rings, publishes metadata, and waits for all peer shms to
+ * become META_READY (phase 1). Phase 2 (DATA_RING_READY)
+ * is driven by ub_ring through rte_ub_dsm_set_data_ready() /
+ * rte_ub_dsm_wait_all_data_ready().
+ *
+ * Each hostname in provider_nodes/user_nodes identifies one process
+ * endpoint. A hostname may appear in both lists (dual-role node), but
+ * must not be duplicated inside one list: two provider processes on the
+ * same physical host are not supported.
  *
  * @return dsm handle on success, NULL on error
  */
@@ -201,8 +218,9 @@ rte_ub_dsm_provider_init(const struct rte_ub_dsm_provider_cfg *cfg);
 
 /**
  * User init. Allocates this endpoint's shm (NO mem chunks), lays out
- * all rings, writes metadata, registers in bootstrap, waits for all
- * peer shms (phase 1) and all DATA_RING_READY (phase 2).
+ * all rings, publishes metadata, and waits for all peer shms to become
+ * META_READY (phase 1). Phase 2 is driven by
+ * ub_ring, as for the provider path.
  *
  * @return dsm handle on success, NULL on error
  */

@@ -11,13 +11,15 @@
  * local data ring and is reused. Zero data-region writes, zero memcpy.
  *
  * Run: ./client --no-huge -l 1-6 --ns=2 [--f=1]
- *      [--region=r] [--prefix=p] [--pn=a,b] [--un=c,d] [--time=10]
+ *      [--region=r] [--prefix=p] [--pn=a,b] [--un=c] [--time=10]
  *      ns    = sender lcore count (queue split identical to demo2:
  *              ns <= tq → contiguous blocks + RR; ns > tq → share q = s % tq)
  *      f     = flush lcore count (each queue owned by exactly one flush
  *              thread, so the provider rx ring keeps its SP/SC contract)
  *      region/prefix = ubsmem region name / shm name prefix (must match server)
- *      pn/un = UB provider/user node names (must match the server)
+ *      pn/un = UB provider/user node names: --pn is a comma-separated
+ *              list (one provider per physical host); --un must name
+ *              exactly one user endpoint (must match the server)
  *      time  = run duration in seconds (0 = run until Ctrl+C)
  */
 #include <stdio.h>

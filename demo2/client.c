@@ -2,7 +2,7 @@
  * Client — N send lcores + f flush lcores + 1 collect lcore, continuous
  * TX with per-second rate output on every lcore.
  * Run: ./client --no-huge -l 1-6 --ns=2 --pktlen=500 [--f=1]
- *      [--region=r] [--prefix=p] [--pn=a,b] [--un=c,d] [--time=10]
+ *      [--region=r] [--prefix=p] [--pn=a,b] [--un=c] [--time=10]
  *      ns     = number of sender lcores (any value vs server queues:
  *               ns <= nq → contiguous queue blocks, RR within block;
  *               ns >  nq → sender s shares queue s % nq)
@@ -14,8 +14,9 @@
  *               (needs ns+f+1 lcores: f×flush + 1 collect + senders)
  *      pktlen = packet payload size (<= RTE_MBUF_DEFAULT_BUF_SIZE - headroom)
  *      time   = run duration in seconds (0 = run until Ctrl+C)
- *      pn/un  = UB provider/user node names: comma-separated list or
- *               repeated --pn/--un (must match the server)
+ *      pn/un  = UB provider/user node names: --pn is a comma-separated
+ *               list (one provider per physical host); --un must name
+ *               exactly one user endpoint (must match the server)
  *      region/prefix = ubsmem region name / shm name prefix (must match server)
  *      On start, after printing every sender's queue assignment, the client
  *      asks on stdin which senders to run (comma list like 0,2,3 / "all" /
@@ -184,7 +185,7 @@ static void log_assign(const char *role, uint32_t q0, uint32_t nq, int all)
 
 /* flush thread assignment: owns queues [q0, q0+nq_own). Each queue is
  * owned by EXACTLY ONE flush thread — shadow_tx[q] stays SC_DEQ and the
- * shm tx_ring[q] stays SP_ENQ, so the per-queue SP/SC contract holds
+ * provider rx ring stays SP_ENQ, so the per-queue SP/SC contract holds
  * regardless of how many flush threads run (sharing a queue between
  * flush threads would break it, hence nq_own is never split). */
 struct farg { uint32_t q0, nq_own; };

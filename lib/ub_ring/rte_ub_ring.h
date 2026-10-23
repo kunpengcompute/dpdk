@@ -45,6 +45,10 @@ extern "C" {
 
 #define UB_RING_MAX_NODES    UB_DSM_MAX_ENDPOINTS
 #define UB_RING_MAX_QUEUES   UB_DSM_MAX_QUEUES
+/* ub_ring's return path targets a single user endpoint today. Keep the
+ * limit explicit so a multi-user config fails at init instead of
+ * silently leaving buffers in the first user's request rings. */
+#define UB_RING_MAX_USERS    1U
 #define UB_RING_MAGIC        0x5542524E4752494EULL  /* "UBRINGRN" */
 
 /* ---- per-buffer ownership header (prefix of every chunk) ---- */
@@ -137,19 +141,29 @@ enum ub_ring_role {
  * own rx rings are live and every peer has set its own bit.
  *
  * The provider owns the chunk (buffer) region. chunk_elt_size is the
- * size of one app mbuf: sizeof(struct rte_mbuf) + priv_size +
- * data_room_size (the same value rte_pktmbuf_pool_create() turns into
- * its element size, before mempool-internal alignment). ub_dsm adds its
- * own chunk header and 64B alignment internally and publishes the real
- * stride in the shm meta, so every user reads the same value. A user
- * whose rx mbuf geometry matches chunk_elt_size satisfies the PMD's
- * static capacity check exactly. nb_chunks is the buffer count.
+ * size of one application element. For PMD/mbuf users it is
+ * sizeof(struct rte_mbuf) + priv_size + data_room_size (the same value
+ * rte_pktmbuf_pool_create() turns into its element size, before
+ * mempool-internal alignment); raw users may advertise any non-zero
+ * buffer size. ub_dsm adds its own chunk header and 64B alignment
+ * internally and publishes the real stride in the shm meta, so every
+ * user reads the same value. A user whose rx mbuf geometry matches
+ * chunk_elt_size satisfies the PMD's static capacity check exactly.
+ * nb_chunks is the buffer count; it must
+ * be at least 2 and a power of two because it is also the local data
+ * ring depth (element 0 is reserved as the NULL terminator).
+ *
+ * ub_ring currently supports exactly one user endpoint. Each provider
+ * must be on a different physical host (duplicate provider hostnames
+ * are rejected by ub_dsm); a host may still run both a provider and the
+ * user process.
  *
  * @param cfg  provider config: common geometry (pn/un node lists, region,
  *             shm_prefix, rx ring count+depth, request/response ring
  *             esize+depth — rx_ring_count = this provider's data-plane
- *             receive queue count) plus provider-only fields (socket,
- *             numa, chunk_elt_size, nb_chunks, data_shared_ratio).
+ *             receive queue count, must be > 0) plus provider-only fields
+ *             (socket, numa, chunk_elt_size, nb_chunks,
+ *             data_shared_ratio).
  * @return handle on success, NULL on error
  */
 struct rte_ub_ring_handle *
@@ -172,9 +186,11 @@ rte_ub_ring_provider_init(const struct rte_ub_dsm_provider_cfg *cfg);
  *  - maps every provider's rx rings as the local tx view
  *  - completes the phase-2 handshake
  *
- * @param cfg  user config (common geometry). The user's own
- *             rx_ring_count may be 0 (demo2 configures 0); it reads each
- *             provider's queue count from its meta.
+ * Exactly one user endpoint is supported. Its own rx_ring_count may be
+ * 0 (demo2 configures 0); it reads each provider's queue count from its
+ * meta.
+ *
+ * @param cfg  user config (common geometry).
  * @return handle on success, NULL on error
  */
 struct rte_ub_ring_handle *
@@ -227,7 +243,9 @@ uint32_t rte_ub_ring_get_total_queues(struct rte_ub_ring_handle *h);
 
 /**
  * Get the total number of buffers across all providers (sum of each
- * provider's chunk count). Useful for sizing per-handle pools.
+ * provider's chunk count). Note that chunk 0 of each provider is
+ * reserved, so the number of allocatable buffers is one less per
+ * provider. Useful for sizing per-handle pools.
  */
 uint32_t rte_ub_ring_get_total_bufs(struct rte_ub_ring_handle *h);
 
@@ -300,11 +318,11 @@ uint32_t rte_ub_ring_get_data_elt_size(struct rte_ub_ring_handle *h,
 				       uint32_t provider_node_index);
 
 /**
- * Get the app-visible mbuf size a provider advertised (the value the
- * app passed to ub_dsm as chunk_elt_size: sizeof(struct rte_mbuf) +
- * priv_size + data_room_size). The app's rx mempool geometry should
- * produce the same value, i.e. sizeof(rte_mbuf) + priv_size +
- * rte_pktmbuf_data_room_size() == this.
+ * Get the application element size a provider advertised (the value the
+ * app passed to ub_dsm as chunk_elt_size). For mbuf users this is
+ * sizeof(struct rte_mbuf) + priv_size + data_room_size; the app's rx
+ * mempool geometry should produce the same value, i.e.
+ * sizeof(rte_mbuf) + priv_size + rte_pktmbuf_data_room_size() == this.
  */
 uint32_t rte_ub_ring_get_data_mbuf_size(struct rte_ub_ring_handle *h,
 					uint32_t provider_node_index);
