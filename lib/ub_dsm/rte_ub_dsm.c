@@ -11,6 +11,7 @@
 #include <ubs_mem.h>
 
 #include <rte_eal.h>
+#include <rte_common.h>
 #include <rte_log.h>
 #include <rte_malloc.h>
 #include <rte_errno.h>
@@ -197,6 +198,23 @@ ring_sz(uint32_t esize, uint32_t depth)
 	return (size_t)rte_ring_get_memsize(depth);
 }
 
+/* Real chunk stride for an app mbuf size. The dsm owns the per-chunk
+ * layout: a private header (UB_DSM_CHUNK_HDR_SIZE) followed by the mbuf
+ * area, rounded up so every chunk - and therefore every mbuf - starts
+ * on a 64B boundary. cfg.chunk_elt_size itself stays the app-visible
+ * mbuf size, so users can size their rx mempool with the same number. */
+static uint32_t
+chunk_stride_of(uint32_t mbuf_size)
+{
+	uint64_t stride = RTE_ALIGN_CEIL((uint64_t)mbuf_size,
+					 UB_DSM_CHUNK_ALIGN);
+
+	stride += UB_DSM_CHUNK_HDR_SIZE;
+	if (stride > UINT32_MAX)
+		return 0;
+	return (uint32_t)stride;
+}
+
 /* Layout helper: given the shm base and the metadata, compute the byte
  * offset of each region. Fixed order: meta -> rx -> request -> response
  * -> chunks. Returns the total bytes used (chunk area on provider). */
@@ -215,7 +233,7 @@ layout_offsets(struct ub_dsm_metadata *m, uint64_t *rx_off, uint64_t *req_off,
 	 * here and the per-buffer ownership header needs 128B alignment */
 	off = RTE_ALIGN_CEIL(off, 128);
 	*chunk_off = off;
-	off += (uint64_t)m->chunk_count * m->chunk_elt_size;
+	off += (uint64_t)m->chunk_count * m->chunk_stride;
 	return off;
 }
 
@@ -236,7 +254,8 @@ init_shm_ring(void *base, uint64_t off, const char *name,
 static void
 dsm_write_meta(struct rte_ub_dsm_handle *h, const struct rte_ub_dsm_common_cfg *c,
 	       uint32_t nb_prov, uint32_t nb_users, uint32_t my_index,
-	       const char *my_host, uint32_t chunk_elt_size, uint32_t nb_chunks,
+	       const char *my_host, uint32_t chunk_elt_size,
+	       uint32_t chunk_stride, uint32_t nb_chunks,
 	       uint64_t total_size, uint32_t shared_ratio)
 {
 	struct ub_dsm_metadata *m = h->meta;
@@ -259,6 +278,7 @@ dsm_write_meta(struct rte_ub_dsm_handle *h, const struct rte_ub_dsm_common_cfg *
 	m->resp_ring_esize = c->resp_ring_esize;
 	m->chunk_count = h->is_provider ? nb_chunks : 0;
 	m->chunk_elt_size = h->is_provider ? chunk_elt_size : 0;
+	m->chunk_stride = h->is_provider ? chunk_stride : 0;
 	m->data_shared_ratio = h->is_provider ? shared_ratio : 0;
 	{
 		uint64_t rx_off, req_off, resp_off, chunk_off;
@@ -366,6 +386,7 @@ wait_all_peers_meta(struct rte_ub_dsm_handle *h,
 			ep->req_ring_esize = pm->req_ring_esize;
 			ep->resp_ring_esize = pm->resp_ring_esize;
 			ep->chunk_elt_size = pm->chunk_elt_size;
+			ep->chunk_stride = pm->chunk_stride;
 			strncpy(ep->node_name, pm->node_name, UB_DSM_NAME_LEN - 1);
 			UB_DSM_LOG(INFO, "peer %u = %s (ep=%u %s)", i, prefixed,
 				ep->endpoint_index, ep->is_provider ? "P" : "U");
@@ -466,7 +487,13 @@ rte_ub_dsm_provider_init(const struct rte_ub_dsm_provider_cfg *cfg)
 		return NULL;
 	}
 	if (cfg->chunk_elt_size == 0 || cfg->nb_chunks == 0) {
-		UB_DSM_LOG(ERR, "provider requires elt_size + nb_chunks");
+		UB_DSM_LOG(ERR, "provider requires mbuf size + nb_chunks");
+		rte_errno = EINVAL;
+		return NULL;
+	}
+	uint32_t chunk_stride = chunk_stride_of(cfg->chunk_elt_size);
+	if (chunk_stride == 0) {
+		UB_DSM_LOG(ERR, "bad chunk mbuf size %u", cfg->chunk_elt_size);
 		rte_errno = EINVAL;
 		return NULL;
 	}
@@ -519,16 +546,18 @@ rte_ub_dsm_provider_init(const struct rte_ub_dsm_provider_cfg *cfg)
 	m0.resp_ring_esize = cfg->common.resp_ring_esize;
 	m0.chunk_count = cfg->nb_chunks;
 	m0.chunk_elt_size = cfg->chunk_elt_size;
+	m0.chunk_stride = chunk_stride;
 	uint64_t rx_off, req_off, resp_off, chunk_off;
 	uint64_t total = layout_offsets(&m0, &rx_off, &req_off, &resp_off, &chunk_off);
 	/* ubsmem requires 4MB-aligned shm size — round up so the SDK
 	 * accepts the allocation (see UB_DSM_SHM_ALIGN) */
 	total = RTE_ALIGN_CEIL(total, UB_DSM_SHM_ALIGN);
 
-	UB_DSM_LOG(INFO, "provider %s ep=%u/%u rx=%u req=%u resp=%u chunks=%u total=%" PRIu64,
+	UB_DSM_LOG(INFO, "provider %s ep=%u/%u rx=%u req=%u resp=%u chunks=%u "
+		"mbuf=%u stride=%u total=%" PRIu64,
 		h->my_name, h->endpoint_index, h->nb_endpoints,
 		cfg->common.rx_ring_count, h->nb_endpoints, h->nb_endpoints,
-		cfg->nb_chunks, total);
+		cfg->nb_chunks, cfg->chunk_elt_size, chunk_stride, total);
 
 	ubsmem_options_t o;
 	ubsmem_region_attributes_t a;
@@ -578,7 +607,8 @@ rte_ub_dsm_provider_init(const struct rte_ub_dsm_provider_cfg *cfg)
 
 	dsm_write_meta(h, &cfg->common, cfg->common.nb_providers, cfg->common.nb_users,
 		       h->endpoint_index, h->my_name, cfg->chunk_elt_size,
-		       cfg->nb_chunks, total, cfg->data_shared_ratio);
+		       chunk_stride, cfg->nb_chunks, total,
+		       cfg->data_shared_ratio);
 	if (dsm_init_rings(h, &cfg->common) < 0) {
 		UB_DSM_LOG(ERR, "ring init failed");
 		goto fail_reg;
@@ -665,6 +695,7 @@ rte_ub_dsm_user_init(const struct rte_ub_dsm_user_cfg *cfg)
 	m0.resp_ring_esize = cfg->common.resp_ring_esize;
 	m0.chunk_count = 0;
 	m0.chunk_elt_size = 0;
+	m0.chunk_stride = 0;
 	uint64_t rx_off, req_off, resp_off, chunk_off;
 	uint64_t total = layout_offsets(&m0, &rx_off, &req_off, &resp_off, &chunk_off);
 	/* ubsmem requires 4MB-aligned shm size — round up so the SDK
@@ -726,7 +757,7 @@ rte_ub_dsm_user_init(const struct rte_ub_dsm_user_cfg *cfg)
 	h->meta = h->self_shm;
 
 	dsm_write_meta(h, &cfg->common, cfg->common.nb_providers, cfg->common.nb_users,
-		       h->endpoint_index, h->my_name, 0, 0, total, 0);
+		       h->endpoint_index, h->my_name, 0, 0, 0, total, 0);
 	if (dsm_init_rings(h, &cfg->common) < 0) {
 		UB_DSM_LOG(ERR, "ring init failed");
 		goto fail_reg;

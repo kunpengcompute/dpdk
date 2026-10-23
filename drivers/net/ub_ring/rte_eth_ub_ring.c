@@ -5,6 +5,7 @@
 
 #include <stdlib.h>
 #include <string.h>
+#include <inttypes.h>
 
 #include <rte_eal.h>
 #include <rte_eal_paging.h>
@@ -12,6 +13,7 @@
 #include <rte_malloc.h>
 #include <rte_errno.h>
 #include <rte_mbuf.h>
+#include <rte_memcpy.h>
 #include <rte_mempool.h>
 #include <rte_ring.h>
 #include <rte_kvargs.h>
@@ -79,20 +81,33 @@ RTE_LOG_REGISTER_DEFAULT(ub_ring_eth_logtype, INFO);
 //#define UB_RING_ETH_NO_COPY
 
 #define UB_RING_ETH_MAX_BURST 128
+#define UB_RING_ETH_MAX_SEGS   8
 
 struct ub_ring_eth_internals;
 struct ub_ring_eth_queue {
 	uint32_t queue_id, provider_index;
-	/* cached at setup: the element size is user-defined and
-	 * identical across providers — no per-packet lookup */
-	uint32_t elt_size;
+	/* cached at setup: wire_elt_size is the provider's real dsm chunk
+	 * stride (header + 64B-aligned mbuf area). It is identical across
+	 * providers in the demo, but it is cached per queue so the hot
+	 * path never looks it up. */
+	uint32_t wire_elt_size;
 	struct ub_ring_eth_internals *internals;
+	/* the app mempool passed to rte_eth_dev_rx_queue_setup() — recorded
+	 * so the RX path can copy a REMOTE provider's wire buffer into a
+	 * local mbuf instead of handing the app a remote-shm-backed one */
+	struct rte_mempool *rx_mp;
 };
 struct ub_ring_eth_internals {
 	struct ub_ring_eth_queue rx_queues[RTE_MAX_QUEUES_PER_PORT];
 	struct ub_ring_eth_queue tx_queues[RTE_MAX_QUEUES_PER_PORT];
 	struct rte_ub_ring_handle *ub_ring_h;
 	struct rte_mempool *dummy_pool;
+	/* per-endpoint locality table: local_node[i] is true when endpoint i
+	 * runs on THIS physical node (ub_ring compares the endpoint's
+	 * node_name with our own). The copy/borrow decisions key off the
+	 * node that backs the wire buffer, not the endpoint id. Cached once
+	 * at attach — no strcmp on the hot path. */
+	bool local_node[UB_RING_MAX_NODES];
 	struct rte_ether_addr address;
 	/* PMD wire-format toggle (TX path): when false (default) the
 	 * payload is packed right after the mbuf header — the headroom gap
@@ -137,8 +152,14 @@ static void *enc(struct rte_mbuf *m, uint32_t pi_pref,
 	 * no per-call args */
 	struct ub_ring_eth_internals *in = rq->internals;
 	struct rte_ub_ring_handle *h = in->ub_ring_h;
-	uint32_t elt_size = rq->elt_size;
+	uint32_t wire_elt_size = rq->wire_elt_size;
 	bool use_headroom = in->use_headroom;
+
+	if (wire_elt_size <= UB_RING_BUF_HDR_SIZE)
+		return NULL;
+	/* the chunk prefix is dsm-owned; the mbuf area after it is what
+	 * enc() may write */
+	uint32_t avail = wire_elt_size - UB_RING_BUF_HDR_SIZE;
 
 	/* copy only header + priv + headroom + data (no tailroom), rounded
 	 * UP to 64B: the shm buffers sit in a NONCACHE region, so a
@@ -153,39 +174,40 @@ static void *enc(struct rte_mbuf *m, uint32_t pi_pref,
 
 	/*
 	 * Try the target provider's EXCLUSIVE slice first, then its SHARED
-	 * slice (buffers it marked borrowable at init), then — for
-	 * remote-targeted queues only — any other provider's shared slice.
-	 * The chosen provider index is packed into the returned element.
+	 * slice (buffers it marked borrowable at init), then any OTHER
+	 * provider's shared slice — but only providers on THIS node
+	 * (local_node), so the borrowed buffer write and its eventual
+	 * return both stay local. The chosen provider index is packed into
+	 * the returned element.
 	 *
-	 * elt_size is cached at queue setup — the element size is
-	 * user-defined and identical across all providers, so the hot
-	 * path never looks it up.
+	 * wire_elt_size is cached at queue setup; avail is the mbuf area
+	 * after the chunk header.
 	 */
 	uint32_t pi = pi_pref;
 	void *buf = NULL;
-	if (elt_size >= need)
+	if (avail >= need)
 		buf = rte_ub_ring_alloc_buf(h, pi);
-	if (!buf && elt_size >= need)
+	if (!buf && avail >= need)
 		buf = rte_ub_ring_alloc_buf_shared(h, pi);
 	if (!buf) {
-		/* a queue targeting THIS node's own provider must stay on its
-		 * own buffers: borrowed ones would take the slow remote return
-		 * path and drag the fast local loop down with them. Remote-
-		 * targeted queues may still borrow anyone's shared slice. */
-		uint32_t pi_my;
-		if (rte_ub_ring_get_node_index(h, &pi_my) == 0 &&
-		    pi_pref != pi_my) {
-			for (uint32_t c = 0; c < UB_RING_MAX_NODES; c++) {
-				uint32_t esz;
-				if (c == pi_pref)
-					continue;
-				/* cold path: skip nodes without a data ring */
-				esz = rte_ub_ring_get_data_elt_size(h, c);
-				if (esz == 0 || esz < need)
-					continue;
-				buf = rte_ub_ring_alloc_buf_shared(h, c);
-				if (buf) { pi = c; break; }
-			}
+		/* borrow policy keys off the NODE, not the endpoint id (same
+		 * rule as dec()): only a provider on THIS node is worth borrowing
+		 * from — its buffer write stays a local write and its return path
+		 * stays local. A remote provider's shared slice would mean
+		 * a remote buffer write (the very cost the local loop avoids), so
+		 * it is never borrowed. The target provider's own exclusive/
+		 * shared slices were already tried above. */
+		for (uint32_t c = 0; c < UB_RING_MAX_NODES; c++) {
+			uint32_t esz;
+			if (c == pi_pref || !in->local_node[c])
+				continue;
+			/* cold path: skip nodes without a data ring */
+			esz = rte_ub_ring_get_data_elt_size(h, c);
+			if (esz <= UB_RING_BUF_HDR_SIZE ||
+			    esz - UB_RING_BUF_HDR_SIZE < need)
+				continue;
+			buf = rte_ub_ring_alloc_buf_shared(h, c);
+			if (buf) { pi = c; break; }
 		}
 	}
 	if (!buf) return NULL;
@@ -237,12 +259,13 @@ static void *enc(struct rte_mbuf *m, uint32_t pi_pref,
 		 * gap — the remote write shrinks by data_off bytes per packet
 		 * while the wire layout stays identical. The copied header's
 		 * data_off is preserved, so dec() locates the payload exactly
-		 * as before and needs no knowledge of this mode. Requires
-		 * hdr + data_off to be 64B-multiple — standard pools give
-		 * 128B header + 128B data_off. */
+		 * as before and needs no knowledge of this mode. The writer
+		 * guarantees hdr and the aligned payload length are 64B
+		 * multiples, which is what enc_copy64() requires. */
 		enc_copy64(buf, m, hdr);
-		enc_copy64((char *)buf + hdr + m->data_off, (char *)m + hdr + m->data_off,
-				RTE_ALIGN_CEIL(m->data_len, 64));
+		enc_copy64((char *)buf + hdr + m->data_off,
+			   (char *)m + hdr + m->data_off,
+			   RTE_ALIGN_CEIL(m->data_len, 64));
 	}
 #endif
 
@@ -277,38 +300,165 @@ free_enc_chain(struct rte_ub_ring_handle *h, void *elem)
 	}
 }
 
-static struct rte_mbuf *dec(void *elem, struct rte_mempool *dp, struct rte_ub_ring_handle *h, int depth)
+/* Decode a packed {pi, offset} chain into wire mbufs. The wire `next`
+ * field itself carries a packed element (or 0), so walk it before
+ * touching any mbuf field. Returns the number of segments found,
+ * clamped to UB_RING_ETH_MAX_SEGS. */
+static uint32_t
+dec_walk(struct rte_ub_ring_handle *h, void *elem, struct rte_mbuf **segs,
+	 uint8_t *owners)
 {
-	/* decode the ring element: packed {pi, offset} -> data-area pointer.
-	 * enc() produced this encoding; every ring (tx/rx/shadow/return)
-	 * only ever carries the 8B value, so decoding lives here and here
-	 * alone — symmetric with enc() */
-	uint8_t ni = ub_ring_elem_get_node(elem);
-	uint64_t off = ub_ring_elem_get_offset(elem);
-	void *buf = ub_ring_buf_ptr(rte_ub_ring_get_data_buf_area(h, ni), off);
-	struct rte_mbuf *m = buf;
-	uint64_t nv = (uint64_t)(uintptr_t)m->next;
+	uint32_t n = 0;
 
-	if (depth > 8) {
-		UB_RING_ETH_LOG(ERR, "decode depth exceeded: buf=%p depth=%d next=0x%" PRIx64,
-				buf, depth, nv);
-		m->next = NULL;
-		return m;
+	while (elem && n < UB_RING_ETH_MAX_SEGS) {
+		uint8_t ni = ub_ring_elem_get_node(elem);
+		uint64_t off = ub_ring_elem_get_offset(elem);
+		struct rte_mbuf *m = ub_ring_buf_ptr(
+			rte_ub_ring_get_data_buf_area(h, ni), off);
+		uint64_t next = (uint64_t)(uintptr_t)m->next;
+		uint8_t cni;
+		uint64_t coff;
+
+		segs[n] = m;
+		owners[n] = ni;
+		n++;
+
+		if (!next)
+			break;
+		cni = (uint8_t)(next >> 56);
+		coff = next & 0x00FFFFFFFFFFFFFFULL;
+		if (cni == ni && coff == off) {
+			UB_RING_ETH_LOG(ERR,
+				"self-referencing next: buf=%p ni=%u off=0x%" PRIx64,
+				(void *)m, cni, coff);
+			break;
+		}
+		if (n == UB_RING_ETH_MAX_SEGS) {
+			UB_RING_ETH_LOG(ERR,
+				"decode chain too long (%u), tail dropped",
+				UB_RING_ETH_MAX_SEGS);
+			break;
+		}
+		elem = ub_ring_elem_pack(cni, coff);
+	}
+	return n;
+}
+
+/* Restore the fields enc() replaced with wire-only values, so the app
+ * can read one wire segment in place. Used when the segment is local,
+ * there is no rx mempool, or a remote copy could not be allocated. */
+static void
+dec_restore_one(struct rte_mbuf *m, struct rte_mempool *dp)
+{
+	/* enc() only changed next/pool/buf_len in the wire header; of
+	 * those, next is linked later by dec() and buf_len already equals
+	 * data_off + data_len (the wire buffer has no tailroom). Only the
+	 * local buffer pointer and pool need restoring here. */
+	m->buf_addr = (char *)m + sizeof(struct rte_mbuf) + m->priv_size;
+	m->pool = dp;
+}
+
+/* Copy one remote wire segment into a freshly allocated local mbuf:
+ * first copy the whole wire mbuf (+priv) and payload with enc_copy64(),
+ * then patch every buffer-local field back to what the local pool gave
+ * us. */
+static void
+dec_copy_one(struct rte_mbuf *wm, struct rte_mbuf *lm,
+	     struct rte_mempool *rx_mp, uint32_t room)
+{
+	uint32_t hdr = sizeof(struct rte_mbuf) + wm->priv_size;
+	void *l_buf_addr = lm->buf_addr;
+	rte_iova_t l_iova = rte_mbuf_iova_get(lm);
+	uint16_t l_priv = lm->priv_size;
+	char *l_dst = (char *)l_buf_addr + RTE_PKTMBUF_HEADROOM;
+
+	/* 1. whole struct + priv first (hdr is a 64B multiple by the wire
+	 *    format contract, which enc_copy64() requires) */
+	enc_copy64(lm, wm, hdr);
+	/* 2. payload, also 64B-aligned on both sides */
+	enc_copy64(l_dst, (const char *)wm + hdr + wm->data_off,
+		   RTE_ALIGN_CEIL(wm->data_len, 64));
+	/* 3. then patch the local-only fields one by one (the same set
+	 *    enc() deliberately changed on the wire: next/pool/buf_len,
+	 *    plus the local buffer identity the struct copy clobbered) */
+	lm->buf_addr = l_buf_addr;
+	rte_mbuf_iova_set(lm, l_iova);
+	lm->priv_size = l_priv;
+	lm->data_off = RTE_PKTMBUF_HEADROOM;
+	lm->buf_len = room;
+	lm->pool = rx_mp;
+	lm->refcnt = 1;
+	lm->next = NULL;
+}
+
+/* Decode the wire chain into mbufs the app can read.
+ *
+ * Each segment is decided independently, so a returned chain may
+ * legally mix:
+ *
+ * - local wire segment (endpoint on THIS node), or no app rx mempool
+ *   recorded: zero-copy in-place decode. Its pool is the dummy pool and
+ *   rte_pktmbuf_free() parks it there for drain -> return.
+ *
+ * - remote wire segment with a local copy available: copied into a
+ *   mbuf from the app rx mempool, then the wire segment is staged into
+ *   the LOCAL dummy pool. The drain lcore later calls
+ *   rte_ub_ring_return_burst() on the batch, so the actual ub_ring
+ *   return stays single-producer (SP/SC) even with many RX workers.
+ *
+ * - remote wire segment whose copy allocation failed because the app
+ *   mempool is empty: THIS segment falls back to zero-copy. Other
+ *   segments keep their own choice, so a mixed chain is allowed and the
+ *   packet is never dropped on the RX path. */
+static struct rte_mbuf *
+dec(struct ub_ring_eth_queue *rq, void *elem)
+{
+	struct ub_ring_eth_internals *in = rq->internals;
+	struct rte_ub_ring_handle *h = in->ub_ring_h;
+	struct rte_mbuf *segs[UB_RING_ETH_MAX_SEGS];
+	struct rte_mbuf *out[UB_RING_ETH_MAX_SEGS];
+	uint8_t owners[UB_RING_ETH_MAX_SEGS];
+	struct rte_mempool *dp = in->dummy_pool;
+	uint32_t n, i, room = 0;
+
+	n = dec_walk(h, elem, segs, owners);
+	if (n == 0)
+		return NULL;
+	if (rq->rx_mp)
+		room = rte_pktmbuf_data_room_size(rq->rx_mp);
+
+	for (i = 0; i < n; i++) {
+		struct rte_mbuf *wm = segs[i];
+
+		out[i] = wm;
+		if (rq->rx_mp && !in->local_node[owners[i]]) {
+			struct rte_mbuf *lm = rte_pktmbuf_alloc(rq->rx_mp);
+
+			if (lm) {
+				dec_copy_one(wm, lm, rq->rx_mp, room);
+				out[i] = lm;
+				/* Stage the remote wire segment in the
+				 * LOCAL dummy pool. rte_mempool_put() only
+				 * stores the pointer; it never writes to
+				 * remote shm. drain_worker later calls
+				 * rte_ub_ring_return_burst() on the batch,
+				 * so the ub_ring return path keeps its
+				 * single-producer contract. */
+				rte_mempool_put(dp, wm);
+				continue;
+			}
+			UB_RING_ETH_FLOW_WARN("dec: rx mempool empty, "
+					     "zero-copy fallback");
+		}
+		dec_restore_one(wm, dp);
 	}
 
-	m->buf_addr = (char *)m + sizeof(struct rte_mbuf) + m->priv_size; m->pool = dp;
-	if (nv) { /* 0 = no next segment (element 0 reserved, no clash) */
-		uint8_t cni = (uint8_t)(nv >> 56); uint64_t coff = nv & 0x00FFFFFFFFFFFFFFULL;
-		void *nb = ub_ring_buf_ptr(rte_ub_ring_get_data_buf_area(h, cni), coff);
-		if (nb == buf) {
-			UB_RING_ETH_LOG(ERR, "self-referencing next: buf=%p ni=%u off=0x%" PRIx64,
-					buf, cni, coff);
-			m->next = NULL;
-			return m;
-		}
-		m->next = dec(nb, dp, h, depth + 1);
-	} else m->next = NULL;
-	return m;
+	for (i = 0; i < n; i++)
+		out[i]->next = (i + 1 < n) ? out[i + 1] : NULL;
+	out[0]->nb_segs = (uint16_t)n;
+	if (!out[0]->pkt_len)
+		out[0]->pkt_len = out[0]->data_len;
+	return out[0];
 }
 
 static uint32_t drn(struct rte_mempool *d, struct rte_ub_ring_handle *h)
@@ -450,6 +600,7 @@ static uint16_t eth_rx(void *q, struct rte_mbuf **b, uint16_t nb) {
 	 * one: the header lines are cold (the peer's remote write
 	 * invalidated them last round trip), so one-element look-ahead
 	 * hides the refill latency */
+	uint16_t out = 0;
 	for(uint16_t i=0;i<n;i++){
 		if (i + 1 < n) {
 			void *nbuf = ub_ring_buf_ptr(
@@ -458,9 +609,14 @@ static uint16_t eth_rx(void *q, struct rte_mbuf **b, uint16_t nb) {
 			rte_prefetch0(nbuf);
 			rte_prefetch0((char *)nbuf + 64);
 		}
-		b[i]=dec(raw[i],in->dummy_pool,h,0);
+		/* dec() makes one copy decision for the whole packet: if all
+		 * wire segments are on this node it decodes in place,
+		 * otherwise it copies the packet into rq->rx_mp mbufs. */
+		struct rte_mbuf *m = dec(rq, raw[i]);
+		if (m)
+			b[out++] = m;
 	}
-	return n; }
+	return out; }
 
 static uint16_t eth_tx(void *q, struct rte_mbuf **m, uint16_t nb) {
 	struct ub_ring_eth_queue *rq=q; struct ub_ring_eth_internals *in=rq->internals;
@@ -500,8 +656,80 @@ static int eth_start(struct rte_eth_dev*d){d->data->dev_link.link_status=RTE_ETH
 static int eth_stop(struct rte_eth_dev*d){d->data->dev_started=0;d->data->dev_link.link_status=RTE_ETH_LINK_DOWN;return 0;}
 static int eth_close(struct rte_eth_dev*d){struct ub_ring_eth_internals*in=d->data->dev_private;eth_stop(d);if(in->dummy_pool){drn(in->dummy_pool,in->ub_ring_h);rte_mempool_free(in->dummy_pool);}d->data->mac_addrs=NULL;rte_free(in);d->data->dev_private=NULL;return 0;}
 static int eth_info(struct rte_eth_dev*d,struct rte_eth_dev_info*i){struct ub_ring_eth_internals*in=d->data->dev_private;uint32_t t=rte_ub_ring_get_total_queues(in->ub_ring_h);i->max_mac_addrs=1;i->max_rx_pktlen=(uint32_t)-1;i->max_rx_queues=(uint16_t)t;i->max_tx_queues=(uint16_t)t;i->min_rx_bufsize=0;i->rx_offload_capa=RTE_ETH_RX_OFFLOAD_SCATTER;i->tx_offload_capa=RTE_ETH_TX_OFFLOAD_MULTI_SEGS;return 0;}
-static int eth_rxq(struct rte_eth_dev*d,uint16_t q,uint16_t nb __rte_unused,unsigned int s __rte_unused,const struct rte_eth_rxconf*c __rte_unused,struct rte_mempool*p __rte_unused){struct ub_ring_eth_internals*in=d->data->dev_private;uint32_t t=rte_ub_ring_get_total_queues(in->ub_ring_h);if(q>=t)return -EINVAL;in->rx_queues[q].queue_id=q;in->rx_queues[q].provider_index=rte_ub_ring_queue_to_provider(in->ub_ring_h,q);in->rx_queues[q].internals=in;d->data->rx_queues[q]=&in->rx_queues[q];return 0;}
-static int eth_txq(struct rte_eth_dev*d,uint16_t q,uint16_t nb __rte_unused,unsigned int s __rte_unused,const struct rte_eth_txconf*c __rte_unused){struct ub_ring_eth_internals*in=d->data->dev_private;uint32_t t=rte_ub_ring_get_total_queues(in->ub_ring_h);if(q>=t)return -EINVAL;in->tx_queues[q].queue_id=q;in->tx_queues[q].provider_index=rte_ub_ring_queue_to_provider(in->ub_ring_h,q);in->tx_queues[q].elt_size=rte_ub_ring_get_data_elt_size(in->ub_ring_h,in->tx_queues[q].provider_index);in->tx_queues[q].internals=in;d->data->tx_queues[q]=&in->tx_queues[q];return 0;}
+static int eth_rxq(struct rte_eth_dev *d, uint16_t q, uint16_t nb __rte_unused,
+		unsigned int s __rte_unused, const struct rte_eth_rxconf *c __rte_unused,
+		struct rte_mempool *p)
+{
+	struct ub_ring_eth_internals *in = d->data->dev_private;
+	struct ub_ring_eth_queue *rq = &in->rx_queues[q];
+	uint32_t t = rte_ub_ring_get_total_queues(in->ub_ring_h);
+
+	if (q >= t)
+		return -EINVAL;
+	rq->queue_id = q;
+	rq->provider_index = rte_ub_ring_queue_to_provider(in->ub_ring_h, q);
+	rq->rx_mp = p;
+	rq->internals = in;
+	if (p) {
+		/* Static capacity guarantee for the remote-copy path in
+		 * dec(). The provider advertises the app mbuf size it was
+		 * configured with (sizeof(rte_mbuf) + priv + data room);
+		 * ub_dsm's own header/alignment is not part of that value,
+		 * so the test is the same one the app used to size its
+		 * mempool:
+		 *   provider mbuf_size <= local hdr + local data room
+		 * With standard pools the values match exactly. The wire
+		 * payload is bounded by the sender's data room, and
+		 * data_off >= RTE_PKTMBUF_HEADROOM for pool mbufs, so the
+		 * copy into a local mbuf always fits — dec() keeps no
+		 * per-packet capacity check. */
+		uint32_t wesz = rte_ub_ring_get_data_elt_size(in->ub_ring_h,
+				rq->provider_index);
+		uint32_t msz = rte_ub_ring_get_data_mbuf_size(in->ub_ring_h,
+				rq->provider_index);
+		uint32_t hdr = (uint32_t)sizeof(struct rte_mbuf) +
+			rte_pktmbuf_priv_size(p);
+		uint32_t room = rte_pktmbuf_data_room_size(p);
+
+		rq->wire_elt_size = wesz;
+		if (wesz <= UB_RING_BUF_HDR_SIZE || msz == 0) {
+			UB_RING_ETH_LOG(ERR, "rxq%u: provider %u has no valid "
+				"chunk geometry (stride=%u mbuf=%u)", q,
+				rq->provider_index, wesz, msz);
+			return -EINVAL;
+		}
+		if (msz > hdr + room) {
+			UB_RING_ETH_LOG(ERR, "rxq%u: provider mbuf size %u vs "
+				"rx mbuf (hdr %u + room %u) — remote RX copy of "
+				"the largest wire segment would overflow; enlarge "
+				"the rx mempool or shrink chunk_elt_size",
+				q, msz, hdr, room);
+			return -EINVAL;
+		}
+	} else {
+		rq->wire_elt_size = 0;
+	}
+	d->data->rx_queues[q] = rq;
+	return 0;
+}
+
+static int eth_txq(struct rte_eth_dev *d, uint16_t q, uint16_t nb __rte_unused,
+		unsigned int s __rte_unused, const struct rte_eth_txconf *c __rte_unused)
+{
+	struct ub_ring_eth_internals *in = d->data->dev_private;
+	struct ub_ring_eth_queue *tq = &in->tx_queues[q];
+	uint32_t t = rte_ub_ring_get_total_queues(in->ub_ring_h);
+
+	if (q >= t)
+		return -EINVAL;
+	tq->queue_id = q;
+	tq->provider_index = rte_ub_ring_queue_to_provider(in->ub_ring_h, q);
+	tq->wire_elt_size = rte_ub_ring_get_data_elt_size(in->ub_ring_h,
+			tq->provider_index);
+	tq->internals = in;
+	d->data->tx_queues[q] = tq;
+	return 0;
+}
 static int eth_link(struct rte_eth_dev*d __rte_unused,int w __rte_unused){return 0;}
 static int eth_stats(struct rte_eth_dev*d,struct rte_eth_stats*s){(void)d;memset(s,0,sizeof(*s));return 0;}
 static int eth_sreset(struct rte_eth_dev*d){(void)d;return 0;}
@@ -538,6 +766,14 @@ vdev_probe(struct rte_vdev_device *vdev)
 	uint32_t nq = rte_ub_ring_get_total_queues(h);
 	struct ub_ring_eth_internals *in = rte_zmalloc_socket(NULL, sizeof(*in), 0, rte_socket_id());
 	if (!in) return -ENOMEM; in->ub_ring_h = h; in->dummy_pool = mkp(h);
+	/* cache which endpoints are backed by THIS node. The copy/borrow
+	 * decisions in dec()/enc() key off the node that owns the wire
+	 * buffer, not the endpoint id — a local provider is fast
+	 * (zero-copy + fast return path), a remote one triggers the RX
+	 * copy. One comparison per peer here, then the hot path only
+	 * reads the table. */
+	for (uint32_t i = 0; i < rte_ub_ring_get_nb_nodes(h); i++)
+		in->local_node[i] = rte_ub_ring_node_is_local(h, i) > 0;
 	in->use_headroom = false; /* default wire format: payload packed
 				    * without the headroom gap; toggle via
 				    * rte_eth_ub_ring_set_headroom() */
@@ -554,13 +790,17 @@ vdev_probe(struct rte_vdev_device *vdev)
 	void **txq = rte_calloc_socket(NULL, nq, sizeof(void *), 0, rte_socket_id());
 	if (!rxq || !txq) { rte_free(rxq); rte_free(txq); rte_free(in); return -ENOMEM; }
 	for (uint32_t i = 0; i < nq; i++) {
+		uint32_t pi = rte_ub_ring_queue_to_provider(h, i);
+
 		in->rx_queues[i].queue_id = i;
-		in->rx_queues[i].provider_index = rte_ub_ring_queue_to_provider(h, i);
-		in->rx_queues[i].elt_size = rte_ub_ring_get_data_elt_size(h, in->rx_queues[i].provider_index);
+		in->rx_queues[i].provider_index = pi;
+		in->rx_queues[i].wire_elt_size =
+			rte_ub_ring_get_data_elt_size(h, pi);
 		in->rx_queues[i].internals = in;
 		in->tx_queues[i].queue_id = i;
-		in->tx_queues[i].provider_index = rte_ub_ring_queue_to_provider(h, i);
-		in->tx_queues[i].elt_size = rte_ub_ring_get_data_elt_size(h, in->tx_queues[i].provider_index);
+		in->tx_queues[i].provider_index = pi;
+		in->tx_queues[i].wire_elt_size =
+			rte_ub_ring_get_data_elt_size(h, pi);
 		in->tx_queues[i].internals = in;
 	}
 	struct rte_eth_dev *ed = rte_eth_dev_allocate(dn);

@@ -244,11 +244,11 @@ int main(int argc, char **argv)
 		region[0], prefix[0], socket_id, numa_id, shared, pns, uns);
 
 	/* provider cfg: common geometry + provider-only shm/chunk fields.
-	 * 4GB total / 1MB chunk = 4096 chunks (kept small so the shm fits the
-	 * 8GB-per-provider budget on the small verification server).
-	 * rx_ring_count = g_nq (this provider's receive queues, served by
-	 * g_nq workers). request/response rings are full-mesh N slots in
-	 * EVERY shm. */
+	 * chunk_elt_size = the user rx mbuf size (sizeof(rte_mbuf) +
+	 * priv + data room); ub_dsm adds its own chunk header and 64B
+	 * alignment internally to get the real chunk stride. rx_ring_count
+	 * = g_nq (this provider's receive queues, served by g_nq workers).
+	 * request/response rings are full-mesh N slots in EVERY shm. */
 	struct rte_ub_dsm_provider_cfg pc;
 	memset(&pc, 0, sizeof pc);
 	pc.common.provider_nodes = pn;
@@ -258,15 +258,23 @@ int main(int argc, char **argv)
 	pc.common.region = region[0];
 	pc.common.shm_prefix = prefix[0];
 	pc.common.rx_ring_count = g_nq;
-	pc.common.rx_ring_depth = 1024 * 1024;
+	pc.common.rx_ring_depth = 16UL * 1024 * 1024;
 	pc.common.req_ring_esize = 8;
 	pc.common.req_ring_depth = 1024;
 	pc.common.resp_ring_esize = 8;
 	pc.common.resp_ring_depth = 1024;
 	pc.socket_id = socket_id;
 	pc.numa_id = numa_id;
-	pc.chunk_elt_size = 1024 * 1024;
-	pc.nb_chunks = 4096;
+	/* user rx mbuf size = sizeof(rte_mbuf) + priv + data room.
+	 * demo2's client creates its tx pool with data_room =
+	 * RTE_MBUF_DEFAULT_BUF_SIZE and priv_size = 0, so the mbuf size
+	 * the provider must advertise is sizeof(struct rte_mbuf) +
+	 * RTE_MBUF_DEFAULT_BUF_SIZE. ub_dsm adds its chunk header/alignment
+	 * internally; this value is what the PMD compares against the
+	 * rx mempool at rx_queue_setup(). */
+	pc.chunk_elt_size = (uint32_t)sizeof(struct rte_mbuf) +
+		RTE_MBUF_DEFAULT_BUF_SIZE;
+	pc.nb_chunks = 16UL * 1024 * 1024;
 	pc.data_shared_ratio = shared;
 
 	struct rte_ub_ring_handle *h = rte_ub_ring_provider_init(&pc);

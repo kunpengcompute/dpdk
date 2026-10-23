@@ -260,7 +260,8 @@ int main(int argc, char **argv)
 		region[0], prefix[0], socket_id, numa_id, shared, pns, uns);
 
 	/* provider cfg: common geometry + provider-only shm/chunk fields.
-	 * 4GB total / 1MB chunk = 4096 chunks. rx_ring_count = g_nq. */
+	 * chunk_elt_size = the app mbuf size; ub_dsm adds its own chunk
+	 * header and 64B alignment internally. rx_ring_count = g_nq. */
 	struct rte_ub_dsm_provider_cfg pc;
 	memset(&pc, 0, sizeof pc);
 	pc.common.provider_nodes = pn;
@@ -277,7 +278,7 @@ int main(int argc, char **argv)
 	pc.common.resp_ring_depth = 1024;
 	pc.socket_id = socket_id;
 	pc.numa_id = numa_id;
-	pc.chunk_elt_size = 1024 * 1024;
+	pc.chunk_elt_size = 1024 * 1024; /* app mbuf size (raw demo3 buffers) */
 	pc.nb_chunks = 4096;
 	pc.data_shared_ratio = shared;
 

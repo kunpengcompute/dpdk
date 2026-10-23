@@ -106,7 +106,10 @@ struct rte_ub_ring_handle {
 		uint32_t         is_provider;
 		uint32_t         nb_queues;      /* provider rx_ring count */
 		void            *chunk_base;     /* provider chunk (buffer) region */
-		uint32_t         chunk_elt_size; /* stride incl. 64B header */
+		uint32_t         chunk_elt_size; /* app mbuf size (rte_mbuf + priv
+						  * + data room) */
+		uint32_t         chunk_stride;   /* real dsm chunk stride incl.
+						  * header + 64B alignment */
 		uint32_t         chunk_count;    /* number of chunks */
 		uint64_t         excl_bytes;     /* exclusive-slice byte boundary:
 						   * offset > excl_bytes is shared,
@@ -179,7 +182,7 @@ buf_elem(void *buf)
 
 /* exclusive/shared slice boundary, compared on the element's OFFSET:
  * unpack the 56-bit offset (1 shift + 1 mask) and compare it directly
- * against the precomputed byte boundary excl_bytes = n_excl*elt. No
+ * against the precomputed byte boundary excl_bytes = n_excl*stride. No
  * multiply on the hot path — the boundary is set once by user_init
  * from the provider's shared ratio; ratio 0 keeps everything
  * exclusive. */
@@ -206,6 +209,10 @@ rte_ub_ring_provider_init(const struct rte_ub_dsm_provider_cfg *cfg)
 		return NULL;
 	}
 
+	/* cfg.chunk_elt_size is the app mbuf size (rte_mbuf + priv + data
+	 * room). ub_dsm adds its own chunk header + alignment internally
+	 * and publishes the real stride in its metadata; ub_ring only
+	 * reads that stride back, so the two layers cannot disagree. */
 	struct rte_ub_dsm_handle *dsm = rte_ub_dsm_provider_init(cfg);
 	if (!dsm)
 		return NULL;
@@ -230,6 +237,7 @@ rte_ub_ring_provider_init(const struct rte_ub_dsm_provider_cfg *cfg)
 	h->peers[h->my_index].nb_queues = self_m->rx_ring_count;
 	h->peers[h->my_index].chunk_base = (char *)self_shm + self_m->chunk_base;
 	h->peers[h->my_index].chunk_elt_size = self_m->chunk_elt_size;
+	h->peers[h->my_index].chunk_stride = self_m->chunk_stride;
 	h->peers[h->my_index].chunk_count = self_m->chunk_count;
 	h->peers[h->my_index].endpoint_index = self_m->endpoint_index;
 	h->peers[h->my_index].total_size = self_m->total_size;
@@ -247,6 +255,7 @@ rte_ub_ring_provider_init(const struct rte_ub_dsm_provider_cfg *cfg)
 		h->peers[i].nb_queues = ep.nb_queues;
 		h->peers[i].chunk_base = (char *)ep.shm_base + pm->chunk_base;
 		h->peers[i].chunk_elt_size = ep.chunk_elt_size;
+		h->peers[i].chunk_stride = ep.chunk_stride;
 		h->peers[i].chunk_count = pm->chunk_count;
 		h->peers[i].endpoint_index = ep.endpoint_index;
 		h->peers[i].total_size = ep.total_size;
@@ -301,9 +310,10 @@ rte_ub_ring_provider_init(const struct rte_ub_dsm_provider_cfg *cfg)
 		return NULL;
 	}
 
-	UB_RING_LOG(INFO, "provider done: ep=%u/%u q=%u chunks=%u elt=%u",
+	UB_RING_LOG(INFO, "provider done: ep=%u/%u q=%u chunks=%u "
+		"mbuf=%u stride=%u",
 		h->my_index, h->nb_endpoints, nq, cfg->nb_chunks,
-		cfg->chunk_elt_size);
+		cfg->chunk_elt_size, self_m->chunk_stride);
 	return h;
 }
 
@@ -314,19 +324,22 @@ rte_ub_ring_provider_init(const struct rte_ub_dsm_provider_cfg *cfg)
  * region (not a provider / not ready). */
 static int
 cache_provider_chunks(struct rte_ub_ring_handle *h, uint32_t ep_idx,
-		      struct rte_ub_dsm_endpoint *ep, uint32_t *elt_out,
-		      uint32_t *count_out, void **base_out)
+		      struct rte_ub_dsm_endpoint *ep, uint32_t *mbuf_out,
+		      uint32_t *stride_out, uint32_t *count_out, void **base_out)
 {
 	struct ub_dsm_metadata *pm = ep->shm_base;
 	if (!pm || pm->chunk_count == 0)
 		return -1;
-	uint32_t elt = pm->chunk_elt_size;
-	if (elt == 0)
+	uint32_t mbuf = pm->chunk_elt_size;
+	uint32_t stride = pm->chunk_stride;
+	if (mbuf == 0 || stride == 0)
 		return -1;
 	h->peers[ep_idx].chunk_base = (char *)ep->shm_base + pm->chunk_base;
-	h->peers[ep_idx].chunk_elt_size = elt;
+	h->peers[ep_idx].chunk_elt_size = mbuf;
+	h->peers[ep_idx].chunk_stride = stride;
 	h->peers[ep_idx].chunk_count = pm->chunk_count;
-	if (elt_out) *elt_out = elt;
+	if (mbuf_out) *mbuf_out = mbuf;
+	if (stride_out) *stride_out = stride;
 	if (count_out) *count_out = pm->chunk_count;
 	if (base_out) *base_out = h->peers[ep_idx].chunk_base;
 	return 0;
@@ -386,9 +399,10 @@ rte_ub_ring_user_init(const struct rte_ub_dsm_user_cfg *cfg)
 	}
 
 	/* for every PROVIDER endpoint: resolve its chunk region from the
-	 * provider shm meta (elt_size/count live there — the user does NOT
-	 * pass them), create the local data ring (exclusive slice) and
-	 * shared ring (shared slice), populate every chunk. */
+	 * provider shm meta (mbuf size / real stride / count live there —
+	 * the user does NOT pass them), create the local data ring
+	 * (exclusive slice) and shared ring (shared slice), populate every
+	 * chunk. */
 	uint32_t nb_prov = 0;
 	uint32_t pi_arr[UB_RING_MAX_NODES], pq_arr[UB_RING_MAX_NODES];
 	for (uint32_t i = 0; i < h->nb_endpoints; i++) {
@@ -399,12 +413,15 @@ rte_ub_ring_user_init(const struct rte_ub_dsm_user_cfg *cfg)
 			continue;
 		if (!ep.is_provider)
 			continue;
-		uint32_t elt, mx;
+		uint32_t mbuf_sz, stride, mx;
 		void *ba;
-		if (cache_provider_chunks(h, i, &ep, &elt, &mx, &ba) < 0) {
+		if (cache_provider_chunks(h, i, &ep, &mbuf_sz, &stride, &mx,
+					  &ba) < 0) {
 			UB_RING_LOG(ERR, "provider %u: no chunk region "
-				"(elt=%u count=%u)", i,
-				h->peers[i].chunk_elt_size, h->peers[i].chunk_count);
+				"(mbuf=%u stride=%u count=%u)", i,
+				h->peers[i].chunk_elt_size,
+				h->peers[i].chunk_stride,
+				h->peers[i].chunk_count);
 			goto fail;
 		}
 		uint32_t pi = ep.endpoint_index;
@@ -454,9 +471,9 @@ rte_ub_ring_user_init(const struct rte_ub_dsm_user_cfg *cfg)
 		for (uint32_t idx = 1; idx < mx; idx++) {
 			struct ub_ring_buf_hdr *hd =
 				(struct ub_ring_buf_hdr *)((char *)ba +
-					(size_t)idx * elt);
+					(size_t)idx * stride);
 			hd->val = (uint64_t)pi |
-				(((uint64_t)idx * (uint64_t)elt) << 8);
+				(((uint64_t)idx * (uint64_t)stride) << 8);
 		}
 		/* split by the provider's shared ratio (read from its meta,
 		 * final — written before META_READY): exclusive slice to
@@ -466,13 +483,13 @@ rte_ub_ring_user_init(const struct rte_ub_dsm_user_cfg *cfg)
 		uint64_t n_excl = ((uint64_t)(mx - 1) * (100 - ratio)) / 100;
 		if (n_excl < 1)
 			n_excl = 1;
-		h->peers[pi].excl_bytes = n_excl * (uint64_t)elt;
+		h->peers[pi].excl_bytes = n_excl * (uint64_t)stride;
 		for (uint64_t idx = 1; idx <= n_excl; idx += 1024) {
 			void *e[1024];
 			uint32_t n = RTE_MIN(1024u, (uint32_t)(n_excl - idx + 1));
 			for (uint32_t k = 0; k < n; k++)
 				e[k] = ub_ring_elem_pack((uint8_t)pi,
-					((uint64_t)idx + k) * (uint64_t)elt);
+					((uint64_t)idx + k) * (uint64_t)stride);
 			rte_ring_enqueue_burst(h->data_rings[pi], e, n, NULL);
 		}
 		for (uint64_t idx = n_excl + 1; idx < mx; idx += 1024) {
@@ -480,11 +497,12 @@ rte_ub_ring_user_init(const struct rte_ub_dsm_user_cfg *cfg)
 			uint32_t n = RTE_MIN(1024u, (uint32_t)(mx - idx));
 			for (uint32_t k = 0; k < n; k++)
 				e[k] = ub_ring_elem_pack((uint8_t)pi,
-					((uint64_t)idx + k) * (uint64_t)elt);
+					((uint64_t)idx + k) * (uint64_t)stride);
 			rte_ring_enqueue_burst(h->shared_rings[pi], e, n, NULL);
 		}
-		UB_RING_LOG(INFO, "data ring ep%u: %u bufs elt=%u ratio=%u%% "
-			"(excl=%" PRIu64 ")", pi, mx, elt, ratio, n_excl);
+		UB_RING_LOG(INFO, "data ring ep%u: %u bufs mbuf=%u stride=%u "
+			"ratio=%u%% (excl=%" PRIu64 ")",
+			pi, mx, mbuf_sz, stride, ratio, n_excl);
 	}
 	if (nb_prov == 0) {
 		UB_RING_LOG(ERR, "no provider endpoints found (pn/un mismatch?)");
@@ -822,6 +840,13 @@ uint32_t rte_ub_ring_get_data_elt_size(struct rte_ub_ring_handle *h, uint32_t pi
 {
 	if (!h || pi >= UB_RING_MAX_NODES)
 		return 0;
+	return h->peers[pi].chunk_stride;
+}
+
+uint32_t rte_ub_ring_get_data_mbuf_size(struct rte_ub_ring_handle *h, uint32_t pi)
+{
+	if (!h || pi >= UB_RING_MAX_NODES)
+		return 0;
 	return h->peers[pi].chunk_elt_size;
 }
 
@@ -1050,6 +1075,18 @@ int rte_ub_ring_get_node_index(struct rte_ub_ring_handle *h, uint32_t *i)
 uint32_t rte_ub_ring_get_nb_nodes(struct rte_ub_ring_handle *h)
 {
 	return h ? h->nb_endpoints : 0;
+}
+
+int rte_ub_ring_node_is_local(struct rte_ub_ring_handle *h, uint32_t idx)
+{
+	if (!h || idx >= h->nb_endpoints)
+		return -EINVAL;
+	/* node_name is the hostname written by ub_dsm on both sides, so
+	 * comparing it with our own entry is the "same physical node"
+	 * test. The PMD caches the result once at attach, never on the
+	 * hot path. */
+	return strcmp(h->peers[idx].node_name,
+		      h->peers[h->my_index].node_name) == 0;
 }
 
 int rte_ub_ring_get_peer_index(struct rte_ub_ring_handle *h, const char *hn,

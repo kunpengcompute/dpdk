@@ -47,9 +47,12 @@ extern "C" {
 #define UB_RING_MAX_QUEUES   UB_DSM_MAX_QUEUES
 #define UB_RING_MAGIC        0x5542524E4752494EULL  /* "UBRINGRN" */
 
-/* ---- per-buffer ownership header (64B prefix of every element) ---- */
+/* ---- per-buffer ownership header (prefix of every chunk) ---- */
 
-#define UB_RING_BUF_HDR_SIZE 64
+/* The chunk prefix is owned by ub_dsm (UB_DSM_CHUNK_HDR_SIZE); ub_ring
+ * uses its first 8B as the ownership word. Keep the old name as an
+ * alias so the buffer-pointer helpers stay readable. */
+#define UB_RING_BUF_HDR_SIZE UB_DSM_CHUNK_HDR_SIZE
 
 /* per-buffer ownership header, written once by user_init, read-only
  * after. Bitfield node_index:8 | offset:56 (node_index in low 8 bits);
@@ -133,10 +136,14 @@ enum ub_ring_role {
  * completes the data-plane handshake (phase 2: DATA_RING_READY) once its
  * own rx rings are live and every peer has set its own bit.
  *
- * The provider owns the chunk (buffer) region: chunk_elt_size is the
- * stride of one buffer (including the 64B ownership header, 128B-aligned
- * by the caller), nb_chunks is the buffer count. Both are written into
- * the shm meta BEFORE META_READY, so every user reads the same values.
+ * The provider owns the chunk (buffer) region. chunk_elt_size is the
+ * size of one app mbuf: sizeof(struct rte_mbuf) + priv_size +
+ * data_room_size (the same value rte_pktmbuf_pool_create() turns into
+ * its element size, before mempool-internal alignment). ub_dsm adds its
+ * own chunk header and 64B alignment internally and publishes the real
+ * stride in the shm meta, so every user reads the same value. A user
+ * whose rx mbuf geometry matches chunk_elt_size satisfies the PMD's
+ * static capacity check exactly. nb_chunks is the buffer count.
  *
  * @param cfg  provider config: common geometry (pn/un node lists, region,
  *             shm_prefix, rx ring count+depth, request/response ring
@@ -187,6 +194,16 @@ int rte_ub_ring_get_peer_index(struct rte_ub_ring_handle *h,
  * 0..nb_nodes-1. Useful for splitting the node set across workers.
  */
 uint32_t rte_ub_ring_get_nb_nodes(struct rte_ub_ring_handle *h);
+
+/**
+ * Return 1 when endpoint idx runs on the same physical node as this
+ * process, 0 when it is remote. The comparison is the endpoint's
+ * node_name (the hostname written by ub_dsm), so it is stable for the
+ * whole lifetime of the handle.
+ *
+ * @return 1 local, 0 remote, -EINVAL on bad arguments
+ */
+int rte_ub_ring_node_is_local(struct rte_ub_ring_handle *h, uint32_t idx);
 
 /**
  * Get an endpoint's hostname by endpoint index.
@@ -274,11 +291,23 @@ void rte_ub_ring_return_burst(struct rte_ub_ring_handle *h, void **bufs,
 uint64_t rte_ub_ring_collect(struct rte_ub_ring_handle *h);
 
 /**
- * Get the data element size for a provider's chunk region (the stride
- * including the ownership header). Read from the provider shm meta.
+ * Get the data element size for a provider's chunk region: the real
+ * internal stride ub_dsm uses (UB_DSM_CHUNK_HDR_SIZE + the 64B-aligned
+ * mbuf area). This is the value to use for pointer arithmetic, NOT the
+ * app-visible mbuf size.
  */
 uint32_t rte_ub_ring_get_data_elt_size(struct rte_ub_ring_handle *h,
 				       uint32_t provider_node_index);
+
+/**
+ * Get the app-visible mbuf size a provider advertised (the value the
+ * app passed to ub_dsm as chunk_elt_size: sizeof(struct rte_mbuf) +
+ * priv_size + data_room_size). The app's rx mempool geometry should
+ * produce the same value, i.e. sizeof(rte_mbuf) + priv_size +
+ * rte_pktmbuf_data_room_size() == this.
+ */
+uint32_t rte_ub_ring_get_data_mbuf_size(struct rte_ub_ring_handle *h,
+					uint32_t provider_node_index);
 
 /**
  * Get a provider's chunk region base address (== its data buffer area).

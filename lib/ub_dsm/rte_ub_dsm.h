@@ -50,8 +50,15 @@ extern "C" {
 #define UB_DSM_MAX_ENDPOINTS 256
 #define UB_DSM_MAX_QUEUES    512
 #define UB_DSM_MAGIC         0x554442534D444E47ULL  /* "UBSMDNG" */
-#define UB_DSM_VERSION       0x00010000
+#define UB_DSM_VERSION       0x00010001
 #define UB_DSM_NAME_LEN      64
+
+/* Per-chunk layout owned by ub_dsm: every chunk starts with a private
+ * header (ub_ring uses its first 8B for the {node_index, offset}
+ * ownership word) and the mbuf area follows, aligned to 64B so that a
+ * whole mbuf starts on a cacheline boundary. */
+#define UB_DSM_CHUNK_HDR_SIZE 64
+#define UB_DSM_CHUNK_ALIGN    64
 
 /* ring sync flags for the shm rings: every shm ring is SP/SC
  * (one producer endpoint + one consumer endpoint) */
@@ -84,7 +91,15 @@ struct ub_dsm_metadata {
 	uint32_t resp_ring_depth;
 	uint32_t resp_ring_esize;
 	uint32_t chunk_count;         /* mem chunks (provider only) */
-	uint32_t chunk_elt_size;      /* data element size (all endpoints share) */
+	uint32_t chunk_elt_size;      /* app mbuf size configured for one chunk:
+				       * sizeof(struct rte_mbuf) + priv_size +
+				       * data_room_size. Size the rx mempool
+				       * geometry with the same value (the pool
+				       * then rounds its element up itself). */
+	uint32_t chunk_stride;        /* real internal stride of one chunk:
+				       * UB_DSM_CHUNK_HDR_SIZE +
+				       * ALIGN(chunk_elt_size, 64). ub_ring
+				       * walks the chunk area with this value. */
 	uint32_t data_shared_ratio;   /* provider data-slice split (0..100): %% of
 				       * this provider's chunks that other endpoints
 				       * may borrow (shared slice). Written before
@@ -115,7 +130,9 @@ struct rte_ub_dsm_endpoint {
 					 * provider exposes) */
 	uint32_t req_ring_esize;
 	uint32_t resp_ring_esize;
-	uint32_t chunk_elt_size;
+	uint32_t chunk_elt_size;      /* mbuf size the app should use for its
+				       * rx mempool (see metadata) */
+	uint32_t chunk_stride;        /* real internal chunk stride */
 	uint64_t total_size;
 	char     node_name[UB_DSM_NAME_LEN];
 	void    *shm_base;
@@ -146,7 +163,13 @@ struct rte_ub_dsm_provider_cfg {
 	struct rte_ub_dsm_common_cfg common;
 	uint32_t socket_id;           /* ubsmem socket for this shm */
 	uint32_t numa_id;             /* ubsmem numa for this shm */
-	uint32_t chunk_elt_size;      /* data element size (elt_size) */
+	uint32_t chunk_elt_size;      /* size of one app mbuf, i.e.
+				       * sizeof(struct rte_mbuf) + priv_size +
+				       * rte_pktmbuf_data_room_size() of the
+				       * user's rx mempool. ub_dsm adds its own
+				       * UB_DSM_CHUNK_HDR_SIZE and 64B alignment
+				       * internally to get the real chunk stride
+				       * advertised in the shm metadata. */
 	uint32_t nb_chunks;           /* number of mem chunks */
 	uint32_t data_shared_ratio;   /* %% of this provider's chunks that other
 				       * endpoints may borrow (0..100). ub_ring
