@@ -504,7 +504,8 @@ int main(int argc, char **argv)
 
 	struct rte_eth_conf c = { .rxmode = { .max_lro_pkt_size = RTE_ETHER_MAX_LEN } };
 	uint32_t tq = rte_ub_ring_get_total_queues(h);
-	if (rte_eth_dev_configure(pid, tq, tq, &c) < 0) {
+	/* user side is TX-only: no RX queues. */
+	if (rte_eth_dev_configure(pid, 0, tq, &c) < 0) {
 		fprintf(stderr, "rte_eth_dev_configure FAILED: "
 			"rte_errno=%d (%s)\n", rte_errno,
 			rte_strerror(rte_errno));

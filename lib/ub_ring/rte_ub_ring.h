@@ -205,6 +205,12 @@ int rte_ub_ring_get_peer_index(struct rte_ub_ring_handle *h,
 			       const char *hostname, uint32_t *idx);
 
 /**
+ * Return 1 when this handle is a provider endpoint, 0 when it is the user
+ * endpoint, -EINVAL on bad arguments.
+ */
+int rte_ub_ring_is_provider(struct rte_ub_ring_handle *h);
+
+/**
  * Get the number of endpoints in the process-endpoint mesh
  * (providers first, then users — see ub_dsm). Valid node indexes are
  * 0..nb_nodes-1. Useful for splitting the node set across workers.

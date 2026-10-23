@@ -22,6 +22,7 @@
 #include <rte_launch.h>
 #include <rte_cycles.h>
 #include <rte_mbuf.h>
+#include <rte_mempool.h>
 #include <rte_ethdev.h>
 #include <rte_ub_ring.h>
 #include <rte_eth_ub_ring.h>
@@ -296,7 +297,8 @@ int main(int argc, char **argv)
 		return 1;
 	}
 	struct rte_eth_conf c = { .rxmode = { .max_lro_pkt_size = RTE_ETHER_MAX_LEN } };
-	if (rte_eth_dev_configure(pid, g_nq, g_nq, &c) < 0) {
+	/* provider side is RX-only: no TX queues. */
+	if (rte_eth_dev_configure(pid, g_nq, 0, &c) < 0) {
 		fprintf(stderr, "rte_eth_dev_configure FAILED: "
 			"rte_errno=%d (%s)\n", rte_errno,
 			rte_strerror(rte_errno));
@@ -305,11 +307,43 @@ int main(int argc, char **argv)
 		rte_eal_cleanup();
 		return 1;
 	}
+
+	/* RX copy path for buffers owned by a remote provider. The pool
+	 * geometry must match the provider's advertised chunk_elt_size:
+	 * sizeof(rte_mbuf) + priv_size + data_room_size. */
+	uint32_t nb_rx_mbufs = g_nq * 2048;
+	if (nb_rx_mbufs < 4096)
+		nb_rx_mbufs = 4096;
+	struct rte_mempool *rx_mp = rte_pktmbuf_pool_create("demo2_rx",
+		nb_rx_mbufs, 256, 0, RTE_MBUF_DEFAULT_BUF_SIZE, socket_id);
+	if (!rx_mp) {
+		fprintf(stderr, "rx mempool creation FAILED: rte_errno=%d (%s)\n",
+			rte_errno, rte_strerror(rte_errno));
+		rte_eth_dev_close(pid);
+		rte_ub_ring_fini(h);
+		rte_eal_cleanup();
+		return 1;
+	}
+	for (uint32_t q = 0; q < g_nq; q++) {
+		if (rte_eth_rx_queue_setup(pid, q, 1024, socket_id, NULL,
+					   rx_mp) < 0) {
+			fprintf(stderr, "rx_queue_setup(%u) FAILED: "
+				"rte_errno=%d (%s)\n", q, rte_errno,
+				rte_strerror(rte_errno));
+			rte_eth_dev_close(pid);
+			rte_mempool_free(rx_mp);
+			rte_ub_ring_fini(h);
+			rte_eal_cleanup();
+			return 1;
+		}
+	}
+
 	if (rte_eth_dev_start(pid) < 0) {
 		fprintf(stderr, "rte_eth_dev_start FAILED: "
 			"rte_errno=%d (%s)\n", rte_errno,
 			rte_strerror(rte_errno));
 		rte_eth_dev_close(pid);
+		rte_mempool_free(rx_mp);
 		rte_ub_ring_fini(h);
 		rte_eal_cleanup();
 		return 1;
@@ -334,7 +368,10 @@ int main(int argc, char **argv)
 		rte_eal_wait_lcore(lc[1 + q]);
 	rte_eal_wait_lcore(lc[0]);
 
-	rte_eth_dev_stop(pid); rte_eth_dev_close(pid); rte_ub_ring_fini(h);
+	rte_eth_dev_stop(pid);
+	rte_eth_dev_close(pid);
+	rte_mempool_free(rx_mp);
+	rte_ub_ring_fini(h);
 	rte_eal_cleanup();
 	return 0;
 }

@@ -1054,6 +1054,13 @@ bool rte_ub_ring_is_mpmc_enabled(struct rte_ub_ring_handle *h)
 	return h && h->mpmc_enabled;
 }
 
+int rte_ub_ring_is_provider(struct rte_ub_ring_handle *h)
+{
+	if (!h)
+		return -EINVAL;
+	return h->role == UB_RING_ROLE_PROVIDER;
+}
+
 /* enqueue FINAL packed {pi, offset} elements to shadow_tx — already
  * in ring element form, nothing is re-encoded here */
 uint16_t rte_ub_ring_mp_send_burst(struct rte_ub_ring_handle *h, uint32_t q,

@@ -101,6 +101,7 @@ struct ub_ring_eth_internals {
 	struct ub_ring_eth_queue rx_queues[RTE_MAX_QUEUES_PER_PORT];
 	struct ub_ring_eth_queue tx_queues[RTE_MAX_QUEUES_PER_PORT];
 	struct rte_ub_ring_handle *ub_ring_h;
+	bool is_provider;
 	struct rte_mempool *dummy_pool;
 	/* per-endpoint locality table: local_node[i] is true when endpoint i
 	 * runs on THIS physical node (ub_ring compares the endpoint's
@@ -391,25 +392,8 @@ dec_copy_one(struct rte_mbuf *wm, struct rte_mbuf *lm,
 	lm->next = NULL;
 }
 
-/* Decode the wire chain into mbufs the app can read.
- *
- * Each segment is decided independently, so a returned chain may
- * legally mix:
- *
- * - local wire segment (endpoint on THIS node), or no app rx mempool
- *   recorded: zero-copy in-place decode. Its pool is the dummy pool and
- *   rte_pktmbuf_free() parks it there for drain -> return.
- *
- * - remote wire segment with a local copy available: copied into a
- *   mbuf from the app rx mempool, then the wire segment is staged into
- *   the LOCAL dummy pool. The drain lcore later calls
- *   rte_ub_ring_return_burst() on the batch, so the actual ub_ring
- *   return stays single-producer (SP/SC) even with many RX workers.
- *
- * - remote wire segment whose copy allocation failed because the app
- *   mempool is empty: THIS segment falls back to zero-copy. Other
- *   segments keep their own choice, so a mixed chain is allowed and the
- *   packet is never dropped on the RX path. */
+/* Decode the wire chain into mbufs the app can read. Only provider
+ * handles receive; user handles are TX-only and never call this. */
 static struct rte_mbuf *
 dec(struct ub_ring_eth_queue *rq, void *elem)
 {
@@ -441,9 +425,9 @@ dec(struct ub_ring_eth_queue *rq, void *elem)
 				 * LOCAL dummy pool. rte_mempool_put() only
 				 * stores the pointer; it never writes to
 				 * remote shm. drain_worker later calls
-				 * rte_ub_ring_return_burst() on the batch,
-				 * so the ub_ring return path keeps its
-				 * single-producer contract. */
+				 * rte_eth_ub_ring_drain(), so the ub_ring
+				 * return path keeps its single-producer
+				 * contract. */
 				rte_mempool_put(dp, wm);
 				continue;
 			}
@@ -591,8 +575,11 @@ static struct rte_mempool *mkp(struct rte_ub_ring_handle *h)
 static uint16_t eth_rx(void *q, struct rte_mbuf **b, uint16_t nb) {
 	struct ub_ring_eth_queue *rq=q; struct ub_ring_eth_internals *in=rq->internals;
 	struct rte_ub_ring_handle *h=in->ub_ring_h;
-	/* freed mbufs are drained back to the providers by the app's own
-	 * lcore calling rte_eth_ub_ring_drain() — not on the RX path */
+	/* Only provider handles receive; user handles are TX-only. */
+	if (!in->is_provider)
+		return 0;
+	/* Provider handles stage freed buffers in the dummy pool and return
+	 * them via rte_eth_ub_ring_drain(). */
 	void *raw[UB_RING_ETH_MAX_BURST];
 	uint16_t n=rte_ub_ring_recv_burst(h,rq->queue_id,raw,RTE_MIN(nb,UB_RING_ETH_MAX_BURST));
 	/* raw[] carries PACKED {pi, offset} elements — dec() decodes them.
@@ -621,6 +608,9 @@ static uint16_t eth_rx(void *q, struct rte_mbuf **b, uint16_t nb) {
 static uint16_t eth_tx(void *q, struct rte_mbuf **m, uint16_t nb) {
 	struct ub_ring_eth_queue *rq=q; struct ub_ring_eth_internals *in=rq->internals;
 	struct rte_ub_ring_handle *h=in->ub_ring_h;
+	/* User handles are TX-only; provider handles are RX-only. */
+	if (in->is_provider)
+		return 0;
 	/* enc() produces the FINAL packed {pi, offset} ring elements —
 	 * the send path enqueues them as-is, no second encoding */
 	void *elems[nb]; uint16_t c=0;
@@ -655,7 +645,7 @@ static int eth_cfg(struct rte_eth_dev*d __rte_unused){return 0;}
 static int eth_start(struct rte_eth_dev*d){d->data->dev_link.link_status=RTE_ETH_LINK_UP;return 0;}
 static int eth_stop(struct rte_eth_dev*d){d->data->dev_started=0;d->data->dev_link.link_status=RTE_ETH_LINK_DOWN;return 0;}
 static int eth_close(struct rte_eth_dev*d){struct ub_ring_eth_internals*in=d->data->dev_private;eth_stop(d);if(in->dummy_pool){drn(in->dummy_pool,in->ub_ring_h);rte_mempool_free(in->dummy_pool);}d->data->mac_addrs=NULL;rte_free(in);d->data->dev_private=NULL;return 0;}
-static int eth_info(struct rte_eth_dev*d,struct rte_eth_dev_info*i){struct ub_ring_eth_internals*in=d->data->dev_private;uint32_t t=rte_ub_ring_get_total_queues(in->ub_ring_h);i->max_mac_addrs=1;i->max_rx_pktlen=(uint32_t)-1;i->max_rx_queues=(uint16_t)t;i->max_tx_queues=(uint16_t)t;i->min_rx_bufsize=0;i->rx_offload_capa=RTE_ETH_RX_OFFLOAD_SCATTER;i->tx_offload_capa=RTE_ETH_TX_OFFLOAD_MULTI_SEGS;return 0;}
+static int eth_info(struct rte_eth_dev*d,struct rte_eth_dev_info*i){struct ub_ring_eth_internals*in=d->data->dev_private;uint32_t t=rte_ub_ring_get_total_queues(in->ub_ring_h);i->max_mac_addrs=1;i->max_rx_pktlen=(uint32_t)-1;i->max_rx_queues=in->is_provider?(uint16_t)t:0;i->max_tx_queues=in->is_provider?0:(uint16_t)t;i->min_rx_bufsize=0;i->rx_offload_capa=RTE_ETH_RX_OFFLOAD_SCATTER;i->tx_offload_capa=RTE_ETH_TX_OFFLOAD_MULTI_SEGS;return 0;}
 static int eth_rxq(struct rte_eth_dev *d, uint16_t q, uint16_t nb __rte_unused,
 		unsigned int s __rte_unused, const struct rte_eth_rxconf *c __rte_unused,
 		struct rte_mempool *p)
@@ -666,6 +656,10 @@ static int eth_rxq(struct rte_eth_dev *d, uint16_t q, uint16_t nb __rte_unused,
 
 	if (q >= t)
 		return -EINVAL;
+	if (!in->is_provider) {
+		UB_RING_ETH_LOG(ERR, "rxq%u: user handle is TX-only", q);
+		return -EINVAL;
+	}
 	rq->queue_id = q;
 	rq->provider_index = rte_ub_ring_queue_to_provider(in->ub_ring_h, q);
 	rq->rx_mp = p;
@@ -722,6 +716,10 @@ static int eth_txq(struct rte_eth_dev *d, uint16_t q, uint16_t nb __rte_unused,
 
 	if (q >= t)
 		return -EINVAL;
+	if (in->is_provider) {
+		UB_RING_ETH_LOG(ERR, "txq%u: provider handle is RX-only", q);
+		return -EINVAL;
+	}
 	tq->queue_id = q;
 	tq->provider_index = rte_ub_ring_queue_to_provider(in->ub_ring_h, q);
 	tq->wire_elt_size = rte_ub_ring_get_data_elt_size(in->ub_ring_h,
@@ -765,7 +763,13 @@ vdev_probe(struct rte_vdev_device *vdev)
 	struct rte_ub_ring_handle *h = hp;
 	uint32_t nq = rte_ub_ring_get_total_queues(h);
 	struct ub_ring_eth_internals *in = rte_zmalloc_socket(NULL, sizeof(*in), 0, rte_socket_id());
-	if (!in) return -ENOMEM; in->ub_ring_h = h; in->dummy_pool = mkp(h);
+	if (!in) return -ENOMEM;
+	in->ub_ring_h = h;
+	in->is_provider = rte_ub_ring_is_provider(h) > 0;
+	/* The provider keeps a dummy pool for zero-copy local buffers.
+	 * The user side has no dummy pool; its RX path always copies into
+	 * the application mempool. */
+	in->dummy_pool = in->is_provider ? mkp(h) : NULL;
 	/* cache which endpoints are backed by THIS node. The copy/borrow
 	 * decisions in dec()/enc() key off the node that owns the wire
 	 * buffer, not the endpoint id — a local provider is fast
@@ -777,11 +781,11 @@ vdev_probe(struct rte_vdev_device *vdev)
 	in->use_headroom = false; /* default wire format: payload packed
 				    * without the headroom gap; toggle via
 				    * rte_eth_ub_ring_set_headroom() */
-	if (!in->dummy_pool) {
-		UB_RING_ETH_LOG(ERR, "vdev_probe: dummy pool creation failed "
-			"(see mkp log above) — aborting probe; the data path "
-			"cannot run with a NULL pool (dec() would restore a NULL "
-			"m->pool and pktmbuf_free would crash)");
+	if (in->is_provider && !in->dummy_pool) {
+		UB_RING_ETH_LOG(ERR, "vdev_probe: provider dummy pool creation "
+			"failed (see mkp log above) — aborting probe; the data "
+			"path cannot run with a NULL pool (dec() would restore a "
+			"NULL m->pool and pktmbuf_free would crash)");
 		rte_free(in);
 		return -ENOMEM;
 	}

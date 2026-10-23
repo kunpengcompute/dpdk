@@ -22,6 +22,8 @@
   user 列表中出现一次，端点索引不同，shm 名也不同。
 - 一个 user 可以连接多个 provider；总队列数
   `tq = Σ provider.rx_ring_count`，最大 `UB_RING_MAX_QUEUES`（512）。
+- 当前 demo2 模型是单向的：user 只发送，provider 只接收。user 侧不配置
+  RX queue，也不创建 dummy/rx mempool。
 
 ## 2. 共享内存布局
 
@@ -108,19 +110,26 @@ chunk_stride   : UB_DSM_CHUNK_HDR_SIZE + ALIGN(chunk_elt_size, 64)
   通过 `rte_ring_mc_dequeue_burst()` 批量 refill，减少 ring CAS。
 - `stx<q>` 与 `stash<q>` 都只由每 queue 唯一的 flush 线程消费。
 
-### 4.3 dummy mempool（PMD 本地）
+### 4.3 dummy mempool / 应用 RX mempool
 
-server/provider 侧 PMD 的 RX 路径不把 shm buffer 交给应用 mempool，而是：
+server/provider 侧 PMD 仍保留一个 dummy pool，用于本地 wire buffer 的
+零拷贝 RX：
 
-1. `dec()` 把 wire buffer 原地恢复成 `rte_mbuf`，`m->pool` 指向 PMD 的
-   dummy pool；
-2. 应用 `rte_pktmbuf_free()` 把对象放回 worker 的 per-lcore cache；
-3. cache 溢出后进入 dummy pool 的 ring；
-4. drain lcore 调用 `rte_eth_ub_ring_drain()`，把整批 buffer 通过
+1. 本地 buffer：`dec()` 原地恢复 `rte_mbuf`，`m->pool` 指向 dummy pool；
+2. 远端 buffer：如果 app 给 rxq 配置了 mempool，`dec()` 复制到该
+   mempool，然后把 wire buffer 放进 dummy pool；
+3. 应用 `rte_pktmbuf_free()` 把本地对象放回 worker 的 per-lcore cache；
+4. cache 溢出后进入 dummy pool 的 ring；
+5. drain lcore 调用 `rte_eth_ub_ring_drain()`，把整批 buffer 通过
    `rte_ub_ring_return_burst()` 送到 user request ring。
 
-user 侧如果也接收，同样的 dummy pool 归还路径会直接把 buffer 放回本地
-data/shared ring。
+demo2 server 创建 `demo2_rx` mempool，并在 `rte_eth_rx_queue_setup()` 中
+配置给每个 RX queue；因此远端 provider 的 buffer 会走应用 mempool 的拷贝
+路径。
+
+user 侧是纯发送端：不创建 dummy pool，也不需要 RX mempool。
+PMD 对 user handle 的 `rte_eth_rx_queue_setup()` 直接返回 `-EINVAL`，
+`eth_rx()` 也直接返回 0；user 不暴露 RX queue 能力。
 
 ## 5. 初始化与握手
 
@@ -158,7 +167,7 @@ server（provider）需要 `nq + 1` 个 lcore：
 | lcore | 线程 | 工作 |
 |---|---|---|
 | `lc[0]` | drain_worker | 循环 `rte_eth_ub_ring_drain()`：dummy pool ring -> `return_burst()` -> user request ring |
-| `lc[1+w]` | worker w | `rte_eth_rx_burst(q=w)` -> PMD `dec()` 原地解码 -> 业务处理 -> `rte_pktmbuf_free()` 进 dummy pool |
+| `lc[1+w]` | worker w | `rte_eth_rx_burst(q=w)` -> PMD `dec()`：本地 buffer 原地解码进 dummy pool，远端 buffer 复制进应用 RX mempool -> 业务处理 -> `rte_pktmbuf_free()` |
 
 队列分配：
 
@@ -179,8 +188,9 @@ flush
   -> flush_tx: stx[q] -> provider rx[q]     (SP/SC)
 provider worker
   -> recv_burst(rx[q])                      (SC)
-  -> dec() 原地恢复 mbuf                    (pool = dummy)
-  -> rte_pktmbuf_free()                     (per-lcore cache -> dummy ring)
+  -> dec() 本地: 原地恢复 (pool = dummy)
+  -> dec() 远端: 复制到应用 rx mempool
+  -> rte_pktmbuf_free()                     (本地 -> dummy ring；远端 -> rx mempool)
 provider drain
   -> rte_eth_ub_ring_drain()                (SC dummy ring)
   -> return_burst()                         (SP, user request[i])
@@ -208,7 +218,7 @@ buffer 所有权：
 | `data_e<pi>` / `shrd_e<pi>` | MP/MC | collect + free_buf + TX 失败回退 | 多个 alloc_buf |
 | `stx[q]` | MP/SC | 多个 sender | 每 queue 唯一 flush 线程 |
 | `stash[q]` | SP/SC | 唯一 flush 线程 | 同一 flush 线程 |
-| dummy pool ring | MP put / SC get | 多个 RX worker 的 cache 溢出 | 唯一 drain 线程 |
+| provider dummy pool ring | MP put / SC get | 多个 RX worker 的 cache 溢出 | 唯一 drain 线程 |
 
 关键约束：
 
@@ -242,6 +252,8 @@ buffer 所有权：
   dequeue `UB_RING_FLUSH_BURST - 1`，避免满批完全被阻塞时丢元素。
 - provider 的 user request ring 满时 `return_burst()` 会丢 buffer 并打印
   loss 日志；collect 线程必须持续运行。
+- user handle 是 TX-only：没有 dummy pool，也不需要 RX mempool；
+  provider handle 是 RX-only。
 - `rte_ub_ring_fini()` 不负责把在途 buffer 全部归还；应在停止 sender /
   flush / collect 之后调用。退出瞬间的残留只影响统计。
 - `ub_dsm` 的 shm 名按 endpoint 区分；同一 host 上的 provider/user 不会

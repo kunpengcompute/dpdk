@@ -20,6 +20,10 @@ extern "C" {
  * Builds a devargs string and calls rte_dev_probe() internally.
  * The PMD vdev probe handles the rest. dev->device is properly set.
  *
+ * Provider handles allocate a PMD-internal dummy pool and are RX-only.
+ * User handles are TX-only: they do not allocate a dummy pool, do not
+ * need an RX mempool, and reject RX queue setup.
+ *
  * @param name  ethdev port name
  * @param h     ub_ring handle
  * @return port_id on success, -1 on error
@@ -32,13 +36,13 @@ int rte_eth_ub_ring_attach(const char *name, struct rte_ub_ring_handle *h);
  *
  * On a provider handle the buffers are packed and written to the user's
  * request ring (the user's collect lcore routes them back to the owning
- * provider's local data ring). On a user handle they go straight back
- * to the owning provider's local data ring.
+ * provider's local data ring). User handles are TX-only and have no
+ * dummy pool, so this function is a no-op for a user handle.
  *
- * RX workers free mbufs into their per-lcore caches; only the overflow
- * reaches the pool ring, which is what this function consumes. Run it
- * in a loop on a dedicated lcore so buffers keep flowing back while the
- * workers only receive.
+ * Provider RX workers free mbufs into their per-lcore caches; only the
+ * overflow reaches the pool ring, which is what this function consumes.
+ * Run it in a loop on a dedicated lcore so buffers keep flowing back
+ * while the workers only receive.
  *
  * @param port_id  port returned by rte_eth_ub_ring_attach()
  * @return number of buffers returned (0 = nothing to drain / idle)
