@@ -645,7 +645,6 @@ rte_ub_ring_alloc_buf(struct rte_ub_ring_handle *h, uint32_t pi)
 		return NULL;
 	uint32_t lcore = rte_lcore_id();
 	if (lcore >= RTE_MAX_LCORE) {
-		UB_RING_LOG(ERR, "alloc_buf called from non-EAL lcore");
 		rte_errno = EINVAL;
 		return NULL;
 	}
@@ -659,10 +658,8 @@ rte_ub_ring_alloc_buf(struct rte_ub_ring_handle *h, uint32_t pi)
 		 * return can never overflow the cache. */
 		uint32_t n = rte_ring_mc_dequeue_burst(h->data_rings[pi],
 			c->offs, UB_RING_ALLOC_REFILL, NULL);
-		if (n == 0) {
-			UB_RING_LOSS_ADD("alloc_buf_fail", 1, "data ring empty");
+		if (n == 0)
 			return NULL;
-		}
 		c->len = n;
 		/* count actual pkts pulled from the data ring on refill */
 		UB_RING_FLOW_N("alloc_buf", n);
@@ -688,13 +685,8 @@ rte_ub_ring_alloc_buf_shared(struct rte_ub_ring_handle *h, uint32_t pi)
 	 * and reuses the exclusive slice's cache instead. */
 	void *e = NULL;
 
-	if (rte_ring_mc_dequeue(h->shared_rings[pi], &e) != 0) {
-		/* Expected during the multi-provider fallback scan: the
-		 * caller may still borrow from another provider. Not a loss. */
-		UB_RING_FLOW_WARN("alloc_buf_shared: provider %u shared "
-			"ring empty", pi);
+	if (rte_ring_mc_dequeue(h->shared_rings[pi], &e) != 0)
 		return NULL;
-	}
 	UB_RING_FLOW_N("alloc_buf_shared", 1);
 	return ub_ring_buf_ptr(h->peers[pi].chunk_base,
 		ub_ring_elem_get_offset(e));
@@ -730,11 +722,8 @@ rte_ub_ring_alloc_buf_shared_cached(struct rte_ub_ring_handle *h, uint32_t pi)
 	if (c->len == 0) {
 		uint32_t n = rte_ring_mc_dequeue_burst(h->shared_rings[pi],
 			c->offs, UB_RING_ALLOC_SHARED_REFILL, NULL);
-		if (n == 0) {
-			UB_RING_FLOW_WARN("alloc_buf_shared_cached: "
-				"provider %u shared ring empty", pi);
+		if (n == 0)
 			return NULL;
-		}
 		c->len = n;
 		UB_RING_FLOW_N("alloc_buf_shared_cached", n);
 	}

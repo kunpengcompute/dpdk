@@ -146,6 +146,20 @@ enc_copy64(void *dst, const void *src, uint32_t nb)
 }
 
 
+/* Rate-limited: only called after all three allocation levels failed. */
+static void
+enc_log_no_buf(uint32_t pi, uint32_t need)
+{
+	static uint64_t last;
+	uint64_t now = rte_rdtsc();
+
+	if (now - last >= rte_get_tsc_hz()) {
+		last = now;
+		UB_RING_ETH_LOG(ERR, "enc: no free buffer from any provider "
+			"(target pi=%u need=%u)", pi, need);
+	}
+}
+
 static void *enc(struct rte_mbuf *m, uint32_t pi_pref,
 		 struct ub_ring_eth_queue *rq)
 {
@@ -211,7 +225,10 @@ static void *enc(struct rte_mbuf *m, uint32_t pi_pref,
 			}
 		}
 	}
-	if (!buf) return NULL;
+	if (!buf) {
+		enc_log_no_buf(pi_pref, need);
+		return NULL;
+	}
 
 	/* encode chain first (recursive): the child comes back as its
 	 * FINAL packed {pi, offset} element — exactly the bit pattern the
@@ -623,10 +640,8 @@ static uint16_t eth_tx(void *q, struct rte_mbuf **m, uint16_t nb) {
 		if(!e)break;
 		elems[c++]=e;
 	}
-	if(!c){
-		UB_RING_ETH_LOSS_ADD("eth_tx_enc", nb, "no free buffer anywhere");
+	if(!c)
 		return 0;
-	}
 	/*
 	 * Ownership model:
 	 *  - sent buffers: ownership transferred to peer; peer returns
