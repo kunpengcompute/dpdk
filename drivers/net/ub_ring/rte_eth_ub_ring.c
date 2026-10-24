@@ -299,50 +299,6 @@ free_enc_chain(struct rte_ub_ring_handle *h, void *elem)
 	}
 }
 
-/* Decode a packed {pi, offset} chain into wire mbufs. The wire `next`
- * field itself carries a packed element (or 0), so walk it before
- * touching any mbuf field. Returns the number of segments found,
- * clamped to UB_RING_ETH_MAX_SEGS. */
-static uint32_t
-dec_walk(struct rte_ub_ring_handle *h, void *elem, struct rte_mbuf **segs,
-	 uint8_t *owners)
-{
-	uint32_t n = 0;
-
-	while (elem && n < UB_RING_ETH_MAX_SEGS) {
-		uint8_t ni = ub_ring_elem_get_node(elem);
-		uint64_t off = ub_ring_elem_get_offset(elem);
-		struct rte_mbuf *m = ub_ring_buf_ptr(
-			rte_ub_ring_get_data_buf_area(h, ni), off);
-		uint64_t next = (uint64_t)(uintptr_t)m->next;
-		uint8_t cni;
-		uint64_t coff;
-
-		segs[n] = m;
-		owners[n] = ni;
-		n++;
-
-		if (!next)
-			break;
-		cni = (uint8_t)(next >> 56);
-		coff = next & 0x00FFFFFFFFFFFFFFULL;
-		if (cni == ni && coff == off) {
-			UB_RING_ETH_LOG(ERR,
-				"self-referencing next: buf=%p ni=%u off=0x%" PRIx64,
-				(void *)m, cni, coff);
-			break;
-		}
-		if (n == UB_RING_ETH_MAX_SEGS) {
-			UB_RING_ETH_LOG(ERR,
-				"decode chain too long (%u), tail dropped",
-				UB_RING_ETH_MAX_SEGS);
-			break;
-		}
-		elem = ub_ring_elem_pack(cni, coff);
-	}
-	return n;
-}
-
 /* Restore the fields enc() replaced with wire-only values, so the app
  * can read one wire segment in place. Used when the segment is local,
  * there is no rx mempool, or a remote copy could not be allocated. */
@@ -357,29 +313,43 @@ dec_restore_one(struct rte_mbuf *m, struct rte_mempool *dp)
 	m->pool = dp;
 }
 
-/* Copy one remote wire segment into a freshly allocated local mbuf:
- * first copy the whole wire mbuf (+priv) and payload with enc_copy64(),
- * then patch every buffer-local field back to what the local pool gave
- * us. */
+/* Copy one remote wire segment into a freshly allocated local mbuf.
+ * Copy the fixed mbuf header FIRST, then read priv/data_off/data_len from
+ * the local copy. This turns the old sequence of remote scalar loads +
+ * remote header copy into one fixed header read plus one payload read.
+ * The wire `next` value stays in lm->next for the one-pass chain walker;
+ * the caller overwrites it when linking the output chain. */
 static void
 dec_copy_one(struct rte_mbuf *wm, struct rte_mbuf *lm,
 	     struct rte_mempool *rx_mp, uint32_t room)
 {
-	uint32_t hdr = sizeof(struct rte_mbuf) + wm->priv_size;
 	void *l_buf_addr = lm->buf_addr;
 	rte_iova_t l_iova = rte_mbuf_iova_get(lm);
 	uint16_t l_priv = lm->priv_size;
 	char *l_dst = (char *)l_buf_addr + RTE_PKTMBUF_HEADROOM;
+	uint32_t priv, copy_priv, hdr;
 
-	/* 1. whole struct + priv first (hdr is a 64B multiple by the wire
-	 *    format contract, which enc_copy64() requires) */
-	enc_copy64(lm, wm, hdr);
-	/* 2. payload, also 64B-aligned on both sides */
-	enc_copy64(l_dst, (const char *)wm + hdr + wm->data_off,
-		   RTE_ALIGN_CEIL(wm->data_len, 64));
-	/* 3. then patch the local-only fields one by one (the same set
-	 *    enc() deliberately changed on the wire: next/pool/buf_len,
-	 *    plus the local buffer identity the struct copy clobbered) */
+	RTE_BUILD_BUG_ON(sizeof(struct rte_mbuf) % 64 != 0);
+
+	/* 1. fixed struct header first: all geometry below is local */
+	enc_copy64(lm, wm, (uint32_t)sizeof(struct rte_mbuf));
+	priv = lm->priv_size;
+	hdr = (uint32_t)sizeof(struct rte_mbuf) + priv;
+
+	/* 2. priv area (usually zero); never write past the local priv
+	 * area if the wire and local pool geometry differ. */
+	copy_priv = RTE_MIN(priv, (uint32_t)l_priv);
+	if (copy_priv)
+		enc_copy64((char *)lm + sizeof(struct rte_mbuf),
+			   (const char *)wm + sizeof(struct rte_mbuf),
+			   RTE_ALIGN_CEIL(copy_priv, 64));
+
+	/* 3. payload, 64B-aligned on both sides */
+	enc_copy64(l_dst, (const char *)wm + hdr + lm->data_off,
+		   RTE_ALIGN_CEIL(lm->data_len, 64));
+
+	/* 4. patch the local-only fields the struct copy clobbered.
+	 * lm->next is intentionally left as the wire packed value. */
 	lm->buf_addr = l_buf_addr;
 	rte_mbuf_iova_set(lm, l_iova);
 	lm->priv_size = l_priv;
@@ -387,38 +357,41 @@ dec_copy_one(struct rte_mbuf *wm, struct rte_mbuf *lm,
 	lm->buf_len = room;
 	lm->pool = rx_mp;
 	lm->refcnt = 1;
-	lm->next = NULL;
 }
 
-/* Decode the wire chain into mbufs the app can read. Only provider
- * handles receive; user handles are TX-only and never call this. */
+/* Decode the wire chain into mbufs the app can read. One pass: for a
+ * remote segment, copy the fixed header first and read the wire next from
+ * the local copy; for a local/zero-copy segment, read next from the wire.
+ * Only provider handles receive; user handles are TX-only. */
 static struct rte_mbuf *
 dec(struct ub_ring_eth_queue *rq, void *elem)
 {
 	struct ub_ring_eth_internals *in = rq->internals;
 	struct rte_ub_ring_handle *h = in->ub_ring_h;
-	struct rte_mbuf *segs[UB_RING_ETH_MAX_SEGS];
-	struct rte_mbuf *out[UB_RING_ETH_MAX_SEGS];
-	uint8_t owners[UB_RING_ETH_MAX_SEGS];
 	struct rte_mempool *dp = in->dummy_pool;
-	uint32_t n, i, room = 0;
+	struct rte_mbuf *head = NULL, *prev = NULL;
+	uint32_t n = 0, room = 0;
 
-	n = dec_walk(h, elem, segs, owners);
-	if (n == 0)
-		return NULL;
 	if (rq->rx_mp)
 		room = rte_pktmbuf_data_room_size(rq->rx_mp);
 
-	for (i = 0; i < n; i++) {
-		struct rte_mbuf *wm = segs[i];
+	while (elem && n < UB_RING_ETH_MAX_SEGS) {
+		uint8_t ni = ub_ring_elem_get_node(elem);
+		uint64_t off = ub_ring_elem_get_offset(elem);
+		struct rte_mbuf *wm = ub_ring_buf_ptr(
+			rte_ub_ring_get_data_buf_area(h, ni), off);
+		struct rte_mbuf *out;
+		uint64_t next_wire;
 
-		out[i] = wm;
-		if (rq->rx_mp && !in->local_node[owners[i]]) {
+		if (rq->rx_mp && !in->local_node[ni]) {
 			struct rte_mbuf *lm = rte_pktmbuf_alloc(rq->rx_mp);
 
 			if (lm) {
 				dec_copy_one(wm, lm, rq->rx_mp, room);
-				out[i] = lm;
+				/* dec_copy_one leaves the wire next in
+				 * lm->next; read it before linking. */
+				next_wire = (uint64_t)(uintptr_t)lm->next;
+				out = lm;
 				/* Stage the remote wire segment in the
 				 * LOCAL dummy pool. rte_mempool_put() only
 				 * stores the pointer; it never writes to
@@ -427,20 +400,55 @@ dec(struct ub_ring_eth_queue *rq, void *elem)
 				 * return path keeps its single-producer
 				 * contract. */
 				rte_mempool_put(dp, wm);
-				continue;
+			} else {
+				UB_RING_ETH_FLOW_WARN("dec: rx mempool empty, "
+						     "zero-copy fallback");
+				next_wire = (uint64_t)(uintptr_t)wm->next;
+				dec_restore_one(wm, dp);
+				out = wm;
 			}
-			UB_RING_ETH_FLOW_WARN("dec: rx mempool empty, "
-					     "zero-copy fallback");
+		} else {
+			next_wire = (uint64_t)(uintptr_t)wm->next;
+			dec_restore_one(wm, dp);
+			out = wm;
 		}
-		dec_restore_one(wm, dp);
+
+		out->next = NULL;
+		if (prev)
+			prev->next = out;
+		else
+			head = out;
+		prev = out;
+		n++;
+
+		if (!next_wire)
+			break;
+		if (n == UB_RING_ETH_MAX_SEGS) {
+			UB_RING_ETH_LOG(ERR,
+				"decode chain too long (%u), tail dropped",
+				UB_RING_ETH_MAX_SEGS);
+			break;
+		}
+		{
+			uint8_t cni = (uint8_t)(next_wire >> 56);
+			uint64_t coff = next_wire & 0x00FFFFFFFFFFFFFFULL;
+
+			if (cni == ni && coff == off) {
+				UB_RING_ETH_LOG(ERR,
+					"self-referencing next: buf=%p ni=%u off=0x%" PRIx64,
+					(void *)wm, cni, coff);
+				break;
+			}
+			elem = ub_ring_elem_pack(cni, coff);
+		}
 	}
 
-	for (i = 0; i < n; i++)
-		out[i]->next = (i + 1 < n) ? out[i + 1] : NULL;
-	out[0]->nb_segs = (uint16_t)n;
-	if (!out[0]->pkt_len)
-		out[0]->pkt_len = out[0]->data_len;
-	return out[0];
+	if (!head)
+		return NULL;
+	head->nb_segs = (uint16_t)n;
+	if (!head->pkt_len)
+		head->pkt_len = head->data_len;
+	return head;
 }
 
 static uint32_t drn(struct rte_mempool *d, struct rte_ub_ring_handle *h)
@@ -581,22 +589,14 @@ static uint16_t eth_rx(void *q, struct rte_mbuf **b, uint16_t nb) {
 	void *raw[UB_RING_ETH_MAX_BURST];
 	uint16_t n=rte_ub_ring_recv_burst(h,rq->queue_id,raw,RTE_MIN(nb,UB_RING_ETH_MAX_BURST));
 	/* raw[] carries PACKED {pi, offset} elements — dec() decodes them.
-	 * Prefetch the NEXT element's data lines while decoding the current
-	 * one: the header lines are cold (the peer's remote write
-	 * invalidated them last round trip), so one-element look-ahead
-	 * hides the refill latency */
+	 * Remote shm is non-cacheable, so the batch is decoded directly;
+	 * the win comes from the one-pass decoder and header-first copy. */
 	uint16_t out = 0;
-	for(uint16_t i=0;i<n;i++){
-		if (i + 1 < n) {
-			void *nbuf = ub_ring_buf_ptr(
-				rte_ub_ring_get_data_buf_area(h, ub_ring_elem_get_node(raw[i + 1])),
-				ub_ring_elem_get_offset(raw[i + 1]));
-			rte_prefetch0(nbuf);
-			rte_prefetch0((char *)nbuf + 64);
-		}
-		/* dec() makes one copy decision for the whole packet: if all
-		 * wire segments are on this node it decodes in place,
-		 * otherwise it copies the packet into rq->rx_mp mbufs. */
+
+	for (uint16_t i = 0; i < n; i++) {
+		/* dec() decides per segment: local/zero-copy segments are
+		 * decoded in place, remote segments are copied into
+		 * rq->rx_mp mbufs. */
 		struct rte_mbuf *m = dec(rq, raw[i]);
 		if (m)
 			b[out++] = m;
