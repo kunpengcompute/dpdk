@@ -179,7 +179,12 @@ static int worker(void *a)
  * one bulk SP enqueue. return_burst reads each buffer's 64B ownership
  * header (written by the client's user_init) and packs the element —
  * the data region itself is never touched. */
-struct darg { struct rte_ring *ret_stage; };
+struct darg {
+	struct rte_ring *ret_stage;
+	/* buffers not accepted by the previous return_burst() */
+	void *pending[512];
+	uint32_t pending_len;
+};
 
 static int drain_worker(void *a)
 {
@@ -188,14 +193,36 @@ static int drain_worker(void *a)
 	uint64_t hz = rte_get_tsc_hz(), last = rte_rdtsc();
 	uint64_t loops = 0, work = 0, returned = 0;
 	while (g_running) {
+		/* Drain the PMD-style staging first; do not pull new
+		 * buffers while the user request ring is still full. */
+		if (da->pending_len) {
+			uint16_t s = rte_ub_ring_return_burst(g_h,
+				da->pending, da->pending_len);
+
+			returned += s;
+			if (s < da->pending_len)
+				memmove(da->pending, da->pending + s,
+					(da->pending_len - s) * sizeof(void *));
+			da->pending_len -= s;
+			if (da->pending_len) {
+				rte_pause();
+				continue;
+			}
+		}
 		uint16_t n = rte_ring_sc_dequeue_burst(da->ret_stage,
 			bufs, 512, NULL);
 		loops++;
 		if (n == 0)
 			continue;
 		++work;
-		returned += n;
-		rte_ub_ring_return_burst(g_h, bufs, n);
+		uint16_t s = rte_ub_ring_return_burst(g_h, bufs, n);
+
+		returned += s;
+		if (s < n) {
+			memcpy(da->pending, bufs + s,
+				(n - s) * sizeof(void *));
+			da->pending_len = n - s;
+		}
 
 		uint64_t now = rte_rdtsc();
 		if (now - last >= hz) {
@@ -344,9 +371,26 @@ int main(int argc, char **argv)
 	void *bufs[512];
 	uint64_t leftover = 0;
 	uint16_t n;
-	while ((n = rte_ring_sc_dequeue_burst(ret_stage, bufs, 512, NULL)) > 0) {
+
+	if (dg.pending_len) {
+		uint16_t s = rte_ub_ring_return_burst(g_h, dg.pending,
+			dg.pending_len);
+
+		if (s < dg.pending_len)
+			memmove(dg.pending, dg.pending + s,
+				(dg.pending_len - s) * sizeof(void *));
+		dg.pending_len -= s;
+	}
+	while (dg.pending_len == 0 &&
+	       (n = rte_ring_sc_dequeue_burst(ret_stage, bufs, 512, NULL)) > 0) {
 		leftover += n;
-		rte_ub_ring_return_burst(g_h, bufs, n);
+		uint16_t s = rte_ub_ring_return_burst(g_h, bufs, n);
+
+		if (s < n) {
+			memcpy(dg.pending, bufs + s,
+				(n - s) * sizeof(void *));
+			dg.pending_len = n - s;
+		}
 	}
 	if (leftover)
 		printf("teardown: %llu buffers returned from ret_stage tail\n",

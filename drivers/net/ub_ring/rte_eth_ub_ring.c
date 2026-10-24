@@ -82,6 +82,14 @@ RTE_LOG_REGISTER_DEFAULT(ub_ring_eth_logtype, INFO);
 
 #define UB_RING_ETH_MAX_BURST 128
 #define UB_RING_ETH_MAX_SEGS   8
+/* Drain-side staging for a partially accepted return_burst(). */
+#define UB_RING_ETH_RETURN_PENDING 1024
+
+struct ub_ring_eth_return_pending {
+	uint32_t head;
+	uint32_t len;
+	void *bufs[UB_RING_ETH_RETURN_PENDING];
+};
 
 struct ub_ring_eth_internals;
 struct ub_ring_eth_queue {
@@ -103,6 +111,9 @@ struct ub_ring_eth_internals {
 	struct rte_ub_ring_handle *ub_ring_h;
 	bool is_provider;
 	struct rte_mempool *dummy_pool;
+	/* Private to drn(): buffers return_burst() could not enqueue.
+	 * rte_eth_ub_ring_drain() never touches this state. */
+	struct ub_ring_eth_return_pending ret_pending;
 	/* per-endpoint locality table: local_node[i] is true when endpoint i
 	 * runs on THIS physical node (ub_ring compares the endpoint's
 	 * node_name with our own). RX copy decisions key off the node that
@@ -474,11 +485,36 @@ dec(struct ub_ring_eth_queue *rq, void *elem)
 	return head;
 }
 
-static uint32_t drn(struct rte_mempool *d, struct rte_ub_ring_handle *h)
+static uint32_t
+drn(struct ub_ring_eth_internals *in)
 {
-	if (!d) return 0;
-	void *o[512];
+	struct rte_mempool *d;
+	struct rte_ub_ring_handle *h;
+	struct ub_ring_eth_return_pending *rp;
 	uint32_t got = 0;
+
+	if (!in || !in->dummy_pool || !in->ub_ring_h)
+		return 0;
+	d = in->dummy_pool;
+	h = in->ub_ring_h;
+	rp = &in->ret_pending;
+
+	/* First drain the previous partially accepted burst. If the user
+	 * request ring is still full, stop here and leave the rest of the
+	 * dummy pool untouched (backpressure). */
+	if (rp->len) {
+		uint16_t s = rte_ub_ring_return_burst(h,
+			rp->bufs + rp->head, rp->len);
+
+		rp->head += s;
+		rp->len -= s;
+		if (rp->len == 0)
+			rp->head = 0;
+		got += s;
+		if (rp->len)
+			return got;
+	}
+
 	/* fixed-size all-or-nothing batches, no dependence on the pool
 	 * internals: freed mbufs sit in the workers' per-lcore caches
 	 * until they overflow into the ring; bypass the cache here
@@ -487,13 +523,22 @@ static uint32_t drn(struct rte_mempool *d, struct rte_ub_ring_handle *h)
 	 * ring and is picked up once the next flush tops it up — the
 	 * drain lcore loops this anyway */
 	for (;;) {
-		/* mempool ops contract: 0 = got n objects, <0 = empty */
-		if (rte_mempool_ops_dequeue_bulk(d, o, 512) < 0)
+		/* Dequeue directly into the pending array. If return_burst()
+		 * accepts only a prefix, the unsent tail is already in place;
+		 * just advance head/len. */
+		if (rte_mempool_ops_dequeue_bulk(d, rp->bufs, 512) < 0)
 			break;
-		/* one bulk SP enqueue per drain pass instead of one CAS
-		 * per buffer (workers would serialize on the return ring) */
-		rte_ub_ring_return_burst(h, o, 512);
-		got += 512;
+
+		uint16_t s = rte_ub_ring_return_burst(h, rp->bufs, 512);
+
+		got += s;
+		if (s < 512) {
+			rp->head = s;
+			rp->len = 512 - s;
+			break;
+		}
+		rp->head = 0;
+		rp->len = 0;
 		UB_RING_ETH_FLOW_N("drn", 512);
 	}
 	return got;
@@ -663,7 +708,7 @@ static uint16_t eth_tx(void *q, struct rte_mbuf **m, uint16_t nb) {
 static int eth_cfg(struct rte_eth_dev*d __rte_unused){return 0;}
 static int eth_start(struct rte_eth_dev*d){d->data->dev_link.link_status=RTE_ETH_LINK_UP;return 0;}
 static int eth_stop(struct rte_eth_dev*d){d->data->dev_started=0;d->data->dev_link.link_status=RTE_ETH_LINK_DOWN;return 0;}
-static int eth_close(struct rte_eth_dev*d){struct ub_ring_eth_internals*in=d->data->dev_private;eth_stop(d);if(in->dummy_pool){drn(in->dummy_pool,in->ub_ring_h);rte_mempool_free(in->dummy_pool);}d->data->mac_addrs=NULL;rte_free(in);d->data->dev_private=NULL;return 0;}
+static int eth_close(struct rte_eth_dev*d){struct ub_ring_eth_internals*in=d->data->dev_private;eth_stop(d);if(in->dummy_pool){drn(in);rte_mempool_free(in->dummy_pool);}d->data->mac_addrs=NULL;rte_free(in);d->data->dev_private=NULL;return 0;}
 static int eth_info(struct rte_eth_dev*d,struct rte_eth_dev_info*i){struct ub_ring_eth_internals*in=d->data->dev_private;uint32_t t=rte_ub_ring_get_total_queues(in->ub_ring_h);i->max_mac_addrs=1;i->max_rx_pktlen=(uint32_t)-1;i->max_rx_queues=in->is_provider?(uint16_t)t:0;i->max_tx_queues=in->is_provider?0:(uint16_t)t;i->min_rx_bufsize=0;i->rx_offload_capa=RTE_ETH_RX_OFFLOAD_SCATTER;i->tx_offload_capa=RTE_ETH_TX_OFFLOAD_MULTI_SEGS;return 0;}
 static int eth_rxq(struct rte_eth_dev *d, uint16_t q, uint16_t nb __rte_unused,
 		unsigned int s __rte_unused, const struct rte_eth_rxconf *c __rte_unused,
@@ -891,7 +936,7 @@ rte_eth_ub_ring_drain(int port_id)
 	if (!d->data || !d->data->dev_private)
 		return 0;
 	struct ub_ring_eth_internals *in = d->data->dev_private;
-	return drn(in->dummy_pool, in->ub_ring_h);
+	return drn(in);
 }
 
 int

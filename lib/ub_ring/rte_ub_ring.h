@@ -325,9 +325,18 @@ void rte_ub_ring_return_buf(struct rte_ub_ring_handle *h, void *buf);
 /**
  * Return a batch of used buffers. Same role-aware routing as
  * rte_ub_ring_return_buf().
+ *
+ * Returns the number of buffers enqueued from the start of @p bufs. If
+ * less than @p nb, the remaining tail was not accepted and the caller must
+ * retry it later. There is no internal retry FIFO in ub_ring.
+ *
+ * Provider handles: the caller is the drain path; keep the unsent tail in
+ * a caller-owned staging array and drain it before pulling new buffers.
+ * User handles: data_e/shrd_e are sized to their slice, so a valid return
+ * normally enqueues the whole batch.
  */
-void rte_ub_ring_return_burst(struct rte_ub_ring_handle *h, void **bufs,
-			      uint16_t nb);
+uint16_t rte_ub_ring_return_burst(struct rte_ub_ring_handle *h, void **bufs,
+				  uint16_t nb);
 
 /**
  * Collect (single thread): SC-dequeue this endpoint's OWN request rings

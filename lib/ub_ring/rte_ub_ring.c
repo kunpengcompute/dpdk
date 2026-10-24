@@ -93,7 +93,6 @@ RTE_LOG_REGISTER_DEFAULT(ub_ring_logtype, INFO);
  * Also the depth of each per-queue tx_pending array (allocated in
  * enable_mpmc) — a full batch's unsent tail stays there. */
 #define UB_RING_FLUSH_BURST      1024
-
 struct alloc_cache {
 	uint32_t len;
 	void *offs[UB_RING_ALLOC_CACHE_SIZE];
@@ -783,60 +782,53 @@ rte_ub_ring_return_buf(struct rte_ub_ring_handle *h, void *buf)
 		UB_RING_LOSS_ADD("return_buf", 1, "user request ring full");
 }
 
-void
+uint16_t
 rte_ub_ring_return_burst(struct rte_ub_ring_handle *h, void **bufs, uint16_t nb)
 {
+	struct rte_ring *rr;
+	uint32_t k = 0;
+
 	if (!h || !bufs || !nb)
-		return;
+		return 0;
+
+	void *e[nb];
+	for (uint16_t i = 0; i < nb; i++)
+		e[i] = buf_elem(bufs[i]);
+
 	if (h->role == UB_RING_ROLE_USER && h->data_rings) {
-		void *e[nb];
-		for (uint16_t i = 0; i < nb; i++)
-			e[i] = buf_elem(bufs[i]);
-		/* group consecutive same-(owner, slice) elements into one bulk
-		 * MP enqueue per run (mirror collect's grouping) */
-		uint16_t k = 0;
 		while (k < nb) {
 			uint32_t ni = ub_ring_elem_get_node(e[k]);
 			bool sh = elem_is_shared(h, e[k]);
-			uint16_t run = 1;
+			uint32_t run = 1;
+			struct rte_ring *r;
+
 			while (k + run < nb &&
 			       ub_ring_elem_get_node(e[k + run]) == ni &&
 			       elem_is_shared(h, e[k + run]) == sh)
 				run++;
-			struct rte_ring *r = sh ? h->shared_rings[ni]
-					     : h->data_rings[ni];
-			if (!r) {
-				UB_RING_LOG(ERR,
-					"return_burst: no ring for pi=%u (leak!)",
-					ni);
-				k += run;
-				continue;
-			}
-			uint16_t s = rte_ring_mp_enqueue_bulk(r, &e[k], run, NULL);
+			r = sh ? (h->shared_rings ? h->shared_rings[ni] :
+				  NULL) : h->data_rings[ni];
+			if (!r)
+				break;
+
+			uint32_t s = rte_ring_mp_enqueue_bulk(r,
+				&e[k], run, NULL);
+			k += s;
 			if (s < run)
-				UB_RING_LOSS_ADD("return_burst", run - s,
-					"ring full");
-			k += run;
+				break;
 		}
-		UB_RING_FLOW_N("return_burst", nb);
-		return;
+		UB_RING_FLOW_N("return_burst", k);
+		return (uint16_t)k;
 	}
-	/* provider path: one bulk SP enqueue per drain pass to the USER's
-	 * request ring instead of one CAS per buffer */
-	struct rte_ring *rr = rte_ub_dsm_request_ring_to(h->dsm,
-		h->return_user_ep);
-	if (!rr) {
-		UB_RING_LOG(ERR, "return_burst: no user request ring (leak!)");
-		return;
-	}
-	void *e[nb];
-	for (uint16_t i = 0; i < nb; i++)
-		e[i] = buf_elem(bufs[i]);
-	uint16_t s = rte_ring_sp_enqueue_bulk(rr, e, nb, NULL);
-	if (s < nb)
-		UB_RING_LOSS_ADD("return_burst", nb - s,
-			"user request ring full");
-	UB_RING_FLOW_N("return_burst", s);
+
+	/* Provider path: one request ring, one bulk enqueue. The caller owns
+	 * any unsent tail and must retry it. */
+	rr = rte_ub_dsm_request_ring_to(h->dsm, h->return_user_ep);
+	if (!rr)
+		return 0;
+	k = rte_ring_sp_enqueue_bulk(rr, e, nb, NULL);
+	UB_RING_FLOW_N("return_burst", k);
+	return (uint16_t)k;
 }
 
 void

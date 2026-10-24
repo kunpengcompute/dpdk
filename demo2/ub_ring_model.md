@@ -120,6 +120,11 @@ chunk_stride   : UB_DSM_CHUNK_HDR_SIZE + ALIGN(chunk_elt_size, 64)
 - `stx<q>` 与 `pending<q>` 都只由每 queue 唯一的 flush 线程访问；
   `pending` 是线性 FIFO，未发送的尾部留在数组里，下一轮从 `head`
   继续发送，不再重新入队。
+- ub_ring 的 `return_burst()` 不做重试、不保存 pending：只尝试一次并
+  返回实际接收的数量；未接收的尾部由调用方负责重试。
+- user 侧归还直接按 owner/slice 回到 `data_e`/`shrd_e`，不需要 pending：
+  这两个 ring 的容量按各自 slice 的 buffer 总数配置，正常归还一定有
+  空位；如果 user 侧 ring full，说明重复归还或 owner/slice 错误。
 
 ### 4.3 dummy mempool / 应用 RX mempool
 
@@ -132,7 +137,8 @@ server/provider 侧 PMD 仍保留一个 dummy pool，用于本地 wire buffer �
 3. 应用 `rte_pktmbuf_free()` 把本地对象放回 worker 的 per-lcore cache；
 4. cache 溢出后进入 dummy pool 的 ring；
 5. drain lcore 调用 `rte_eth_ub_ring_drain()`，把整批 buffer 通过
-   `rte_ub_ring_return_burst()` 送到 user request ring。
+   `rte_ub_ring_return_burst()` 送到 user request ring；PMD 自己保存
+   未接收尾部，下一次首先排空该 pending。
 
 demo2 server 创建 `demo2_rx` mempool，并在 `rte_eth_rx_queue_setup()` 中
 配置给每个 RX queue；因此远端 provider 的 buffer 会走应用 mempool 的拷贝
@@ -236,6 +242,7 @@ buffer 所有权：
 | `data_e<pi>` / `shrd_e<pi>` | MP/MC | collect + free_buf + TX 失败回退 | 多个 alloc_buf |
 | `stx[q]` | MP/SC | 多个 sender | 每 queue 唯一 flush 线程 |
 | `pending[q]` | 单线程数组 | 唯一 flush 线程 | 同一 flush 线程 |
+| PMD `ret_pending` | 单线程数组 | 唯一 drain 线程 | 同一 drain 线程 |
 | provider dummy pool ring | MP put / SC get | 多个 RX worker 的 cache 溢出 | 唯一 drain 线程 |
 
 关键约束：
@@ -270,8 +277,11 @@ buffer 所有权：
 
 - `flush_tx()` 的 `pending` 数组容量是 `UB_RING_FLUSH_BURST`；`len > 0`
   时不会去 `stx` 取新元素，未发送的尾部原地保留，顺序不变。
-- provider 的 user request ring 满时 `return_burst()` 会丢 buffer 并打印
-  loss 日志；collect 线程必须持续运行。
+- provider 的 `return_burst()` 只尝试一次并返回实际接收数量；未接收的
+  尾部由 PMD 的 `ret_pending` 保存，下一次先排空。pending 非空时 drain
+  停止从 dummy pool 取新 buffer，避免丢 buffer。
+- user 的 `return_burst()` 不设 pending；`data_e`/`shrd_e` 的容量保证
+  正常归还不会满。
 - user handle 是 TX-only：没有 dummy pool，也不需要 RX mempool；
   provider handle 是 RX-only。
 - `rte_ub_ring_fini()` 不负责把在途 buffer 全部归还；应在停止 sender /
