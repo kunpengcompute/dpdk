@@ -176,9 +176,13 @@ static void *enc(struct rte_mbuf *m, uint32_t pi_pref,
 
 	/*
 	 * Try the target provider's EXCLUSIVE slice first, then its SHARED
-	 * slice (buffers it marked borrowable at init). If both are empty,
-	 * borrow any OTHER provider's shared slice: a hot queue sending to B
-	 * may therefore borrow A/C/D's shared buffers.
+	 * slice (buffers it marked borrowable at init). The target's shared
+	 * allocation reuses the same per-lcore cache as its exclusive slice,
+	 * with a smaller refill. If both are empty, borrow any OTHER
+	 * provider's shared slice: a hot queue sending to B may therefore
+	 * borrow A/C/D's shared buffers. Those foreign borrows are uncached
+	 * so they cannot be stranded on a lcore that never targets their
+	 * owner.
 	 *
 	 * All providers in a ub_ring instance must advertise the same chunk
 	 * geometry, so a borrowed buffer has the same capacity as the
@@ -193,7 +197,9 @@ static void *enc(struct rte_mbuf *m, uint32_t pi_pref,
 		return NULL;
 	buf = rte_ub_ring_alloc_buf(h, pi);
 	if (!buf)
-		buf = rte_ub_ring_alloc_buf_shared(h, pi);
+		/* destination provider's shared slice: reuse its exclusive
+		 * per-lcore cache with a smaller refill */
+		buf = rte_ub_ring_alloc_buf_shared_cached(h, pi);
 	if (!buf) {
 		for (uint32_t c = 0; c < UB_RING_MAX_NODES; c++) {
 			if (c == pi_pref)

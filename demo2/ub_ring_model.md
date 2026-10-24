@@ -105,16 +105,18 @@ chunk_stride   : UB_DSM_CHUNK_HDR_SIZE + ALIGN(chunk_elt_size, 64)
 
 - `data_e<pi>` 是 provider `pi` 的 exclusive slice 空闲表。
 - `shrd_e<pi>` 是 provider `pi` 的 shared slice 空闲表，供其他 TX 路径借用。
-- 每个 lcore 对每个 provider 只有一份 `alloc_cache`，只缓存 exclusive
-  元素，通过 `rte_ring_mc_dequeue_burst()` 批量 refill。
-- shared 没有 per-lcore cache：`alloc_buf_shared()` 每次用
-  `rte_ring_mc_dequeue()` 直接从 `shrd_e<pi>` 取一个元素，
-  `free_elem_cached()` 的 shared 分支也直接一个元素回 shared ring，
-  避免借来的 buffer 搁浅在不相关的 lcore 上。
+- 每个 lcore 对每个 provider 只有一份 `alloc_cache`：既缓存 exclusive
+  元素，也缓存**目的 provider** 的 shared 元素。exclusive 通过
+  `rte_ring_mc_dequeue_burst()` 一次 refill 512 个；shared 复用同一份
+  cache，但一次只 refill 64 个，避免把一个可借用的批次长期压在一个
+  lcore 上。
+- 其他 provider 的 shared buffer 保持无 cache：`alloc_buf_shared()` 每次用
+  `rte_ring_mc_dequeue()` 直接从 `shrd_e<pi>` 取一个元素，避免借来的
+  buffer 搁浅在不相关的 lcore 上。
 - PMD 借用顺序：目标 provider 的 exclusive -> 目标 provider 的 shared
-  -> 其他任意 provider 的 shared。所有 provider 的 chunk 几何必须一致，
-  因此借用时不再逐个比较 stride；每个节点只有一个 provider，也不需要
-  本地/远端优先级。
+  （复用 exclusive cache，小批量 refill） -> 其他任意 provider 的 shared
+  （无 cache）。所有 provider 的 chunk 几何必须一致，因此借用时不再逐个
+  比较 stride。
 - `stx<q>` 与 `stash<q>` 都只由每 queue 唯一的 flush 线程消费。
 
 ### 4.3 dummy mempool / 应用 RX mempool

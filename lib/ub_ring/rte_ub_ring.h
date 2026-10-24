@@ -260,19 +260,39 @@ uint32_t rte_ub_ring_get_total_bufs(struct rte_ub_ring_handle *h);
  * Allocate a buffer from a provider's EXCLUSIVE slice (user only).
  * Returns the app-visible pointer: element base + 64B ownership
  * header (see ub_ring_buf_hdr()).
+ *
+ * The per-lcore cache is shared with rte_ub_ring_alloc_buf_shared_cached(),
+ * so a cached element may belong to either slice of the same provider;
+ * the slice is encoded in the packed element and the free path routes it
+ * accordingly.
  */
 void *rte_ub_ring_alloc_buf(struct rte_ub_ring_handle *h,
 			    uint32_t provider_node_index);
 
 /**
- * Allocate a buffer from a provider's SHARED slice (user only) — the
- * slice any TX path may borrow from. There is no per-lcore shared cache:
- * one element is taken directly from the shared ring per call. Returns
- * NULL when the provider's shared slice is empty (e.g. the provider set
- * shared ratio 0).
+ * Allocate a buffer from a provider's SHARED slice (user only), WITHOUT
+ * using a per-lcore cache: one element is taken directly from the shared
+ * ring per call. Used when borrowing from a provider OTHER than the
+ * current TX destination — such buffers may be used by queues that never
+ * target the owner again, so caching them could strand them.
+ * Returns NULL when the provider's shared slice is empty (e.g. the
+ * provider set shared ratio 0).
  */
 void *rte_ub_ring_alloc_buf_shared(struct rte_ub_ring_handle *h,
 				   uint32_t provider_node_index);
+
+/**
+ * Allocate a buffer from the DESTINATION provider's SHARED slice (user
+ * only) through the same per-lcore cache used by that provider's
+ * exclusive slice. The cache is bulk-refilled from the shared ring with a
+ * smaller batch than the exclusive refill (currently 64 vs 512), so a TX
+ * lcore does not park a large batch of borrowable buffers.
+ *
+ * Call this after rte_ub_ring_alloc_buf() fails. If the shared ring is
+ * empty, returns NULL.
+ */
+void *rte_ub_ring_alloc_buf_shared_cached(struct rte_ub_ring_handle *h,
+					  uint32_t provider_node_index);
 
 /**
  * Free a buffer back to its owning provider's local data ring (user).
@@ -284,8 +304,9 @@ void rte_ub_ring_free_buf(struct rte_ub_ring_handle *h, void *buf);
  * Return a FINAL packed {pi, offset} element to the appropriate free
  * list (user side). No 64B header read — the element already carries
  * the owning pi. Exclusive elements go to this lcore's alloc cache;
- * shared elements go directly back to the shared ring (there is no
- * shared cache).
+ * shared elements go directly back to the shared ring (the cache is only
+ * a staging area for allocation, shared elements are never parked there
+ * on the free path).
  */
 void rte_ub_ring_free_elem_cached(struct rte_ub_ring_handle *h,
 				  void *elem);

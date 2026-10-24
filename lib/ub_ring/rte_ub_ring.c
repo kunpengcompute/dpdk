@@ -75,21 +75,24 @@ RTE_LOG_REGISTER_DEFAULT(ub_ring_logtype, INFO);
 	} \
 } while (0)
 
-/* per-lcore alloc cache for the EXCLUSIVE slice: each lcore's cache is
- * touched by exactly one thread — no locks needed. The exclusive MP/MC
- * data ring is accessed only for bulk refills via MC dequeue (CAS), the
- * single cross-thread synchronization point — same pattern as a
- * per-lcore object cache.
- * Capacity is 2x the refill size: a full refill (512) plus one TX
- * burst's failed returns (<=512 by burst contract) always fit, so the
- * TX failure path can return elements to the cache without ever
- * overflowing — no data-ring round trip on backpressure.
- * The SHARED slice intentionally has no per-lcore cache: shared buffers
- * may be borrowed by queues that never target the owning provider, so a
- * private cache can strand them. rte_ub_ring_alloc_buf_shared() takes one
- * element directly from the shared ring per call. */
-#define UB_RING_ALLOC_CACHE_SIZE 1024 /* exclusive per-lcore slots */
+/* per-lcore alloc cache for one provider: used by its EXCLUSIVE slice and
+ * by its SHARED slice when this provider is the TX destination. Each
+ * lcore's cache is touched by exactly one thread — no locks needed. The
+ * MP/MC data/shared rings are accessed only for bulk refills via MC
+ * dequeue (CAS), the single cross-thread synchronization point — same
+ * pattern as a per-lcore object cache.
+ * Capacity is 2x the exclusive refill size: a full refill (512) plus one
+ * TX burst's failed returns (<=512 by burst contract) always fit, so the
+ * TX failure path can return exclusive elements to the cache without ever
+ * overflowing. Shared buffers borrowed from OTHER providers intentionally
+ * stay uncached: they may be used by queues that never target the owning
+ * provider, so a private cache could strand them on the wrong lcore.
+ * Shared buffers of the DESTINATION provider do reuse this cache, but
+ * with a smaller refill: keeping a large batch of borrowable buffers
+ * parked on one lcore is wasteful even though they belong to the target. */
+#define UB_RING_ALLOC_CACHE_SIZE 1024 /* exclusive+destination-shared slots */
 #define UB_RING_ALLOC_REFILL      512  /* exclusive bulk MC pull */
+#define UB_RING_ALLOC_SHARED_REFILL 64 /* destination-shared bulk MC pull */
 /* flush_tx per-pass batch (shadow_tx dequeue + rx_ring enqueue).
  * Also the depth of each per-queue tx_stash ring (created in
  * enable_mpmc) — a full batch's unsent tail is stashed there. */
@@ -681,11 +684,12 @@ rte_ub_ring_alloc_buf_shared(struct rte_ub_ring_handle *h, uint32_t pi)
 	if (!h || pi >= UB_RING_MAX_NODES || !h->shared_rings ||
 	    !h->shared_rings[pi])
 		return NULL;
-	/* No per-lcore shared cache: take one element directly from the
-	 * shared ring. Shared buffers are borrowed by queues that may never
-	 * target this provider again, so a private cache could keep them
-	 * stranded. One CAS per borrowed buffer is acceptable on this
-	 * fallback path. */
+	/* Uncached path: used for buffers borrowed from a provider OTHER
+	 * than the current TX destination. Such buffers may be used by a
+	 * queue that never targets this provider again, so they must not
+	 * sit in a private lcore cache. The destination provider's shared
+	 * slice goes through rte_ub_ring_alloc_buf_shared_cached() below
+	 * and reuses the exclusive slice's cache instead. */
 	void *e = NULL;
 
 	if (rte_ring_mc_dequeue(h->shared_rings[pi], &e) != 0) {
@@ -696,6 +700,50 @@ rte_ub_ring_alloc_buf_shared(struct rte_ub_ring_handle *h, uint32_t pi)
 		return NULL;
 	}
 	UB_RING_FLOW_N("alloc_buf_shared", 1);
+	return ub_ring_buf_ptr(h->peers[pi].chunk_base,
+		ub_ring_elem_get_offset(e));
+}
+
+/* Destination-provider variant: the buffer comes from the provider's
+ * SHARED slice, but it is staged in the SAME per-lcore cache used by that
+ * provider's exclusive slice. The cache already carries the provider index
+ * in every packed element, so the return path stays unchanged. Refills are
+ * deliberately smaller than the exclusive ones (64 vs 512) so a TX lcore
+ * does not park a large batch of borrowable buffers.
+ *
+ * The caller is expected to try rte_ub_ring_alloc_buf() first; if the cache
+ * is non-empty this may return an exclusive element that was already
+ * cached, which is equally valid for the same provider. */
+void *
+rte_ub_ring_alloc_buf_shared_cached(struct rte_ub_ring_handle *h, uint32_t pi)
+{
+	if (!h || pi >= UB_RING_MAX_NODES || !h->shared_rings ||
+	    !h->shared_rings[pi] || !h->alloc_caches[pi])
+		return NULL;
+
+	uint32_t lcore = rte_lcore_id();
+
+	if (lcore >= RTE_MAX_LCORE) {
+		/* no per-lcore cache slot (non-EAL thread): use the
+		 * uncached path, which is safe from any thread */
+		return rte_ub_ring_alloc_buf_shared(h, pi);
+	}
+
+	struct alloc_cache *c = &h->alloc_caches[pi][lcore];
+
+	if (c->len == 0) {
+		uint32_t n = rte_ring_mc_dequeue_burst(h->shared_rings[pi],
+			c->offs, UB_RING_ALLOC_SHARED_REFILL, NULL);
+		if (n == 0) {
+			UB_RING_FLOW_WARN("alloc_buf_shared_cached: "
+				"provider %u shared ring empty", pi);
+			return NULL;
+		}
+		c->len = n;
+		UB_RING_FLOW_N("alloc_buf_shared_cached", n);
+	}
+	void *e = c->offs[--c->len];
+
 	return ub_ring_buf_ptr(h->peers[pi].chunk_base,
 		ub_ring_elem_get_offset(e));
 }
@@ -870,7 +918,7 @@ rte_ub_ring_free_elem_cached(struct rte_ub_ring_handle *h, void *elem)
 	}
 
 	/* Exclusive elements keep the per-lcore fast path. */
-	if (!h->alloc_caches || !h->alloc_caches[pi]) {
+	if (!h->alloc_caches[pi]) {
 		void *buf = ub_ring_buf_ptr(
 			rte_ub_ring_get_data_buf_area(h, pi),
 			ub_ring_elem_get_offset(elem));
