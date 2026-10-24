@@ -390,8 +390,10 @@ dsm_write_meta(struct rte_ub_dsm_handle *h, const struct rte_ub_dsm_common_cfg *
 {
 	struct ub_dsm_metadata *m = h->meta;
 	memset(m, 0, sizeof(*m));
-	__atomic_store_n(&m->magic, UB_DSM_MAGIC, __ATOMIC_RELAXED);
+	/* version first: magic is the visibility marker for a complete
+	 * version field, so a peer never sees MAGIC with version 0 */
 	__atomic_store_n(&m->version, UB_DSM_VERSION, __ATOMIC_RELAXED);
+	__atomic_store_n(&m->magic, UB_DSM_MAGIC, __ATOMIC_RELEASE);
 	m->nb_endpoints = nb_prov + nb_users;
 	m->nb_providers = nb_prov;
 	m->nb_users = nb_users;
@@ -471,7 +473,8 @@ wait_peer_meta(void *psh)
 						   __ATOMIC_ACQUIRE);
 		uint32_t state = __atomic_load_n(&m->state, __ATOMIC_ACQUIRE);
 
-		if (magic == UB_DSM_MAGIC && version != UB_DSM_VERSION) {
+		if (magic == UB_DSM_MAGIC && version != 0 &&
+		    version != UB_DSM_VERSION) {
 			UB_DSM_LOG(ERR, "peer shm version 0x%08x != local "
 				"0x%08x (incompatible software generation)",
 				(unsigned)version, (unsigned)UB_DSM_VERSION);
