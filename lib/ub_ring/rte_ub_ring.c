@@ -90,12 +90,22 @@ RTE_LOG_REGISTER_DEFAULT(ub_ring_logtype, INFO);
 #define UB_RING_ALLOC_REFILL      512  /* exclusive bulk MC pull */
 #define UB_RING_ALLOC_SHARED_REFILL 64 /* destination-shared bulk MC pull */
 /* flush_tx per-pass batch (shadow_tx dequeue + rx_ring enqueue).
- * Also the depth of each per-queue tx_stash ring (created in
- * enable_mpmc) — a full batch's unsent tail is stashed there. */
+ * Also the depth of each per-queue tx_pending array (allocated in
+ * enable_mpmc) — a full batch's unsent tail stays there. */
 #define UB_RING_FLUSH_BURST      1024
+
 struct alloc_cache {
 	uint32_t len;
 	void *offs[UB_RING_ALLOC_CACHE_SIZE];
+};
+
+/* Per-queue flush staging: a linear FIFO, not a ring. The flush thread
+ * owns it and only pulls new shadow_tx work when len == 0, so the unsent
+ * tail keeps its position and is retried from head next time. */
+struct tx_pending {
+	uint32_t head;
+	uint32_t len;
+	void *elems[UB_RING_FLUSH_BURST];
 };
 
 struct rte_ub_ring_handle {
@@ -149,11 +159,10 @@ struct rte_ub_ring_handle {
 	struct rte_ring **rx_rings;
 	/* shadow rings (user, mpmc only) */
 	struct rte_ring **shadow_tx;
-	/* per-queue flush leftovers (user, mpmc only): one SPSC ring per
-	 * queue — elements that could not enter the remote rx_ring are
-	 * stashed here (NOT re-enqueued to shadow_tx) and retried on the
-	 * next flush round. Depth = UB_RING_FLUSH_BURST. */
-	struct rte_ring **tx_stash;
+	/* per-queue flush leftovers (user, mpmc only): one linear FIFO per
+	 * queue — elements that could not enter the remote rx_ring stay in
+	 * the array and are retried from head on the next flush round. */
+	struct tx_pending *tx_pending;
 	bool mpmc_enabled;
 	uint32_t total_queues;
 	uint32_t queue_to_provider[UB_RING_MAX_QUEUES];
@@ -1062,9 +1071,9 @@ int rte_ub_ring_enable_mpmc(struct rte_ub_ring_handle *h)
 	if (!h || h->mpmc_enabled)
 		return -EINVAL;
 	h->shadow_tx = rte_zmalloc(NULL, h->total_queues * sizeof(void *), 0);
-	h->tx_stash = rte_zmalloc(NULL,
-		h->total_queues * sizeof(struct rte_ring *), 0);
-	if (!h->shadow_tx || !h->tx_stash) {
+	h->tx_pending = rte_zmalloc(NULL,
+		h->total_queues * sizeof(struct tx_pending), 0);
+	if (!h->shadow_tx || !h->tx_pending) {
 		UB_RING_LOG(ERR, "enable_mpmc: shadow array alloc failed "
 			"(rte_errno=%d %s)", rte_errno, rte_strerror(rte_errno));
 		return -ENOMEM;
@@ -1092,17 +1101,7 @@ int rte_ub_ring_enable_mpmc(struct rte_ub_ring_handle *h)
 				rte_strerror(rte_errno));
 			return -ENOMEM;
 		}
-		/* per-queue flush stash: SPSC ring, depth = UB_RING_FLUSH_BURST.
-		 * Only the flush lcore touches it (SP enq / SC deq). */
-		snprintf(n, 64, "stash%u", q);
-		h->tx_stash[q] = rte_ring_create(n, UB_RING_FLUSH_BURST,
-			rte_socket_id(), RING_F_SP_ENQ | RING_F_SC_DEQ);
-		if (!h->tx_stash[q]) {
-			UB_RING_LOG(ERR, "enable_mpmc: stash%u create failed "
-				"(rte_errno=%d %s)", q, rte_errno,
-				rte_strerror(rte_errno));
-			return -ENOMEM;
-		}
+		/* tx_pending[q] is zeroed here; the flush lcore owns it. */
 	}
 	h->mpmc_enabled = true;
 	return 0;
@@ -1132,55 +1131,44 @@ uint16_t rte_ub_ring_mp_send_burst(struct rte_ub_ring_handle *h, uint32_t q,
 
 uint64_t rte_ub_ring_flush_tx(struct rte_ub_ring_handle *h, uint32_t q)
 {
-	if (!h || !h->mpmc_enabled || q >= h->total_queues)
+	if (!h || !h->mpmc_enabled || q >= h->total_queues ||
+	    !h->tx_pending)
 		return 0;
-	uint64_t moved = 0;
-	void *elems[UB_RING_FLUSH_BURST];
-	/* per-queue stash ring (SPSC, depth = UB_RING_FLUSH_BURST):
-	 * only the flush lcore reads and writes it */
-	struct rte_ring *stash = h->tx_stash[q];
 
-	/* round 1: if the previous round left elements behind (remote ring
-	 * was full), retry the stash first — FIFO, and it keeps the flush
-	 * lcore from ever re-enqueueing to shadow_tx (no second producer
-	 * racing the send-side lcores) */
-	if (rte_ring_count(stash) > 0) {
-		uint16_t n = (uint16_t)rte_ring_dequeue_burst(stash,
-			(void **)elems, UB_RING_FLUSH_BURST, NULL);
-		uint16_t s = (uint16_t)rte_ring_enqueue_burst(h->rx_rings[q],
-			elems, n, NULL);
-		/* the stash was just drained to empty, so the unsent tail
-		 * (n - s <= n <= UB_RING_FLUSH_BURST) always fits back in —
-		 * the enqueue cannot fail and FIFO order is preserved */
-		if (s < n)
-			rte_ring_enqueue_burst(stash, elems + s, n - s, NULL);
+	struct tx_pending *p = &h->tx_pending[q];
+
+	/* If the previous round left elements behind, retry them first.
+	 * They stay at p->elems + p->head in FIFO order; no tail
+	 * re-enqueue, no ring churn, and no fresh shadow work until this
+	 * pending batch is fully pushed. */
+	if (p->len) {
+		uint32_t s = rte_ring_enqueue_burst(h->rx_rings[q],
+			p->elems + p->head, p->len, NULL);
+
+		p->head += s;
+		p->len -= s;
+		if (p->len == 0)
+			p->head = 0;
 		if (s)
 			UB_RING_FLOW_N("flush_tx", s);
-		/* remote ring still backed up — don't pull fresh work from
-		 * the shadow, it could only fill the stash */
-		return moved + s;
+		return s;
 	}
 
-	/* round 2: stash drained, dequeue a fresh batch and push it.
-	 * Keep one slot free in the batch: rte_ring_create(1024) has a
-	 * usable capacity of 1023, so a full 1024-element batch could not
-	 * be stashed back if the rx ring accepted nothing. */
-	uint16_t n = (uint16_t)rte_ring_dequeue_burst(h->shadow_tx[q],
-		(void **)elems, UB_RING_FLUSH_BURST - 1, NULL);
+	/* Pending empty: pull one fresh batch and try to push it. */
+	uint32_t n = rte_ring_dequeue_burst(h->shadow_tx[q],
+		p->elems, UB_RING_FLUSH_BURST, NULL);
 	if (n == 0)
-		return moved;
-	uint16_t s = (uint16_t)rte_ring_enqueue_burst(h->rx_rings[q],
-		elems, n, NULL);
-	if (s < n) {
-		/* real ring full — hold the unsent tail in the per-queue
-		 * stash and retry it next round (no shadow rollback). The
-		 * stash is empty here (round-2 precondition) and can hold
-		 * UB_RING_FLUSH_BURST - 1 elements, so this cannot fail. */
-		rte_ring_enqueue_burst(stash, elems + s, n - s, NULL);
-	}
+		return 0;
+
+	uint32_t s = rte_ring_enqueue_burst(h->rx_rings[q],
+		p->elems, n, NULL);
+	p->head = s;
+	p->len = n - s;
+	if (p->len == 0)
+		p->head = 0;
 	if (s)
 		UB_RING_FLOW_N("flush_tx", s);
-	return moved + s;
+	return s;
 }
 
 void rte_ub_ring_flush_tx_all(struct rte_ub_ring_handle *h)
@@ -1196,7 +1184,7 @@ void rte_ub_ring_flush_tx_all(struct rte_ub_ring_handle *h)
 		for (uint32_t q = 0; q < h->total_queues; q++) {
 			rte_ub_ring_flush_tx(h, q);
 			pending += rte_ring_count(h->shadow_tx[q]) +
-				rte_ring_count(h->tx_stash[q]);
+				h->tx_pending[q].len;
 		}
 		if (pending == 0)
 			return;
@@ -1309,11 +1297,7 @@ void rte_ub_ring_fini(struct rte_ub_ring_handle *h)
 			rte_ring_free(h->shadow_tx[q]);
 		rte_free(h->shadow_tx);
 	}
-	if (h->tx_stash) {
-		for (uint32_t q = 0; q < h->total_queues; q++)
-			rte_ring_free(h->tx_stash[q]);
-		rte_free(h->tx_stash);
-	}
+	rte_free(h->tx_pending);
 	rte_free(h->rx_rings);
 	if (h->dsm)
 		rte_ub_dsm_fini(h->dsm);

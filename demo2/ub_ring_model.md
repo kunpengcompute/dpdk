@@ -101,7 +101,7 @@ chunk_stride   : UB_DSM_CHUNK_HDR_SIZE + ALIGN(chunk_elt_size, 64)
 | `data_e<pi>` | `chunk_count` | MP/MC（flags=0） | collect、free_buf、TX 失败回退（MP） | 多个 alloc_buf（MC） |
 | `shrd_e<pi>` | `chunk_count` | MP/MC（flags=0） | collect、free_buf（MP） | 多个 alloc_buf_shared（MC） |
 | `stx<q>` | `2 * chunk_count` | MP/SC（`RING_F_SC_DEQ`） | 多个 sender（MP） | 每 queue 唯一 flush 线程（SC） |
-| `stash<q>` | `UB_RING_FLUSH_BURST` | SP/SC | flush 线程（SP） | 同一 flush 线程（SC） |
+| `pending<q>` | `UB_RING_FLUSH_BURST` | 单线程数组 | 唯一 flush 线程 | 同一 flush 线程 |
 
 - `data_e<pi>` 是 provider `pi` 的 exclusive slice 空闲表。
 - `shrd_e<pi>` 是 provider `pi` 的 shared slice 空闲表，供其他 TX 路径借用。
@@ -117,7 +117,9 @@ chunk_stride   : UB_DSM_CHUNK_HDR_SIZE + ALIGN(chunk_elt_size, 64)
   （复用 exclusive cache，小批量 refill） -> 其他任意 provider 的 shared
   （无 cache）。所有 provider 的 chunk 几何必须一致，因此借用时不再逐个
   比较 stride。
-- `stx<q>` 与 `stash<q>` 都只由每 queue 唯一的 flush 线程消费。
+- `stx<q>` 与 `pending<q>` 都只由每 queue 唯一的 flush 线程访问；
+  `pending` 是线性 FIFO，未发送的尾部留在数组里，下一轮从 `head`
+  继续发送，不再重新入队。
 
 ### 4.3 dummy mempool / 应用 RX mempool
 
@@ -173,7 +175,7 @@ client（user）需要 `ns + nf + 1` 个 worker lcore：
 
 | lcore | 线程 | 工作 |
 |---|---|---|
-| `lc[0..nf-1]` | flush_worker × nf | 每个 flush 线程独占一组 queue：`stx[q]` SC 出队 -> provider `rx[q]` SP 入队；remote ring 满时把尾巴放进 `stash[q]`，下一轮重试 |
+| `lc[0..nf-1]` | flush_worker × nf | 每个 flush 线程独占一组 queue：`stx[q]` SC 出队 -> `pending[q]` -> provider `rx[q]` SP 入队；remote ring 满时尾部留在 `pending[q]`，下一轮从 `head` 重试 |
 | `lc[nf]` | collect_worker | 唯一 collect 线程：遍历本 user 的 request ring 槽位，SC 出队 `{pi,off}`，按 owner/slice 分组后 MP 入 `data_e<pi>` 或 `shrd_e<pi>` |
 | `lc[nf+1+s]` | sender s | `alloc_buf()`/`alloc_buf_shared()` 取 buffer -> PMD `enc()` 拷贝到 shm -> `mp_send_burst()` 入 `stx[q]` |
 
@@ -200,7 +202,8 @@ sender
   -> PMD enc() 写入 chunk                   (chunk_base + off + 64)
   -> mp_send_burst(stx[q])                  (MP/SC)
 flush
-  -> flush_tx: stx[q] -> provider rx[q]     (SP/SC)
+  -> flush_tx: stx[q] -> pending[q]         (linear FIFO)
+  -> pending[q] -> provider rx[q]           (SP/SC)
 provider worker
   -> recv_burst(rx[q])                      (SC)
   -> dec() 本地: 原地恢复 (pool = dummy)
@@ -232,7 +235,7 @@ buffer 所有权：
 | user `request[i]` | SP/SC | provider `i` 的唯一 drain 线程 | 唯一 collect 线程 |
 | `data_e<pi>` / `shrd_e<pi>` | MP/MC | collect + free_buf + TX 失败回退 | 多个 alloc_buf |
 | `stx[q]` | MP/SC | 多个 sender | 每 queue 唯一 flush 线程 |
-| `stash[q]` | SP/SC | 唯一 flush 线程 | 同一 flush 线程 |
+| `pending[q]` | 单线程数组 | 唯一 flush 线程 | 同一 flush 线程 |
 | provider dummy pool ring | MP put / SC get | 多个 RX worker 的 cache 溢出 | 唯一 drain 线程 |
 
 关键约束：
@@ -265,8 +268,8 @@ buffer 所有权：
 
 运行期注意：
 
-- `flush_tx()` 的 `stash` 容量是 `UB_RING_FLUSH_BURST - 1`，因此每批最多
-  dequeue `UB_RING_FLUSH_BURST - 1`，避免满批完全被阻塞时丢元素。
+- `flush_tx()` 的 `pending` 数组容量是 `UB_RING_FLUSH_BURST`；`len > 0`
+  时不会去 `stx` 取新元素，未发送的尾部原地保留，顺序不变。
 - provider 的 user request ring 满时 `return_burst()` 会丢 buffer 并打印
   loss 日志；collect 线程必须持续运行。
 - user handle 是 TX-only：没有 dummy pool，也不需要 RX mempool；
