@@ -144,12 +144,18 @@ PMD 对 user handle 的 `rte_eth_rx_queue_setup()` 直接返回 `-EINVAL`，
    - provider shm 含 chunk area；
    - user shm 只有 metadata + rings；
    - 两者都写入 `META_READY`。
-2. **phase 1：META_READY**
+2. **phase 1：META_READY + generation 握手**
    - 每个 endpoint 按 `{prefix}_e{i}` 查找并映射所有 peer shm；
    - 校验 `endpoint_index`、`nb_endpoints`、provider/user 数量、ring 几何、
      chunk 几何、`chunk_stride == 64 + ALIGN(chunk_elt_size, 64)`，并按
      metadata 重算 region offset；
-   - 拓扑或 metadata 不匹配直接失败，避免 stale shm 被误用。
+   - metadata 里带一个每次进程启动都重新生成的 `generation`，以及
+     `peer_generation[i]`（本端接受的 peer i 的 generation）；
+   - phase 1b：每个 endpoint 必须看到所有 peer 回显自己的 generation。
+     如果 peer 回显的是非零旧 generation，说明它仍绑定上一代 shm
+     （例如 provider 异常退出后 shm 被 user 引用而无法释放，provider
+     重启后重新握手），此时直接拒绝握手；
+   - metadata 版本或拓扑不匹配直接失败，避免 stale shm 被误用。
 3. **ub_ring 初始化本地资源**
    - user：为每个 provider 创建 `data_e`/`shrd_e`，写 ownership header，
      按 `data_shared_ratio` 拆分 exclusive/shared slice；

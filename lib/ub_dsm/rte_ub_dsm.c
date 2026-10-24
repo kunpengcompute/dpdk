@@ -16,6 +16,7 @@
 #include <rte_malloc.h>
 #include <rte_errno.h>
 #include <rte_ring.h>
+#include <rte_random.h>
 
 #include <rte_ub_dsm.h>
 
@@ -27,6 +28,9 @@ RTE_LOG_REGISTER_DEFAULT(ub_dsm_logtype, INFO);
 #define UB_DSM_POLL_US  50000
 /* total peer-init wait = UB_DSM_POLL_S seconds (S*20 polls of 50ms each) */
 #define UB_DSM_POLL_S   1800
+/* a peer that is already META_READY should acknowledge our generation
+ * almost immediately; this only covers the normal startup race */
+#define UB_DSM_ACK_POLL_S 30
 
 /* ubsmem shm allocation requires the size to be aligned to 4 MB (see
  * ubs_mem.h: "aligned to 4 MB"). The dsm shm carries meta + rings +
@@ -66,6 +70,7 @@ struct rte_ub_dsm_handle {
 	uint32_t nb_endpoints;
 	uint32_t endpoint_index;      /* this endpoint's global index */
 	uint32_t is_provider;
+	uint64_t generation;          /* unique for this process run */
 
 	/* own shm */
 	void     *self_shm;
@@ -311,6 +316,19 @@ chunk_stride_of(uint32_t elt_size)
 	return (uint32_t)stride;
 }
 
+/* A fresh 64-bit session id for every process run. 0 is reserved for
+ * "not acknowledged yet" in peer_generation[]. */
+static uint64_t
+new_generation(void)
+{
+	uint64_t g;
+
+	do {
+		g = rte_rand();
+	} while (g == 0);
+	return g;
+}
+
 /* Layout helper: given the shm base and the metadata, compute the byte
  * offset of each region. Fixed order: meta -> rx -> request -> response
  * -> chunks. Returns the total bytes used (chunk area on provider), or 0
@@ -372,8 +390,8 @@ dsm_write_meta(struct rte_ub_dsm_handle *h, const struct rte_ub_dsm_common_cfg *
 {
 	struct ub_dsm_metadata *m = h->meta;
 	memset(m, 0, sizeof(*m));
-	m->magic = UB_DSM_MAGIC;
-	m->version = UB_DSM_VERSION;
+	__atomic_store_n(&m->magic, UB_DSM_MAGIC, __ATOMIC_RELAXED);
+	__atomic_store_n(&m->version, UB_DSM_VERSION, __ATOMIC_RELAXED);
 	m->nb_endpoints = nb_prov + nb_users;
 	m->nb_providers = nb_prov;
 	m->nb_users = nb_users;
@@ -402,6 +420,7 @@ dsm_write_meta(struct rte_ub_dsm_handle *h, const struct rte_ub_dsm_common_cfg *
 	}
 	m->total_size = total_size;
 	m->state = 0;
+	__atomic_store_n(&m->generation, h->generation, __ATOMIC_RELAXED);
 	strncpy(m->node_name, my_host, UB_DSM_NAME_LEN - 1);
 }
 
@@ -438,15 +457,28 @@ dsm_init_rings(struct rte_ub_dsm_handle *h, const struct rte_ub_dsm_common_cfg *
 	return 0;
 }
 
-/* wait for a peer shm to exist + be META_READY (phase 1) */
+/* wait for a peer shm to exist + be META_READY (phase 1).
+ * Returns 0 when ready, -2 if the shm uses an incompatible metadata
+ * version (a different software generation), -1 on timeout. */
 static int
 wait_peer_meta(void *psh)
 {
 	struct ub_dsm_metadata *m = psh;
+
 	for (int i = 0; i < UB_DSM_POLL_S * 20; i++) {
-		if (m->magic == UB_DSM_MAGIC &&
-		    m->version == UB_DSM_VERSION &&
-		    (m->state & UB_DSM_STATE_META_READY))
+		uint64_t magic = __atomic_load_n(&m->magic, __ATOMIC_ACQUIRE);
+		uint32_t version = __atomic_load_n(&m->version,
+						   __ATOMIC_ACQUIRE);
+		uint32_t state = __atomic_load_n(&m->state, __ATOMIC_ACQUIRE);
+
+		if (magic == UB_DSM_MAGIC && version != UB_DSM_VERSION) {
+			UB_DSM_LOG(ERR, "peer shm version 0x%08x != local "
+				"0x%08x (incompatible software generation)",
+				(unsigned)version, (unsigned)UB_DSM_VERSION);
+			return -2;
+		}
+		if (magic == UB_DSM_MAGIC && version == UB_DSM_VERSION &&
+		    (state & UB_DSM_STATE_META_READY))
 			return 0;
 		usleep(UB_DSM_POLL_US);
 	}
@@ -474,14 +506,16 @@ dsm_check_peer_meta(const struct rte_ub_dsm_common_cfg *c, uint32_t index,
 	    pm->is_provider != (is_provider ? 1U : 0U) ||
 	    pm->req_ring_count != nb_ep ||
 	    pm->resp_ring_count != nb_ep ||
+	    pm->generation == 0 ||
 	    pm->total_size < sizeof(*pm) || pm->total_size > shm_size ||
 	    memchr(pm->node_name, '\0', sizeof(pm->node_name)) == NULL) {
 		UB_DSM_LOG(ERR, "peer %u metadata does not match topology "
-			"(ep=%u/%u P=%u U=%u is_p=%u req=%u resp=%u size=%" PRIu64
-			"/%" PRIu64 ")", index, pm->endpoint_index,
-			pm->nb_endpoints, pm->nb_providers, pm->nb_users,
-			pm->is_provider, pm->req_ring_count,
-			pm->resp_ring_count, pm->total_size, shm_size);
+			"(ep=%u/%u P=%u U=%u is_p=%u req=%u resp=%u gen=%" PRIx64
+			" size=%" PRIu64 "/%" PRIu64 ")", index,
+			pm->endpoint_index, pm->nb_endpoints, pm->nb_providers,
+			pm->nb_users, pm->is_provider, pm->req_ring_count,
+			pm->resp_ring_count, pm->generation, pm->total_size,
+			shm_size);
 		return -1;
 	}
 	if (pm->rx_ring_count > UB_DSM_MAX_QUEUES ||
@@ -570,7 +604,15 @@ wait_all_peers_meta(struct rte_ub_dsm_handle *h,
 			if (ubsmem_shmem_map(NULL, ps, PROT_READ | PROT_WRITE,
 					     MAP_SHARED, prefixed, 0, &psh))
 				continue;
-			if (wait_peer_meta(psh) < 0) {
+			int wr = wait_peer_meta(psh);
+			if (wr == -2) {
+				/* incompatible metadata version: no amount of
+				 * waiting can fix this */
+				ubsmem_shmem_unmap(psh, ps);
+				rte_errno = EPROTO;
+				return -1;
+			}
+			if (wr < 0) {
 				ubsmem_shmem_unmap(psh, ps);
 				continue;
 			}
@@ -579,9 +621,29 @@ wait_all_peers_meta(struct rte_ub_dsm_handle *h,
 				rte_errno = EINVAL;
 				return -1;
 			}
+			struct ub_dsm_metadata *pm = psh;
+			/* Refuse a peer that still points at an older
+			 * generation of THIS endpoint. This is what catches
+			 * "provider A crashed, its shm is pinned by user B,
+			 * A restarted and saw B's old shm still META_READY". */
+			uint64_t ack = __atomic_load_n(
+				&pm->peer_generation[h->endpoint_index],
+				__ATOMIC_ACQUIRE);
+			if (ack != 0 && ack != h->generation) {
+				UB_DSM_LOG(ERR, "peer %u (%s) still expects "
+					"generation %016" PRIx64 ", local is "
+					"%016" PRIx64 " — stale handshake "
+					"refused", i, pm->node_name, ack,
+					h->generation);
+				ubsmem_shmem_unmap(psh, ps);
+				rte_errno = ESTALE;
+				return -1;
+			}
+			/* publish the generation we just accepted from peer i */
+			__atomic_store_n(&h->meta->peer_generation[i],
+					 pm->generation, __ATOMIC_RELEASE);
 			ep->shm_base = psh;
 			ep->total_size = ps;
-			struct ub_dsm_metadata *pm = psh;
 			ep->endpoint_index = pm->endpoint_index;
 			ep->is_provider = pm->is_provider;
 			ep->nb_queues = pm->rx_ring_count;
@@ -601,6 +663,52 @@ wait_all_peers_meta(struct rte_ub_dsm_handle *h,
 	return -1;
 }
 
+/* Phase 1b: wait until every peer has acknowledged OUR generation.
+ * peer_generation[our_index] lives in the peer's own shm, so it survives
+ * a restart of this endpoint. A non-zero value that differs from our
+ * generation proves the peer is still bound to an older incarnation of
+ * this endpoint (its shm was kept alive by references); refuse the
+ * handshake immediately instead of letting the two generations mix. */
+static int
+wait_all_peers_ack(struct rte_ub_dsm_handle *h)
+{
+	for (int t = 0; t < UB_DSM_ACK_POLL_S * 20; t++) {
+		uint32_t acked = 0;
+
+		for (uint32_t i = 0; i < h->nb_endpoints; i++) {
+			if (i == h->endpoint_index)
+				continue;
+			struct ub_dsm_metadata *pm = h->peers[i].shm_base;
+			uint64_t ack;
+
+			if (!pm) {
+				UB_DSM_LOG(ERR, "peer %u is not mapped", i);
+				return -1;
+			}
+			ack = __atomic_load_n(
+				&pm->peer_generation[h->endpoint_index],
+				__ATOMIC_ACQUIRE);
+			if (ack == h->generation) {
+				acked++;
+				continue;
+			}
+			if (ack != 0) {
+				UB_DSM_LOG(ERR, "peer %u (%s) acked "
+					"generation %016" PRIx64 ", local is "
+					"%016" PRIx64 " — stale handshake "
+					"refused", i, pm->node_name, ack,
+					h->generation);
+				return -1;
+			}
+		}
+		if (acked == h->nb_endpoints - 1)
+			return 0;
+		usleep(UB_DSM_POLL_US);
+	}
+	UB_DSM_LOG(ERR, "generation ack timeout (%d s)", UB_DSM_ACK_POLL_S);
+	return -1;
+}
+
 /* ---- phase 2 (DATA_RING_READY) is driven by ub_ring, not by dsm init.
  * dsm only provides the set + wait primitives: ub_ring sets its own bit
  * after populating data rings, and waits for every peer's bit. This is
@@ -613,7 +721,8 @@ rte_ub_dsm_set_data_ready(struct rte_ub_dsm_handle *h)
 {
 	if (!h || !h->meta)
 		return;
-	h->meta->state |= UB_DSM_STATE_DATA_RING_READY;
+	__atomic_fetch_or(&h->meta->state, UB_DSM_STATE_DATA_RING_READY,
+			  __ATOMIC_RELEASE);
 }
 
 /* wait for every peer's DATA_RING_READY (phase 2). All peers are already
@@ -631,7 +740,8 @@ wait_all_peers_data_ready(struct rte_ub_dsm_handle *h)
 			if (!ep->shm_base)
 				continue;
 			struct ub_dsm_metadata *pm = ep->shm_base;
-			if (pm->state & UB_DSM_STATE_DATA_RING_READY)
+			if (__atomic_load_n(&pm->state, __ATOMIC_ACQUIRE) &
+			    UB_DSM_STATE_DATA_RING_READY)
 				ready++;
 		}
 		if (ready == h->nb_endpoints - 1)
@@ -730,6 +840,7 @@ rte_ub_dsm_provider_init(const struct rte_ub_dsm_provider_cfg *cfg)
 	struct rte_ub_dsm_handle *h = rte_zmalloc(NULL, sizeof(*h), 0);
 	if (!h) return NULL;
 	h->is_provider = 1;
+	h->generation = new_generation();
 	snprintf(h->region_name, sizeof(h->region_name), "%s",
 		 cfg->common.region);
 	snprintf(h->shm_prefix, sizeof(h->shm_prefix), "%s",
@@ -851,11 +962,18 @@ rte_ub_dsm_provider_init(const struct rte_ub_dsm_provider_cfg *cfg)
 		UB_DSM_LOG(ERR, "ring init failed");
 		goto fail_reg;
 	}
-	h->meta->state |= UB_DSM_STATE_META_READY;
+	__atomic_fetch_or(&h->meta->state, UB_DSM_STATE_META_READY,
+			  __ATOMIC_RELEASE);
 
 	/* phase 1: wait for all peers to be META_READY */
 	if (wait_all_peers_meta(h, &cfg->common) < 0) {
 		UB_DSM_LOG(ERR, "phase1 timeout (peers never META_READY)");
+		goto fail_reg;
+	}
+	/* phase 1b: every peer must echo back OUR generation, otherwise it
+	 * still belongs to an older incarnation of this endpoint */
+	if (wait_all_peers_ack(h) < 0) {
+		UB_DSM_LOG(ERR, "phase1 generation handshake failed");
 		goto fail_reg;
 	}
 	dsm_cache_peer_rings(h);
@@ -864,7 +982,8 @@ rte_ub_dsm_provider_init(const struct rte_ub_dsm_provider_cfg *cfg)
 	 * data rings — see rte_ub_dsm_wait_all_data_ready(). dsm init stops
 	 * after phase 1. */
 	rte_free(sorted_pn); rte_free(sorted_un);
-	UB_DSM_LOG(INFO, "provider meta ready (phase2 by ub_ring)");
+	UB_DSM_LOG(INFO, "provider meta ready (generation=%016" PRIx64
+		", phase2 by ub_ring)", h->generation);
 	return h;
 
 fail_reg: ubsmem_destroy_region(cfg->common.region);
@@ -892,6 +1011,7 @@ rte_ub_dsm_user_init(const struct rte_ub_dsm_user_cfg *cfg)
 	struct rte_ub_dsm_handle *h = rte_zmalloc(NULL, sizeof(*h), 0);
 	if (!h) return NULL;
 	h->is_provider = 0;
+	h->generation = new_generation();
 	snprintf(h->region_name, sizeof(h->region_name), "%s",
 		 cfg->common.region);
 	snprintf(h->shm_prefix, sizeof(h->shm_prefix), "%s",
@@ -1011,11 +1131,18 @@ rte_ub_dsm_user_init(const struct rte_ub_dsm_user_cfg *cfg)
 		UB_DSM_LOG(ERR, "ring init failed");
 		goto fail_reg;
 	}
-	h->meta->state |= UB_DSM_STATE_META_READY;
+	__atomic_fetch_or(&h->meta->state, UB_DSM_STATE_META_READY,
+			  __ATOMIC_RELEASE);
 
 	/* phase 1: wait for all peers to be META_READY */
 	if (wait_all_peers_meta(h, &cfg->common) < 0) {
 		UB_DSM_LOG(ERR, "phase1 timeout (peers never META_READY)");
+		goto fail_reg;
+	}
+	/* phase 1b: every peer must echo back OUR generation, otherwise it
+	 * still belongs to an older incarnation of this endpoint */
+	if (wait_all_peers_ack(h) < 0) {
+		UB_DSM_LOG(ERR, "phase1 generation handshake failed");
 		goto fail_reg;
 	}
 	dsm_cache_peer_rings(h);
@@ -1024,7 +1151,8 @@ rte_ub_dsm_user_init(const struct rte_ub_dsm_user_cfg *cfg)
 	 * data rings — see rte_ub_dsm_wait_all_data_ready(). dsm init stops
 	 * after phase 1. */
 	rte_free(sorted_pn); rte_free(sorted_un);
-	UB_DSM_LOG(INFO, "user meta ready (phase2 by ub_ring)");
+	UB_DSM_LOG(INFO, "user meta ready (generation=%016" PRIx64
+		", phase2 by ub_ring)", h->generation);
 	return h;
 
 fail_reg: ubsmem_destroy_region(cfg->common.region);

@@ -55,7 +55,7 @@ extern "C" {
 #define UB_DSM_MAX_ENDPOINTS 256
 #define UB_DSM_MAX_QUEUES    512
 #define UB_DSM_MAGIC         0x554442534D444E47ULL  /* "UBSMDNG" */
-#define UB_DSM_VERSION       0x00010001
+#define UB_DSM_VERSION       0x00010002
 #define UB_DSM_NAME_LEN      64
 /* shm name = "<prefix>_e<endpoint_index>"; leave room for the
  * suffix and the terminating NUL. */
@@ -120,6 +120,14 @@ struct ub_dsm_metadata {
 	uint64_t total_size;
 	uint32_t state;               /* META_READY | DATA_RING_READY */
 	char     node_name[UB_DSM_NAME_LEN];
+	/* Session generation: identifies one process run of this endpoint.
+	 * A restarted process gets a new value. peer_generation[i] records
+	 * the generation this endpoint accepted for peer i. A peer must see
+	 * its own generation echoed back before the handshake completes, so
+	 * a process that kept a stale shm from an earlier run cannot pair
+	 * with a freshly restarted endpoint. */
+	uint64_t generation;
+	uint64_t peer_generation[UB_DSM_MAX_ENDPOINTS];
 } __rte_aligned(64);
 
 /* ---- opaque handle ---- */
