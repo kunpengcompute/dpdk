@@ -25,10 +25,6 @@ RTE_LOG_REGISTER_DEFAULT(ub_ring_logtype, INFO);
 #define UB_RING_LOG(level, ...) \
 	RTE_LOG_LINE_PREFIX(level, UB_RING, "%s(): ", __func__, __VA_ARGS__)
 
-#define UB_RING_POLL_US  50000
-/* total peer-init wait = UB_RING_POLL_S seconds (S*20 polls of 50ms each) */
-#define UB_RING_POLL_S   1800
-
 /* flow-trace helpers: per-site counters with at most one log line per
  * second, so the hot path never floods the console. Steady state should
  * show roughly equal +N/s on every site.

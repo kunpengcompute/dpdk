@@ -25,8 +25,8 @@ RTE_LOG_REGISTER_DEFAULT(ub_dsm_logtype, INFO);
 #define UB_DSM_LOG(level, ...) \
 	RTE_LOG_LINE_PREFIX(level, UB_DSM, "%s(): ", __func__, __VA_ARGS__)
 
-#define UB_DSM_POLL_US  50000
-/* total peer-init wait = UB_DSM_POLL_S seconds (S*20 polls of 50ms each) */
+#define UB_DSM_POLL_INTERVAL_S 1
+/* total peer-init wait = UB_DSM_POLL_S seconds (one poll per second) */
 #define UB_DSM_POLL_S   1800
 /* a peer that is already META_READY should acknowledge our generation
  * almost immediately; this only covers the normal startup race */
@@ -467,7 +467,7 @@ wait_peer_meta(void *psh)
 {
 	struct ub_dsm_metadata *m = psh;
 
-	for (int i = 0; i < UB_DSM_POLL_S * 20; i++) {
+	for (int i = 0; i < UB_DSM_POLL_S; i++) {
 		uint64_t magic = __atomic_load_n(&m->magic, __ATOMIC_ACQUIRE);
 		uint32_t version = __atomic_load_n(&m->version,
 						   __ATOMIC_ACQUIRE);
@@ -483,7 +483,7 @@ wait_peer_meta(void *psh)
 		if (magic == UB_DSM_MAGIC && version == UB_DSM_VERSION &&
 		    (state & UB_DSM_STATE_META_READY))
 			return 0;
-		usleep(UB_DSM_POLL_US);
+		sleep(UB_DSM_POLL_INTERVAL_S);
 	}
 	return -1;
 }
@@ -582,7 +582,7 @@ wait_all_peers_meta(struct rte_ub_dsm_handle *h,
 		    const struct rte_ub_dsm_common_cfg *c)
 {
 	char prefixed[UB_DSM_SHM_NAME_LEN];
-	for (int t = 0; t < UB_DSM_POLL_S * 20; t++) {
+	for (int t = 0; t < UB_DSM_POLL_S; t++) {
 		uint32_t ready = 0;
 		for (uint32_t i = 0; i < h->nb_endpoints; i++) {
 			if (i == h->endpoint_index)
@@ -661,7 +661,7 @@ wait_all_peers_meta(struct rte_ub_dsm_handle *h,
 		}
 		if (ready == h->nb_endpoints - 1)
 			return 0;
-		usleep(UB_DSM_POLL_US);
+		sleep(UB_DSM_POLL_INTERVAL_S);
 	}
 	return -1;
 }
@@ -675,7 +675,7 @@ wait_all_peers_meta(struct rte_ub_dsm_handle *h,
 static int
 wait_all_peers_ack(struct rte_ub_dsm_handle *h)
 {
-	for (int t = 0; t < UB_DSM_ACK_POLL_S * 20; t++) {
+	for (int t = 0; t < UB_DSM_ACK_POLL_S; t++) {
 		uint32_t acked = 0;
 
 		for (uint32_t i = 0; i < h->nb_endpoints; i++) {
@@ -706,7 +706,7 @@ wait_all_peers_ack(struct rte_ub_dsm_handle *h)
 		}
 		if (acked == h->nb_endpoints - 1)
 			return 0;
-		usleep(UB_DSM_POLL_US);
+		sleep(UB_DSM_POLL_INTERVAL_S);
 	}
 	UB_DSM_LOG(ERR, "generation ack timeout (%d s)", UB_DSM_ACK_POLL_S);
 	return -1;
@@ -734,7 +734,7 @@ rte_ub_dsm_set_data_ready(struct rte_ub_dsm_handle *h)
 static int
 wait_all_peers_data_ready(struct rte_ub_dsm_handle *h)
 {
-	for (int t = 0; t < UB_DSM_POLL_S * 20; t++) {
+	for (int t = 0; t < UB_DSM_POLL_S; t++) {
 		uint32_t ready = 0;
 		for (uint32_t i = 0; i < h->nb_endpoints; i++) {
 			if (i == h->endpoint_index)
@@ -749,7 +749,7 @@ wait_all_peers_data_ready(struct rte_ub_dsm_handle *h)
 		}
 		if (ready == h->nb_endpoints - 1)
 			return 0;
-		usleep(UB_DSM_POLL_US);
+		sleep(UB_DSM_POLL_INTERVAL_S);
 	}
 	return -1;
 }
