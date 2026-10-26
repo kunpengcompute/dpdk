@@ -268,8 +268,10 @@ uint32_t rte_ub_ring_get_total_bufs(struct rte_ub_ring_handle *h);
  *
  * Each provider queue has exactly one sender/allocator, so there is no
  * exclusive allocation cache: one element is taken directly from that
- * queue's data ring per call. The caller must not call this for the same
- * queue from two threads concurrently.
+ * queue's data ring per call. The queue rings are MP/SC
+ * (RING_F_SC_DEQ): collect/free paths may enqueue from multiple threads,
+ * but only the allocating sender may dequeue. The caller must not call
+ * this for the same queue from two threads concurrently.
  *
  * Returns the app-visible pointer (element base + 64B ownership header),
  * or NULL when this queue's exclusive share is empty. The caller may then

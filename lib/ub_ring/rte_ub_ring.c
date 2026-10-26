@@ -625,8 +625,11 @@ rte_ub_ring_user_init(const struct rte_ub_dsm_user_cfg *cfg)
 			if (depth < 2)
 				depth = 2;
 			snprintf(dn, sizeof(dn), "data_e%u_q%u", pi, q);
+			/* MP/SC: collect/free paths may enqueue from several
+			 * threads, but each queue has exactly one allocating
+			 * sender. */
 			h->data_rings[pi][q] = rte_ring_create(dn, depth,
-				rte_socket_id(), 0);
+				rte_socket_id(), RING_F_SC_DEQ);
 			if (!h->data_rings[pi][q]) {
 				UB_RING_LOG(ERR, "data ring ep%u q%u fail",
 					pi, q);
@@ -743,8 +746,9 @@ rte_ub_ring_alloc_buf(struct rte_ub_ring_handle *h, uint32_t queue_id)
 		return NULL;
 
 	/* No exclusive allocation cache: each provider queue has exactly
-	 * one sender, so take one element directly from that queue's ring. */
-	if (rte_ring_mc_dequeue(r, &e) != 0)
+	 * one sender, so take one element directly from that queue's
+	 * single-consumer ring. */
+	if (rte_ring_sc_dequeue(r, &e) != 0)
 		return NULL;
 	UB_RING_FLOW_N("alloc_buf", 1);
 	return ub_ring_buf_ptr(h->peers[pi].chunk_base,

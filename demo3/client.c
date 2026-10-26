@@ -12,8 +12,9 @@
  *
  * Run: ./client --no-huge -l 1-6 --ns=2 [--f=1]
  *      [--region=r] [--prefix=p] [--pn=a,b] [--un=c] [--time=10]
- *      ns    = sender lcore count (queue split identical to demo2:
- *              ns <= tq → contiguous blocks + RR; ns > tq → share q = s % tq)
+ *      ns    = sender lcore count (must be <= tq; contiguous blocks + RR).
+ *              Per-queue data rings are MP/SC, so senders must not share a
+ *              queue; ns > tq is rejected.
  *      f     = flush lcore count (each queue owned by exactly one flush
  *              thread, so the provider rx ring keeps its SP/SC contract)
  *      region/prefix = ubsmem region name / shm name prefix (must match server)
@@ -369,6 +370,12 @@ int main(int argc, char **argv)
 		rte_ub_ring_fini(h);
 		return 1;
 	}
+	if (ns > tq) {
+		fprintf(stderr, "ns=%u > tq=%u: data rings are MP/SC and "
+			"require one sender per queue\n", ns, tq);
+		rte_ub_ring_fini(h);
+		return 1;
+	}
 	char pns[512] = "", uns[512] = "";
 	join_names(pns, sizeof pns, pn, nb_pn);
 	join_names(uns, sizeof uns, un, nb_un);
@@ -397,22 +404,13 @@ int main(int argc, char **argv)
 	rte_eal_remote_launch(collect_worker, NULL, lc[nf]);
 
 	struct sarg sa[RTE_MAX_LCORE];
-	if (ns <= tq) {
-		/* contiguous even split: first `rem` senders take one
-		 * extra queue, RR over the block */
-		uint32_t base = tq / ns, rem = tq % ns;
-		for (uint32_t s = 0; s < ns; s++) {
-			sa[s].q0 = s * base + RTE_MIN(s, rem);
-			sa[s].nq_own = base + (s < rem);
-			rte_eal_remote_launch(sender, &sa[s], lc[nf + 1 + s]);
-		}
-	} else {
-		/* more senders than queues: sender s shares queue s % tq */
-		for (uint32_t s = 0; s < ns; s++) {
-			sa[s].q0 = s % tq;
-			sa[s].nq_own = 1;
-			rte_eal_remote_launch(sender, &sa[s], lc[nf + 1 + s]);
-		}
+	/* contiguous even split: first `rem` senders take one extra queue,
+	 * RR over the block. ns <= tq was enforced above. */
+	uint32_t base = tq / ns, rem = tq % ns;
+	for (uint32_t s = 0; s < ns; s++) {
+		sa[s].q0 = s * base + RTE_MIN(s, rem);
+		sa[s].nq_own = base + (s < rem);
+		rte_eal_remote_launch(sender, &sa[s], lc[nf + 1 + s]);
 	}
 
 	/* run until the timer expires or Ctrl+C sets g_running = 0 */

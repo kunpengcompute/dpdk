@@ -3,11 +3,10 @@
  * TX with per-second rate output on every lcore.
  * Run: ./client --no-huge -l 1-6 --ns=2 --pktlen=500 [--f=1]
  *      [--region=r] [--prefix=p] [--pn=a,b] [--un=c] [--time=10]
- *      ns     = number of sender lcores (any value vs server queues:
- *               ns <= nq → contiguous queue blocks, RR within block;
- *               ns >  nq → sender s shares queue s % nq). Each provider
- *               queue has its own exclusive data ring; with one sender
- *               per queue the exclusive memory is isolated per sender.
+ *      ns     = number of sender lcores; must be <= nq (contiguous
+ *               queue blocks, RR within block). Each provider queue has
+ *               its own MP/SC exclusive data ring, so multiple senders
+ *               must not share a queue; ns > nq is rejected.
  *      f      = number of flush lcores (default 1; --f=2 or -f=2). The
  *               queues are split evenly across the flush threads; each queue has
  *               EXACTLY ONE flush thread (shadow_tx[q] stays SC_DEQ and
@@ -507,6 +506,14 @@ int main(int argc, char **argv)
 
 	struct rte_eth_conf c = { .rxmode = { .max_lro_pkt_size = RTE_ETHER_MAX_LEN } };
 	uint32_t tq = rte_ub_ring_get_total_queues(h);
+	if (ns > tq) {
+		fprintf(stderr, "ns=%u > tq=%u: data rings are MP/SC and "
+			"require one sender per queue\n", ns, tq);
+		rte_eth_dev_close(pid);
+		rte_ub_ring_fini(h);
+		rte_eal_cleanup();
+		return 1;
+	}
 	/* user side is TX-only: no RX queues. */
 	if (rte_eth_dev_configure(pid, 0, tq, &c) < 0) {
 		fprintf(stderr, "rte_eth_dev_configure FAILED: "
@@ -551,26 +558,15 @@ int main(int argc, char **argv)
 	 * operator choose which senders to launch — unselected senders'
 	 * lcores simply never run */
 	struct sarg sa[RTE_MAX_LCORE];
-	if (ns <= tq) {
-		/* contiguous even split: first `rem` senders take one
-		 * extra queue, RR over the block */
-		uint32_t base = tq / ns, rem = tq % ns;
-		for (uint32_t s = 0; s < ns; s++) {
-			sa[s].pid = pid;
-			sa[s].q0 = s * base + RTE_MIN(s, rem);
-			sa[s].nq_own = base + (s < rem);
-			sa[s].pkt_len = pkt_len;
-			sa[s].mp = mp;
-		}
-	} else {
-		/* more senders than queues: sender s shares queue s % tq */
-		for (uint32_t s = 0; s < ns; s++) {
-			sa[s].pid = pid;
-			sa[s].q0 = s % tq;
-			sa[s].nq_own = 1;
-			sa[s].pkt_len = pkt_len;
-			sa[s].mp = mp;
-		}
+	/* contiguous even split: first `rem` senders take one extra queue,
+	 * RR over the block. ns <= tq was enforced above. */
+	uint32_t base = tq / ns, rem = tq % ns;
+	for (uint32_t s = 0; s < ns; s++) {
+		sa[s].pid = pid;
+		sa[s].q0 = s * base + RTE_MIN(s, rem);
+		sa[s].nq_own = base + (s < rem);
+		sa[s].pkt_len = pkt_len;
+		sa[s].mp = mp;
 	}
 	uint32_t run_s[RTE_MAX_LCORE];
 	int n_run = prompt_select_senders(sa, ns, lc, nf + 1,

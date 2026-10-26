@@ -98,7 +98,7 @@ chunk_stride   : UB_DSM_CHUNK_HDR_SIZE + ALIGN(chunk_elt_size, 64)
 
 | ring | 深度 | flags | 生产者 | 消费者 |
 |---|---|---|---|---|
-| `data_e<pi,q>` | `next_pow2(part_count + 1)` | MP/MC（flags=0） | collect、free_buf、TX 失败回退（MP） | 该 queue 的唯一 sender（MC） |
+| `data_e<pi,q>` | `next_pow2(part_count + 1)` | MP/SC（`RING_F_SC_DEQ`） | collect、free_buf、TX 失败回退（MP） | 该 queue 的唯一 sender（SC） |
 | `shrd_e<pi>` | `chunk_count` | MP/MC（flags=0） | collect、free_buf（MP） | 多个 alloc_buf_shared（MC） |
 | `stx<q>` | `2 * chunk_count` | MP/SC（`RING_F_SC_DEQ`） | 多个 sender（MP） | 每 queue 唯一 flush 线程（SC） |
 | `pending<q>` | `UB_RING_FLUSH_BURST` | 单线程数组 | 唯一 flush 线程 | 同一 flush 线程 |
@@ -109,7 +109,8 @@ chunk_stride   : UB_DSM_CHUNK_HDR_SIZE + ALIGN(chunk_elt_size, 64)
 - `shrd_e<pi>` 是 provider `pi` 的 shared slice 空闲表，仍然全局共享，
   不按 queue 拆分。
 - **exclusive 没有 alloc cache**：每个 queue 只有一个 sender 消费，直接
-  从该 queue 的 `data_e<pi,q>` `rte_ring_mc_dequeue()` 取一个元素。
+  从该 queue 的 `data_e<pi,q>` `rte_ring_sc_dequeue()` 取一个元素。
+  ring 是 MP/SC：collect/free 等生产路径仍然是 MP enqueue。
 - 目的 provider 的 shared 仍有一份 per-lcore 小 cache，一次 refill 64 个；
   其他 provider 的 shared 无 cache：`alloc_buf_shared()` 每次用
   `rte_ring_mc_dequeue()` 直接从 `shrd_e<pi>` 取一个元素，避免借来的
@@ -198,10 +199,10 @@ server（provider）需要 `nq + 1` 个 lcore：
 
 队列分配：
 
-- sender：`ns <= tq` 时连续分块；`ns > tq` 时多个 sender 共享 `s % tq`
-  个 queue。**只有每个 queue 恰好一个 sender 时，queue 的 exclusive
-  份额才等价于该 sender 的私有内存**；多个 sender 共用 queue 时共享该
-  queue 的 `data_e<pi,q>`。
+- sender：必须 `ns <= tq`，连续分块，每 queue 恰好一个 sender。
+  `data_e<pi,q>` 是 MP/SC（`RING_F_SC_DEQ`），多个 sender 共用 queue
+  会违反单消费者契约，因此 demo2/demo3 直接拒绝 `ns > tq`。**每个 queue
+  一个 sender 时，queue 的 exclusive 份额才等价于该 sender 的私有内存。**
 - flush：`nf <= tq` 时连续分块，每 queue 只属于一个 flush 线程；多出的
   flush 线程空转。
 - collect：固定一个线程，不再按节点拆分 fetch。
@@ -245,7 +246,7 @@ buffer 所有权：
 |---|---|---|---|
 | provider `rx[q]` | SP/SC | 该 queue 的唯一 flush 线程 | 该 queue 的唯一 provider worker |
 | user `request[i]` | SP/SC | provider `i` 的唯一 drain 线程 | 唯一 collect 线程 |
-| `data_e<pi,q>` | MP/MC | collect + free_buf + TX 失败回退 | 该 queue 的唯一 alloc_buf |
+| `data_e<pi,q>` | MP/SC | collect + free_buf + TX 失败回退 | 该 queue 的唯一 alloc_buf |
 | `shrd_e<pi>` | MP/MC | collect + free_buf | 多个 alloc_buf_shared |
 | `stx[q]` | MP/SC | 多个 sender | 每 queue 唯一 flush 线程 |
 | `pending[q]` | 单线程数组 | 唯一 flush 线程 | 同一 flush 线程 |
