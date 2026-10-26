@@ -5,7 +5,9 @@
  *      [--region=r] [--prefix=p] [--pn=a,b] [--un=c] [--time=10]
  *      ns     = number of sender lcores (any value vs server queues:
  *               ns <= nq → contiguous queue blocks, RR within block;
- *               ns >  nq → sender s shares queue s % nq)
+ *               ns >  nq → sender s shares queue s % nq). Each provider
+ *               queue has its own exclusive data ring; with one sender
+ *               per queue the exclusive memory is isolated per sender.
  *      f      = number of flush lcores (default 1; --f=2 or -f=2). The
  *               queues are split evenly across the flush threads; each queue has
  *               EXACTLY ONE flush thread (shadow_tx[q] stays SC_DEQ and
@@ -286,8 +288,9 @@ static int sender(void *a)
 	}
 	log_assign("sender", sa->q0, sa->nq_own, 0);
 
-	/* send round-robin over this sender's queues forever,
-	 * print the rate once per second */
+	/* send round-robin over this sender's queues forever; the PMD
+	 * allocates from each target queue's own exclusive data ring, so a
+	 * one-sender-per-queue layout gets isolated memory per sender */
 	uint64_t hz = rte_get_tsc_hz(), last = rte_rdtsc(), window = 0;
 	uint64_t loops = 0, work = 0, fails = 0;
 	while (g_running) {

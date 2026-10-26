@@ -239,11 +239,11 @@ static int sender(void *a)
 	log_assign("sender", sa->q0, sa->nq_own, 0);
 
 	/* send round-robin over this sender's queues forever. Per elem:
-	 * alloc_buf pops a free {pi,off} from the local data ring (via the
-	 * per-lcore cache) → pack back to the 8B element → mp_send_burst
-	 * into shadow_tx. On shadow-full (fail-fast returns 0) the element
-	 * goes back to this lcore's alloc cache — natural backpressure,
-	 * nothing is lost. The shm data region is NEVER touched. */
+	 * alloc_buf(q) pops a free {pi,off} directly from that queue's data
+	 * ring → pack back to the 8B element → mp_send_burst into shadow_tx.
+	 * On shadow-full (fail-fast returns 0) the element goes back to its
+	 * owning queue data ring — natural backpressure, nothing is lost.
+	 * The shm data region is NEVER touched. */
 	uint64_t hz = rte_get_tsc_hz(), last = rte_rdtsc(), window = 0;
 	uint64_t loops = 0, work = 0, alloc_fail = 0, send_fail = 0;
 	while (g_running) {
@@ -251,7 +251,7 @@ static int sender(void *a)
 		for (uint32_t i = 0; i < sa->nq_own && g_running; i++) {
 			uint32_t q = sa->q0 + i;
 			uint32_t pi = rte_ub_ring_queue_to_provider(g_h, q);
-			void *buf = rte_ub_ring_alloc_buf(g_h, pi);
+			void *buf = rte_ub_ring_alloc_buf(g_h, q);
 			if (!buf) {
 				alloc_fail++;
 				continue;

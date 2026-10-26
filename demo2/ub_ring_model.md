@@ -98,33 +98,35 @@ chunk_stride   : UB_DSM_CHUNK_HDR_SIZE + ALIGN(chunk_elt_size, 64)
 
 | ring | 深度 | flags | 生产者 | 消费者 |
 |---|---|---|---|---|
-| `data_e<pi>` | `chunk_count` | MP/MC（flags=0） | collect、free_buf、TX 失败回退（MP） | 多个 alloc_buf（MC） |
+| `data_e<pi,q>` | `next_pow2(part_count + 1)` | MP/MC（flags=0） | collect、free_buf、TX 失败回退（MP） | 该 queue 的唯一 sender（MC） |
 | `shrd_e<pi>` | `chunk_count` | MP/MC（flags=0） | collect、free_buf（MP） | 多个 alloc_buf_shared（MC） |
 | `stx<q>` | `2 * chunk_count` | MP/SC（`RING_F_SC_DEQ`） | 多个 sender（MP） | 每 queue 唯一 flush 线程（SC） |
 | `pending<q>` | `UB_RING_FLUSH_BURST` | 单线程数组 | 唯一 flush 线程 | 同一 flush 线程 |
 
-- `data_e<pi>` 是 provider `pi` 的 exclusive slice 空闲表。
-- `shrd_e<pi>` 是 provider `pi` 的 shared slice 空闲表，供其他 TX 路径借用。
-- 每个 lcore 对每个 provider 只有一份 `alloc_cache`：既缓存 exclusive
-  元素，也缓存**目的 provider** 的 shared 元素。exclusive 通过
-  `rte_ring_mc_dequeue_burst()` 一次 refill 512 个；shared 复用同一份
-  cache，但一次只 refill 64 个，避免把一个可借用的批次长期压在一个
-  lcore 上。
-- 其他 provider 的 shared buffer 保持无 cache：`alloc_buf_shared()` 每次用
+- `data_e<pi,q>` 是 provider `pi` 的第 `q` 个 queue 的 exclusive 份额。
+  provider 的 exclusive slice 按它自己的 `nb_queues` 连续、尽量均匀地
+  切分；每个 queue 只由目标该 queue 的 sender 分配。
+- `shrd_e<pi>` 是 provider `pi` 的 shared slice 空闲表，仍然全局共享，
+  不按 queue 拆分。
+- **exclusive 没有 alloc cache**：每个 queue 只有一个 sender 消费，直接
+  从该 queue 的 `data_e<pi,q>` `rte_ring_mc_dequeue()` 取一个元素。
+- 目的 provider 的 shared 仍有一份 per-lcore 小 cache，一次 refill 64 个；
+  其他 provider 的 shared 无 cache：`alloc_buf_shared()` 每次用
   `rte_ring_mc_dequeue()` 直接从 `shrd_e<pi>` 取一个元素，避免借来的
   buffer 搁浅在不相关的 lcore 上。
-- PMD 借用顺序：目标 provider 的 exclusive -> 目标 provider 的 shared
-  （复用 exclusive cache，小批量 refill） -> 其他任意 provider 的 shared
-  （无 cache）。所有 provider 的 chunk 几何必须一致，因此借用时不再逐个
-  比较 stride。
+- PMD 借用顺序：目标 queue 的 exclusive -> 目标 provider 的 shared
+  （独立 shared cache，小批量 refill） -> 其他任意 provider 的 shared
+  （无 cache）。不会借用同一 provider 其他 queue 的 exclusive 份额。
+  所有 provider 的 chunk 几何必须一致，因此借用时不再逐个比较 stride。
 - `stx<q>` 与 `pending<q>` 都只由每 queue 唯一的 flush 线程访问；
   `pending` 是线性 FIFO，未发送的尾部留在数组里，下一轮从 `head`
   继续发送，不再重新入队。
 - ub_ring 的 `return_burst()` 不做重试、不保存 pending：只尝试一次并
   返回实际接收的数量；未接收的尾部由调用方负责重试。
-- user 侧归还直接按 owner/slice 回到 `data_e`/`shrd_e`，不需要 pending：
-  这两个 ring 的容量按各自 slice 的 buffer 总数配置，正常归还一定有
-  空位；如果 user 侧 ring full，说明重复归还或 owner/slice 错误。
+- user 侧归还直接按 owner/slice/queue 回到 `data_e<pi,q>`/`shrd_e`，不需要
+  pending：这些 ring 的容量按各自 queue/slice 的 buffer 总数配置，正常
+  归还一定有空位；如果 user 侧 ring full，说明重复归还或 owner/slice
+  错误。
 
 ### 4.3 dummy mempool / 应用 RX mempool
 
@@ -167,8 +169,10 @@ PMD 对 user handle 的 `rte_eth_rx_queue_setup()` 直接返回 `-EINVAL`，
      重启后重新握手），此时直接拒绝握手；
    - metadata 版本或拓扑不匹配直接失败，避免 stale shm 被误用。
 3. **ub_ring 初始化本地资源**
-   - user：为每个 provider 创建 `data_e`/`shrd_e`，写 ownership header，
-     按 `data_shared_ratio` 拆分 exclusive/shared slice；
+   - user：为每个 provider 的**每个 queue** 创建 `data_e<pi,q>`，再创建
+     一个 `shrd_e<pi>`；写 ownership header，按 `data_shared_ratio` 拆分
+     exclusive/shared slice，再把 exclusive slice 按 `nb_queues` 连续
+     切分成 queue 份额；
    - provider：建立自己 `rx[q]` 的本地视图。
 4. **phase 2：DATA_RING_READY**
    - 本地数据环填充完成后调用 `rte_ub_dsm_set_data_ready()`；
@@ -182,8 +186,8 @@ client（user）需要 `ns + nf + 1` 个 worker lcore：
 | lcore | 线程 | 工作 |
 |---|---|---|
 | `lc[0..nf-1]` | flush_worker × nf | 每个 flush 线程独占一组 queue：`stx[q]` SC 出队 -> `pending[q]` -> provider `rx[q]` SP 入队；remote ring 满时尾部留在 `pending[q]`，下一轮从 `head` 重试 |
-| `lc[nf]` | collect_worker | 唯一 collect 线程：遍历本 user 的 request ring 槽位，SC 出队 `{pi,off}`，按 owner/slice 分组后 MP 入 `data_e<pi>` 或 `shrd_e<pi>` |
-| `lc[nf+1+s]` | sender s | `alloc_buf()`/`alloc_buf_shared()` 取 buffer -> PMD `enc()` 拷贝到 shm -> `mp_send_burst()` 入 `stx[q]` |
+| `lc[nf]` | collect_worker | 唯一 collect 线程：遍历本 user 的 request ring 槽位，SC 出队 `{pi,off}`，按 owner/slice/queue 分组后 MP 入 `data_e<pi,q>` 或 `shrd_e<pi>` |
+| `lc[nf+1+s]` | sender s | 对该 sender 的每个目标 queue：`alloc_buf(q)` 取该 queue 的 exclusive buffer，或 `alloc_buf_shared()` 取 shared -> PMD `enc()` 拷贝到 shm -> `mp_send_burst()` 入 `stx[q]` |
 
 server（provider）需要 `nq + 1` 个 lcore：
 
@@ -195,7 +199,9 @@ server（provider）需要 `nq + 1` 个 lcore：
 队列分配：
 
 - sender：`ns <= tq` 时连续分块；`ns > tq` 时多个 sender 共享 `s % tq`
-  个 queue（每个 queue 的 SP 契约由 PMD/应用保证）。
+  个 queue。**只有每个 queue 恰好一个 sender 时，queue 的 exclusive
+  份额才等价于该 sender 的私有内存**；多个 sender 共用 queue 时共享该
+  queue 的 `data_e<pi,q>`。
 - flush：`nf <= tq` 时连续分块，每 queue 只属于一个 flush 线程；多出的
   flush 线程空转。
 - collect：固定一个线程，不再按节点拆分 fetch。
@@ -204,7 +210,7 @@ server（provider）需要 `nq + 1` 个 lcore：
 
 ```text
 sender
-  -> alloc_buf / alloc_buf_shared          (data_e / shrd_e, MC)
+  -> alloc_buf(q) / alloc_buf_shared       (data_e<pi,q> / shrd_e)
   -> PMD enc() 写入 chunk                   (chunk_base + off + 64)
   -> mp_send_burst(stx[q])                  (MP/SC)
 flush
@@ -220,18 +226,18 @@ provider drain
   -> return_burst()                         (SP, user request[i])
 user collect
   -> request_ring_from(peer)                (SC)
-  -> MP enqueue 到 data_e / shrd_e          (回到 sender 的 alloc 路径)
+  -> MP enqueue 到 data_e<pi,q> / shrd_e    (按 offset 反推 queue)
 ```
 
 buffer 所有权：
 
 | 阶段 | 位置 | 持有者 |
 |---|---|---|
-| 空闲 | `data_e`/`shrd_e`，exclusive 还可能在 per-lcore alloc cache | user |
+| 空闲 | `data_e<pi,q>`/`shrd_e`（exclusive 无 cache） | user |
 | 发送中 | `stx` -> provider `rx` | user -> provider |
 | 处理中 | provider worker 的 mbuf | provider |
 | 归还中 | dummy pool -> user `request` | provider -> user |
-| 回到空闲 | `data_e`/`shrd_e` | user |
+| 回到空闲 | `data_e<pi,q>`/`shrd_e` | user |
 
 ## 8. 并发契约
 
@@ -239,7 +245,8 @@ buffer 所有权：
 |---|---|---|---|
 | provider `rx[q]` | SP/SC | 该 queue 的唯一 flush 线程 | 该 queue 的唯一 provider worker |
 | user `request[i]` | SP/SC | provider `i` 的唯一 drain 线程 | 唯一 collect 线程 |
-| `data_e<pi>` / `shrd_e<pi>` | MP/MC | collect + free_buf + TX 失败回退 | 多个 alloc_buf |
+| `data_e<pi,q>` | MP/MC | collect + free_buf + TX 失败回退 | 该 queue 的唯一 alloc_buf |
+| `shrd_e<pi>` | MP/MC | collect + free_buf | 多个 alloc_buf_shared |
 | `stx[q]` | MP/SC | 多个 sender | 每 queue 唯一 flush 线程 |
 | `pending[q]` | 单线程数组 | 唯一 flush 线程 | 同一 flush 线程 |
 | PMD `ret_pending` | 单线程数组 | 唯一 drain 线程 | 同一 drain 线程 |
@@ -251,10 +258,14 @@ buffer 所有权：
    按 queue 独占划分。
 2. user request ring 的 SP 生产者必须是该 provider 的唯一 drain 线程；
    `return_buf()` 在 provider 侧不能由多个线程并发调用。
-3. `data_e`/`shrd_e` 的生产者可以有多个（collect、free_buf、TX 失败回退），
-   所以使用 MP enqueue；消费者使用 MC dequeue。
+3. `data_e<pi,q>`/`shrd_e` 的生产者可以有多个（collect、free_buf、TX
+   失败回退），所以使用 MP enqueue；`data_e<pi,q>` 的消费者必须是目标
+   该 queue 的唯一 sender，`shrd_e` 可以被多个 sender MC dequeue。
 4. collect 线程只能有一个；它同时是 request ring 的唯一消费者和各 data
    ring 的 MP 生产者。
+5. 每个 queue 只有一个 sender 时，exclusive 内存按 queue 隔离；多个
+   sender 共用一个 queue 时，它们共享该 `data_e<pi,q>`，不再有线程级
+   隔离。
 
 ## 9. 边界与失败处理
 
@@ -280,8 +291,12 @@ buffer 所有权：
 - provider 的 `return_burst()` 只尝试一次并返回实际接收数量；未接收的
   尾部由 PMD 的 `ret_pending` 保存，下一次先排空。pending 非空时 drain
   停止从 dummy pool 取新 buffer，避免丢 buffer。
-- user 的 `return_burst()` 不设 pending；`data_e`/`shrd_e` 的容量保证
-  正常归还不会满。
+- user 的 `return_burst()` 不设 pending；`data_e<pi,q>`/`shrd_e` 的容量
+  保证正常归还不会满。
+- provider 的 exclusive slice 按自己的 `nb_queues` 均分；不同 provider
+  的 queue 份额可以不同（例如 8G/8q = 1G/q，8G/4q = 2G/q）。
+- queue 的 exclusive 用尽后，PMD 仍按 shared fallback 取 buffer，因此
+  一个 sender 的**独占**上限是 queue 份额，但总使用量还可能包含 shared。
 - user handle 是 TX-only：没有 dummy pool，也不需要 RX mempool；
   provider handle 是 RX-only。
 - `rte_ub_ring_fini()` 不负责把在途 buffer 全部归还；应在停止 sender /

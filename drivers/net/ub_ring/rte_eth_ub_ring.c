@@ -200,10 +200,11 @@ static void *enc(struct rte_mbuf *m, uint32_t pi_pref,
 	uint32_t need = RTE_ALIGN_CEIL(hdr + m->data_off + m->data_len, 64);
 
 	/*
-	 * Try the target provider's EXCLUSIVE slice first, then its SHARED
-	 * slice (buffers it marked borrowable at init). The target's shared
-	 * allocation reuses the same per-lcore cache as its exclusive slice,
-	 * with a smaller refill. If both are empty, borrow any OTHER
+	 * Try the target queue's EXCLUSIVE share first, then the target
+	 * provider's SHARED slice (buffers it marked borrowable at init).
+	 * The shared allocation uses a dedicated per-lcore shared cache,
+	 * with a smaller refill; exclusive allocation is direct from the
+	 * per-queue data ring. If both are empty, borrow any OTHER
 	 * provider's shared slice: a hot queue sending to B may therefore
 	 * borrow A/C/D's shared buffers. Those foreign borrows are uncached
 	 * so they cannot be stranded on a lcore that never targets their
@@ -220,10 +221,10 @@ static void *enc(struct rte_mbuf *m, uint32_t pi_pref,
 
 	if (avail < need)
 		return NULL;
-	buf = rte_ub_ring_alloc_buf(h, pi);
+	buf = rte_ub_ring_alloc_buf(h, rq->queue_id);
 	if (!buf)
-		/* destination provider's shared slice: reuse its exclusive
-		 * per-lcore cache with a smaller refill */
+		/* destination provider's shared slice: dedicated per-lcore
+		 * shared cache, small refill */
 		buf = rte_ub_ring_alloc_buf_shared_cached(h, pi);
 	if (!buf) {
 		for (uint32_t c = 0; c < UB_RING_MAX_NODES; c++) {
@@ -314,9 +315,9 @@ static void *enc(struct rte_mbuf *m, uint32_t pi_pref,
 
 /* free an ENCODED buffer chain: head elem = packed {pi, off}; the
  * remaining links live in each shm segment's header next field
- * (packed {pi, off} or 0). Every segment goes back to the SENDER's
- * per-lcore alloc cache (not the data ring) — a failed burst's
- * buffers are reused by the next alloc_buf on this lcore. */
+ * (packed {pi, off} or 0). Every segment goes back to its owner's
+ * queue data ring (exclusive) or the shared ring; there is no exclusive
+ * allocation cache. */
 static void
 free_enc_chain(struct rte_ub_ring_handle *h, void *elem)
 {

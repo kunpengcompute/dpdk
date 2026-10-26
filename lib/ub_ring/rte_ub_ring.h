@@ -189,7 +189,8 @@ rte_ub_ring_provider_init(const struct rte_ub_dsm_provider_cfg *cfg);
  *
  * Exactly one user endpoint is supported. Its own rx_ring_count may be
  * 0 (demo2 configures 0); it reads each provider's queue count from its
- * meta.
+ * meta. The provider's EXCLUSIVE slice is split into one contiguous data
+ * ring per provider queue; the SHARED slice remains one ring per provider.
  *
  * @param cfg  user config (common geometry).
  * @return handle on success, NULL on error
@@ -257,17 +258,25 @@ uint32_t rte_ub_ring_get_total_queues(struct rte_ub_ring_handle *h);
 uint32_t rte_ub_ring_get_total_bufs(struct rte_ub_ring_handle *h);
 
 /**
- * Allocate a buffer from a provider's EXCLUSIVE slice (user only).
- * Returns the app-visible pointer: element base + 64B ownership
- * header (see ub_ring_buf_hdr()).
+ * Allocate a buffer from a queue's EXCLUSIVE share (user only).
  *
- * The per-lcore cache is shared with rte_ub_ring_alloc_buf_shared_cached(),
- * so a cached element may belong to either slice of the same provider;
- * the slice is encoded in the packed element and the free path routes it
- * accordingly.
+ * @param queue_id global queue id, as returned by
+ *        rte_ub_ring_get_queue_mapping() or in 0..get_total_queues()-1.
+ *        The queue's provider owns the buffer; the queue's data ring is
+ *        sized by that provider's exclusive slice divided by its queue
+ *        count.
+ *
+ * Each provider queue has exactly one sender/allocator, so there is no
+ * exclusive allocation cache: one element is taken directly from that
+ * queue's data ring per call. The caller must not call this for the same
+ * queue from two threads concurrently.
+ *
+ * Returns the app-visible pointer (element base + 64B ownership header),
+ * or NULL when this queue's exclusive share is empty. The caller may then
+ * fall back to shared allocation.
  */
 void *rte_ub_ring_alloc_buf(struct rte_ub_ring_handle *h,
-			    uint32_t provider_node_index);
+			    uint32_t queue_id);
 
 /**
  * Allocate a buffer from a provider's SHARED slice (user only), WITHOUT
@@ -283,10 +292,11 @@ void *rte_ub_ring_alloc_buf_shared(struct rte_ub_ring_handle *h,
 
 /**
  * Allocate a buffer from the DESTINATION provider's SHARED slice (user
- * only) through the same per-lcore cache used by that provider's
- * exclusive slice. The cache is bulk-refilled from the shared ring with a
- * smaller batch than the exclusive refill (currently 64 vs 512), so a TX
- * lcore does not park a large batch of borrowable buffers.
+ * only) through a dedicated per-lcore shared cache. The cache is
+ * bulk-refilled from the shared ring in small batches (currently 64) so a
+ * TX lcore does not park a large batch of borrowable buffers. It never
+ * holds exclusive elements: exclusive allocation is direct from the queue
+ * ring.
  *
  * Call this after rte_ub_ring_alloc_buf() fails. If the shared ring is
  * empty, returns NULL.
@@ -295,18 +305,19 @@ void *rte_ub_ring_alloc_buf_shared_cached(struct rte_ub_ring_handle *h,
 					  uint32_t provider_node_index);
 
 /**
- * Free a buffer back to its owning provider's local data ring (user).
- * Ownership is read from the buffer's 64B header (O(1), no node scan).
+ * Free a buffer back to its owning provider queue's local data ring
+ * (exclusive) or the shared ring (user). Ownership is read from the
+ * buffer's 64B header (O(1), no node scan).
  */
 void rte_ub_ring_free_buf(struct rte_ub_ring_handle *h, void *buf);
 
 /**
  * Return a FINAL packed {pi, offset} element to the appropriate free
  * list (user side). No 64B header read — the element already carries
- * the owning pi. Exclusive elements go to this lcore's alloc cache;
- * shared elements go directly back to the shared ring (the cache is only
- * a staging area for allocation, shared elements are never parked there
- * on the free path).
+ * the owning pi. Exclusive elements go directly to the data ring of the
+ * queue recovered from their offset; shared elements go to the shared
+ * ring. There is no exclusive allocation cache, so the historical
+ * function name does not imply caching.
  */
 void rte_ub_ring_free_elem_cached(struct rte_ub_ring_handle *h,
 				  void *elem);
@@ -317,8 +328,9 @@ void rte_ub_ring_free_elem_cached(struct rte_ub_ring_handle *h,
  *    the buffer's 64B header) and enqueued to the USER's request ring
  *    — the new return path (return ring is gone). The user's single
  *    collect lcore picks it up.
- *  - user handle: goes straight back to the owning provider's LOCAL
- *    data ring (MP, concurrent with collect).
+ *  - user handle: goes straight back to the owning provider queue's LOCAL
+ *    data ring (exclusive) or the shared ring (MP, concurrent with
+ *    collect).
  */
 void rte_ub_ring_return_buf(struct rte_ub_ring_handle *h, void *buf);
 
@@ -332,8 +344,8 @@ void rte_ub_ring_return_buf(struct rte_ub_ring_handle *h, void *buf);
  *
  * Provider handles: the caller is the drain path; keep the unsent tail in
  * a caller-owned staging array and drain it before pulling new buffers.
- * User handles: data_e/shrd_e are sized to their slice, so a valid return
- * normally enqueues the whole batch.
+ * User handles: per-queue data rings / shrd_e are sized to their share, so
+ * a valid return normally enqueues the whole batch.
  */
 uint16_t rte_ub_ring_return_burst(struct rte_ub_ring_handle *h, void **bufs,
 				  uint16_t nb);
@@ -341,9 +353,9 @@ uint16_t rte_ub_ring_return_burst(struct rte_ub_ring_handle *h, void **bufs,
 /**
  * Collect (single thread): SC-dequeue this endpoint's OWN request rings
  * (one slot per peer endpoint — the return path) and route the packed
- * {pi, offset} elements into pi's local data ring / shared ring,
- * grouped by (owner, slice) into one bulk MP enqueue per run. This is
- * the entire collect pipeline — the mid-ring two-stage design is gone.
+ * {pi, offset} elements into pi's per-queue data ring / shared ring,
+ * grouped by (owner, slice, queue) into one bulk MP enqueue per run. This
+ * is the entire collect pipeline — the mid-ring two-stage design is gone.
  *
  * @return number of buffers collected (0 = idle)
  */
