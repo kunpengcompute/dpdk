@@ -266,12 +266,12 @@ uint32_t rte_ub_ring_get_total_bufs(struct rte_ub_ring_handle *h);
  *        sized by that provider's exclusive slice divided by its queue
  *        count.
  *
- * Each provider queue has exactly one sender/allocator, so there is no
- * exclusive allocation cache: one element is taken directly from that
- * queue's data ring per call. The queue rings are MP/SC
- * (RING_F_SC_DEQ): collect/free paths may enqueue from multiple threads,
- * but only the allocating sender may dequeue. The caller must not call
- * this for the same queue from two threads concurrently.
+ * Each {provider, queue} has exactly one sender/allocator, so it has a
+ * single-owner allocation cache: a bulk dequeue of 512 fills it, then most
+ * calls are an array pop. The queue rings are MP/SC (RING_F_SC_DEQ):
+ * collect/free paths may enqueue from multiple threads, but only the
+ * owning sender may dequeue. The caller must not call this for the same
+ * queue from two threads concurrently.
  *
  * Returns the app-visible pointer (element base + 64B ownership header),
  * or NULL when this queue's exclusive share is empty. The caller may then
@@ -316,10 +316,9 @@ void rte_ub_ring_free_buf(struct rte_ub_ring_handle *h, void *buf);
 /**
  * Return a FINAL packed {pi, offset} element to the appropriate free
  * list (user side). No 64B header read — the element already carries
- * the owning pi. Exclusive elements go directly to the data ring of the
- * queue recovered from their offset; shared elements go to the shared
- * ring. There is no exclusive allocation cache, so the historical
- * function name does not imply caching.
+ * the owning pi. Exclusive elements go to the owning queue's single-owner
+ * allocation cache when called on that queue's sender lcore; otherwise
+ * they go to the queue's data ring. Shared elements go to the shared ring.
  */
 void rte_ub_ring_free_elem_cached(struct rte_ub_ring_handle *h,
 				  void *elem);

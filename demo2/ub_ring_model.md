@@ -98,7 +98,7 @@ chunk_stride   : UB_DSM_CHUNK_HDR_SIZE + ALIGN(chunk_elt_size, 64)
 
 | ring | 深度 | flags | 生产者 | 消费者 |
 |---|---|---|---|---|
-| `data_e<pi,q>` | `next_pow2(part_count + 1)` | MP/SC（`RING_F_SC_DEQ`） | collect、free_buf、TX 失败回退（MP） | 该 queue 的唯一 sender（SC） |
+| `data_e<pi,q>` | `next_pow2(part_count + 1)` | MP/SC（`RING_F_SC_DEQ`） | collect、free_buf（MP；TX 失败优先回 cache） | 该 queue 的唯一 sender（SC，经 per-queue cache） |
 | `shrd_e<pi>` | `chunk_count` | MP/MC（flags=0） | collect、free_buf（MP） | 多个 alloc_buf_shared（MC） |
 | `stx<q>` | `2 * chunk_count` | MP/SC（`RING_F_SC_DEQ`） | 多个 sender（MP） | 每 queue 唯一 flush 线程（SC） |
 | `pending<q>` | `UB_RING_FLUSH_BURST` | 单线程数组 | 唯一 flush 线程 | 同一 flush 线程 |
@@ -108,9 +108,11 @@ chunk_stride   : UB_DSM_CHUNK_HDR_SIZE + ALIGN(chunk_elt_size, 64)
   切分；每个 queue 只由目标该 queue 的 sender 分配。
 - `shrd_e<pi>` 是 provider `pi` 的 shared slice 空闲表，仍然全局共享，
   不按 queue 拆分。
-- **exclusive 没有 alloc cache**：每个 queue 只有一个 sender 消费，直接
-  从该 queue 的 `data_e<pi,q>` `rte_ring_sc_dequeue()` 取一个元素。
-  ring 是 MP/SC：collect/free 等生产路径仍然是 MP enqueue。
+- 每个 `{provider, queue}` 有一份 **single-owner alloc cache**：该 queue
+  的唯一 sender 第一次 `alloc_buf(q)` 时成为 owner，之后用
+  `rte_ring_sc_dequeue_burst()` 一次 refill 512 个，热路径从数组取；
+  cache 容量 1024，给 TX 失败回退留余量。ring 本身仍是 MP/SC：
+  collect/free 等生产路径是 MP enqueue，consumer 只有 owner sender。
 - 目的 provider 的 shared 仍有一份 per-lcore 小 cache，一次 refill 64 个；
   其他 provider 的 shared 无 cache：`alloc_buf_shared()` 每次用
   `rte_ring_mc_dequeue()` 直接从 `shrd_e<pi>` 取一个元素，避免借来的
@@ -124,10 +126,10 @@ chunk_stride   : UB_DSM_CHUNK_HDR_SIZE + ALIGN(chunk_elt_size, 64)
   继续发送，不再重新入队。
 - ub_ring 的 `return_burst()` 不做重试、不保存 pending：只尝试一次并
   返回实际接收的数量；未接收的尾部由调用方负责重试。
-- user 侧归还直接按 owner/slice/queue 回到 `data_e<pi,q>`/`shrd_e`，不需要
-  pending：这些 ring 的容量按各自 queue/slice 的 buffer 总数配置，正常
-  归还一定有空位；如果 user 侧 ring full，说明重复归还或 owner/slice
-  错误。
+- user 侧归还不设 pending：collect 按 owner/slice/queue 直接回
+  `data_e<pi,q>`/`shrd_e`；TX 失败在同 owner lcore 上优先回该 queue 的
+  cache，cache 满才回 ring。正常归还一定有空位；如果 ring full，说明
+  重复归还或 owner/slice 错误。
 
 ### 4.3 dummy mempool / 应用 RX mempool
 
@@ -234,7 +236,7 @@ buffer 所有权：
 
 | 阶段 | 位置 | 持有者 |
 |---|---|---|
-| 空闲 | `data_e<pi,q>`/`shrd_e`（exclusive 无 cache） | user |
+| 空闲 | `data_e<pi,q>`/`shrd_e`，exclusive 还可能在 per-queue cache | user |
 | 发送中 | `stx` -> provider `rx` | user -> provider |
 | 处理中 | provider worker 的 mbuf | provider |
 | 归还中 | dummy pool -> user `request` | provider -> user |
@@ -246,7 +248,8 @@ buffer 所有权：
 |---|---|---|---|
 | provider `rx[q]` | SP/SC | 该 queue 的唯一 flush 线程 | 该 queue 的唯一 provider worker |
 | user `request[i]` | SP/SC | provider `i` 的唯一 drain 线程 | 唯一 collect 线程 |
-| `data_e<pi,q>` | MP/SC | collect + free_buf + TX 失败回退 | 该 queue 的唯一 alloc_buf |
+| `data_e<pi,q>` | MP/SC | collect + free_buf + TX 失败 cache 溢出 | 该 queue 的唯一 alloc_buf（cache refill） |
+| per-`{pi,q}` data cache | 单 owner 数组 | 该 queue 的 alloc_buf（refill） + 同 lcore TX 失败回退 | 同 queue 的 alloc_buf |
 | `shrd_e<pi>` | MP/MC | collect + free_buf | 多个 alloc_buf_shared |
 | `stx[q]` | MP/SC | 多个 sender | 每 queue 唯一 flush 线程 |
 | `pending[q]` | 单线程数组 | 唯一 flush 线程 | 同一 flush 线程 |
@@ -260,13 +263,14 @@ buffer 所有权：
 2. user request ring 的 SP 生产者必须是该 provider 的唯一 drain 线程；
    `return_buf()` 在 provider 侧不能由多个线程并发调用。
 3. `data_e<pi,q>`/`shrd_e` 的生产者可以有多个（collect、free_buf、TX
-   失败回退），所以使用 MP enqueue；`data_e<pi,q>` 的消费者必须是目标
-   该 queue 的唯一 sender，`shrd_e` 可以被多个 sender MC dequeue。
+   失败 cache 溢出），所以使用 MP enqueue；`data_e<pi,q>` 的消费者必须
+   是目标该 queue 的唯一 sender，`shrd_e` 可以被多个 sender MC dequeue。
 4. collect 线程只能有一个；它同时是 request ring 的唯一消费者和各 data
    ring 的 MP 生产者。
-5. 每个 queue 只有一个 sender 时，exclusive 内存按 queue 隔离；多个
-   sender 共用一个 queue 时，它们共享该 `data_e<pi,q>`，不再有线程级
-   隔离。
+5. 每个 queue 只有一个 sender，exclusive 内存按 queue 隔离。per-queue
+   cache 只能由该 queue 的 owner sender 访问；其他 lcore 必须绕过 cache
+   直接走 ring，多个 sender 共用 queue 会破坏 SC 契约（demo2/demo3
+   拒绝 `ns > tq`）。
 
 ## 9. 边界与失败处理
 
