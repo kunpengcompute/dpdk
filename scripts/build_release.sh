@@ -5,10 +5,11 @@
 #   1) builds  DPDK 24.11.7-rc1 (with lib/ub_ring + drivers/net/ub_ring)
 #   2) installs DPDK into a NON-SYSTEM prefix  (default: <repo>/install)
 #      -> the system DPDK 23.11 in /usr/lib64 is left untouched
-#   3) builds  demo2 + demo3 + demo4 (client + server) against OUR libs
+#   3) builds  demo2 + demo3 + demo4 + demo5 (client + server / ub_mempool demo)
 #      -> pkg-config + RPATH make the demos load librte_*.so.25 from
 #         $PREFIX, never /usr/lib64 (demo2/demo4 also load
-#         librte_net_ub_ring via their PMD; demo3 does not use the PMD at all)
+#         librte_net_ub_ring via their PMD; demo3 does not use the PMD at all;
+#         demo5 uses the ub_mempool libs)
 #
 #  Prereqs (install once; the server has NO internet):
 #    meson >= 1.1, ninja, cmake, gcc, pkg-config, python3 + pyelftools
@@ -27,13 +28,22 @@ SRC_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 PREFIX="${PREFIX:-$SRC_DIR/install}"          # non-system install prefix
 BUILD_TYPE="release"
 BUILD_DIR="${BUILD_DIR:-$SRC_DIR/build-release}"      # DPDK meson build dir
-DEMO_BUILD_DIR="$SRC_DIR/demo2/build-release"         # demo2 cmake build dir
-DEMO3_BUILD_DIR="$SRC_DIR/demo3/build-release"        # demo3 cmake build dir
-DEMO4_BUILD_DIR="$SRC_DIR/demo4/build-release"        # demo4 cmake build dir
+DEMO_BUILD_DIR="${DEMO_BUILD_DIR:-$SRC_DIR/demo2/build-release}"   # demo2 cmake build dir
+DEMO3_BUILD_DIR="${DEMO3_BUILD_DIR:-$SRC_DIR/demo3/build-release}" # demo3 cmake build dir
+DEMO4_BUILD_DIR="${DEMO4_BUILD_DIR:-$SRC_DIR/demo4/build-release}" # demo4 cmake build dir
+DEMO5_BUILD_DIR="${DEMO5_BUILD_DIR:-$SRC_DIR/demo5/build-release}" # demo5 cmake build dir
 JOBS="$(nproc)"
 LIBDIR="lib"                                  # deterministic layout: $PREFIX/lib
 
 export PKG_CONFIG_PATH="$PREFIX/$LIBDIR/pkgconfig"
+
+# On the offline server /usr/include/ubs_mem.h is 0640 ubsmd:ubsmd and not
+# readable by the build user.  The readable staging copy lives under
+# /usr/local/ubs_mem/include; CPATH is searched before /usr/include and also
+# covers a stale build dir whose meson cache says has_header = YES.
+if [ -d /usr/local/ubs_mem/include ]; then
+    export CPATH="/usr/local/ubs_mem/include${CPATH:+:$CPATH}"
+fi
 
 say() { printf '\033[1;32m[build:%s] %s\033[0m\n' "$BUILD_TYPE" "$*"; }
 die() { printf '\033[1;31m[build:%s][ERROR] %s\033[0m\n' "$BUILD_TYPE" "$*" >&2; exit 1; }
@@ -55,7 +65,11 @@ say "    meson=$MESON_VER  ninja=$(ninja --version)  cmake=$(cmake --version | h
 say "==> [1/5] meson setup (buildtype=$BUILD_TYPE, prefix=$PREFIX, libdir=$LIBDIR)"
 MESON_OPTS=(--prefix="$PREFIX" --libdir="$LIBDIR" --buildtype=$BUILD_TYPE -Dplatform=generic)
 if [ -d "$BUILD_DIR" ]; then
-    meson setup --reconfigure "$BUILD_DIR" "$SRC_DIR" "${MESON_OPTS[@]}"
+    if ! meson setup --reconfigure "$BUILD_DIR" "$SRC_DIR" "${MESON_OPTS[@]}"; then
+        say "reconfigure failed (stale meson db?), recreating $BUILD_DIR"
+        rm -rf "$BUILD_DIR" || die "cannot remove $BUILD_DIR; set BUILD_DIR=... or remove it"
+        meson setup "$BUILD_DIR" "$SRC_DIR" "${MESON_OPTS[@]}"
+    fi
 else
     meson setup "$BUILD_DIR" "$SRC_DIR" "${MESON_OPTS[@]}"
 fi
@@ -77,14 +91,17 @@ PMD_DIR="$(dirname "$PMD_FILE")"
 say "    PMD installed: $PMD_DIR"
 
 # ------------------------------------------------ [4/5] build demos ---------
-say "==> [4/5] cmake build demo2 + demo3 + demo4 (fresh build dirs, avoids stale pkg-config cache)"
-rm -rf "$DEMO_BUILD_DIR" "$DEMO3_BUILD_DIR" "$DEMO4_BUILD_DIR"
+say "==> [4/5] cmake build demo2 + demo3 + demo4 + demo5 (fresh build dirs, avoids stale pkg-config cache)"
+rm -rf "$DEMO_BUILD_DIR" "$DEMO3_BUILD_DIR" "$DEMO4_BUILD_DIR" "$DEMO5_BUILD_DIR" ||
+    die "cannot remove demo build dirs; set DEMO*_BUILD_DIR=... or remove them"
 cmake -S "$SRC_DIR/demo2" -B "$DEMO_BUILD_DIR" -DCMAKE_BUILD_TYPE=Release
 cmake --build "$DEMO_BUILD_DIR" -j"$JOBS"
 cmake -S "$SRC_DIR/demo3" -B "$DEMO3_BUILD_DIR" -DCMAKE_BUILD_TYPE=Release
 cmake --build "$DEMO3_BUILD_DIR" -j"$JOBS"
 cmake -S "$SRC_DIR/demo4" -B "$DEMO4_BUILD_DIR" -DCMAKE_BUILD_TYPE=Release
 cmake --build "$DEMO4_BUILD_DIR" -j"$JOBS"
+cmake -S "$SRC_DIR/demo5" -B "$DEMO5_BUILD_DIR" -DCMAKE_BUILD_TYPE=Release
+cmake --build "$DEMO5_BUILD_DIR" -j"$JOBS"
 
 # ------------------------------------------------ [5/5] verify linkage ------
 say "==> [5/5] verify demo2 links OUR DPDK (24.11.7-rc1), not the system one (23.11)"
@@ -96,6 +113,8 @@ echo "    --- ldd (librte/ubsm lines): demo3 client (no rte_net_ub_ring expected
 ldd "$DEMO3_BUILD_DIR/client" | grep -E 'librte|ubsm' || true
 echo "    --- ldd (librte/ubsm lines): demo4 client (pcap replay, uses PMD) ---"
 ldd "$DEMO4_BUILD_DIR/client" | grep -E 'librte|ubsm' || true
+echo "    --- ldd (librte/ubsm lines): demo5 ub_mempool_demo ---"
+ldd "$DEMO5_BUILD_DIR/ub_mempool_demo" | grep -E 'librte|ubsm' || true
 echo "    --- RPATH/RUNPATH ---"
 readelf -d "$DEMO_BUILD_DIR/client" | grep -E 'RPATH|RUNPATH' || true
 
@@ -106,6 +125,7 @@ printf '%s\n' \
     "  demo2 binaries: $DEMO_BUILD_DIR/client  $DEMO_BUILD_DIR/server" \
     "  demo3 binaries: $DEMO3_BUILD_DIR/client  $DEMO3_BUILD_DIR/server  (ring index only, no mbuf/PMD)" \
     "  demo4 binaries: $DEMO4_BUILD_DIR/client  $DEMO4_BUILD_DIR/server  (pcap packet replay)" \
+    "  demo5 binary  : $DEMO5_BUILD_DIR/ub_mempool_demo  (ub_mempool multi-node)" \
     "" \
     "Run (as root; UB devices already loaded, no hugepages needed):" \
     "  demo2: cd $DEMO_BUILD_DIR; ./server --no-huge -l 1-6 --nq=4 [--pn=master] [--un=worker1] [--time=10]" \
@@ -114,6 +134,14 @@ printf '%s\n' \
     "         ./client --no-huge -l 1-6 --ns=2 [--pn=master] [--un=worker1] [--time=10]" \
     "  demo4: cd $DEMO4_BUILD_DIR; ./server --no-huge -l 1-6 --nq=4 [--pn=master] [--un=worker1] [--time=10]" \
     "         ./client --no-huge -l 1-6 --ns=2 --pcap=traffic.pcap [--bw=1000] [--pn=master] [--un=worker1] [--time=10]" \
+    "  demo5: run one process on EACH node; --pn is the full host list (replace <node1>,<node2>):" \
+    "         cd $DEMO5_BUILD_DIR; ./ub_mempool_demo --no-huge -l 1-6 --pn=<node1>,<node2> \\" \
+    "             --queues=4 --tx-threads=2 --rx-threads=2 --time=30" \
     "" \
-    "client/server carry an RPATH to $PREFIX, so they resolve librte_*.so.25 from" \
-    "$PREFIX (demo2 and demo4 additionally pull librte_net_ub_ring.so) and never from /usr/lib64."
+    "Debug build: ./scripts/build_debug.sh; then gdb on demo5, e.g.:" \
+    "  gdb --args $SRC_DIR/demo5/build-debug/ub_mempool_demo --no-huge -l 1-6 \\" \
+    "      --pn=<node1>,<node2> --queues=4 --tx-threads=2 --rx-threads=2 --time=30" \
+    "  (gdb) set pagination off; break rte_ub_mempool_create; run" \
+    "" \
+    "client/server/demo5 carry an RPATH to $PREFIX, so they resolve librte_*.so.25 from" \
+    "$PREFIX (demo2/demo4/demo5 additionally pull librte_net_ub_ring or librte_ub_mempool) and never from /usr/lib64."
