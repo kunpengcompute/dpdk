@@ -1,0 +1,11 @@
+DPDK_25 {
+	global:
+
+	rte_ub_mempool_elt_size;
+	rte_ub_mempool_create;
+	rte_ub_mempool_is_master;
+	rte_ub_mempool_run;
+	rte_ub_mempool_fini;
+
+	local: *;
+};
