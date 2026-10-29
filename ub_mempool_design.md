@@ -17,7 +17,7 @@
 - 选主在**新库**内完成：`mem_init` 读 `ub_dsm` meta 的 `nb_providers` / `endpoint_index` / `is_provider`，计算并缓存；`rte_ub_mempool_is_master(mp)` 查缓存。`ub_dsm` 不新增 master API。
 - **所有线程由应用管理**：producer/consumer、master 的 `run` 线程；库不创建线程。应用创建线程并调用 `rte_ub_mempool_run(mp)`。
 - `run` **无参数**；单次调用遍历所有 EP request ring 一次；返回处理请求数，异常返回负值；应用线程循环调用，空闲时自行 `rte_pause` / sleep。
-- `mem_fini` 置 stop flag 并等待 `run` 退出；不单独提供 `mem_stop`。
+- `rte_ub_mempool_stop(mp)` 置 stop flag，让阻塞在 ALLOC 等 response 的 worker 返回 `-ESHUTDOWN`；应用在 join worker **之前**调用它，然后再调 `rte_ub_mempool_fini(mp)`（fini 置 stop、等 `run` 退出、归还块并释放）。不单独提供 `mem_stop` 之外的生命周期接口。
 
 ---
 
@@ -207,6 +207,7 @@ struct ub_ctrl_msg {
 - 应用：`rte_ub_dsm_provider_init` + `set_data_ready` / `wait_all_data_ready`（phase 2）→ `rte_ub_mempool_create`（校验 meta 的 `chunk_elt_size`）。
 - `mem_init`：算 master；master 写 header / 建 free list / 建 UB pool；slave 建 UB pool。
 - 应用：`is_master` 为真 → 起线程跑 `rte_ub_mempool_run`；创建 `rte_ub_mempool_ring`；起 producer/consumer；send/recv。
+- 应用 shutdown 顺序：`rte_ub_mempool_stop(mp)` → join 所有 worker → `rte_ub_mempool_fini(mp)` → 销毁 ring → `rte_ub_dsm_fini()`。`stop` 可以在 signal handler 里调用，只置 atomic flag。
 - `mem_fini`（v1 简单版）：
   - 应用必须先 join 所有 worker，保证没有线程在 `get/put` 里；库不做 outstanding ALLOC reconcile、不发 CANCEL，这些约束写进接口注释；
   - flush 所有 lcore 的 native cache：`lcore 0..RTE_MAX_LCORE-1`，`rte_mempool_default_cache(mp, lcore)` + `rte_mempool_cache_flush(cache, mp)`；master 在置 stop **之前** flush（自己的 FREE 还要靠 `run` 处理），slave 在返回前 flush（master 的 `run` 仍活着）；
@@ -236,7 +237,7 @@ struct ub_ctrl_msg {
 | `rte_ring_free_count` 预检查 | **不调用；`rte_ring_enqueue_burst` 返回 m 为准** |
 | `send_burst` 失败回退整批 / 保留 raw | **转换成功部分 + 剩余输入（raw/UB）一起发；只消费入队 m；n-m 输入留调用者；预复制 UB free** |
 | pending FREE / pending response | **v1 不做 pending；FREE ring 满 retry；response ring 满 block** |
-| `mem_stop` | **`mem_fini` 置 stop 并等待** |
+| `mem_stop` 被移除，`fini` 才置 stop | **恢复 `rte_ub_mempool_stop()`：先 stop、join worker，再 `fini` 释放** |
 | `run` 带 budget 参数 | **`run` 无参数；内部 `UB_MEM_RUN_BURST` 64** |
 | `get_count` 包含 master free | **只报本地** |
 | 单锁保护本地状态 | **`state_lock` + `req_lock` + `alloc_lock` 三把锁** |
@@ -297,3 +298,4 @@ struct ub_ctrl_msg {
   - `--tx-lcores=` / `--rx-lcores=` / `--run-lcore=`（demo2 风格：EAL `-l` 指定可用 lcore，再用这些参数指定谁工作；不指定则按 enabled lcore 顺序分配）；
   - `--time=S`、`--region=`、`--prefix=`、`--socket=`、`--numa=`、`--chunks=`、`--data-room=`、`--priv-size=`、`--cache-size=`、`--raw`（copy=false）/ 默认 copy=true。
 - Demo 只做内存池/队列压测与内容校验，不绑定真实 NIC；TX 用本地 raw mbuf 池生成包，RX 校验 sequence/len 后 free。
+- Ctrl-C：signal handler 调 `rte_ub_mempool_stop()`；worker 从阻塞的 ALLOC 返回 `-ESHUTDOWN`，join 后 `fini`。如果还在 `ub_dsm` 握手阶段（还没有 pool），直接 `_exit(130)`，避免卡在 1800s 握手等待。
