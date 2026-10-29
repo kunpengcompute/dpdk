@@ -45,11 +45,22 @@
 #define DEMO_MAX_PAYLOAD 2048U
 
 static volatile sig_atomic_t g_running = 1;
+static struct rte_mempool *volatile g_mp;
 
 static void on_sigint(int sig)
 {
+	struct rte_mempool *mp;
+
 	(void)sig;
 	g_running = 0;
+	mp = g_mp;
+	if (mp != NULL) {
+		rte_ub_mempool_stop(mp);
+		return;
+	}
+	/* No pool yet: we are still in ub_dsm init/phase 2, which may wait
+	 * for an absent peer.  Do not let Ctrl-C hang there. */
+	_exit(130);
 }
 
 /* ---- app-option parsing before rte_eal_init (demo2 pattern) ---- */
@@ -563,6 +574,7 @@ main(int argc, char **argv)
 			rte_errno, rte_strerror(rte_errno));
 		goto out;
 	}
+	g_mp = mp;
 	int is_master = rte_ub_mempool_is_master(mp);
 
 	printf("endpoint %u/%u, %s\n", rte_ub_dsm_get_endpoint_index(h),
@@ -667,6 +679,8 @@ main(int argc, char **argv)
 			rte_delay_us_sleep(100000);
 	}
 	g_running = 0;
+	if (mp != NULL)
+		rte_ub_mempool_stop(mp);
 
 	for (uint32_t t = 0; t < tx_threads; t++)
 		rte_eal_wait_lcore(tx_lc[t]);
@@ -675,25 +689,16 @@ main(int argc, char **argv)
 	tx_launched = 0;
 	rx_launched = 0;
 
-	/* Give slaves time to return their blocks before the master's
-	 * scheduler goes away; v1 assumes a coordinated lifecycle. */
-	if (is_master && drain_wait != 0) {
-		uint64_t drain_end = rte_rdtsc() +
-			(uint64_t)drain_wait * rte_get_tsc_hz();
-
-		if (run_on_lcore) {
-			while (rte_rdtsc() < drain_end)
-				rte_delay_us_sleep(100000);
-		} else {
-			while (rte_rdtsc() < drain_end)
-				rte_ub_mempool_run(mp);
-		}
-	}
+	/* Give slaves time to enqueue their final FREE messages; the master's
+	 * run() is already stopped, so rte_ub_mempool_fini() drains them. */
+	if (is_master && drain_wait != 0)
+		rte_delay_us_sleep((uint64_t)drain_wait * 1000000U);
 
 	for (uint32_t q = 0; q < queues; q++) {
 		rte_ub_mempool_ring_destroy(rings[q]);
 		rings[q] = NULL;
 	}
+	g_mp = NULL;
 	rte_ub_mempool_fini(mp);
 	mp = NULL;
 	if (run_launched) {
@@ -718,6 +723,7 @@ out:
 			}
 	}
 	if (mp != NULL) {
+		g_mp = NULL;
 		rte_ub_mempool_fini(mp);
 		mp = NULL;
 	}
