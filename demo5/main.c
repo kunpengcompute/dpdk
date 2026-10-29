@@ -1,0 +1,747 @@
+/* SPDX-License-Identifier: BSD-3-Clause
+ *
+ * ub_mempool demo: one process per provider node, provider-only ub_dsm,
+ * one ub_mempool, N ub_mempool_rings.  TX threads generate raw mbufs and
+ * send them (optionally copying into UB chunks); RX threads receive,
+ * verify and free them.  A TX thread that owns multiple queues broadcasts
+ * the same packet content to each of its queues.
+ *
+ * Run (one process on each node, same --pn/--prefix/--region):
+ *   ./ub_mempool_demo --no-huge -l 1-8 --pn=n1,n2 --queues=4 \
+ *       --tx-threads=2 --rx-threads=2 --time=10
+ *
+ * Thread selection follows demo2's model: EAL -l selects usable lcores;
+ * --tx-lcores/--rx-lcores/--run-lcore then select who works.  If the
+ * lcore lists are omitted, enabled non-main lcores are assigned in order
+ * (tx first, then rx).  If --run-lcore is omitted, the main lcore runs
+ * rte_ub_mempool_run() on the master.
+ */
+#include <errno.h>
+#include <signal.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+
+#include <rte_cycles.h>
+#include <rte_eal.h>
+#include <rte_errno.h>
+#include <rte_launch.h>
+#include <rte_lcore.h>
+#include <rte_malloc.h>
+#include <rte_mbuf.h>
+#include <rte_mempool.h>
+#include <rte_pause.h>
+#include <rte_ring.h>
+
+#include <rte_ub_dsm.h>
+#include <rte_ub_mempool.h>
+#include <rte_ub_mempool_ring.h>
+
+#define BS 32
+#define DEMO_MAX_QUEUES 64
+#define DEMO_MAGIC 0x55424d50U /* "UBMP" */
+#define DEMO_MAX_PAYLOAD 2048U
+
+static volatile sig_atomic_t g_running = 1;
+
+static void on_sigint(int sig)
+{
+	(void)sig;
+	g_running = 0;
+}
+
+/* ---- app-option parsing before rte_eal_init (demo2 pattern) ---- */
+
+static uint32_t app_opt_uint(int *argc, char **argv, const char *opt,
+			     uint32_t def)
+{
+	for (int i = 1; i < *argc; i++) {
+		size_t l = strlen(opt);
+
+		if (strncmp(argv[i], opt, l) == 0 && argv[i][l] == '=') {
+			char *end = NULL;
+			unsigned long v = strtoul(argv[i] + l + 1, &end, 0);
+
+			for (int j = i; j < *argc - 1; j++)
+				argv[j] = argv[j + 1];
+			(*argc)--;
+			i--;
+			if (end && *end == '\0')
+				return (uint32_t)v;
+			return def;
+		}
+	}
+	return def;
+}
+
+static const char *app_opt_str(int *argc, char **argv, const char *opt,
+			       const char *def)
+{
+	for (int i = 1; i < *argc; i++) {
+		size_t l = strlen(opt);
+
+		if (strncmp(argv[i], opt, l) == 0 && argv[i][l] == '=') {
+			const char *v = argv[i] + l + 1;
+
+			for (int j = i; j < *argc - 1; j++)
+				argv[j] = argv[j + 1];
+			(*argc)--;
+			return v;
+		}
+	}
+	return def;
+}
+
+static int app_opt_strs(int *argc, char **argv, const char *opt,
+			const char **out, int maxn, const char *def)
+{
+	int n = 0;
+
+	for (int i = 1; i < *argc; i++) {
+		size_t l = strlen(opt);
+
+		if (strncmp(argv[i], opt, l) == 0 && argv[i][l] == '=') {
+			char *copy = strdup(argv[i] + l + 1);
+			char *save = copy;
+
+			for (char *t = strtok_r(copy, ",", &save);
+			     t && n < maxn; t = strtok_r(NULL, ",", &save))
+				out[n++] = strdup(t);
+			free(copy);
+			for (int j = i; j < *argc - 1; j++)
+				argv[j] = argv[j + 1];
+			(*argc)--;
+			i--;
+		}
+	}
+	if (n == 0) {
+		out[0] = def;
+		return 1;
+	}
+	return n;
+}
+
+static int parse_lcore_list(const char *csv, unsigned *out, int maxn)
+{
+	char *copy = strdup(csv);
+	char *save = copy;
+	int n = 0;
+
+	for (char *t = strtok_r(copy, ",", &save);
+	     t && n < maxn; t = strtok_r(NULL, ",", &save)) {
+		char *end = NULL;
+		unsigned long v = strtoul(t, &end, 0);
+
+		if (!end || *end != '\0') {
+			n = -1;
+			break;
+		}
+		out[n++] = (unsigned)v;
+	}
+	free(copy);
+	return n;
+}
+
+/* ---- packet format ---- */
+
+struct demo_pkt {
+	uint64_t seq;
+	uint32_t src;
+	uint32_t magic;
+};
+
+static void
+fill_payload(uint8_t *buf, uint32_t len, uint64_t seq, uint32_t src)
+{
+	struct demo_pkt p = { .seq = seq, .src = src, .magic = DEMO_MAGIC };
+
+	memcpy(buf, &p, sizeof(p));
+	for (uint32_t i = sizeof(p); i < len; i++)
+		buf[i] = (uint8_t)(seq + i);
+}
+
+/* ---- workers ---- */
+
+struct tx_arg {
+	struct rte_mempool *raw_mp;
+	struct rte_ub_mempool_ring **rings;
+	uint32_t *qids;
+	uint32_t nq;
+	uint32_t tx_id;
+	uint32_t payload;
+	int copy;
+	uint64_t seq;
+};
+
+struct rx_arg {
+	struct rte_ub_mempool_ring **rings;
+	uint32_t *qids;
+	uint32_t nq;
+	uint32_t rx_id;
+	uint32_t payload;
+};
+
+static int
+tx_worker(void *a)
+{
+	struct tx_arg *tx = a;
+	uint8_t tmpl[DEMO_MAX_PAYLOAD];
+	uint64_t hz = rte_get_tsc_hz(), last = rte_rdtsc();
+	uint64_t sent = 0;
+
+	while (g_running) {
+		struct rte_mbuf *pkts[DEMO_MAX_QUEUES][BS];
+		uint32_t nq = tx->nq;
+
+		if (nq > DEMO_MAX_QUEUES)
+			nq = DEMO_MAX_QUEUES;
+		for (uint32_t q = 0; q < nq; q++)
+			for (uint32_t i = 0; i < BS; i++)
+				pkts[q][i] = NULL;
+
+		for (uint32_t i = 0; i < BS; i++) {
+			uint64_t seq = tx->seq++;
+			uint32_t made = 0;
+
+			fill_payload(tmpl, tx->payload, seq, tx->tx_id);
+			for (uint32_t q = 0; q < nq; q++) {
+				struct rte_mbuf *m =
+					rte_pktmbuf_alloc(tx->raw_mp);
+
+				if (m == NULL)
+					break;
+				if (rte_pktmbuf_append(m, tx->payload) == NULL) {
+					rte_pktmbuf_free(m);
+					break;
+				}
+				memcpy(rte_pktmbuf_mtod(m, void *), tmpl,
+				       tx->payload);
+				pkts[q][i] = m;
+				made++;
+			}
+			if (made != nq) {
+				for (uint32_t q = 0; q < nq; q++) {
+					if (pkts[q][i]) {
+						rte_pktmbuf_free(pkts[q][i]);
+						pkts[q][i] = NULL;
+					}
+				}
+				break;
+			}
+		}
+
+		for (uint32_t q = 0; q < nq; q++) {
+			uint16_t n = 0, m;
+
+			while (n < BS && pkts[q][n] != NULL)
+				n++;
+			if (n == 0)
+				continue;
+			m = rte_ub_mempool_ring_send_burst(tx->rings[tx->qids[q]],
+					pkts[q], n, tx->copy);
+			for (uint16_t i = m; i < n; i++)
+				rte_pktmbuf_free(pkts[q][i]);
+			sent += m;
+		}
+
+		uint64_t now = rte_rdtsc();
+		if (now - last >= hz) {
+			double secs = (double)(now - last) / (double)hz;
+
+			printf("[tx%u] %.2f Mpps (queues=%u copy=%d)\n",
+			       tx->tx_id, (double)sent / secs / 1e6, nq,
+			       tx->copy);
+			last = now;
+			sent = 0;
+		}
+	}
+	return 0;
+}
+
+static int
+rx_worker(void *a)
+{
+	struct rx_arg *rx = a;
+	struct rte_mbuf *pkts[BS];
+	uint64_t hz = rte_get_tsc_hz(), last = rte_rdtsc();
+	uint64_t got = 0, bad = 0;
+
+	while (g_running) {
+		for (uint32_t q = 0; q < rx->nq; q++) {
+			uint16_t n = rte_ub_mempool_ring_recv_burst(
+				rx->rings[rx->qids[q]], pkts, BS);
+
+			for (uint16_t i = 0; i < n; i++) {
+				struct rte_mbuf *m = pkts[i];
+				const struct demo_pkt *p;
+				const uint8_t *b;
+				int ok = 1;
+
+				got++;
+				if (m->pkt_len != rx->payload ||
+				    m->pkt_len < sizeof(*p)) {
+					bad++;
+					rte_pktmbuf_free(m);
+					continue;
+				}
+				p = rte_pktmbuf_mtod(m, const struct demo_pkt *);
+				b = rte_pktmbuf_mtod(m, const uint8_t *);
+				if (p->magic != DEMO_MAGIC)
+					ok = 0;
+				for (uint32_t k = sizeof(*p); ok && k < rx->payload;
+				     k++)
+					if (b[k] != (uint8_t)(p->seq + k))
+						ok = 0;
+				if (!ok)
+					bad++;
+				rte_pktmbuf_free(m);
+			}
+		}
+		uint64_t now = rte_rdtsc();
+		if (now - last >= hz) {
+			double secs = (double)(now - last) / (double)hz;
+
+			printf("[rx%u] %.2f Mpps bad=%llu\n", rx->rx_id,
+			       (double)got / secs / 1e6,
+			       (unsigned long long)bad);
+			last = now;
+			got = 0;
+			bad = 0;
+		}
+	}
+	return 0;
+}
+
+static int
+run_worker(void *a)
+{
+	struct rte_mempool *mp = a;
+
+	for (;;) {
+		int n = rte_ub_mempool_run(mp);
+
+		if (n < 0)
+			break;
+		if (n == 0)
+			rte_pause();
+	}
+	return 0;
+}
+
+/* ---- main ---- */
+
+int
+main(int argc, char **argv)
+{
+	const char *pn[UB_DSM_MAX_ENDPOINTS];
+	const char *tx_lcore_csv, *rx_lcore_csv;
+	int nb_pn, tx_lc_n = 0, rx_lc_n = 0;
+	unsigned tx_lc[RTE_MAX_LCORE], rx_lc[RTE_MAX_LCORE];
+	unsigned run_lcore = UINT32_MAX;
+	uint32_t queues, tx_threads, rx_threads;
+	uint32_t chunks, data_room, priv_size, payload, ring_depth;
+	uint32_t cache_size, retry_max, drain_wait;
+	uint32_t socket_id, numa_id;
+	const char *region, *prefix;
+	int copy;
+	struct rte_ub_dsm_handle *h = NULL;
+	struct rte_mempool *mp = NULL;
+	struct rte_mempool *raw_mp = NULL;
+	struct rte_ub_mempool_ring **rings = NULL;
+	struct tx_arg *tx_args = NULL;
+	struct rx_arg *rx_args = NULL;
+	unsigned main_lcore, lcore;
+	uint64_t end_tsc = 0;
+	int tx_launched = 0, rx_launched = 0, run_launched = 0;
+	int rc = 1;
+
+	queues = app_opt_uint(&argc, argv, "--queues", 4);
+	tx_threads = app_opt_uint(&argc, argv, "--tx-threads", 1);
+	rx_threads = app_opt_uint(&argc, argv, "--rx-threads", 1);
+	chunks = app_opt_uint(&argc, argv, "--chunks", 8192);
+	data_room = app_opt_uint(&argc, argv, "--data-room", 2048);
+	priv_size = app_opt_uint(&argc, argv, "--priv-size", 0);
+	payload = app_opt_uint(&argc, argv, "--payload", 64);
+	ring_depth = app_opt_uint(&argc, argv, "--ring-depth", 1024);
+	cache_size = app_opt_uint(&argc, argv, "--cache-size", 0);
+	retry_max = app_opt_uint(&argc, argv, "--retry-max", 0);
+	drain_wait = app_opt_uint(&argc, argv, "--drain-wait", 2);
+	socket_id = app_opt_uint(&argc, argv, "--socket", 0);
+	numa_id = app_opt_uint(&argc, argv, "--numa", 0);
+	uint32_t duration = app_opt_uint(&argc, argv, "--time", 0);
+	copy = app_opt_uint(&argc, argv, "--raw", 0) ? 0 : 1;
+
+	nb_pn = app_opt_strs(&argc, argv, "--pn", pn, UB_DSM_MAX_ENDPOINTS,
+			     NULL);
+	if (nb_pn <= 0 || pn[0] == NULL) {
+		fprintf(stderr, "need --pn=host1[,host2...]\n");
+		return 1;
+	}
+	tx_lcore_csv = app_opt_str(&argc, argv, "--tx-lcores", NULL);
+	rx_lcore_csv = app_opt_str(&argc, argv, "--rx-lcores", NULL);
+	{
+		const char *v = app_opt_str(&argc, argv, "--run-lcore", NULL);
+
+		if (v != NULL)
+			run_lcore = (unsigned)strtoul(v, NULL, 0);
+	}
+	region = app_opt_str(&argc, argv, "--region", "region1");
+	prefix = app_opt_str(&argc, argv, "--prefix", "ubmp");
+
+	if (queues == 0 || queues > DEMO_MAX_QUEUES ||
+	    queues > UB_DSM_MAX_QUEUES ||
+	    tx_threads == 0 || rx_threads == 0 ||
+	    tx_threads > queues || rx_threads > queues ||
+	    payload == 0 || payload > DEMO_MAX_PAYLOAD ||
+	    data_room < payload || data_room > UINT16_MAX ||
+	    priv_size > UINT16_MAX ||
+	    chunks < UB_SB_CHUNKS || chunks % UB_SB_CHUNKS != 0 ||
+	    !rte_is_power_of_2(chunks) ||
+	    !rte_is_power_of_2(ring_depth) || ring_depth < 2) {
+		fprintf(stderr, "bad geometry/thread options\n");
+		return 1;
+	}
+	if (nb_pn <= 0 || (uint32_t)nb_pn > UB_DSM_MAX_ENDPOINTS) {
+		fprintf(stderr, "bad --pn list\n");
+		return 1;
+	}
+
+	if (rte_eal_init(argc, argv) < 0) {
+		fprintf(stderr, "rte_eal_init failed\n");
+		return 1;
+	}
+	signal(SIGINT, on_sigint);
+	signal(SIGTERM, on_sigint);
+	main_lcore = rte_get_main_lcore();
+	if (run_lcore != UINT32_MAX &&
+	    (run_lcore >= RTE_MAX_LCORE ||
+	     !rte_lcore_is_enabled(run_lcore) ||
+	     run_lcore == main_lcore)) {
+		fprintf(stderr, "bad --run-lcore %u\n", run_lcore);
+		goto out;
+	}
+
+	if (tx_lcore_csv != NULL)
+		tx_lc_n = parse_lcore_list(tx_lcore_csv, tx_lc, RTE_MAX_LCORE);
+	if (rx_lcore_csv != NULL)
+		rx_lc_n = parse_lcore_list(rx_lcore_csv, rx_lc, RTE_MAX_LCORE);
+	if ((tx_lcore_csv && tx_lc_n != (int)tx_threads) ||
+	    (rx_lcore_csv && rx_lc_n != (int)rx_threads)) {
+		fprintf(stderr, "--tx/rx-lcores count != --tx/rx-threads\n");
+		goto out;
+	}
+	if (tx_lcore_csv == NULL || rx_lcore_csv == NULL) {
+		unsigned avail[RTE_MAX_LCORE];
+		int na = 0, next = 0;
+
+		for (lcore = 0; lcore < RTE_MAX_LCORE; lcore++) {
+			int used = 0;
+
+			if (!rte_lcore_is_enabled(lcore) ||
+			    lcore == main_lcore || lcore == run_lcore)
+				continue;
+			for (int j = 0; j < tx_lc_n; j++)
+				if (tx_lc[j] == lcore)
+					used = 1;
+			for (int j = 0; j < rx_lc_n; j++)
+				if (rx_lc[j] == lcore)
+					used = 1;
+			if (used)
+				continue;
+			avail[na++] = lcore;
+		}
+		if (tx_lcore_csv == NULL) {
+			if (next + (int)tx_threads > na) {
+				fprintf(stderr, "not enough tx lcores\n");
+				goto out;
+			}
+			for (uint32_t i = 0; i < tx_threads; i++)
+				tx_lc[i] = avail[next++];
+			tx_lc_n = (int)tx_threads;
+		}
+		if (rx_lcore_csv == NULL) {
+			if (next + (int)rx_threads > na) {
+				fprintf(stderr, "not enough rx lcores\n");
+				goto out;
+			}
+			for (uint32_t i = 0; i < rx_threads; i++)
+				rx_lc[i] = avail[next++];
+			rx_lc_n = (int)rx_threads;
+		}
+	}
+	/* validate explicit lcores: enabled, not main/run, distinct */
+	for (int i = 0; i < tx_lc_n; i++) {
+		if (tx_lc[i] >= RTE_MAX_LCORE ||
+		    !rte_lcore_is_enabled(tx_lc[i]) ||
+		    tx_lc[i] == main_lcore || tx_lc[i] == run_lcore) {
+			fprintf(stderr, "bad tx lcore %u\n", tx_lc[i]);
+			goto out;
+		}
+		for (int j = 0; j < i; j++)
+			if (tx_lc[i] == tx_lc[j]) {
+				fprintf(stderr, "duplicate tx lcore %u\n",
+					tx_lc[i]);
+				goto out;
+			}
+	}
+	for (int i = 0; i < rx_lc_n; i++) {
+		if (rx_lc[i] >= RTE_MAX_LCORE ||
+		    !rte_lcore_is_enabled(rx_lc[i]) ||
+		    rx_lc[i] == main_lcore || rx_lc[i] == run_lcore) {
+			fprintf(stderr, "bad rx lcore %u\n", rx_lc[i]);
+			goto out;
+		}
+		for (int j = 0; j < i; j++)
+			if (rx_lc[i] == rx_lc[j]) {
+				fprintf(stderr, "duplicate rx lcore %u\n",
+					rx_lc[i]);
+				goto out;
+			}
+		for (int j = 0; j < tx_lc_n; j++)
+			if (rx_lc[i] == tx_lc[j]) {
+				fprintf(stderr, "lcore %u used by tx and rx\n",
+					rx_lc[i]);
+				goto out;
+			}
+	}
+
+	struct rte_ub_mempool_cfg mp_cfg;
+	memset(&mp_cfg, 0, sizeof(mp_cfg));
+	mp_cfg.name = "ub_mp_demo";
+	mp_cfg.socket_id = (int)socket_id;
+	mp_cfg.cache_size = cache_size;
+	mp_cfg.retry_max = retry_max;
+	mp_cfg.priv_size = (uint16_t)priv_size;
+	mp_cfg.data_room = (uint16_t)data_room;
+	uint32_t elt_size = rte_ub_mempool_elt_size(&mp_cfg);
+	if (elt_size == 0) {
+		fprintf(stderr, "bad mempool cfg (priv/data_room)\n");
+		goto out;
+	}
+
+	struct rte_ub_dsm_provider_cfg pc;
+	memset(&pc, 0, sizeof(pc));
+	pc.common.provider_nodes = pn;
+	pc.common.nb_providers = (uint32_t)nb_pn;
+	pc.common.user_nodes = NULL;
+	pc.common.nb_users = 0;
+	pc.common.region = region;
+	pc.common.shm_prefix = prefix;
+	pc.common.rx_ring_count = 0;
+	pc.common.req_ring_esize = 64;
+	pc.common.req_ring_depth = 256;
+	pc.common.resp_ring_esize = 64;
+	pc.common.resp_ring_depth = 8;
+	pc.common.priv_size = 0;
+	pc.socket_id = socket_id;
+	pc.numa_id = numa_id;
+	pc.chunk_elt_size = elt_size;
+	pc.nb_chunks = chunks;
+
+	printf("ub_mempool demo: %u queues, %u tx, %u rx, chunks=%u "
+	       "data_room=%u priv=%u payload=%u copy=%d\n",
+	       queues, tx_threads, rx_threads, chunks, data_room, priv_size,
+	       payload, copy);
+
+	h = rte_ub_dsm_provider_init(&pc);
+	if (h == NULL) {
+		fprintf(stderr, "ub_dsm provider init failed: %d (%s)\n",
+			rte_errno, rte_strerror(rte_errno));
+		goto out;
+	}
+	rte_ub_dsm_set_data_ready(h);
+	if (rte_ub_dsm_wait_all_data_ready(h) != 0) {
+		fprintf(stderr, "phase 2 timeout\n");
+		goto out;
+	}
+
+	mp = rte_ub_mempool_create(h, &mp_cfg);
+	if (mp == NULL) {
+		fprintf(stderr, "ub_mempool_create failed: %d (%s)\n",
+			rte_errno, rte_strerror(rte_errno));
+		goto out;
+	}
+	int is_master = rte_ub_mempool_is_master(mp);
+
+	printf("endpoint %u/%u, %s\n", rte_ub_dsm_get_endpoint_index(h),
+	       rte_ub_dsm_get_nb_endpoints(h),
+	       is_master ? "MASTER" : "slave");
+
+	rings = calloc(queues, sizeof(*rings));
+	tx_args = calloc(tx_threads, sizeof(*tx_args));
+	rx_args = calloc(rx_threads, sizeof(*rx_args));
+	if (rings == NULL || tx_args == NULL || rx_args == NULL) {
+		fprintf(stderr, "oom\n");
+		goto out;
+	}
+	for (uint32_t q = 0; q < queues; q++) {
+		char name[RTE_RING_NAMESIZE];
+		struct rte_ub_mempool_ring_cfg rcfg;
+
+		snprintf(name, sizeof(name), "ubq_%u_%u",
+			 rte_ub_dsm_get_endpoint_index(h), q);
+		memset(&rcfg, 0, sizeof(rcfg));
+		rcfg.name = name;
+		rcfg.depth = ring_depth;
+		rcfg.socket_id = (int)socket_id;
+		rings[q] = rte_ub_mempool_ring_create(mp, &rcfg);
+		if (rings[q] == NULL) {
+			fprintf(stderr, "ring %u create failed\n", q);
+			goto out;
+		}
+	}
+	raw_mp = rte_pktmbuf_pool_create("ub_mp_raw",
+		queues * 2048 < 8192 ? 8192 : queues * 2048, 256,
+		(uint16_t)priv_size, (uint16_t)data_room, (int)socket_id);
+	if (raw_mp == NULL) {
+		fprintf(stderr, "raw pool create failed\n");
+		goto out;
+	}
+	for (uint32_t t = 0; t < tx_threads; t++) {
+		tx_args[t].raw_mp = raw_mp;
+		tx_args[t].rings = rings;
+		tx_args[t].qids = calloc(queues, sizeof(uint32_t));
+		tx_args[t].tx_id = t;
+		tx_args[t].payload = payload;
+		tx_args[t].copy = copy;
+		if (tx_args[t].qids == NULL)
+			goto out;
+		for (uint32_t q = 0; q < queues; q++)
+			if (q % tx_threads == t)
+				tx_args[t].qids[tx_args[t].nq++] = q;
+	}
+	for (uint32_t r = 0; r < rx_threads; r++) {
+		rx_args[r].rings = rings;
+		rx_args[r].qids = calloc(queues, sizeof(uint32_t));
+		rx_args[r].rx_id = r;
+		rx_args[r].payload = payload;
+		if (rx_args[r].qids == NULL)
+			goto out;
+		for (uint32_t q = 0; q < queues; q++)
+			if (q % rx_threads == r)
+				rx_args[r].qids[rx_args[r].nq++] = q;
+	}
+
+	for (uint32_t t = 0; t < tx_threads; t++) {
+		if (rte_eal_remote_launch(tx_worker, &tx_args[t],
+					  tx_lc[t]) != 0) {
+			fprintf(stderr, "launch tx%u failed\n", t);
+			goto out;
+		}
+		tx_launched++;
+	}
+	for (uint32_t r = 0; r < rx_threads; r++) {
+		if (rte_eal_remote_launch(rx_worker, &rx_args[r],
+					  rx_lc[r]) != 0) {
+			fprintf(stderr, "launch rx%u failed\n", r);
+			goto out;
+		}
+		rx_launched++;
+	}
+	int run_on_lcore = run_lcore != UINT32_MAX;
+	if (is_master && run_on_lcore) {
+		if (rte_eal_remote_launch(run_worker, mp, run_lcore) != 0) {
+			fprintf(stderr, "launch run failed\n");
+			goto out;
+		}
+		run_launched = 1;
+	}
+
+	if (duration != 0)
+		end_tsc = rte_rdtsc() + (uint64_t)duration * rte_get_tsc_hz();
+	if (is_master && !run_on_lcore) {
+		while (g_running &&
+		       (end_tsc == 0 || rte_rdtsc() < end_tsc)) {
+			int n = rte_ub_mempool_run(mp);
+
+			if (n < 0)
+				break;
+			if (n == 0)
+				rte_pause();
+		}
+	} else {
+		while (g_running &&
+		       (end_tsc == 0 || rte_rdtsc() < end_tsc))
+			rte_delay_us_sleep(100000);
+	}
+	g_running = 0;
+
+	for (uint32_t t = 0; t < tx_threads; t++)
+		rte_eal_wait_lcore(tx_lc[t]);
+	for (uint32_t r = 0; r < rx_threads; r++)
+		rte_eal_wait_lcore(rx_lc[r]);
+	tx_launched = 0;
+	rx_launched = 0;
+
+	/* Give slaves time to return their blocks before the master's
+	 * scheduler goes away; v1 assumes a coordinated lifecycle. */
+	if (is_master && drain_wait != 0) {
+		uint64_t drain_end = rte_rdtsc() +
+			(uint64_t)drain_wait * rte_get_tsc_hz();
+
+		if (run_on_lcore) {
+			while (rte_rdtsc() < drain_end)
+				rte_delay_us_sleep(100000);
+		} else {
+			while (rte_rdtsc() < drain_end)
+				rte_ub_mempool_run(mp);
+		}
+	}
+
+	for (uint32_t q = 0; q < queues; q++) {
+		rte_ub_mempool_ring_destroy(rings[q]);
+		rings[q] = NULL;
+	}
+	rte_ub_mempool_fini(mp);
+	mp = NULL;
+	if (run_launched) {
+		rte_eal_wait_lcore(run_lcore);
+		run_launched = 0;
+	}
+	rte_ub_dsm_fini(h);
+	h = NULL;
+	rc = 0;
+
+out:
+	g_running = 0;
+	for (int t = 0; t < tx_launched; t++)
+		rte_eal_wait_lcore(tx_lc[t]);
+	for (int r = 0; r < rx_launched; r++)
+		rte_eal_wait_lcore(rx_lc[r]);
+	if (rings != NULL) {
+		for (uint32_t q = 0; q < queues; q++)
+			if (rings[q] != NULL) {
+				rte_ub_mempool_ring_destroy(rings[q]);
+				rings[q] = NULL;
+			}
+	}
+	if (mp != NULL) {
+		rte_ub_mempool_fini(mp);
+		mp = NULL;
+	}
+	if (run_launched) {
+		rte_eal_wait_lcore(run_lcore);
+		run_launched = 0;
+	}
+	if (raw_mp != NULL) {
+		rte_mempool_free(raw_mp);
+		raw_mp = NULL;
+	}
+	if (tx_args != NULL) {
+		for (uint32_t t = 0; t < tx_threads; t++)
+			free(tx_args[t].qids);
+	}
+	if (rx_args != NULL) {
+		for (uint32_t r = 0; r < rx_threads; r++)
+			free(rx_args[r].qids);
+	}
+	free(rings);
+	free(tx_args);
+	free(rx_args);
+	if (h != NULL)
+		rte_ub_dsm_fini(h);
+	rte_eal_cleanup();
+	return rc;
+}
