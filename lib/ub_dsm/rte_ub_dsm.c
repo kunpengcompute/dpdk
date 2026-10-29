@@ -16,6 +16,7 @@
 #include <rte_malloc.h>
 #include <rte_errno.h>
 #include <rte_ring.h>
+#include <rte_ring_elem.h>
 #include <rte_random.h>
 
 #include <rte_ub_dsm.h>
@@ -106,7 +107,8 @@ static int cmp_node(const void *a, const void *b)
  * pointers). Returns 0. */
 static void sort_names(const char **v, uint32_t n)
 {
-	qsort(v, n, sizeof(char *), cmp_node);
+	if (n > 1)
+		qsort(v, n, sizeof(char *), cmp_node);
 }
 
 /* Validate one hostname list. Duplicates are rejected: endpoint identity
@@ -158,8 +160,7 @@ dsm_validate_cfg(const struct rte_ub_dsm_common_cfg *c)
 	if (!c->provider_nodes || c->nb_providers == 0 ||
 	    c->nb_providers > UB_DSM_MAX_ENDPOINTS)
 		return -EINVAL;
-	if (!c->user_nodes || c->nb_users == 0 ||
-	    c->nb_users > UB_DSM_MAX_ENDPOINTS)
+	if (c->nb_users > UB_DSM_MAX_ENDPOINTS)
 		return -EINVAL;
 	/* endpoint arrays and endpoint_index are bounded by MAX_ENDPOINTS */
 	if ((uint64_t)c->nb_providers + c->nb_users > UB_DSM_MAX_ENDPOINTS) {
@@ -197,14 +198,13 @@ dsm_validate_cfg(const struct rte_ub_dsm_common_cfg *c)
 	if (c->rx_ring_count &&
 	    dsm_validate_depth(c->rx_ring_depth, "rx_ring") < 0)
 		return -EINVAL;
-	/* request/response ring depth must be valid. Element size is fixed
-	 * at 8B on this branch (rte_ring element = void*); the
-	 * configurable-esize feature is reserved for DPDK with
-	 * rte_ring_init_elem, so reject any non-8 value now. */
-	if (c->req_ring_esize != 8 ||
+	/* request/response ring element size must be a multiple of 4
+	 * (rte_ring_get_memsize_elem requirement): 8B for the old ub_ring
+	 * packed elements, 64B for ub_mempool control messages. */
+	if (c->req_ring_esize == 0 || c->req_ring_esize % 4 != 0 ||
 	    dsm_validate_depth(c->req_ring_depth, "req_ring") < 0)
 		return -EINVAL;
-	if (c->resp_ring_esize != 8 ||
+	if (c->resp_ring_esize == 0 || c->resp_ring_esize % 4 != 0 ||
 	    dsm_validate_depth(c->resp_ring_depth, "resp_ring") < 0)
 		return -EINVAL;
 	return 0;
@@ -260,18 +260,14 @@ build_region_hosts(const struct rte_ub_dsm_common_cfg *c,
 	return n;
 }
 
-/* ring memory size for a given depth. All shm rings carry 8B packed
- * elements (rte_ring element = void*). The configurable element-size
- * feature (dsm generic) is reserved for a DPDK with rte_ring_init_elem;
- * on this 24.11 branch every ring is 8B, so esize is fixed at 8 and
- * only the depth matters. */
+/* ring memory size for a given element size and depth. rte_ring does not
+ * store esize, so the shm layout must use the same value on every access. */
 static size_t
 ring_sz(uint32_t esize, uint32_t depth)
 {
 	ssize_t sz;
 
-	(void)esize;
-	sz = rte_ring_get_memsize(depth);
+	sz = rte_ring_get_memsize_elem(esize, depth);
 	if (sz <= 0)
 		return 0;
 	return (size_t)sz;
@@ -373,8 +369,9 @@ layout_offsets(struct ub_dsm_metadata *m, uint64_t *rx_off, uint64_t *req_off,
 	return off + bytes;
 }
 
-/* Initialize one shm ring in place at base+off. Element size is fixed
- * at 8B (rte_ring element = void*) on this branch — see ring_sz(). */
+/* Initialize one shm ring in place at base+off. The element size is not
+ * stored in struct rte_ring; the caller sized the memory with ring_sz()
+ * and must use the same esize for every enqueue/dequeue. */
 static int
 init_shm_ring(void *base, uint64_t off, const char *name,
 	      uint32_t esize, uint32_t depth)
@@ -533,7 +530,8 @@ dsm_check_peer_meta(const struct rte_ub_dsm_common_cfg *c, uint32_t index,
 	    (pm->rx_ring_count &&
 	     (pm->rx_ring_depth < 2 || pm->rx_ring_depth > RTE_RING_SZ_MASK ||
 	      !rte_is_power_of_2(pm->rx_ring_depth))) ||
-	    pm->req_ring_esize != 8 || pm->resp_ring_esize != 8 ||
+	    pm->req_ring_esize == 0 || pm->req_ring_esize % 4 != 0 ||
+	    pm->resp_ring_esize == 0 || pm->resp_ring_esize % 4 != 0 ||
 	    pm->req_ring_depth < 2 || pm->req_ring_depth > RTE_RING_SZ_MASK ||
 	    !rte_is_power_of_2(pm->req_ring_depth) ||
 	    pm->resp_ring_depth < 2 || pm->resp_ring_depth > RTE_RING_SZ_MASK ||
@@ -821,7 +819,7 @@ rte_ub_dsm_provider_init(const struct rte_ub_dsm_provider_cfg *cfg)
 	}
 	if (cfg->chunk_elt_size == 0 || cfg->nb_chunks < 2) {
 		UB_DSM_LOG(ERR, "provider requires element size > 0 and "
-			"nb_chunks >= 2 (element 0 is reserved)");
+			"nb_chunks >= 2");
 		rte_errno = EINVAL;
 		return NULL;
 	}
@@ -866,9 +864,16 @@ rte_ub_dsm_provider_init(const struct rte_ub_dsm_provider_cfg *cfg)
 
 	const char **sorted_pn = rte_malloc(NULL,
 		cfg->common.nb_providers * sizeof(char *), 0);
-	const char **sorted_un = rte_malloc(NULL,
-		cfg->common.nb_users * sizeof(char *), 0);
-	if (!sorted_pn || !sorted_un) { rte_free(sorted_pn); rte_free(sorted_un); goto fail; }
+	const char **sorted_un = NULL;
+	if (cfg->common.nb_users != 0) {
+		sorted_un = rte_malloc(NULL,
+			cfg->common.nb_users * sizeof(char *), 0);
+		if (!sorted_un) {
+			rte_free(sorted_pn);
+			goto fail;
+		}
+	}
+	if (!sorted_pn) { rte_free(sorted_un); goto fail; }
 	h->nb_endpoints = build_endpoints(&cfg->common, sorted_pn, sorted_un);
 	if (h->nb_endpoints == 0 || h->nb_endpoints > UB_DSM_MAX_ENDPOINTS) {
 		rte_free(sorted_pn); rte_free(sorted_un); goto fail;

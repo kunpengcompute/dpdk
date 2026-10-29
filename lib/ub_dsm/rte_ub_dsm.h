@@ -55,7 +55,7 @@ extern "C" {
 #define UB_DSM_MAX_ENDPOINTS 256
 #define UB_DSM_MAX_QUEUES    512
 #define UB_DSM_MAGIC         0x554442534D444E47ULL  /* "UBSMDNG" */
-#define UB_DSM_VERSION       0x00010004
+#define UB_DSM_VERSION       0x00010005
 #define UB_DSM_NAME_LEN      64
 /* shm name = "<prefix>_e<endpoint_index>"; leave room for the
  * suffix and the terminating NUL. */
@@ -187,7 +187,7 @@ struct rte_ub_dsm_provider_cfg {
 				       * alignment internally to get the real
 				       * chunk stride in the shm metadata. */
 	uint32_t nb_chunks;           /* number of mem chunks; >= 2 and a
-				       * power of two (chunk 0 is reserved) */
+				       * power of two (chunk 0 is usable) */
 };
 
 /* user-only config */
