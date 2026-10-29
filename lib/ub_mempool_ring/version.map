@@ -1,0 +1,10 @@
+DPDK_25 {
+	global:
+
+	rte_ub_mempool_ring_create;
+	rte_ub_mempool_ring_destroy;
+	rte_ub_mempool_ring_send_burst;
+	rte_ub_mempool_ring_recv_burst;
+
+	local: *;
+};

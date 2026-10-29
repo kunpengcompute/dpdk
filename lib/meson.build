@@ -29,6 +29,7 @@ libraries = [
         'timer',   # eventdev depends on this
         'ub_dsm',  # depends on ring + ubsmem (shm/layout/handshake)
         'ub_mempool', # depends on ub_dsm, ring, mempool, mbuf
+        'ub_mempool_ring', # depends on ring, mempool, mbuf
         'ub_ring', # depends on ub_dsm, ring, mempool, mbuf + ubsmem
         'acl',
         'bbdev',
