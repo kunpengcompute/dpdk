@@ -294,8 +294,8 @@ struct ub_ctrl_msg {
 - 启动参数：
   - `--pn=a,b,c`（provider hostname 列表，必须全节点一致）；
   - `--queues=N`（数据 ring 数）；
-  - `--tx-threads=N` / `--rx-threads=M`；queue `q` 默认映射到 tx `q%N` / rx `q%M`；
-  - `--tx-lcores=` / `--rx-lcores=` / `--run-lcore=`（demo2 风格：EAL `-l` 指定可用 lcore，再用这些参数指定谁工作；不指定则按 enabled lcore 顺序分配）；
-  - `--time=S`、`--region=`、`--prefix=`、`--socket=`、`--numa=`、`--chunks=`、`--data-room=`、`--priv-size=`、`--cache-size=`、`--raw`（copy=false）/ 默认 copy=true。
+  - `--tx-threads=N` / `--rx-threads=M`；queue q 默认映射到 tx `q%N` / rx `q%M`；
+  - `--tx-lcores=` / `--rx-lcores=` / `--run-lcore=`（demo2 风格：EAL `-l` 指定可用 lcore，再用这些参数指定谁工作；不指定则按 enabled lcore 顺序分配）；**给 lcore 列表但没给 `--tx/rx-threads` 时，线程数由列表长度决定**；
+  - `--time=S`、`--region=`、`--prefix=`、`--socket=`、`--numa=`、`--chunks=`、`--data-room=`、`--priv-size=`、`--cache-size=`、`--raw`（裸写或 `--raw=1`，copy=false）/ 默认 copy=true；`--help` 打印选项。
 - Demo 只做内存池/队列压测与内容校验，不绑定真实 NIC；TX 用本地 raw mbuf 池生成包，RX 校验 sequence/len 后 free。
 - Ctrl-C：signal handler 调 `rte_ub_mempool_stop()`；worker 从阻塞的 ALLOC 返回 `-ESHUTDOWN`，join 后 `fini`。如果还在 `ub_dsm` 握手阶段（还没有 pool），直接 `_exit(130)`，避免卡在 1800s 握手等待。
