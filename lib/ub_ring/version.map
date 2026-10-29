@@ -1,9 +1,7 @@
 DPDK_25 {
 	global:
 
-	rte_ub_ring_alloc_buf;
-	rte_ub_ring_alloc_buf_shared;
-	rte_ub_ring_alloc_buf_shared_cached;
+	rte_ub_ring_alloc_buf_ex;
 	rte_ub_ring_free_buf;
 	rte_ub_ring_free_elem_cached;
 	rte_ub_ring_return_buf;

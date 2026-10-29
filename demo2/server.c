@@ -6,8 +6,12 @@
  *      nq   = number of queues/workers (needs nq+1 lcores: workers+drain)
  *      region/prefix = ubsmem region name / shm name prefix (must match client)
  *      socket/numa = ubsmem socket/numa id for this node's shm allocation
- *      shared = %% of this provider's buffers other nodes may borrow
+ *      shared = %% of this provider's chunks in the shared slice
  *               (0..100, default 0 = all exclusive)
+ *      share-level = node|super (default super): node restricts queues to
+ *               their target provider's shared slice; super also allows
+ *               borrowing other providers' shared slices. Orthogonal to
+ *               --shared.
  *      pn/un = UB provider/user node names: --pn is a comma-separated
  *              list (one provider per physical host); --un must name
  *              exactly one user endpoint (must match the client)
@@ -219,6 +223,18 @@ int main(int argc, char **argv)
 		fprintf(stderr, "bad --shared (0..100)\n");
 		return 1;
 	}
+	const char *share_level = app_opt_str(&argc, argv, "--share-level",
+					      "super");
+	uint32_t data_share_level;
+	if (!strcmp(share_level, "super")) {
+		data_share_level = RTE_UB_RING_SHARE_LEVEL_SUPER_NODE;
+	} else if (!strcmp(share_level, "node")) {
+		data_share_level = RTE_UB_RING_SHARE_LEVEL_NODE;
+	} else {
+		fprintf(stderr, "bad --share-level '%s' (node|super)\n",
+			share_level);
+		return 1;
+	}
 	const char *region[1], *prefix[1];
 	app_opt_strs(&argc, argv, "--region", region, 1, "region1");
 	app_opt_strs(&argc, argv, "--prefix", prefix, 1, "ubring");
@@ -240,10 +256,11 @@ int main(int argc, char **argv)
 	join_names(pns, sizeof pns, pn, nb_pn);
 	join_names(uns, sizeof uns, un, nb_un);
 	printf("\n===== Server (%u queues, %u workers + 1 drain, %s, "
-		"region=%s prefix=%s socket=%u numa=%u shared=%u%%, "
-		"pn=[%s] un=[%s]) =====\n\n",
+		"region=%s prefix=%s socket=%u numa=%u shared=%u%% "
+		"share-level=%s, pn=[%s] un=[%s]) =====\n\n",
 		g_nq, g_nq, duration ? "timed" : "Ctrl+C to stop",
-		region[0], prefix[0], socket_id, numa_id, shared, pns, uns);
+		region[0], prefix[0], socket_id, numa_id, shared,
+		share_level, pns, uns);
 
 	/* provider cfg: common geometry + provider-only shm/chunk fields.
 	 * chunk_elt_size = the user rx mbuf size (sizeof(rte_mbuf) +
@@ -251,20 +268,20 @@ int main(int argc, char **argv)
 	 * alignment internally to get the real chunk stride. rx_ring_count
 	 * = g_nq (this provider's receive queues, served by g_nq workers).
 	 * request/response rings are full-mesh N slots in EVERY shm. */
-	struct rte_ub_dsm_provider_cfg pc;
+	struct rte_ub_ring_provider_cfg pc;
 	memset(&pc, 0, sizeof pc);
-	pc.common.provider_nodes = pn;
-	pc.common.nb_providers = (uint32_t)nb_pn;
-	pc.common.user_nodes = un;
-	pc.common.nb_users = (uint32_t)nb_un;
-	pc.common.region = region[0];
-	pc.common.shm_prefix = prefix[0];
-	pc.common.rx_ring_count = g_nq;
-	pc.common.rx_ring_depth = 16UL * 1024 * 1024;
-	pc.common.req_ring_esize = 8;
-	pc.common.req_ring_depth = 1024;
-	pc.common.resp_ring_esize = 8;
-	pc.common.resp_ring_depth = 1024;
+	pc.provider_nodes = pn;
+	pc.nb_providers = (uint32_t)nb_pn;
+	pc.user_nodes = un;
+	pc.nb_users = (uint32_t)nb_un;
+	pc.region = region[0];
+	pc.shm_prefix = prefix[0];
+	pc.rx_ring_count = g_nq;
+	pc.rx_ring_depth = 16UL * 1024 * 1024;
+	pc.req_ring_esize = 8;
+	pc.req_ring_depth = 1024;
+	pc.resp_ring_esize = 8;
+	pc.resp_ring_depth = 1024;
 	pc.socket_id = socket_id;
 	pc.numa_id = numa_id;
 	/* user rx mbuf size = sizeof(rte_mbuf) + priv + data room.
@@ -278,6 +295,7 @@ int main(int argc, char **argv)
 		RTE_MBUF_DEFAULT_BUF_SIZE;
 	pc.nb_chunks = 16UL * 1024 * 1024;
 	pc.data_shared_ratio = shared;
+	pc.data_share_level = data_share_level;
 
 	struct rte_ub_ring_handle *h = rte_ub_ring_provider_init(&pc);
 	if (!h) {

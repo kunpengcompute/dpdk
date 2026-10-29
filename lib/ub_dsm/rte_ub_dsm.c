@@ -331,11 +331,11 @@ new_generation(void)
 
 /* Layout helper: given the shm base and the metadata, compute the byte
  * offset of each region. Fixed order: meta -> rx -> request -> response
- * -> chunks. Returns the total bytes used (chunk area on provider), or 0
- * on overflow/invalid geometry. */
+ * -> private -> chunks. Returns the total bytes used (private area on any
+ * shm, chunk area on provider), or 0 on overflow/invalid geometry. */
 static uint64_t
 layout_offsets(struct ub_dsm_metadata *m, uint64_t *rx_off, uint64_t *req_off,
-	       uint64_t *resp_off, uint64_t *chunk_off)
+	       uint64_t *resp_off, uint64_t *priv_off, uint64_t *chunk_off)
 {
 	uint64_t off = RTE_ALIGN_CEIL(sizeof(*m), 64);
 	uint64_t bytes;
@@ -352,6 +352,12 @@ layout_offsets(struct ub_dsm_metadata *m, uint64_t *rx_off, uint64_t *req_off,
 	if (layout_add_rings(&off, m->resp_ring_count, m->resp_ring_esize,
 			     m->resp_ring_depth) < 0)
 		return 0;
+	/* private area starts on a 64B boundary. */
+	off = RTE_ALIGN_CEIL(off, 64);
+	*priv_off = off;
+	if (m->priv_size > UINT64_MAX - off)
+		return 0;
+	off += m->priv_size;
 	/* chunk region must start on a 128B boundary: data buffers live
 	 * here and the per-buffer ownership header needs 128B alignment */
 	off = RTE_ALIGN_CEIL(off, 128);
@@ -386,7 +392,7 @@ dsm_write_meta(struct rte_ub_dsm_handle *h, const struct rte_ub_dsm_common_cfg *
 	       uint32_t nb_prov, uint32_t nb_users, uint32_t my_index,
 	       const char *my_host, uint32_t chunk_elt_size,
 	       uint32_t chunk_stride, uint32_t nb_chunks,
-	       uint64_t total_size, uint32_t shared_ratio)
+	       uint64_t total_size)
 {
 	struct ub_dsm_metadata *m = h->meta;
 	memset(m, 0, sizeof(*m));
@@ -411,13 +417,15 @@ dsm_write_meta(struct rte_ub_dsm_handle *h, const struct rte_ub_dsm_common_cfg *
 	m->chunk_count = h->is_provider ? nb_chunks : 0;
 	m->chunk_elt_size = h->is_provider ? chunk_elt_size : 0;
 	m->chunk_stride = h->is_provider ? chunk_stride : 0;
-	m->data_shared_ratio = h->is_provider ? shared_ratio : 0;
+	m->priv_size = c->priv_size;
 	{
-		uint64_t rx_off, req_off, resp_off, chunk_off;
-		layout_offsets(m, &rx_off, &req_off, &resp_off, &chunk_off);
+		uint64_t rx_off, req_off, resp_off, priv_off, chunk_off;
+		layout_offsets(m, &rx_off, &req_off, &resp_off, &priv_off,
+			       &chunk_off);
 		m->rx_base = rx_off;
 		m->req_base = req_off;
 		m->resp_base = resp_off;
+		m->priv_base = priv_off;
 		m->chunk_base = chunk_off;
 	}
 	m->total_size = total_size;
@@ -500,7 +508,7 @@ dsm_check_peer_meta(const struct rte_ub_dsm_common_cfg *c, uint32_t index,
 	uint32_t expected_stride;
 	bool is_provider = index < c->nb_providers;
 	struct ub_dsm_metadata tmp;
-	uint64_t rx_off, req_off, resp_off, chunk_off, used;
+	uint64_t rx_off, req_off, resp_off, priv_off, chunk_off, used;
 
 	if (pm->endpoint_index != index ||
 	    pm->nb_endpoints != nb_ep ||
@@ -538,13 +546,11 @@ dsm_check_peer_meta(const struct rte_ub_dsm_common_cfg *c, uint32_t index,
 		if (pm->chunk_count < 2 || pm->chunk_elt_size == 0 ||
 		    expected_stride == 0 ||
 		    pm->chunk_stride != expected_stride ||
-		    !rte_is_power_of_2(pm->chunk_count) ||
-		    pm->data_shared_ratio > 100) {
+		    !rte_is_power_of_2(pm->chunk_count)) {
 			UB_DSM_LOG(ERR, "peer %u has invalid chunk geometry "
-				"(chunks=%u elt=%u stride=%u/%u ratio=%u)",
+				"(chunks=%u elt=%u stride=%u/%u)",
 				index, pm->chunk_count, pm->chunk_elt_size,
-				pm->chunk_stride, expected_stride,
-				pm->data_shared_ratio);
+				pm->chunk_stride, expected_stride);
 			return -1;
 		}
 		if (pm->chunk_count > RTE_RING_SZ_MASK / 2) {
@@ -553,7 +559,7 @@ dsm_check_peer_meta(const struct rte_ub_dsm_common_cfg *c, uint32_t index,
 			return -1;
 		}
 	} else if (pm->chunk_count != 0 || pm->chunk_elt_size != 0 ||
-		   pm->chunk_stride != 0 || pm->data_shared_ratio != 0) {
+		   pm->chunk_stride != 0) {
 		UB_DSM_LOG(ERR, "user peer %u advertises chunk geometry",
 			index);
 		return -1;
@@ -564,11 +570,13 @@ dsm_check_peer_meta(const struct rte_ub_dsm_common_cfg *c, uint32_t index,
 	 * stale region layout. total_size is 4MB-aligned, so the slack must
 	 * be smaller than one alignment unit. */
 	tmp = *pm;
-	used = layout_offsets(&tmp, &rx_off, &req_off, &resp_off, &chunk_off);
+	used = layout_offsets(&tmp, &rx_off, &req_off, &resp_off, &priv_off,
+			      &chunk_off);
 	if (used == 0 || pm->total_size < used ||
 	    pm->total_size - used >= UB_DSM_SHM_ALIGN ||
 	    pm->rx_base != rx_off || pm->req_base != req_off ||
-	    pm->resp_base != resp_off || pm->chunk_base != chunk_off) {
+	    pm->resp_base != resp_off || pm->priv_base != priv_off ||
+	    pm->chunk_base != chunk_off) {
 		UB_DSM_LOG(ERR, "peer %u has invalid region layout", index);
 		return -1;
 	}
@@ -654,6 +662,8 @@ wait_all_peers_meta(struct rte_ub_dsm_handle *h,
 			ep->resp_ring_esize = pm->resp_ring_esize;
 			ep->chunk_elt_size = pm->chunk_elt_size;
 			ep->chunk_stride = pm->chunk_stride;
+			ep->priv_base = pm->priv_base;
+			ep->priv_size = pm->priv_size;
 			strncpy(ep->node_name, pm->node_name, UB_DSM_NAME_LEN - 1);
 			UB_DSM_LOG(INFO, "peer %u = %s (ep=%u %s)", i, prefixed,
 				ep->endpoint_index, ep->is_provider ? "P" : "U");
@@ -827,12 +837,6 @@ rte_ub_dsm_provider_init(const struct rte_ub_dsm_provider_cfg *cfg)
 		rte_errno = EINVAL;
 		return NULL;
 	}
-	if (cfg->data_shared_ratio > 100) {
-		UB_DSM_LOG(ERR, "data_shared_ratio %u must be in [0, 100]",
-			cfg->data_shared_ratio);
-		rte_errno = EINVAL;
-		return NULL;
-	}
 	uint32_t chunk_stride = chunk_stride_of(cfg->chunk_elt_size);
 	if (chunk_stride == 0) {
 		UB_DSM_LOG(ERR, "bad chunk element size %u", cfg->chunk_elt_size);
@@ -877,7 +881,8 @@ rte_ub_dsm_provider_init(const struct rte_ub_dsm_provider_cfg *cfg)
 		rte_free(sorted_pn); rte_free(sorted_un); goto fail;
 	}
 
-	/* compute total shm size = meta + rx + request + response + chunks */
+	/* compute total shm size = meta + rx + request + response +
+	 * private + chunks */
 	struct ub_dsm_metadata m0;
 	memset(&m0, 0, sizeof m0);
 	m0.rx_ring_count = cfg->common.rx_ring_count;
@@ -892,8 +897,10 @@ rte_ub_dsm_provider_init(const struct rte_ub_dsm_provider_cfg *cfg)
 	m0.chunk_count = cfg->nb_chunks;
 	m0.chunk_elt_size = cfg->chunk_elt_size;
 	m0.chunk_stride = chunk_stride;
-	uint64_t rx_off, req_off, resp_off, chunk_off;
-	uint64_t total = layout_offsets(&m0, &rx_off, &req_off, &resp_off, &chunk_off);
+	m0.priv_size = cfg->common.priv_size;
+	uint64_t rx_off, req_off, resp_off, priv_off, chunk_off;
+	uint64_t total = layout_offsets(&m0, &rx_off, &req_off, &resp_off,
+					 &priv_off, &chunk_off);
 	if (total == 0 || total > UINT64_MAX - (UB_DSM_SHM_ALIGN - 1)) {
 		UB_DSM_LOG(ERR, "shm layout overflow (chunks=%u stride=%u)",
 			cfg->nb_chunks, chunk_stride);
@@ -905,10 +912,11 @@ rte_ub_dsm_provider_init(const struct rte_ub_dsm_provider_cfg *cfg)
 	total = RTE_ALIGN_CEIL(total, UB_DSM_SHM_ALIGN);
 
 	UB_DSM_LOG(INFO, "provider %s ep=%u/%u rx=%u req=%u resp=%u chunks=%u "
-		"elt=%u stride=%u total=%" PRIu64,
+		"elt=%u stride=%u priv=%u total=%" PRIu64,
 		h->my_name, h->endpoint_index, h->nb_endpoints,
 		cfg->common.rx_ring_count, h->nb_endpoints, h->nb_endpoints,
-		cfg->nb_chunks, cfg->chunk_elt_size, chunk_stride, total);
+		cfg->nb_chunks, cfg->chunk_elt_size, chunk_stride,
+		cfg->common.priv_size, total);
 
 	ubsmem_options_t o;
 	ubsmem_region_attributes_t a;
@@ -959,8 +967,7 @@ rte_ub_dsm_provider_init(const struct rte_ub_dsm_provider_cfg *cfg)
 
 	dsm_write_meta(h, &cfg->common, cfg->common.nb_providers, cfg->common.nb_users,
 		       h->endpoint_index, h->my_name, cfg->chunk_elt_size,
-		       chunk_stride, cfg->nb_chunks, total,
-		       cfg->data_shared_ratio);
+		       chunk_stride, cfg->nb_chunks, total);
 	if (dsm_init_rings(h, &cfg->common) < 0) {
 		UB_DSM_LOG(ERR, "ring init failed");
 		goto fail_reg;
@@ -1063,8 +1070,10 @@ rte_ub_dsm_user_init(const struct rte_ub_dsm_user_cfg *cfg)
 	m0.chunk_count = 0;
 	m0.chunk_elt_size = 0;
 	m0.chunk_stride = 0;
-	uint64_t rx_off, req_off, resp_off, chunk_off;
-	uint64_t total = layout_offsets(&m0, &rx_off, &req_off, &resp_off, &chunk_off);
+	m0.priv_size = cfg->common.priv_size;
+	uint64_t rx_off, req_off, resp_off, priv_off, chunk_off;
+	uint64_t total = layout_offsets(&m0, &rx_off, &req_off, &resp_off,
+					 &priv_off, &chunk_off);
 	if (total == 0 || total > UINT64_MAX - (UB_DSM_SHM_ALIGN - 1)) {
 		UB_DSM_LOG(ERR, "shm layout overflow");
 		rte_errno = EOVERFLOW;
@@ -1129,7 +1138,7 @@ rte_ub_dsm_user_init(const struct rte_ub_dsm_user_cfg *cfg)
 	h->meta = h->self_shm;
 
 	dsm_write_meta(h, &cfg->common, cfg->common.nb_providers, cfg->common.nb_users,
-		       h->endpoint_index, h->my_name, 0, 0, 0, total, 0);
+		       h->endpoint_index, h->my_name, 0, 0, 0, total);
 	if (dsm_init_rings(h, &cfg->common) < 0) {
 		UB_DSM_LOG(ERR, "ring init failed");
 		goto fail_reg;

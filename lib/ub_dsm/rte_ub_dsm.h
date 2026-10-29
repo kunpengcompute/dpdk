@@ -55,7 +55,7 @@ extern "C" {
 #define UB_DSM_MAX_ENDPOINTS 256
 #define UB_DSM_MAX_QUEUES    512
 #define UB_DSM_MAGIC         0x554442534D444E47ULL  /* "UBSMDNG" */
-#define UB_DSM_VERSION       0x00010002
+#define UB_DSM_VERSION       0x00010004
 #define UB_DSM_NAME_LEN      64
 /* shm name = "<prefix>_e<endpoint_index>"; leave room for the
  * suffix and the terminating NUL. */
@@ -87,8 +87,9 @@ struct ub_dsm_metadata {
 	uint32_t endpoint_index;      /* this endpoint's global index */
 	uint32_t is_provider;         /* 1 = this shm belongs to a provider */
 	/* per-region layout (fixed order: meta -> rx -> request -> response
-	 * -> chunks). rx/request/response ring sizes are computed from
-	 * count*depth*memsize; chunk region only exists on provider shms */
+	 * -> private -> chunks). rx/request/response ring sizes are computed
+	 * from count*depth*memsize; the private area may exist on any shm,
+	 * while the chunk region only exists on provider shms */
 	uint32_t rx_ring_count;
 	uint32_t rx_ring_depth;
 	uint32_t rx_ring_esize;       /* element size, bytes (rx=8B) */
@@ -106,16 +107,13 @@ struct ub_dsm_metadata {
 				       * UB_DSM_CHUNK_HDR_SIZE +
 				       * ALIGN(chunk_elt_size, 64). ub_ring
 				       * walks the chunk area with this value. */
-	uint32_t data_shared_ratio;   /* provider data-slice split (0..100): %% of
-				       * this provider's chunks that other endpoints
-				       * may borrow (shared slice). Written before
-				       * META_READY so the value users read is final.
-				       * ub_ring business, carried here because the dsm
-				       * meta is the shared contract struct */
+	uint32_t priv_size;           /* private-data bytes reserved for the
+				       * layer above; valid on any endpoint */
 	/* region base offsets from shm base */
 	uint64_t rx_base;
 	uint64_t req_base;
 	uint64_t resp_base;
+	uint64_t priv_base;
 	uint64_t chunk_base;
 	uint64_t total_size;
 	uint32_t state;               /* META_READY | DATA_RING_READY */
@@ -147,6 +145,8 @@ struct rte_ub_dsm_endpoint {
 	uint32_t chunk_elt_size;      /* application element size advertised
 				       * in the metadata (opaque) */
 	uint32_t chunk_stride;        /* real internal chunk stride */
+	uint64_t priv_base;           /* private-data area offset in shm */
+	uint32_t priv_size;           /* private-data area bytes */
 	uint64_t total_size;
 	char     node_name[UB_DSM_NAME_LEN];
 	void    *shm_base;
@@ -170,6 +170,10 @@ struct rte_ub_dsm_common_cfg {
 	uint32_t     req_ring_depth;  /* power of 2 */
 	uint32_t     resp_ring_esize; /* response ring element size (demo2: 8) */
 	uint32_t     resp_ring_depth; /* power of 2 */
+	uint32_t     priv_size;       /* bytes reserved between the response
+				       * rings and the chunk area for the layer
+				       * above; 0 = none. Both provider and
+				       * user shms can request it. */
 };
 
 /* provider-only config */
@@ -184,11 +188,6 @@ struct rte_ub_dsm_provider_cfg {
 				       * chunk stride in the shm metadata. */
 	uint32_t nb_chunks;           /* number of mem chunks; >= 2 and a
 				       * power of two (chunk 0 is reserved) */
-	uint32_t data_shared_ratio;   /* %% of this provider's chunks that other
-				       * endpoints may borrow (0..100). ub_ring
-				       * business, carried here so the value lands in
-				       * the shm meta before META_READY and every user
-				       * splits its slices identically. */
 };
 
 /* user-only config */

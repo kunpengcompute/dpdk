@@ -118,8 +118,8 @@ struct ub_ring_eth_internals {
 	 * runs on THIS physical node (ub_ring compares the endpoint's
 	 * node_name with our own). RX copy decisions key off the node that
 	 * backs the wire buffer. Cached once at attach — no strcmp on the
-	 * hot path. TX borrowing no longer uses this table: all providers
-	 * share one chunk geometry and any of them may be borrowed. */
+	 * hot path. TX borrowing does not use this table: the ub_ring
+	 * three-level allocator applies the sharing level. */
 	bool local_node[UB_RING_MAX_NODES];
 	struct rte_ether_addr address;
 	/* PMD wire-format toggle (TX path): when false (default) the
@@ -157,7 +157,7 @@ enc_copy64(void *dst, const void *src, uint32_t nb)
 }
 
 
-/* Rate-limited: only called after all three allocation levels failed. */
+/* Rate-limited: only called after all configured allocation levels failed. */
 static void
 enc_log_no_buf(uint32_t pi, uint32_t need)
 {
@@ -166,8 +166,8 @@ enc_log_no_buf(uint32_t pi, uint32_t need)
 
 	if (now - last >= rte_get_tsc_hz()) {
 		last = now;
-		UB_RING_ETH_LOG(ERR, "enc: no free buffer from any provider "
-			"(target pi=%u need=%u)", pi, need);
+		UB_RING_ETH_LOG(ERR, "enc: no free buffer from configured "
+			"allocation levels (target pi=%u need=%u)", pi, need);
 	}
 }
 
@@ -200,43 +200,17 @@ static void *enc(struct rte_mbuf *m, uint32_t pi_pref,
 	uint32_t need = RTE_ALIGN_CEIL(hdr + m->data_off + m->data_len, 64);
 
 	/*
-	 * Try the target queue's EXCLUSIVE share first, then the target
-	 * provider's SHARED slice (buffers it marked borrowable at init).
-	 * The shared allocation uses a dedicated per-lcore shared cache,
-	 * with a smaller refill; exclusive allocation is direct from the
-	 * per-queue data ring. If both are empty, borrow any OTHER
-	 * provider's shared slice: a hot queue sending to B may therefore
-	 * borrow A/C/D's shared buffers. Those foreign borrows are uncached
-	 * so they cannot be stranded on a lcore that never targets their
-	 * owner.
-	 *
-	 * All providers in a ub_ring instance must advertise the same chunk
-	 * geometry, so a borrowed buffer has the same capacity as the
-	 * target. The chosen provider index is packed into the returned
-	 * element, so the receiver and collect path route the buffer back to
-	 * its owner.
+	 * ub_ring owns the complete three-level allocation policy:
+	 * exclusive -> target provider shared -> (SUPER_NODE only) foreign
+	 * provider shared. alloc_buf_ex() returns the actual owner in pi,
+	 * so a foreign borrow is packed and freed through its real owner.
 	 */
 	uint32_t pi = pi_pref;
-	void *buf = NULL;
+	void *buf;
 
 	if (avail < need)
 		return NULL;
-	buf = rte_ub_ring_alloc_buf(h, rq->queue_id);
-	if (!buf)
-		/* destination provider's shared slice: dedicated per-lcore
-		 * shared cache, small refill */
-		buf = rte_ub_ring_alloc_buf_shared_cached(h, pi);
-	if (!buf) {
-		for (uint32_t c = 0; c < UB_RING_MAX_NODES; c++) {
-			if (c == pi_pref)
-				continue;
-			buf = rte_ub_ring_alloc_buf_shared(h, c);
-			if (buf) {
-				pi = c;
-				break;
-			}
-		}
-	}
+	buf = rte_ub_ring_alloc_buf_ex(h, rq->queue_id, &pi);
 	if (!buf) {
 		enc_log_no_buf(pi_pref, need);
 		return NULL;

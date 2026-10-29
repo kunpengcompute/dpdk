@@ -98,6 +98,25 @@ struct data_cache {
 	uint32_t len;
 	void *offs[UB_RING_DATA_CACHE_SIZE];
 } __rte_cache_aligned;
+
+/* ub_ring-owned provider metadata. ub_dsm reserves a private area in the
+ * provider shm (before the chunk area); ub_ring stores its sharing policy
+ * there. The user polls the ready flag (release/acquire) before reading
+ * ratio/level, so no dsm metadata field is needed for ub_ring business
+ * values. */
+#define UB_RING_PROVIDER_META_MAGIC 0x5542524E47504D45ULL /* "UBRNGPME" */
+#define UB_RING_PROVIDER_META_VERSION 1U
+#define UB_RING_PROVIDER_META_TIMEOUT_MS 30000U
+struct ub_ring_provider_meta {
+	uint64_t magic;
+	uint32_t version;
+	uint32_t data_shared_ratio;
+	uint32_t data_share_level;
+	uint32_t ready;
+	uint8_t reserved[UB_RING_BUF_HDR_SIZE - 24];
+};
+_Static_assert(sizeof(struct ub_ring_provider_meta) <= UB_RING_BUF_HDR_SIZE,
+	       "ub_ring provider metadata must fit the dsm private area");
 /* flush_tx per-pass batch (shadow_tx dequeue + rx_ring enqueue).
  * Also the depth of each per-queue tx_pending array (allocated in
  * enable_mpmc) — a full batch's unsent tail stays there. */
@@ -129,6 +148,8 @@ struct rte_ub_ring_handle {
 		uint32_t         chunk_stride;   /* real dsm chunk stride incl.
 						  * header + 64B alignment */
 		uint32_t         chunk_count;    /* number of chunks */
+		void            *priv_base;      /* dsm-reserved private area */
+		uint32_t         priv_size;      /* bytes in the private area */
 		uint64_t         excl_bytes;     /* exclusive-slice byte boundary:
 						   * offset > excl_bytes is shared,
 						   * precomputed once by user_init */
@@ -177,6 +198,8 @@ struct rte_ub_ring_handle {
 	struct tx_pending *tx_pending;
 	bool mpmc_enabled;
 	uint32_t total_queues;
+	/* enum rte_ub_ring_share_level; UINT32_MAX until validated at init */
+	uint32_t share_level;
 	uint32_t queue_to_provider[UB_RING_MAX_QUEUES];
 	uint32_t provider_base_qid[UB_RING_MAX_NODES];
 	char region_name[UB_DSM_NAME_LEN], shm_prefix[UB_DSM_SHM_NAME_LEN];
@@ -271,24 +294,65 @@ data_cache(struct rte_ub_ring_handle *h, uint32_t pi, uint32_t q)
 	return &h->data_caches[pi][q];
 }
 
+/* Publish this provider's ub_ring policy in the dsm-reserved private area.
+ * The ready flag is the release/acquire handshake with the user side. */
+static void
+provider_meta_write(void *priv, uint32_t ratio, uint32_t level)
+{
+	struct ub_ring_provider_meta *pm = priv;
+
+	memset(pm, 0, sizeof(*pm));
+	pm->magic = UB_RING_PROVIDER_META_MAGIC;
+	pm->version = UB_RING_PROVIDER_META_VERSION;
+	pm->data_shared_ratio = ratio;
+	pm->data_share_level = level;
+	__atomic_store_n(&pm->ready, 1U, __ATOMIC_RELEASE);
+}
+
+/* Read a provider's ub_ring policy from its private area. The provider
+ * writes it after dsm phase 1 but before its DATA_RING_READY, so poll
+ * briefly. */
+static int
+provider_meta_read(void *priv, uint32_t size, uint32_t *ratio, uint32_t *level)
+{
+	struct ub_ring_provider_meta *pm = priv;
+	uint32_t ready = 0;
+
+	if (!pm || size < sizeof(*pm))
+		return -1;
+	for (uint32_t t = 0; t < UB_RING_PROVIDER_META_TIMEOUT_MS; t++) {
+		ready = __atomic_load_n(&pm->ready, __ATOMIC_ACQUIRE);
+		if (ready)
+			break;
+		rte_delay_ms(1);
+	}
+	if (!ready || pm->magic != UB_RING_PROVIDER_META_MAGIC ||
+	    pm->version != UB_RING_PROVIDER_META_VERSION ||
+	    pm->data_shared_ratio > 100 ||
+	    pm->data_share_level > RTE_UB_RING_SHARE_LEVEL_NODE)
+		return -1;
+	*ratio = pm->data_shared_ratio;
+	*level = pm->data_share_level;
+	return 0;
+}
+
 /* ---- Provider ---- */
 
 struct rte_ub_ring_handle *
-rte_ub_ring_provider_init(const struct rte_ub_dsm_provider_cfg *cfg)
+rte_ub_ring_provider_init(const struct rte_ub_ring_provider_cfg *cfg)
 {
-	if (!cfg || !cfg->common.provider_nodes ||
-	    !cfg->common.user_nodes) {
+	if (!cfg || !cfg->provider_nodes || !cfg->user_nodes) {
 		rte_errno = EINVAL;
 		return NULL;
 	}
-	if (cfg->common.nb_users != UB_RING_MAX_USERS) {
+	if (cfg->nb_users != UB_RING_MAX_USERS) {
 		UB_RING_LOG(ERR, "ub_ring supports exactly %u user endpoint "
 			"(got nb_users=%u)", UB_RING_MAX_USERS,
-			cfg->common.nb_users);
+			cfg->nb_users);
 		rte_errno = EINVAL;
 		return NULL;
 	}
-	if (cfg->common.rx_ring_count == 0) {
+	if (cfg->rx_ring_count == 0) {
 		UB_RING_LOG(ERR, "provider rx_ring_count must be > 0");
 		rte_errno = EINVAL;
 		return NULL;
@@ -296,6 +360,14 @@ rte_ub_ring_provider_init(const struct rte_ub_dsm_provider_cfg *cfg)
 	if (cfg->data_shared_ratio > 100) {
 		UB_RING_LOG(ERR, "bad shared_ratio=%u (0..100)",
 			cfg->data_shared_ratio);
+		rte_errno = EINVAL;
+		return NULL;
+	}
+	if (cfg->data_share_level > RTE_UB_RING_SHARE_LEVEL_NODE) {
+		UB_RING_LOG(ERR, "bad data_share_level=%u (super-node=%u "
+			"node=%u)", cfg->data_share_level,
+			RTE_UB_RING_SHARE_LEVEL_SUPER_NODE,
+			RTE_UB_RING_SHARE_LEVEL_NODE);
 		rte_errno = EINVAL;
 		return NULL;
 	}
@@ -315,11 +387,33 @@ rte_ub_ring_provider_init(const struct rte_ub_dsm_provider_cfg *cfg)
 		return NULL;
 	}
 
+	/* ub_ring owns its config type; build the dsm input here. */
+	struct rte_ub_dsm_provider_cfg dsm_cfg;
+	memset(&dsm_cfg, 0, sizeof(dsm_cfg));
+	dsm_cfg.common.provider_nodes = cfg->provider_nodes;
+	dsm_cfg.common.nb_providers = cfg->nb_providers;
+	dsm_cfg.common.user_nodes = cfg->user_nodes;
+	dsm_cfg.common.nb_users = cfg->nb_users;
+	dsm_cfg.common.region = cfg->region;
+	dsm_cfg.common.shm_prefix = cfg->shm_prefix;
+	dsm_cfg.common.rx_ring_count = cfg->rx_ring_count;
+	dsm_cfg.common.rx_ring_depth = cfg->rx_ring_depth;
+	dsm_cfg.common.req_ring_esize = cfg->req_ring_esize;
+	dsm_cfg.common.req_ring_depth = cfg->req_ring_depth;
+	dsm_cfg.common.resp_ring_esize = cfg->resp_ring_esize;
+	dsm_cfg.common.resp_ring_depth = cfg->resp_ring_depth;
+	dsm_cfg.socket_id = cfg->socket_id;
+	dsm_cfg.numa_id = cfg->numa_id;
+	dsm_cfg.chunk_elt_size = cfg->chunk_elt_size;
+	dsm_cfg.nb_chunks = cfg->nb_chunks;
+	dsm_cfg.common.priv_size =
+		(uint32_t)sizeof(struct ub_ring_provider_meta);
+
 	/* cfg.chunk_elt_size is the opaque application element size.
 	 * ub_dsm adds its own chunk header + alignment internally and
 	 * publishes the real stride in its metadata; ub_ring only reads
 	 * that stride back, so the two layers cannot disagree. */
-	struct rte_ub_dsm_handle *dsm = rte_ub_dsm_provider_init(cfg);
+	struct rte_ub_dsm_handle *dsm = rte_ub_dsm_provider_init(&dsm_cfg);
 	if (!dsm)
 		return NULL;
 
@@ -332,10 +426,10 @@ rte_ub_ring_provider_init(const struct rte_ub_dsm_provider_cfg *cfg)
 	h->role = UB_RING_ROLE_PROVIDER;
 	h->my_index = rte_ub_dsm_get_endpoint_index(dsm);
 	h->nb_endpoints = rte_ub_dsm_get_nb_endpoints(dsm);
-	snprintf(h->region_name, sizeof(h->region_name), "%s",
-		 cfg->common.region);
+	h->share_level = cfg->data_share_level;
+	snprintf(h->region_name, sizeof(h->region_name), "%s", cfg->region);
 	snprintf(h->shm_prefix, sizeof(h->shm_prefix), "%s",
-		 cfg->common.shm_prefix);
+		 cfg->shm_prefix);
 
 	/* cache every endpoint's chunk/queue info from its shm meta. Self
 	 * is read from own meta (peers[] has no self slot). */
@@ -347,10 +441,21 @@ rte_ub_ring_provider_init(const struct rte_ub_dsm_provider_cfg *cfg)
 	h->peers[h->my_index].chunk_elt_size = self_m->chunk_elt_size;
 	h->peers[h->my_index].chunk_stride = self_m->chunk_stride;
 	h->peers[h->my_index].chunk_count = self_m->chunk_count;
+	h->peers[h->my_index].priv_base =
+		(char *)self_shm + self_m->priv_base;
+	h->peers[h->my_index].priv_size = self_m->priv_size;
 	h->peers[h->my_index].endpoint_index = self_m->endpoint_index;
 	h->peers[h->my_index].total_size = self_m->total_size;
 	strncpy(h->peers[h->my_index].node_name, self_m->node_name,
 		UB_DSM_NAME_LEN - 1);
+	if (self_m->priv_size < sizeof(struct ub_ring_provider_meta)) {
+		UB_RING_LOG(ERR, "provider private area too small (%u < %zu)",
+			self_m->priv_size, sizeof(struct ub_ring_provider_meta));
+		rte_ub_dsm_fini(dsm);
+		rte_free(h);
+		rte_errno = EINVAL;
+		return NULL;
+	}
 
 	for (uint32_t i = 0; i < h->nb_endpoints; i++) {
 		if (i == h->my_index)
@@ -365,6 +470,8 @@ rte_ub_ring_provider_init(const struct rte_ub_dsm_provider_cfg *cfg)
 		h->peers[i].chunk_elt_size = ep.chunk_elt_size;
 		h->peers[i].chunk_stride = ep.chunk_stride;
 		h->peers[i].chunk_count = pm->chunk_count;
+		h->peers[i].priv_base = (char *)ep.shm_base + ep.priv_base;
+		h->peers[i].priv_size = ep.priv_size;
 		h->peers[i].endpoint_index = ep.endpoint_index;
 		h->peers[i].total_size = ep.total_size;
 		strncpy(h->peers[i].node_name, ep.node_name, UB_DSM_NAME_LEN - 1);
@@ -413,6 +520,13 @@ rte_ub_ring_provider_init(const struct rte_ub_dsm_provider_cfg *cfg)
 	}
 	h->provider_base_qid[h->my_index] = 0;
 
+	/* Publish the ub_ring sharing policy in the dsm-reserved private
+	 * area. The user polls ready before reading ratio/level; doing this
+	 * before the DATA_RING_READY bit avoids a separate dsm metadata
+	 * field. */
+	provider_meta_write(h->peers[h->my_index].priv_base,
+			    cfg->data_shared_ratio, cfg->data_share_level);
+
 	/* phase 2: data rings are populated by the user side; set our own
 	 * bit and wait for every peer (all providers + users) */
 	rte_ub_dsm_set_data_ready(dsm);
@@ -426,9 +540,10 @@ rte_ub_ring_provider_init(const struct rte_ub_dsm_provider_cfg *cfg)
 	}
 
 	UB_RING_LOG(INFO, "provider done: ep=%u/%u q=%u chunks=%u "
-		"elt=%u stride=%u",
+		"elt=%u stride=%u ratio=%u%% share_level=%u",
 		h->my_index, h->nb_endpoints, nq, cfg->nb_chunks,
-		cfg->chunk_elt_size, self_m->chunk_stride);
+		cfg->chunk_elt_size, self_m->chunk_stride,
+		cfg->data_shared_ratio, h->share_level);
 	return h;
 }
 
@@ -458,12 +573,12 @@ cache_provider_chunks(struct rte_ub_ring_handle *h, uint32_t ep_idx,
 	if (pm->chunk_count > RTE_RING_SZ_MASK / 2 ||
 	    !rte_is_power_of_2(pm->chunk_count))
 		return -1;
-	if (pm->data_shared_ratio > 100)
-		return -1;
 	h->peers[ep_idx].chunk_base = (char *)ep->shm_base + pm->chunk_base;
 	h->peers[ep_idx].chunk_elt_size = elt;
 	h->peers[ep_idx].chunk_stride = stride;
 	h->peers[ep_idx].chunk_count = pm->chunk_count;
+	h->peers[ep_idx].priv_base = (char *)ep->shm_base + pm->priv_base;
+	h->peers[ep_idx].priv_size = pm->priv_size;
 	if (elt_out) *elt_out = elt;
 	if (stride_out) *stride_out = stride;
 	if (count_out) *count_out = pm->chunk_count;
@@ -472,22 +587,37 @@ cache_provider_chunks(struct rte_ub_ring_handle *h, uint32_t ep_idx,
 }
 
 struct rte_ub_ring_handle *
-rte_ub_ring_user_init(const struct rte_ub_dsm_user_cfg *cfg)
+rte_ub_ring_user_init(const struct rte_ub_ring_user_cfg *cfg)
 {
-	if (!cfg || !cfg->common.provider_nodes ||
-	    !cfg->common.user_nodes) {
+	if (!cfg || !cfg->provider_nodes || !cfg->user_nodes) {
 		rte_errno = EINVAL;
 		return NULL;
 	}
-	if (cfg->common.nb_users != UB_RING_MAX_USERS) {
+	if (cfg->nb_users != UB_RING_MAX_USERS) {
 		UB_RING_LOG(ERR, "ub_ring supports exactly %u user endpoint "
 			"(got nb_users=%u)", UB_RING_MAX_USERS,
-			cfg->common.nb_users);
+			cfg->nb_users);
 		rte_errno = EINVAL;
 		return NULL;
 	}
 
-	struct rte_ub_dsm_handle *dsm = rte_ub_dsm_user_init(cfg);
+	/* ub_ring owns its config type; build the dsm input here. */
+	struct rte_ub_dsm_user_cfg dsm_cfg;
+	memset(&dsm_cfg, 0, sizeof(dsm_cfg));
+	dsm_cfg.common.provider_nodes = cfg->provider_nodes;
+	dsm_cfg.common.nb_providers = cfg->nb_providers;
+	dsm_cfg.common.user_nodes = cfg->user_nodes;
+	dsm_cfg.common.nb_users = cfg->nb_users;
+	dsm_cfg.common.region = cfg->region;
+	dsm_cfg.common.shm_prefix = cfg->shm_prefix;
+	dsm_cfg.common.rx_ring_count = cfg->rx_ring_count;
+	dsm_cfg.common.rx_ring_depth = cfg->rx_ring_depth;
+	dsm_cfg.common.req_ring_esize = cfg->req_ring_esize;
+	dsm_cfg.common.req_ring_depth = cfg->req_ring_depth;
+	dsm_cfg.common.resp_ring_esize = cfg->resp_ring_esize;
+	dsm_cfg.common.resp_ring_depth = cfg->resp_ring_depth;
+
+	struct rte_ub_dsm_handle *dsm = rte_ub_dsm_user_init(&dsm_cfg);
 	if (!dsm)
 		return NULL;
 
@@ -500,10 +630,10 @@ rte_ub_ring_user_init(const struct rte_ub_dsm_user_cfg *cfg)
 	h->role = UB_RING_ROLE_USER;
 	h->my_index = rte_ub_dsm_get_endpoint_index(dsm);
 	h->nb_endpoints = rte_ub_dsm_get_nb_endpoints(dsm);
-	snprintf(h->region_name, sizeof(h->region_name), "%s",
-		 cfg->common.region);
+	h->share_level = UINT32_MAX;
+	snprintf(h->region_name, sizeof(h->region_name), "%s", cfg->region);
 	snprintf(h->shm_prefix, sizeof(h->shm_prefix), "%s",
-		 cfg->common.shm_prefix);
+		 cfg->shm_prefix);
 
 	/* cache every endpoint's info from its shm meta (self included) */
 	struct ub_dsm_metadata *self_m = rte_ub_dsm_meta(dsm);
@@ -552,7 +682,7 @@ rte_ub_ring_user_init(const struct rte_ub_dsm_user_cfg *cfg)
 			continue;
 		if (!ep.is_provider)
 			continue;
-		uint32_t elt_sz, stride, mx;
+		uint32_t elt_sz, stride, mx, ratio, level;
 		void *ba;
 		if (cache_provider_chunks(h, i, &ep, &elt_sz, &stride, &mx,
 					  &ba) < 0) {
@@ -561,6 +691,26 @@ rte_ub_ring_user_init(const struct rte_ub_dsm_user_cfg *cfg)
 				h->peers[i].chunk_elt_size,
 				h->peers[i].chunk_stride,
 				h->peers[i].chunk_count);
+			goto fail;
+		}
+		/* ub_dsm knows nothing about the sharing policy: ub_ring
+		 * publishes it in the reserved private area and the user
+		 * polls the ready flag before reading. */
+		if (provider_meta_read(h->peers[i].priv_base,
+				       h->peers[i].priv_size,
+				       &ratio, &level) < 0) {
+			UB_RING_LOG(ERR, "provider %u: bad/missing ub_ring "
+				"provider meta (private area)", i);
+			rte_errno = EINVAL;
+			goto fail;
+		}
+		if (h->share_level == UINT32_MAX) {
+			h->share_level = level;
+		} else if (level != h->share_level) {
+			UB_RING_LOG(ERR, "provider %u share level %u != %u "
+				"(all providers must agree)", i, level,
+				h->share_level);
+			rte_errno = EINVAL;
 			goto fail;
 		}
 		/* All providers must expose the same chunk geometry: a TX
@@ -625,11 +775,11 @@ rte_ub_ring_user_init(const struct rte_ub_dsm_user_cfg *cfg)
 			hd->val = (uint64_t)pi |
 				(((uint64_t)idx * (uint64_t)stride) << 8);
 		}
-		/* split by the provider's shared ratio (read from its meta,
-		 * final — written before META_READY): exclusive slice to
-		 * per-queue data_rings, shared slice to shared_rings. */
-		uint32_t ratio = ep.shm_base ? ((struct ub_dsm_metadata *)
-			ep.shm_base)->data_shared_ratio : 0;
+		/* Split by the provider's ub_ring shared ratio (from the
+		 * private area): exclusive slice to per-queue data_rings,
+		 * shared slice to shared_rings. A node-level provider still
+		 * populates its shared slice; the level only restricts who may
+		 * borrow it. */
 		uint32_t n_excl = (uint32_t)(((uint64_t)(mx - 1) *
 			(100 - ratio)) / 100);
 		if (n_excl < 1)
@@ -695,9 +845,9 @@ rte_ub_ring_user_init(const struct rte_ub_dsm_user_cfg *cfg)
 		rte_errno = EINVAL;
 		goto fail;
 	}
-	if (nb_prov != cfg->common.nb_providers) {
+	if (nb_prov != cfg->nb_providers) {
 		UB_RING_LOG(ERR, "only %u/%u provider endpoints resolved",
-			nb_prov, cfg->common.nb_providers);
+			nb_prov, cfg->nb_providers);
 		rte_errno = EINVAL;
 		goto fail;
 	}
@@ -745,8 +895,9 @@ rte_ub_ring_user_init(const struct rte_ub_dsm_user_cfg *cfg)
 		goto fail;
 	}
 
-	UB_RING_LOG(INFO, "user done: ep=%u/%u %u providers, %u queues",
-		h->my_index, h->nb_endpoints, nb_prov, tq);
+	UB_RING_LOG(INFO, "user done: ep=%u/%u %u providers, %u queues, "
+		"share_level=%u", h->my_index, h->nb_endpoints, nb_prov, tq,
+		h->share_level);
 	return h;
 
 fail:
@@ -756,20 +907,16 @@ fail:
 
 /* ---- Alloc / Return / Collect ---- */
 
-void *
-rte_ub_ring_alloc_buf(struct rte_ub_ring_handle *h, uint32_t queue_id)
+/* Level 1: one queue's exclusive share. Returns the app-visible pointer,
+ * or NULL when the queue's data ring and its per-queue cache are empty. */
+static void *
+alloc_exclusive(struct rte_ub_ring_handle *h, uint32_t pi, uint32_t q)
 {
-	uint32_t pi, q, lcore;
+	uint32_t lcore;
 	struct data_cache *c;
-	struct rte_ring *r;
+	struct rte_ring *r = data_ring(h, pi, q);
 	void *e;
 
-	if (!h || h->role != UB_RING_ROLE_USER ||
-	    queue_id >= h->total_queues || !h->data_rings)
-		return NULL;
-	pi = h->queue_to_provider[queue_id];
-	q = queue_id - h->provider_base_qid[pi];
-	r = data_ring(h, pi, q);
 	if (!r)
 		return NULL;
 
@@ -808,17 +955,69 @@ rte_ub_ring_alloc_buf(struct rte_ub_ring_handle *h, uint32_t queue_id)
 		ub_ring_elem_get_offset(e));
 }
 
+static void *alloc_shared_uncached(struct rte_ub_ring_handle *h, uint32_t pi);
+static void *alloc_shared_cached(struct rte_ub_ring_handle *h, uint32_t pi);
+
 void *
-rte_ub_ring_alloc_buf_shared(struct rte_ub_ring_handle *h, uint32_t pi)
+rte_ub_ring_alloc_buf_ex(struct rte_ub_ring_handle *h, uint32_t queue_id,
+			 uint32_t *provider_index)
+{
+	uint32_t target, q;
+	void *buf;
+
+	if (!h || h->role != UB_RING_ROLE_USER ||
+	    queue_id >= h->total_queues || !h->data_rings)
+		return NULL;
+	target = h->queue_to_provider[queue_id];
+	q = queue_id - h->provider_base_qid[target];
+
+	/* Level 1: this queue's exclusive share. */
+	buf = alloc_exclusive(h, target, q);
+	if (buf) {
+		if (provider_index)
+			*provider_index = target;
+		return buf;
+	}
+
+	/* Level 2: the target provider's shared slice, per-lcore cached. */
+	if (h->shared_rings && h->shared_rings[target]) {
+		buf = alloc_shared_cached(h, target);
+		if (buf) {
+			if (provider_index)
+				*provider_index = target;
+			return buf;
+		}
+	}
+
+	/* Level 3: another provider's shared slice, uncached. NODE mode
+	 * deliberately stops after level 2. */
+	if (h->share_level == RTE_UB_RING_SHARE_LEVEL_SUPER_NODE &&
+	    h->shared_rings) {
+		for (uint32_t pi = 0; pi < UB_RING_MAX_NODES; pi++) {
+			if (pi == target)
+				continue;
+			buf = alloc_shared_uncached(h, pi);
+			if (buf) {
+				if (provider_index)
+					*provider_index = pi;
+				return buf;
+			}
+		}
+	}
+	return NULL;
+}
+
+static void *
+alloc_shared_uncached(struct rte_ub_ring_handle *h, uint32_t pi)
 {
 	if (!h || pi >= UB_RING_MAX_NODES || !h->shared_rings ||
 	    !h->shared_rings[pi])
 		return NULL;
-	/* Uncached path: used for buffers borrowed from a provider OTHER
-	 * than the current TX destination. Such buffers may be used by a
-	 * queue that never targets this provider again, so they must not
-	 * sit in a private lcore cache. The destination provider's shared
-	 * slice goes through rte_ub_ring_alloc_buf_shared_cached() below. */
+	/* Uncached shared-slice allocation. Level 3 uses this for a
+	 * provider OTHER than the current TX destination: such buffers may
+	 * be used by a queue that never targets this provider again, so
+	 * they must not sit in a private lcore cache. The cached level-2
+	 * path also falls back here for non-EAL threads. */
 	void *e = NULL;
 
 	if (rte_ring_mc_dequeue(h->shared_rings[pi], &e) != 0)
@@ -834,10 +1033,9 @@ rte_ub_ring_alloc_buf_shared(struct rte_ub_ring_handle *h, uint32_t pi)
  * are deliberately small (64) so a TX lcore does not park a large batch of
  * borrowable buffers.
  *
- * The caller is expected to try the target queue's exclusive share via
- * rte_ub_ring_alloc_buf() first. */
-void *
-rte_ub_ring_alloc_buf_shared_cached(struct rte_ub_ring_handle *h, uint32_t pi)
+ * This is level 2 of rte_ub_ring_alloc_buf_ex(). */
+static void *
+alloc_shared_cached(struct rte_ub_ring_handle *h, uint32_t pi)
 {
 	if (!h || pi >= UB_RING_MAX_NODES || !h->shared_rings ||
 	    !h->shared_rings[pi] || !h->shared_caches[pi])
@@ -848,7 +1046,7 @@ rte_ub_ring_alloc_buf_shared_cached(struct rte_ub_ring_handle *h, uint32_t pi)
 	if (lcore >= RTE_MAX_LCORE) {
 		/* no per-lcore cache slot (non-EAL thread): use the
 		 * uncached path, which is safe from any thread */
-		return rte_ub_ring_alloc_buf_shared(h, pi);
+		return alloc_shared_uncached(h, pi);
 	}
 
 	struct shared_cache *c = &h->shared_caches[pi][lcore];
@@ -1445,4 +1643,3 @@ void rte_ub_ring_fini(struct rte_ub_ring_handle *h)
 		rte_ub_dsm_fini(h->dsm);
 	rte_free(h);
 }
-

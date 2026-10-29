@@ -22,6 +22,9 @@
   user 列表中出现一次，端点索引不同，shm 名也不同。
 - 一个 user 可以连接多个 provider；总队列数
   `tq = Σ provider.rx_ring_count`，最大 `UB_RING_MAX_QUEUES`（512）。
+- demo2/demo3/demo4 的 server 支持 `--shared=0..100`（共享率）和
+  `--share-level=node|super`（共享层级，默认 `super`）。两者正交，且
+  `--share-level` 在所有 provider 上必须一致。
 - 当前 demo2 模型是单向的：user 只发送，provider 只接收。user 侧不配置
   RX queue，也不创建 dummy/rx mempool。
 
@@ -40,12 +43,20 @@ metadata
   -> rx rings        (provider: rx_ring_count 个；user: 0 个)
   -> request rings   (nb_endpoints 个槽位，按 sender endpoint 索引)
   -> response rings  (nb_endpoints 个槽位，当前 ub_ring 未使用)
+  -> private area    (provider/user 都可配置；ub_ring 用 provider 侧放 meta)
   -> chunk area      (仅 provider；user 为 0)
 ```
 
 - `ub_dsm_metadata` 是双方共享的布局契约，包含 topology、每个 ring 的
-  count/depth/element-size、各 region 的 offset、chunk 的 `chunk_elt_size`
-  与 `chunk_stride`、`data_shared_ratio`、phase 状态和 hostname。
+  count/depth/element-size、各 region 的 offset（含 `priv_base/priv_size`）、
+  chunk 的 `chunk_elt_size` 与 `chunk_stride`、phase 状态和 hostname。
+- `priv_size` 是 ub_dsm common cfg 的字段，provider 和 user 的 shm 都可以
+  配置；dsm 在 response rings 和 chunk area 之间预留该区域并发布
+  `priv_base/priv_size`。ub_ring 的 provider 用这块区域放 provider meta，
+  user 当前请求 0。`ub_dsm` 不解释 private area 的内容。
+- ub_ring 的业务参数 `data_shared_ratio` / `data_share_level` **不在**
+  `ub_dsm_metadata` 里：provider 把 ub_ring provider meta 写在 private area，
+  user 侧轮询 ready 后读取。
 - shm 总大小按 4MB 向上对齐，满足 ubsmem 的分配要求。
 - request/response ring 的槽位数等于 endpoint 总数；slot `i` 的语义是
   “endpoint `i` 作为发送方的槽位”。
@@ -77,6 +88,12 @@ chunk_stride   : UB_DSM_CHUNK_HDR_SIZE + ALIGN(chunk_elt_size, 64)
 - `chunk_elt_size` 不是 stride。PMD 做容量判断时必须使用
   `chunk_stride - 64`（`rte_ub_ring_get_data_elt_stride()` 返回 stride，
   `rte_ub_ring_get_data_elt_size()` 返回应用元素大小）。
+- chunk 0 不参与分配（offset 0 是 NULL 终止符），它的 header 不再承载
+  控制信息。
+- ub_ring 的 provider meta 放在 dsm 预留的 **private area**：magic、
+  version、`data_shared_ratio`、`data_share_level` 和 ready 标志。
+  provider 在 DATA_RING_READY 之前写入，user 侧用 acquire 读 ready。
+  `ub_dsm` 只负责预留和发布 `priv_base/priv_size`，不解释这些业务字段。
 
 ## 4. ring 清单
 
@@ -99,7 +116,7 @@ chunk_stride   : UB_DSM_CHUNK_HDR_SIZE + ALIGN(chunk_elt_size, 64)
 | ring | 深度 | flags | 生产者 | 消费者 |
 |---|---|---|---|---|
 | `data_e<pi,q>` | `next_pow2(part_count + 1)` | MP/SC（`RING_F_SC_DEQ`） | collect、free_buf（MP；TX 失败优先回 cache） | 该 queue 的唯一 sender（SC，经 per-queue cache） |
-| `shrd_e<pi>` | `chunk_count` | MP/MC（flags=0） | collect、free_buf（MP） | 多个 alloc_buf_shared（MC） |
+| `shrd_e<pi>` | `chunk_count` | MP/MC（flags=0） | collect、free_buf（MP） | `alloc_buf_ex()` level 2/3（MC） |
 | `stx<q>` | `2 * chunk_count` | MP/SC（`RING_F_SC_DEQ`） | 多个 sender（MP） | 每 queue 唯一 flush 线程（SC） |
 | `pending<q>` | `UB_RING_FLUSH_BURST` | 单线程数组 | 唯一 flush 线程 | 同一 flush 线程 |
 
@@ -107,20 +124,37 @@ chunk_stride   : UB_DSM_CHUNK_HDR_SIZE + ALIGN(chunk_elt_size, 64)
   provider 的 exclusive slice 按它自己的 `nb_queues` 连续、尽量均匀地
   切分；每个 queue 只由目标该 queue 的 sender 分配。
 - `shrd_e<pi>` 是 provider `pi` 的 shared slice 空闲表，仍然全局共享，
-  不按 queue 拆分。
+  不按 queue 拆分。`data_shared_ratio == 0` 时该 ring 为空；非 0 时无论
+  `data_share_level` 是 node 还是 super，都会正常创建并填充。
 - 每个 `{provider, queue}` 有一份 **single-owner alloc cache**：该 queue
-  的唯一 sender 第一次 `alloc_buf(q)` 时成为 owner，之后用
+  的唯一 sender 第一次 `alloc_buf_ex(q, &pi)` 时成为 owner，之后用
   `rte_ring_sc_dequeue_burst()` 一次 refill 512 个，热路径从数组取；
   cache 容量 1024，给 TX 失败回退留余量。ring 本身仍是 MP/SC：
   collect/free 等生产路径是 MP enqueue，consumer 只有 owner sender。
 - 目的 provider 的 shared 仍有一份 per-lcore 小 cache，一次 refill 64 个；
-  其他 provider 的 shared 无 cache：`alloc_buf_shared()` 每次用
-  `rte_ring_mc_dequeue()` 直接从 `shrd_e<pi>` 取一个元素，避免借来的
-  buffer 搁浅在不相关的 lcore 上。
-- PMD 借用顺序：目标 queue 的 exclusive -> 目标 provider 的 shared
-  （独立 shared cache，小批量 refill） -> 其他任意 provider 的 shared
-  （无 cache）。不会借用同一 provider 其他 queue 的 exclusive 份额。
-  所有 provider 的 chunk 几何必须一致，因此借用时不再逐个比较 stride。
+  `super` 模式下其他 provider 的 shared 无 cache：内部 uncached path 每次
+  用 `rte_ring_mc_dequeue()` 直接从 `shrd_e<pi>` 取一个元素，避免借来的
+  buffer 搁浅在不相关的 lcore 上。`node` 模式不会调用这条路径。
+- 共享策略由 `data_shared_ratio` 和 `data_share_level` 两个**正交**参数
+  控制：
+  - `data_shared_ratio`：每个 provider 的 chunk 中有多少进入 shared
+    slice；0 表示完全没有 shared buffer。
+  - `data_share_level`：`super` 时目标 provider 的 shared 用完后，可以
+    继续借其他 provider 的 shared；`node` 时只能用目标 provider 自己的
+    shared，不再进入其他 provider 的 shared ring。
+  - 两者互不推导：`node + ratio>0` 仍然保留本地 shared slice，只是不跨
+    节点借用。
+- 三级分配现在全部封装在 ub_ring 的 `rte_ub_ring_alloc_buf_ex()` 里：
+  目标 queue 的 exclusive -> 目标 provider 的 shared（独立 shared
+  cache，小批量 refill） -> `super` 模式下其他任意 provider 的 shared
+  （无 cache）。`node` 模式在目标 shared 失败后直接返回 NULL。
+  `_ex()` 同时返回实际 owner `pi`，PMD 用它打包 `{pi,off}`，因此跨
+  provider 借用也能正确归还。不会借用同一 provider 其他 queue 的
+  exclusive 份额。所有 provider 的 chunk 几何必须一致，因此借用时不再
+  逐个比较 stride。
+- `data_share_level` 必须是实例级统一值：`user_init` 读取所有 provider
+  在 private area 中发布的 level，不一致直接失败；`node`/`super` 的
+  枚举值默认是 `super`（0），保持旧行为。
 - `stx<q>` 与 `pending<q>` 都只由每 queue 唯一的 flush 线程访问；
   `pending` 是线性 FIFO，未发送的尾部留在数组里，下一轮从 `head`
   继续发送，不再重新入队。
@@ -172,11 +206,13 @@ PMD 对 user handle 的 `rte_eth_rx_queue_setup()` 直接返回 `-EINVAL`，
      重启后重新握手），此时直接拒绝握手；
    - metadata 版本或拓扑不匹配直接失败，避免 stale shm 被误用。
 3. **ub_ring 初始化本地资源**
+   - provider：建立自己 `rx[q]` 的本地视图，并在 DATA_RING_READY 之前
+     把 ub_ring provider meta（`data_shared_ratio`、`data_share_level`、
+     ready）写入 dsm 预留的 private area；
    - user：为每个 provider 的**每个 queue** 创建 `data_e<pi,q>`，再创建
-     一个 `shrd_e<pi>`；写 ownership header，按 `data_shared_ratio` 拆分
-     exclusive/shared slice，再把 exclusive slice 按 `nb_queues` 连续
-     切分成 queue 份额；
-   - provider：建立自己 `rx[q]` 的本地视图。
+     一个 `shrd_e<pi>`；等待并读取每个 provider 的 private area meta，
+     校验 level 一致，按 `data_shared_ratio` 拆分 exclusive/shared slice，
+     再把 exclusive slice 按 `nb_queues` 连续切分成 queue 份额。
 4. **phase 2：DATA_RING_READY**
    - 本地数据环填充完成后调用 `rte_ub_dsm_set_data_ready()`；
    - 等待所有 peer 的 `DATA_RING_READY` 置位后才返回。
@@ -190,7 +226,7 @@ client（user）需要 `ns + nf + 1` 个 worker lcore：
 |---|---|---|
 | `lc[0..nf-1]` | flush_worker × nf | 每个 flush 线程独占一组 queue：`stx[q]` SC 出队 -> `pending[q]` -> provider `rx[q]` SP 入队；remote ring 满时尾部留在 `pending[q]`，下一轮从 `head` 重试 |
 | `lc[nf]` | collect_worker | 唯一 collect 线程：遍历本 user 的 request ring 槽位，SC 出队 `{pi,off}`，按 owner/slice/queue 分组后 MP 入 `data_e<pi,q>` 或 `shrd_e<pi>` |
-| `lc[nf+1+s]` | sender s | 对该 sender 的每个目标 queue：`alloc_buf(q)` 取该 queue 的 exclusive buffer，或 `alloc_buf_shared()` 取 shared -> PMD `enc()` 拷贝到 shm -> `mp_send_burst()` 入 `stx[q]` |
+| `lc[nf+1+s]` | sender s | 对该 sender 的每个目标 queue：`alloc_buf_ex(q, &pi)` 自动完成 exclusive -> 目标 shared -> (`super`) 其他 shared，并返回实际 owner -> PMD `enc()` 拷贝到 shm -> `mp_send_burst()` 入 `stx[q]` |
 
 server（provider）需要 `nq + 1` 个 lcore：
 
@@ -213,7 +249,8 @@ server（provider）需要 `nq + 1` 个 lcore：
 
 ```text
 sender
-  -> alloc_buf(q) / alloc_buf_shared       (data_e<pi,q> / shrd_e)
+  -> alloc_buf_ex(q,&pi): exclusive -> target shared -> (super) foreign
+     (data_e<pi,q> / shrd_e<pi> / shrd_e<other>)，返回实际 owner pi
   -> PMD enc() 写入 chunk                   (chunk_base + off + 64)
   -> mp_send_burst(stx[q])                  (MP/SC)
 flush
@@ -250,7 +287,7 @@ buffer 所有权：
 | user `request[i]` | SP/SC | provider `i` 的唯一 drain 线程 | 唯一 collect 线程 |
 | `data_e<pi,q>` | MP/SC | collect + free_buf + TX 失败 cache 溢出 | 该 queue 的唯一 alloc_buf（cache refill） |
 | per-`{pi,q}` data cache | 单 owner 数组 | 该 queue 的 alloc_buf（refill） + 同 lcore TX 失败回退 | 同 queue 的 alloc_buf |
-| `shrd_e<pi>` | MP/MC | collect + free_buf | 多个 alloc_buf_shared |
+| `shrd_e<pi>` | MP/MC | collect + free_buf | `alloc_buf_ex()` level 2/3 |
 | `stx[q]` | MP/SC | 多个 sender | 每 queue 唯一 flush 线程 |
 | `pending[q]` | 单线程数组 | 唯一 flush 线程 | 同一 flush 线程 |
 | PMD `ret_pending` | 单线程数组 | 唯一 drain 线程 | 同一 drain 线程 |
@@ -285,7 +322,8 @@ buffer 所有权：
 - `chunk_elt_size > 0`，`chunk_stride == 64 + ALIGN(chunk_elt_size, 64)`；
 - 所有 provider 的 `chunk_elt_size` / `chunk_stride` 必须一致（`user_init`
   校验；跨 provider 借用依赖这一点）；
-- `data_shared_ratio` 在 `[0,100]`；
+- `data_shared_ratio` 在 `[0,100]`（ub_ring 参数，不经过 ub_dsm）；
+- `data_share_level` 是 `super` 或 `node`，且所有 provider 必须一致；
 - 总队列数 `tq <= UB_RING_MAX_QUEUES`；
 - request/response/rx ring 的 depth 是 `[2, RTE_RING_SZ_MASK]` 内的 2 的幂。
 
@@ -300,8 +338,9 @@ buffer 所有权：
   保证正常归还不会满。
 - provider 的 exclusive slice 按自己的 `nb_queues` 均分；不同 provider
   的 queue 份额可以不同（例如 8G/8q = 1G/q，8G/4q = 2G/q）。
-- queue 的 exclusive 用尽后，PMD 仍按 shared fallback 取 buffer，因此
-  一个 sender 的**独占**上限是 queue 份额，但总使用量还可能包含 shared。
+- queue 的 exclusive 用尽后，ub_ring 的 `alloc_buf_ex()` 仍按 shared
+  fallback 取 buffer，因此一个 sender 的**独占**上限是 queue 份额，但
+  总使用量还可能包含 shared。
 - user handle 是 TX-only：没有 dummy pool，也不需要 RX mempool；
   provider handle 是 RX-only。
 - `rte_ub_ring_fini()` 不负责把在途 buffer 全部归还；应在停止 sender /

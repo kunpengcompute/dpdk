@@ -446,23 +446,20 @@ int main(int argc, char **argv)
 	 * The user's own rx_ring_count = 0 (demo2 never receives — contract
 	 * point 7); request/response rings are full-mesh N slots in EVERY
 	 * shm, so their depths are still required here. */
-	struct rte_ub_dsm_common_cfg cc;
-	memset(&cc, 0, sizeof cc);
-	cc.provider_nodes = pn;
-	cc.nb_providers = (uint32_t)nb_pn;
-	cc.user_nodes = un;
-	cc.nb_users = (uint32_t)nb_un;
-	cc.region = region[0];
-	cc.shm_prefix = prefix[0];
-	cc.rx_ring_count = 0;   /* user side: demo2 configures 0 rx rings */
-	cc.rx_ring_depth = 0;
-	cc.req_ring_esize = 8;  /* bare packed {pi, offset} 8B elements */
-	cc.req_ring_depth = 16UL * 1024 * 1024;
-	cc.resp_ring_esize = 8;
-	cc.resp_ring_depth = 1024;
-	struct rte_ub_dsm_user_cfg uc;
+	struct rte_ub_ring_user_cfg uc;
 	memset(&uc, 0, sizeof uc);
-	uc.common = cc;
+	uc.provider_nodes = pn;
+	uc.nb_providers = (uint32_t)nb_pn;
+	uc.user_nodes = un;
+	uc.nb_users = (uint32_t)nb_un;
+	uc.region = region[0];
+	uc.shm_prefix = prefix[0];
+	uc.rx_ring_count = 0;   /* user side: demo2 configures 0 rx rings */
+	uc.rx_ring_depth = 0;
+	uc.req_ring_esize = 8;  /* bare packed {pi, offset} 8B elements */
+	uc.req_ring_depth = 16UL * 1024 * 1024;
+	uc.resp_ring_esize = 8;
+	uc.resp_ring_depth = 1024;
 
 	struct rte_ub_ring_handle *h = rte_ub_ring_user_init(&uc);
 	if (!h) {

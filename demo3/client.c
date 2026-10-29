@@ -2,8 +2,9 @@
  * Client — demo3: pure ring-index transport, no data payload, no mbuf.
  *
  * The only thing that crosses the wire is the 8B ring element
- * {pi<<56 | offset}: a sender pulls a free buffer offset off its local
- * data ring (alloc_buf), packs it, and pushes the element through
+ * {pi<<56 | offset}: a sender allocates a free buffer with alloc_buf_ex
+ * (full ub_ring three-level policy), packs its real owner, and pushes the
+ * element through
  * shadow_tx → the provider's rx ring (this user's local tx view). The
  * server decodes the element back to the buffer pointer (nothing was
  * ever written into the buffer) and returns it; the element flows back
@@ -240,19 +241,20 @@ static int sender(void *a)
 	log_assign("sender", sa->q0, sa->nq_own, 0);
 
 	/* send round-robin over this sender's queues forever. Per elem:
-	 * alloc_buf(q) pops a free {pi,off} directly from that queue's data
-	 * ring → pack back to the 8B element → mp_send_burst into shadow_tx.
+	 * alloc_buf_ex(q, &pi) applies the full ub_ring policy (exclusive ->
+	 * target shared -> SUPER_NODE foreign shared) and reports the actual
+	 * owner → pack back to the 8B element → mp_send_burst into shadow_tx.
 	 * On shadow-full (fail-fast returns 0) the element goes back to its
-	 * owning queue data ring — natural backpressure, nothing is lost.
-	 * The shm data region is NEVER touched. */
+	 * owning queue data ring / shared ring — natural backpressure, nothing
+	 * is lost. The shm data region is NEVER touched. */
 	uint64_t hz = rte_get_tsc_hz(), last = rte_rdtsc(), window = 0;
 	uint64_t loops = 0, work = 0, alloc_fail = 0, send_fail = 0;
 	while (g_running) {
 		uint64_t sent = 0;
 		for (uint32_t i = 0; i < sa->nq_own && g_running; i++) {
 			uint32_t q = sa->q0 + i;
-			uint32_t pi = rte_ub_ring_queue_to_provider(g_h, q);
-			void *buf = rte_ub_ring_alloc_buf(g_h, q);
+			uint32_t pi = 0;
+			void *buf = rte_ub_ring_alloc_buf_ex(g_h, q, &pi);
 			if (!buf) {
 				alloc_fail++;
 				continue;
@@ -331,23 +333,20 @@ int main(int argc, char **argv)
 	/* common cfg: pn/un node lists, region, prefix, ring geometry.
 	 * The user's own rx_ring_count = 0 (demo3 never receives);
 	 * request/response rings are full-mesh N slots in EVERY shm. */
-	struct rte_ub_dsm_common_cfg cc;
-	memset(&cc, 0, sizeof cc);
-	cc.provider_nodes = pn;
-	cc.nb_providers = (uint32_t)nb_pn;
-	cc.user_nodes = un;
-	cc.nb_users = (uint32_t)nb_un;
-	cc.region = region[0];
-	cc.shm_prefix = prefix[0];
-	cc.rx_ring_count = 0;
-	cc.rx_ring_depth = 0;
-	cc.req_ring_esize = 8;
-	cc.req_ring_depth = 1024;
-	cc.resp_ring_esize = 8;
-	cc.resp_ring_depth = 1024;
-	struct rte_ub_dsm_user_cfg uc;
+	struct rte_ub_ring_user_cfg uc;
 	memset(&uc, 0, sizeof uc);
-	uc.common = cc;
+	uc.provider_nodes = pn;
+	uc.nb_providers = (uint32_t)nb_pn;
+	uc.user_nodes = un;
+	uc.nb_users = (uint32_t)nb_un;
+	uc.region = region[0];
+	uc.shm_prefix = prefix[0];
+	uc.rx_ring_count = 0;
+	uc.rx_ring_depth = 0;
+	uc.req_ring_esize = 8;
+	uc.req_ring_depth = 1024;
+	uc.resp_ring_esize = 8;
+	uc.resp_ring_depth = 1024;
 
 	struct rte_ub_ring_handle *h = rte_ub_ring_user_init(&uc);
 	if (!h) {

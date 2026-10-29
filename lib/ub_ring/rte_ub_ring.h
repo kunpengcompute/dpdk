@@ -19,8 +19,9 @@
  *  - buffer alloc/free from per-provider data rings (free-lists of packed
  *    {node_index, offset} elements pointing into each provider's chunk
  *    region)
- *  - the exclusive/shared slice split (shared_ratio), read from the
- *    provider shm meta
+ *  - the exclusive/shared slice split (shared_ratio) and the sharing level
+ *    (node vs super-node), published by ub_ring in a dsm-reserved provider
+ *    private area (ub_dsm does not interpret these values)
  *  - send: user writes the target provider's rx ring (mapped as the
  *    user's local tx view); provider receives by reading its own rx ring
  *  - return: the provider returns a buffer by writing the USER's request
@@ -129,16 +130,71 @@ enum ub_ring_role {
 	UB_RING_ROLE_USER     = 1,
 };
 
+/* Instance-wide scope of the provider shared slices. Orthogonal to
+ * data_shared_ratio: the ratio controls how much memory is shared, the
+ * level controls who may borrow it. */
+enum rte_ub_ring_share_level {
+	RTE_UB_RING_SHARE_LEVEL_SUPER_NODE = 0,
+	RTE_UB_RING_SHARE_LEVEL_NODE       = 1,
+};
+
 /* ================================================================
  *  Provider API
  * ================================================================ */
 
 /**
+ * ub_ring provider configuration.
+ *
+ * This is ub_ring's own type; it does not contain or reuse
+ * rte_ub_dsm_provider_cfg. rte_ub_ring_provider_init() builds the dsm
+ * input from these fields internally.
+ */
+struct rte_ub_ring_provider_cfg {
+	/* common topology / ring geometry (same meaning as in ub_dsm) */
+	const char **provider_nodes;
+	uint32_t nb_providers;
+	const char **user_nodes;
+	uint32_t nb_users;
+	const char *region;
+	const char *shm_prefix;
+	uint32_t rx_ring_count;
+	uint32_t rx_ring_depth;
+	uint32_t req_ring_esize;
+	uint32_t req_ring_depth;
+	uint32_t resp_ring_esize;
+	uint32_t resp_ring_depth;
+	/* provider-only shm / chunk fields */
+	uint32_t socket_id;
+	uint32_t numa_id;
+	uint32_t chunk_elt_size;
+	uint32_t nb_chunks;
+	/* ub_ring sharing policy */
+	/**
+	 * Percentage of this provider's non-reserved chunks placed in the
+	 * shared slice (0..100). 0 means every queue keeps its exclusive
+	 * share and no shared ring is populated. Orthogonal to
+	 * data_share_level.
+	 */
+	uint32_t data_shared_ratio;
+	/**
+	 * enum rte_ub_ring_share_level: scope of the shared slice.
+	 * SUPER_NODE (0) keeps the historical behavior and lets a queue
+	 * borrow any provider's shared slice; NODE (1) restricts a queue
+	 * to its target provider's own shared slice. Orthogonal to
+	 * data_shared_ratio. All providers in one instance must use the
+	 * same value.
+	 */
+	uint32_t data_share_level;
+};
+
+/**
  * Provider initialization.
  *
- * Calls rte_ub_dsm_provider_init() with the given provider config, then
- * completes the data-plane handshake (phase 2: DATA_RING_READY) once its
- * own rx rings are live and every peer has set its own bit.
+ * Builds a rte_ub_dsm_provider_cfg from cfg and calls
+ * rte_ub_dsm_provider_init(), publishes the ub_ring sharing policy in a
+ * dsm-reserved private area, then completes the data-plane handshake
+ * (phase 2: DATA_RING_READY) once its own rx rings are live and every
+ * peer has set its own bit.
  *
  * The provider owns the chunk (buffer) region. chunk_elt_size is the
  * size of one application element; ub_ring treats it as opaque and the
@@ -155,29 +211,59 @@ enum ub_ring_role {
  * are rejected by ub_dsm); a host may still run both a provider and the
  * user process.
  *
- * @param cfg  provider config: common geometry (pn/un node lists, region,
- *             shm_prefix, rx ring count+depth, request/response ring
- *             esize+depth — rx_ring_count = this provider's data-plane
- *             receive queue count, must be > 0) plus provider-only fields
- *             (socket, numa, chunk_elt_size, nb_chunks,
- *             data_shared_ratio).
+ * @param cfg  ub_ring provider config: common topology/ring geometry
+ *             (pn/un lists, region, shm_prefix, rx ring count+depth,
+ *             request/response ring esize+depth), provider-only shm/chunk
+ *             fields (socket, numa, chunk_elt_size, nb_chunks), and the
+ *             ub_ring policy fields (data_shared_ratio, data_share_level).
+ *             The ratio sets how much of the chunk area is in the shared
+ *             slice; the level sets whether queues may borrow shared
+ *             buffers from providers other than their target. The two are
+ *             orthogonal. All providers in one instance must use the same
+ *             data_share_level.
  * @return handle on success, NULL on error
  */
 struct rte_ub_ring_handle *
-rte_ub_ring_provider_init(const struct rte_ub_dsm_provider_cfg *cfg);
+rte_ub_ring_provider_init(const struct rte_ub_ring_provider_cfg *cfg);
 
 /* ================================================================
  *  User API
  * ================================================================ */
 
 /**
+ * ub_ring user configuration.
+ *
+ * This is ub_ring's own type; it does not reuse rte_ub_dsm_user_cfg.
+ * rte_ub_ring_user_init() builds the dsm input from these fields
+ * internally.
+ */
+struct rte_ub_ring_user_cfg {
+	/* common topology / ring geometry (same meaning as in ub_dsm) */
+	const char **provider_nodes;
+	uint32_t nb_providers;
+	const char **user_nodes;
+	uint32_t nb_users;
+	const char *region;
+	const char *shm_prefix;
+	uint32_t rx_ring_count;
+	uint32_t rx_ring_depth;
+	uint32_t req_ring_esize;
+	uint32_t req_ring_depth;
+	uint32_t resp_ring_esize;
+	uint32_t resp_ring_depth;
+};
+
+/**
  * User initialization.
  *
- * Calls rte_ub_dsm_user_init() with the given user config (common
- * geometry; the user has no provider-only fields), then:
+ * Builds a rte_ub_dsm_user_cfg from cfg and calls
+ * rte_ub_dsm_user_init(). The user has no provider-only fields; the
+ * common topology/ring geometry is read from the ub_ring user config.
+ * It then:
  *  - for every provider endpoint, resolves its chunk region (base /
  *    elt_size / count are read from the provider shm meta — the user
- *    does NOT pass elt_size)
+ *    does NOT pass elt_size) and reads the ub_ring provider metadata
+ *    from the dsm-reserved private area
  *  - creates the per-provider local data rings (exclusive slice) and
  *    shared rings (shared slice), populating every provider's chunks
  *  - maps every provider's rx rings as the local tx view
@@ -192,11 +278,22 @@ rte_ub_ring_provider_init(const struct rte_ub_dsm_provider_cfg *cfg);
  * meta. The provider's EXCLUSIVE slice is split into one contiguous data
  * ring per provider queue; the SHARED slice remains one ring per provider.
  *
- * @param cfg  user config (common geometry).
+ * The user also reads every provider's ub_ring metadata (private area)
+ * and fails if the providers do not all advertise the same
+ * data_share_level.
+ * The level is orthogonal to data_shared_ratio: a nonzero ratio still
+ * populates each provider's shared ring in NODE mode, but only queues
+ * targeting that provider may allocate from it. SUPER_NODE additionally
+ * allows borrowing any other provider's shared slice.
+ *
+ * @param cfg  ub_ring user config: common topology and ring geometry
+ *             (pn/un lists, region, shm_prefix, rx ring count+depth,
+ *             request/response ring esize+depth). The user has no
+ *             provider-only or chunk fields.
  * @return handle on success, NULL on error
  */
 struct rte_ub_ring_handle *
-rte_ub_ring_user_init(const struct rte_ub_dsm_user_cfg *cfg);
+rte_ub_ring_user_init(const struct rte_ub_ring_user_cfg *cfg);
 
 /* ================================================================
  *  Common API — all take handle from init
@@ -258,53 +355,45 @@ uint32_t rte_ub_ring_get_total_queues(struct rte_ub_ring_handle *h);
 uint32_t rte_ub_ring_get_total_bufs(struct rte_ub_ring_handle *h);
 
 /**
- * Allocate a buffer from a queue's EXCLUSIVE share (user only).
+ * Allocate a buffer for a queue using the full three-level policy
+ * (user only):
+ *
+ *  1. the queue's exclusive share, through its per-{provider, queue}
+ *     single-owner cache;
+ *  2. the target provider's shared slice, through its per-lcore shared
+ *     cache;
+ *  3. another provider's shared slice (uncached), but only when the
+ *     instance sharing level is SUPER_NODE. NODE mode stops after level 2.
+ *
+ * The shared ratio and level are orthogonal: ratio 0 leaves levels 2/3
+ * empty, while NODE with a nonzero ratio still uses the target provider's
+ * own shared slice.
  *
  * @param queue_id global queue id, as returned by
  *        rte_ub_ring_get_queue_mapping() or in 0..get_total_queues()-1.
- *        The queue's provider owns the buffer; the queue's data ring is
- *        sized by that provider's exclusive slice divided by its queue
- *        count.
+ *        The queue's provider is the target; level 1 is sized by that
+ *        provider's exclusive slice divided by its queue count.
+ * @param provider_index
+ *        On success, set to the provider endpoint index that owns the
+ *        returned buffer. It may differ from the queue's target in
+ *        SUPER_NODE mode. May be NULL if the caller does not need it.
  *
- * Each {provider, queue} has exactly one sender/allocator, so it has a
- * single-owner allocation cache: a bulk dequeue of 512 fills it, then most
- * calls are an array pop. The queue rings are MP/SC (RING_F_SC_DEQ):
- * collect/free paths may enqueue from multiple threads, but only the
- * owning sender may dequeue. The caller must not call this for the same
- * queue from two threads concurrently.
+ * Level 1 has one sender per {provider, queue}: a bulk dequeue of 512
+ * fills its cache, then most calls are an array pop. The queue data rings
+ * are MP/SC (RING_F_SC_DEQ): collect/free paths may enqueue from multiple
+ * threads, but only the queue's owning sender may dequeue. The caller must
+ * not call this for the same queue from two threads concurrently.
+ *
+ * The PMD uses the reported owner to build the packed {pi, offset} ring
+ * element without reading the buffer's ownership header. Allocation is
+ * silent on failure.
  *
  * Returns the app-visible pointer (element base + 64B ownership header),
- * or NULL when this queue's exclusive share is empty. The caller may then
- * fall back to shared allocation.
+ * or NULL when all applicable levels are empty.
  */
-void *rte_ub_ring_alloc_buf(struct rte_ub_ring_handle *h,
-			    uint32_t queue_id);
-
-/**
- * Allocate a buffer from a provider's SHARED slice (user only), WITHOUT
- * using a per-lcore cache: one element is taken directly from the shared
- * ring per call. Used when borrowing from a provider OTHER than the
- * current TX destination — such buffers may be used by queues that never
- * target the owner again, so caching them could strand them.
- * Returns NULL when the provider's shared slice is empty (e.g. the
- * provider set shared ratio 0).
- */
-void *rte_ub_ring_alloc_buf_shared(struct rte_ub_ring_handle *h,
-				   uint32_t provider_node_index);
-
-/**
- * Allocate a buffer from the DESTINATION provider's SHARED slice (user
- * only) through a dedicated per-lcore shared cache. The cache is
- * bulk-refilled from the shared ring in small batches (currently 64) so a
- * TX lcore does not park a large batch of borrowable buffers. It never
- * holds exclusive elements: exclusive allocation is direct from the queue
- * ring.
- *
- * Call this after rte_ub_ring_alloc_buf() fails. If the shared ring is
- * empty, returns NULL.
- */
-void *rte_ub_ring_alloc_buf_shared_cached(struct rte_ub_ring_handle *h,
-					  uint32_t provider_node_index);
+void *rte_ub_ring_alloc_buf_ex(struct rte_ub_ring_handle *h,
+			       uint32_t queue_id,
+			       uint32_t *provider_index);
 
 /**
  * Free a buffer back to its owning provider queue's local data ring
