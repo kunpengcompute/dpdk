@@ -176,7 +176,8 @@ ub_mp_active_remove(struct ub_mp_state *st, uint32_t block_id)
 }
 
 static int
-ub_mp_send_req(struct ub_mp_state *st, const struct ub_mp_ctrl_msg *msg)
+ub_mp_send_req(struct ub_mp_state *st, const struct ub_mp_ctrl_msg *msg,
+	       int check_stop)
 {
 	uint32_t retries = st->init->cfg.retry_max ?
 		st->init->cfg.retry_max : UB_MEM_RETRY_MAX;
@@ -184,7 +185,8 @@ ub_mp_send_req(struct ub_mp_state *st, const struct ub_mp_ctrl_msg *msg)
 
 	rte_spinlock_lock(&st->req_lock);
 	for (i = 0; i < retries; i++) {
-		if (__atomic_load_n(&st->stop, __ATOMIC_RELAXED)) {
+		if (check_stop &&
+		    __atomic_load_n(&st->stop, __ATOMIC_RELAXED)) {
 			rte_spinlock_unlock(&st->req_lock);
 			return -ESHUTDOWN;
 		}
@@ -320,7 +322,7 @@ ub_mp_dequeue(struct rte_mempool *mp, void **obj_table, unsigned n)
 			req.op = UB_MEM_OP_ALLOC;
 			req.count = (uint16_t)k;
 			req.seq = ++st->seq;
-			rc = ub_mp_send_req(st, &req);
+			rc = ub_mp_send_req(st, &req, 1);
 			if (rc != 0) {
 				rte_spinlock_unlock(&st->alloc_lock);
 				return rc;
@@ -416,7 +418,7 @@ ub_mp_free_one(struct ub_mp_state *st, void *obj)
 		msg.count = 1;
 		msg.u.free.block.owner = owner;
 		msg.u.free.block.chunk_index = d->first_chunk;
-		if (ub_mp_send_req(st, &msg) == 0) {
+		if (ub_mp_send_req(st, &msg, 1) == 0) {
 			rte_spinlock_lock(&st->state_lock);
 			d->active = 0;
 			d->returning = 0;
@@ -904,6 +906,19 @@ shutdown:
 	return -ESHUTDOWN;
 }
 
+void
+rte_ub_mempool_stop(struct rte_mempool *mp)
+{
+	struct ub_mp_state *st;
+
+	if (mp == NULL)
+		return;
+	st = mp->pool_data;
+	if (st == NULL)
+		return;
+	__atomic_store_n(&st->stop, 1, __ATOMIC_RELEASE);
+}
+
 int
 rte_ub_mempool_is_master(struct rte_mempool *mp)
 {
@@ -1128,7 +1143,7 @@ rte_ub_mempool_fini(struct rte_mempool *mp)
 			msg.count = 1;
 			msg.u.free.block.owner = d->owner;
 			msg.u.free.block.chunk_index = d->first_chunk;
-			if (ub_mp_send_req(st, &msg) != 0)
+			if (ub_mp_send_req(st, &msg, 0) != 0)
 				leaked++;
 		}
 		d->active = 0;

@@ -20,6 +20,9 @@
  *  - only the master process starts a thread that calls
  *    rte_ub_mempool_run(); a pool has at most one ALLOC outstanding, but
  *    FREE is always allowed;
+ *  - on shutdown call rte_ub_mempool_stop() before joining worker threads,
+ *    so a worker blocked waiting for a master ALLOC response returns
+ *    -ESHUTDOWN; then call rte_ub_mempool_fini();
  *  - before rte_ub_mempool_fini(), the application must have joined all
  *    worker threads; no thread may be inside rte_mempool_get/put.  The
  *    library does not reconcile an in-flight ALLOC at fini;
@@ -104,6 +107,20 @@ rte_ub_mempool_create(struct rte_ub_dsm_handle *h,
 int rte_ub_mempool_is_master(struct rte_mempool *mp);
 
 /**
+ * Stop the data path without freeing the pool.
+ *
+ * Sets the stop flag consulted by ALLOC waits, FREE retries and run().
+ * Blocked rte_mempool_get() calls return -ESHUTDOWN, and rte_ub_mempool_run()
+ * returns -ESHUTDOWN.  The application should call this before joining its
+ * worker threads, then call rte_ub_mempool_fini().
+ *
+ * Idempotent.  It only stores an atomic flag, so it is safe to call from a
+ * signal handler as long as @p mp is still valid (the application must stop
+ * signalling before rte_ub_mempool_fini() frees the pool).
+ */
+void rte_ub_mempool_stop(struct rte_mempool *mp);
+
+/**
  * Master-side scheduler: one pass over every endpoint's request ring,
  * up to UB_MEM_RUN_BURST messages per ring.  Returns the number of
  * processed messages, or -ESHUTDOWN after stop.
@@ -117,8 +134,9 @@ int rte_ub_mempool_run(struct rte_mempool *mp);
  * Stop the master scheduler (if running), flush all per-lcore caches,
  * return fully-free super-blocks, and free the mempool.
  *
- * Must be called after all worker threads have exited and no thread is
- * inside rte_mempool_get/put (see the file-level contract).
+ * Call rte_ub_mempool_stop() first, then join all worker threads, then call
+ * this function.  No thread may be inside rte_mempool_get/put when it runs
+ * (see the file-level contract).
  *
  * @return 0 on success, negative on invalid state.
  */
