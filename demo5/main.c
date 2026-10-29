@@ -232,6 +232,57 @@ struct rx_arg {
 	uint32_t payload;
 };
 
+struct run_stats {
+	uint64_t hz;
+	uint64_t last;
+	uint64_t calls;
+	uint64_t work;
+	uint64_t idle;
+	uint64_t reqs;
+};
+
+static void
+run_stats_init(struct run_stats *s)
+{
+	s->hz = rte_get_tsc_hz();
+	s->last = rte_rdtsc();
+	s->calls = 0;
+	s->work = 0;
+	s->idle = 0;
+	s->reqs = 0;
+}
+
+static void
+run_stats_account(struct run_stats *s, int n)
+{
+	uint64_t now;
+	double secs;
+
+	s->calls++;
+	if (n > 0) {
+		s->work++;
+		s->reqs += (uint64_t)n;
+	} else {
+		s->idle++;
+	}
+	now = rte_rdtsc();
+	if (now - s->last < s->hz)
+		return;
+	secs = (double)(now - s->last) / (double)s->hz;
+	printf("[run master] %.0f calls/s | work=%llu idle=%llu "
+	       "reqs=%llu busy=%.1f%%\n",
+	       (double)s->calls / secs,
+	       (unsigned long long)s->work,
+	       (unsigned long long)s->idle,
+	       (unsigned long long)s->reqs,
+	       s->calls ? 100.0 * (double)s->work / (double)s->calls : 0.0);
+	s->last = now;
+	s->calls = 0;
+	s->work = 0;
+	s->idle = 0;
+	s->reqs = 0;
+}
+
 static int
 tx_worker(void *a)
 {
@@ -367,12 +418,15 @@ static int
 run_worker(void *a)
 {
 	struct rte_mempool *mp = a;
+	struct run_stats stats;
 
+	run_stats_init(&stats);
 	for (;;) {
 		int n = rte_ub_mempool_run(mp);
 
 		if (n < 0)
 			break;
+		run_stats_account(&stats, n);
 		if (n == 0)
 			rte_pause();
 	}
@@ -736,12 +790,16 @@ main(int argc, char **argv)
 	if (duration != 0)
 		end_tsc = rte_rdtsc() + (uint64_t)duration * rte_get_tsc_hz();
 	if (is_master && !run_on_lcore) {
+		struct run_stats stats;
+
+		run_stats_init(&stats);
 		while (g_running &&
 		       (end_tsc == 0 || rte_rdtsc() < end_tsc)) {
 			int n = rte_ub_mempool_run(mp);
 
 			if (n < 0)
 				break;
+			run_stats_account(&stats, n);
 			if (n == 0)
 				rte_pause();
 		}
