@@ -105,6 +105,20 @@ static const char *app_opt_str(int *argc, char **argv, const char *opt,
 	return def;
 }
 
+/* bare "--flag" (no '=value') */
+static int app_opt_flag(int *argc, char **argv, const char *opt)
+{
+	for (int i = 1; i < *argc; i++) {
+		if (strcmp(argv[i], opt) != 0)
+			continue;
+		for (int j = i; j < *argc - 1; j++)
+			argv[j] = argv[j + 1];
+		(*argc)--;
+		return 1;
+	}
+	return 0;
+}
+
 static int app_opt_strs(int *argc, char **argv, const char *opt,
 			const char **out, int maxn, const char *def)
 {
@@ -153,6 +167,30 @@ static int parse_lcore_list(const char *csv, unsigned *out, int maxn)
 	}
 	free(copy);
 	return n;
+}
+
+static void usage(const char *prog)
+{
+	printf("Usage: %s --pn=host1[,host2...] [options]\n"
+	       "  --queues=N              data rings (default 4)\n"
+	       "  --tx-threads=N          TX threads (default 1 or tx-lcore count)\n"
+	       "  --rx-threads=M          RX threads (default 1 or rx-lcore count)\n"
+	       "  --tx-lcores=2,3         explicit TX lcores; implies --tx-threads\n"
+	       "  --rx-lcores=4,5         explicit RX lcores; implies --rx-threads\n"
+	       "  --run-lcore=6           master scheduler lcore (default: main)\n"
+	       "  --raw[=1]               copy=false; bare --raw is accepted\n"
+	       "  --time=S                0 = run until Ctrl-C\n"
+	       "  --chunks=N              provider chunks (power of two, SB multiple)\n"
+	       "  --data-room=N           per-mbuf data room (default 2048)\n"
+	       "  --priv-size=N           per-mbuf private size (default 0)\n"
+	       "  --payload=N             packet payload bytes (default 64)\n"
+	       "  --ring-depth=N          data ring depth (default 1024)\n"
+	       "  --cache-size=N          UB pool cache (default SB-1)\n"
+	       "  --retry-max=N           request enqueue retries\n"
+	       "  --drain-wait=S          master FREE drain wait (default 2)\n"
+	       "  --region=R --prefix=P   ubsmem region / shm prefix\n"
+	       "  --socket=N --numa=N     ubsmem placement\n",
+	       prog);
 }
 
 /* ---- packet format ---- */
@@ -369,8 +407,8 @@ main(int argc, char **argv)
 	int rc = 1;
 
 	queues = app_opt_uint(&argc, argv, "--queues", 4);
-	tx_threads = app_opt_uint(&argc, argv, "--tx-threads", 1);
-	rx_threads = app_opt_uint(&argc, argv, "--rx-threads", 1);
+	tx_threads = app_opt_uint(&argc, argv, "--tx-threads", 0);
+	rx_threads = app_opt_uint(&argc, argv, "--rx-threads", 0);
 	chunks = app_opt_uint(&argc, argv, "--chunks", 8192);
 	data_room = app_opt_uint(&argc, argv, "--data-room", 2048);
 	priv_size = app_opt_uint(&argc, argv, "--priv-size", 0);
@@ -382,12 +420,22 @@ main(int argc, char **argv)
 	socket_id = app_opt_uint(&argc, argv, "--socket", 0);
 	numa_id = app_opt_uint(&argc, argv, "--numa", 0);
 	uint32_t duration = app_opt_uint(&argc, argv, "--time", 0);
-	copy = app_opt_uint(&argc, argv, "--raw", 0) ? 0 : 1;
+	int raw = (int)app_opt_uint(&argc, argv, "--raw", 0);
+
+	if (app_opt_flag(&argc, argv, "--help") ||
+	    app_opt_flag(&argc, argv, "-h")) {
+		usage(argv[0]);
+		return 0;
+	}
+	if (!raw)
+		raw = app_opt_flag(&argc, argv, "--raw");
+	copy = raw ? 0 : 1;
 
 	nb_pn = app_opt_strs(&argc, argv, "--pn", pn, UB_DSM_MAX_ENDPOINTS,
 			     NULL);
 	if (nb_pn <= 0 || pn[0] == NULL) {
 		fprintf(stderr, "need --pn=host1[,host2...]\n");
+		usage(argv[0]);
 		return 1;
 	}
 	tx_lcore_csv = app_opt_str(&argc, argv, "--tx-lcores", NULL);
@@ -400,6 +448,39 @@ main(int argc, char **argv)
 	}
 	region = app_opt_str(&argc, argv, "--region", "region1");
 	prefix = app_opt_str(&argc, argv, "--prefix", "ubmp");
+
+	/* lcore lists imply the thread count unless --tx/rx-threads was
+	 * given explicitly.  This makes "--tx-lcores=2,3" usable alone. */
+	if (tx_lcore_csv != NULL) {
+		tx_lc_n = parse_lcore_list(tx_lcore_csv, tx_lc, RTE_MAX_LCORE);
+		if (tx_lc_n <= 0) {
+			fprintf(stderr, "bad --tx-lcores\n");
+			return 1;
+		}
+		if (tx_threads == 0)
+			tx_threads = (uint32_t)tx_lc_n;
+		else if ((uint32_t)tx_lc_n != tx_threads) {
+			fprintf(stderr, "--tx-lcores count != --tx-threads\n");
+			return 1;
+		}
+	}
+	if (rx_lcore_csv != NULL) {
+		rx_lc_n = parse_lcore_list(rx_lcore_csv, rx_lc, RTE_MAX_LCORE);
+		if (rx_lc_n <= 0) {
+			fprintf(stderr, "bad --rx-lcores\n");
+			return 1;
+		}
+		if (rx_threads == 0)
+			rx_threads = (uint32_t)rx_lc_n;
+		else if ((uint32_t)rx_lc_n != rx_threads) {
+			fprintf(stderr, "--rx-lcores count != --rx-threads\n");
+			return 1;
+		}
+	}
+	if (tx_threads == 0)
+		tx_threads = 1;
+	if (rx_threads == 0)
+		rx_threads = 1;
 
 	if (queues == 0 || queues > DEMO_MAX_QUEUES ||
 	    queues > UB_DSM_MAX_QUEUES ||
@@ -434,15 +515,6 @@ main(int argc, char **argv)
 		goto out;
 	}
 
-	if (tx_lcore_csv != NULL)
-		tx_lc_n = parse_lcore_list(tx_lcore_csv, tx_lc, RTE_MAX_LCORE);
-	if (rx_lcore_csv != NULL)
-		rx_lc_n = parse_lcore_list(rx_lcore_csv, rx_lc, RTE_MAX_LCORE);
-	if ((tx_lcore_csv && tx_lc_n != (int)tx_threads) ||
-	    (rx_lcore_csv && rx_lc_n != (int)rx_threads)) {
-		fprintf(stderr, "--tx/rx-lcores count != --tx/rx-threads\n");
-		goto out;
-	}
 	if (tx_lcore_csv == NULL || rx_lcore_csv == NULL) {
 		unsigned avail[RTE_MAX_LCORE];
 		int na = 0, next = 0;
