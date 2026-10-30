@@ -186,7 +186,7 @@ struct ub_ctrl_msg {
   - `copy=false`：按原样入队（raw 或 UB head）；所有权转移给接收端。
   - `copy=true`：**无论输入是 raw 还是 UB，都复制到新的 UB chunk**；入队的 m 个输入中，复制成功的原件（raw 或 UB）由库 `rte_pktmbuf_free`。
   - 拷贝实现参考 `ub_ring` 的 `enc()`：`rte_ub_mempool_ring_cfg.use_headroom` 决定拷贝方式。为 1 时用 `enc_copy64` 一次性拷贝 **hdr + priv + headroom + data**，长度在拷贝前按 64B 向上取整；为 0 时分两段拷贝 **hdr + priv** 和 **data**（跳过 headroom gap），长度同样 64B 向上取整。两种方式 wire layout 相同（`data_off` 保留）。
-  - 同样采用 `enc()` 的“先改源、后拷贝、再还原”做法：在本地 raw mbuf 的 header 上先写好目的端字段（`buf_addr` 指向 UB chunk、`buf_iova = RTE_BAD_IOVA`、`pool = ub_mp`、`priv_size`、`buf_len`、`next`、`shinfo = NULL`、`refcnt = 1`、清 indirect/external），然后 `enc_copy64` 一次拷到 UB chunk，最后把源 mbuf 整体还原。这样 UB chunk 的 header 拷贝后即为最终值，不再对远端 chunk 做二次字段写入（也避免对 NC 内存做原子/读改写）。源必须是 priv_size 与池一致的普通 direct mbuf；indirect / external / priv 不一致直接返回失败，不做分段回退。
+  - 同样采用 `enc()` 的“先改源、后拷贝、再还原”做法：在本地 raw mbuf 的 header 上先写好目的端字段（`buf_addr` 指向 UB chunk、`buf_iova = RTE_BAD_IOVA`、`pool = ub_mp`、`buf_len`、`next`、`shinfo = NULL`、`refcnt = 1`），然后 `enc_copy64` 一次拷到 UB chunk，最后按字段还原源 mbuf（只备份这 7 个字段，不再整体拷贝 `struct rte_mbuf`）。`priv_size` 由前置校验保证与池一致，indirect/external 由前置校验直接拒绝，因此不再二次改写。这样 UB chunk 的 header 拷贝后即为最终值，不再对远端 chunk 做二次字段写入（也避免对 NC 内存做原子/读改写）。源必须是 priv_size 与池一致的普通 direct mbuf；indirect / external / priv 不一致直接返回失败，不做分段回退。
   - **mbuf 链**：递归从链尾往前拷贝，先得到 UB child，再把 child 指针临时写入父 raw mbuf 的 `next` 后整体拷贝，父 header 的 `next` 无需二次写入；`pkt_len`/`nb_segs`/每段 `data_len` 按源链拷贝；间接 mbuf 不支持。
   - **部分转换失败**：转换成功的 UB 拷贝按输入顺序入队；失败/未转换的原件按原样入队（raw 仍是 raw，UB 仍是 UB）；当前 mbuf 已构建的 partial UB 链 free；不回退、不丢弃，返回实际入队 m。
   - 不调用 `rte_ring_free_count`；直接 `rte_ring_enqueue_burst`，返回实际入队 m；**只消费入队的 m 个**；n-m 的输入（raw 或 UB 原件）留在调用者；n-m 的预复制 UB 拷贝由库 free。
@@ -194,8 +194,8 @@ struct ub_ctrl_msg {
 - `rte_ub_mempool_ring_create(ub_mp, raw_mp, cfg)`：`ub_mp` 是 UB mempool，`raw_mp` 是 **RX raw mempool**（每 ring 一个，启用 cache，可为 NULL 关闭转换）。`recv_burst` 出队后，若 `m->pool == ub_mp`（UB mbuf），从 `raw_mp` 取一个 raw mbuf，拷贝 header + priv + data（`data_off` 放不下时移到 0），释放 UB 链，返回 raw mbuf；非 UB mbuf 原样返回。raw pool 暂时为空时返回原 UB mbuf 并限频告警，不丢包。
 - 手工拷贝字段（最终版）：
   - `use_headroom=1`：一次性 copy `hdr + priv + headroom + data`；`use_headroom=0`：分两段 copy `hdr + priv` 和 `data`，跳过 headroom gap；
-  - 目的字段在 **源 raw mbuf** 上临时赋值后随 header 一起拷贝：`buf_addr = UB chunk payload + sizeof(struct rte_mbuf) + priv_size`；`pool = ub_mp`；`next = UB child`（本地）；`buf_len = UB data room`；`buf_iova = RTE_BAD_IOVA`；`shinfo = NULL`；`refcnt = 1`；清 indirect/external；
-  - 拷贝完成后 `*s = save` 整体还原源 mbuf；`nb_segs` / `pkt_len` / `data_len` 随 header 拷贝；
+  - 目的字段在 **源 raw mbuf** 上临时赋值后随 header 一起拷贝：`buf_addr = UB chunk payload + sizeof(struct rte_mbuf) + priv_size`；`pool = ub_mp`；`next = UB child`（本地）；`buf_len = UB data room`；`buf_iova = RTE_BAD_IOVA`；`shinfo = NULL`；`refcnt = 1`；
+  - 拷贝完成后按字段还原源 mbuf（`buf_addr` / `buf_iova` / `pool` / `buf_len` / `next` / `shinfo` / `refcnt`）；`nb_segs` / `pkt_len` / `data_len` 随 header 拷贝；
   - 保留 `data_off` / `ol_flags` / vlan / hash / tx_offload / dynfield1 / timesync；`priv` 拷贝；
   - 失败只 free 已构建的 UB 链，源链始终还原。
 - 支持 chained mbuf（多段），每段一个 UB chunk；wire 的 `next` 用本地 UB child；`rte_pktmbuf_free(head)` 释放整链；indirect 不支持。

@@ -113,6 +113,42 @@ enc_copy64(void *dst, const void *src, uint32_t nb)
 }
 #endif
 
+/* Fields ub_mpr_copy_one() temporarily rewrites on the source mbuf.
+ * Saving just these avoids the 128-byte whole-struct copy. */
+struct ub_mpr_src {
+	char *buf_addr;
+	rte_iova_t iova;
+	struct rte_mempool *pool;
+	struct rte_mbuf *next;
+	struct rte_mbuf_ext_shared_info *shinfo;
+	uint16_t buf_len;
+	uint16_t refcnt;
+};
+
+static inline void
+ub_mpr_src_save(struct rte_mbuf *s, struct ub_mpr_src *save)
+{
+	save->buf_addr = s->buf_addr;
+	save->iova = rte_mbuf_iova_get(s);
+	save->pool = s->pool;
+	save->next = s->next;
+	save->shinfo = s->shinfo;
+	save->buf_len = s->buf_len;
+	save->refcnt = rte_mbuf_refcnt_read(s);
+}
+
+static inline void
+ub_mpr_src_restore(struct rte_mbuf *s, const struct ub_mpr_src *save)
+{
+	s->buf_addr = save->buf_addr;
+	rte_mbuf_iova_set(s, save->iova);
+	s->pool = save->pool;
+	s->next = save->next;
+	s->shinfo = save->shinfo;
+	s->buf_len = save->buf_len;
+	rte_mbuf_refcnt_set(s, save->refcnt);
+}
+
 /* Copy one direct mbuf into a fresh UB chunk, same layout idea as
  * ub_ring's enc(): the chunk is header + priv + data area and the copied
  * header keeps data_off, so the wire layout does not depend on the
@@ -121,8 +157,10 @@ enc_copy64(void *dst, const void *src, uint32_t nb)
  *
  * Like enc(), patch the destination-only fields in the LOCAL source mbuf
  * before the bulk copy, so the copied header is already final and the
- * remote UB chunk needs no separate post-copy writes.  The source mbuf
- * is restored right after the copy.
+ * remote UB chunk needs no separate post-copy writes.  Only the fields
+ * that actually change are rewritten: priv_size and the indirect/external
+ * bits are validated above and already hold the destination values.  The
+ * source mbuf is restored field by field right after the copy.
  *
  * Sources must be plain direct mbufs with the pool's private size. */
 static struct rte_mbuf *
@@ -130,7 +168,7 @@ ub_mpr_copy_one(struct rte_mempool *mp, struct rte_mbuf *s,
 		uint16_t priv, uint16_t room, int use_headroom,
 		struct rte_mbuf *next)
 {
-	struct rte_mbuf save;
+	struct ub_mpr_src save;
 	struct rte_mbuf *d;
 	uint32_t hdr = (uint32_t)sizeof(*d) + priv;
 
@@ -145,15 +183,13 @@ ub_mpr_copy_one(struct rte_mempool *mp, struct rte_mbuf *s,
 	if (rte_mempool_get(mp, (void **)&d) < 0)
 		return NULL;
 
-	save = *s;
+	ub_mpr_src_save(s, &save);
 	s->buf_addr = (char *)d + hdr;
 	rte_mbuf_iova_set(s, RTE_BAD_IOVA);
 	s->pool = mp;
-	s->priv_size = priv;
 	s->buf_len = room;
 	s->next = next;
 	s->shinfo = NULL;
-	s->ol_flags &= ~(RTE_MBUF_F_INDIRECT | RTE_MBUF_F_EXTERNAL);
 	rte_mbuf_refcnt_set(s, 1);
 
 	if (use_headroom) {
@@ -167,7 +203,7 @@ ub_mpr_copy_one(struct rte_mempool *mp, struct rte_mbuf *s,
 				   RTE_ALIGN_CEIL(s->data_len, 64));
 	}
 
-	*s = save;
+	ub_mpr_src_restore(s, &save);
 	return d;
 }
 
