@@ -300,7 +300,7 @@ struct ub_ctrl_msg {
   - `rte_ub_mempool_create(&cfg)`：cfg 带 provider 列表、region/prefix、chunks；库内部完成 DSM provider init + phase 2；
   - 若 `is_master`，在 **main lcore** 上循环 `rte_ub_mempool_run`（无独立 run-lcore 参数），每秒打印 calls/s、work、idle、reqs、busy；
   - 创建 N 个 `rte_ub_mempool_ring`，所有 ring 共用同一个 UB mempool，每个 ring 传一个 **独立的 cached raw mempool**（`rte_pktmbuf_pool_create(..., cache>0, ...)`）；TX 从对应 ring 的 raw pool 分配，RX 转换也放回同一个 pool；
-  - 打印 TX/RX 线程的 lcore/queue 分配，**每次启动都交互询问要激活哪些 TX/RX 线程**（`all`/`<Enter>`、`none`、逗号列表；stdin EOF 默认全部）；
+  - 打印 TX/RX 线程的 lcore/queue 分配，**RX 默认全部启用、不询问；只询问 TX**（`all`/`<Enter>` = 全部 TX，`none` = 不启动任何 TX 线程，逗号列表选择部分 TX；stdin EOF 默认全部 TX）；
   - TX 线程：从 queue 对应的 raw pool 分配单段 mbuf 发包，同一 TX 线程的多个 queue 用同一 seq/payload 广播；debug 构建填完整 payload，**release 构建（`-DNDEBUG`）只设置 data_len/pkt_len，不写 payload**；`send_burst(copy=true)` 复制到 UB 并释放源 raw；
   - RX 线程：`recv_burst` 通过 ring 配置的 raw pool 把 UB 转回 raw；UB→raw 的 header/priv/data 拷贝走 `enc_copy64`；debug 构建逐 segment 校验 magic/sequence/pattern/length，**release 构建（`-DNDEBUG`）跳过校验**，直接 `rte_pktmbuf_free_bulk`；
   - 到时/Ctrl+C 停线程、`rte_ub_mempool_ring_destroy`、`rte_ub_mempool_fini`（内部释放 DSM）。

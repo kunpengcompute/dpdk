@@ -14,7 +14,9 @@
  * Thread selection follows demo2's model: EAL -l selects usable lcores;
  * --tx-lcores/--rx-lcores then select who works.  If the lcore lists are
  * omitted, enabled non-main lcores are assigned in order (tx first, then
- * rx).  The master always runs rte_ub_mempool_run() on the main lcore.
+ * rx).  RX threads always run; only the TX set is prompted, and "none"
+ * leaves all TX threads stopped.  The master always runs
+ * rte_ub_mempool_run() on the main lcore.
  */
 #include <errno.h>
 #include <signal.h>
@@ -297,11 +299,12 @@ select_all(uint8_t *active, uint32_t n)
 	memset(active, 1, n);
 }
 
-/* Ask which TX/RX threads to activate.  Mirrors demo2's sender prompt:
- * <Enter> or "all" selects all, "none" selects none, otherwise a comma
- * separated index list.  Returns the count, or -1 on EOF (stdin closed). */
+/* Ask which TX threads to activate.  Mirrors demo2's sender prompt:
+ * <Enter> or "all" selects all, "none" selects no TX thread, otherwise a
+ * comma separated index list.  Returns the count, or -1 on EOF (stdin
+ * closed). */
 static int
-prompt_select_threads(const char *what, uint32_t n, uint8_t *active)
+prompt_select_tx(uint32_t n, uint8_t *active)
 {
 	char line[128];
 
@@ -311,8 +314,8 @@ prompt_select_threads(const char *what, uint32_t n, uint8_t *active)
 		uint32_t n_sel = 0;
 		int bad = 0;
 
-		printf("Select %s threads to run (comma list e.g. 0,2, "
-		       "'all' or <Enter> = all, 'none' = none): ", what);
+		printf("Select TX threads to run (comma list e.g. 0,2, "
+		       "'all' or <Enter> = all TX, 'none' = no TX): ");
 		fflush(stdout);
 		if (!fgets(line, sizeof(line), stdin))
 			return -1;
@@ -349,7 +352,7 @@ prompt_select_threads(const char *what, uint32_t n, uint8_t *active)
 		if (n_sel != 0)
 			return (int)n_sel;
 		if (bad)
-			printf("(no valid %s thread index — try again)\n", what);
+			printf("(no valid TX thread index — try again)\n");
 	}
 }
 
@@ -808,7 +811,7 @@ main(int argc, char **argv)
 	else
 		printf("  master scheduler: not this node\n");
 
-	int ntx = prompt_select_threads("TX", tx_threads, tx_active);
+	int ntx = prompt_select_tx(tx_threads, tx_active);
 
 	if (ntx < 0) {
 		select_all(tx_active, tx_threads);
@@ -817,13 +820,8 @@ main(int argc, char **argv)
 	}
 	if (!g_running)
 		goto out;
-	int nrx = prompt_select_threads("RX", rx_threads, rx_active);
-
-	if (nrx < 0) {
-		select_all(rx_active, rx_threads);
-		nrx = (int)rx_threads;
-		printf("(stdin unavailable — running all RX)\n");
-	}
+	select_all(rx_active, rx_threads);
+	int nrx = (int)rx_threads;
 	printf("Running %d/%u TX, %d/%u RX\n", ntx, tx_threads,
 	       nrx, rx_threads);
 	if (!g_running)
