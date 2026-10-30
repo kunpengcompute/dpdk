@@ -361,10 +361,12 @@ tx_worker(void *a)
 {
 	struct tx_arg *tx = a;
 	uint64_t hz = rte_get_tsc_hz(), last = rte_rdtsc();
-	uint64_t sent = 0;
+	uint64_t sent = 0, bytes = 0;
+	uint64_t loops = 0, work = 0, idle = 0;
 
 	while (g_running) {
 		struct rte_mbuf *pkts[DEMO_MAX_QUEUES][BS];
+		uint64_t sent_loop = 0;
 
 		for (uint32_t q = 0; q < tx->nq; q++)
 			for (uint32_t i = 0; i < BS; i++)
@@ -401,17 +403,35 @@ send:
 			for (uint16_t i = m; i < n; i++)
 				rte_pktmbuf_free(pkts[q][i]);
 			sent += m;
+			sent_loop += m;
+			bytes += (uint64_t)m * tx->payload;
 		}
+
+		loops++;
+		if (sent_loop != 0)
+			work++;
+		else
+			idle++;
 
 		uint64_t now = rte_rdtsc();
 		if (now - last >= hz) {
 			double secs = (double)(now - last) / (double)hz;
 
-			printf("[tx%u] %.2f Mpps (queues=%u copy=%d)\n",
-			       tx->tx_id, (double)sent / secs / 1e6, tx->nq,
-			       tx->copy);
+			printf("[tx%u] %.2f Gbps %.2f Mpps loops=%llu "
+			       "work=%llu idle=%llu (queues=%u copy=%d)\n",
+			       tx->tx_id,
+			       (double)bytes * 8.0 / secs / 1e9,
+			       (double)sent / secs / 1e6,
+			       (unsigned long long)loops,
+			       (unsigned long long)work,
+			       (unsigned long long)idle,
+			       tx->nq, tx->copy);
 			last = now;
 			sent = 0;
+			bytes = 0;
+			loops = 0;
+			work = 0;
+			idle = 0;
 		}
 	}
 	return 0;
@@ -423,9 +443,12 @@ rx_worker(void *a)
 	struct rx_arg *rx = a;
 	struct rte_mbuf *pkts[BS];
 	uint64_t hz = rte_get_tsc_hz(), last = rte_rdtsc();
-	uint64_t got = 0, bad = 0;
+	uint64_t got = 0, bytes = 0, bad = 0;
+	uint64_t loops = 0, work = 0, idle = 0;
 
 	while (g_running) {
+		uint64_t got_loop = 0;
+
 		for (uint32_t q = 0; q < rx->nq; q++) {
 			uint16_t n = rte_ub_mempool_ring_recv_burst(
 				rx->rings[rx->qids[q]], pkts, BS);
@@ -433,6 +456,9 @@ rx_worker(void *a)
 			if (n == 0)
 				continue;
 			got += n;
+			got_loop += n;
+			for (uint16_t i = 0; i < n; i++)
+				bytes += rte_pktmbuf_pkt_len(pkts[i]);
 #ifndef NDEBUG
 			for (uint16_t i = 0; i < n; i++) {
 				struct rte_mbuf *m = pkts[i];
@@ -461,16 +487,33 @@ rx_worker(void *a)
 			 * burst at once. */
 			rte_pktmbuf_free_bulk(pkts, n);
 		}
+
+		loops++;
+		if (got_loop != 0)
+			work++;
+		else
+			idle++;
+
 		uint64_t now = rte_rdtsc();
 		if (now - last >= hz) {
 			double secs = (double)(now - last) / (double)hz;
 
-			printf("[rx%u] %.2f Mpps bad=%llu\n", rx->rx_id,
+			printf("[rx%u] %.2f Gbps %.2f Mpps loops=%llu "
+			       "work=%llu idle=%llu bad=%llu\n",
+			       rx->rx_id,
+			       (double)bytes * 8.0 / secs / 1e9,
 			       (double)got / secs / 1e6,
+			       (unsigned long long)loops,
+			       (unsigned long long)work,
+			       (unsigned long long)idle,
 			       (unsigned long long)bad);
 			last = now;
 			got = 0;
+			bytes = 0;
 			bad = 0;
+			loops = 0;
+			work = 0;
+			idle = 0;
 		}
 	}
 	return 0;

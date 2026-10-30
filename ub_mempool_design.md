@@ -303,6 +303,7 @@ struct ub_ctrl_msg {
   - 打印 TX/RX 线程的 lcore/queue 分配，**RX 默认全部启用、不询问；只询问 TX**（`all`/`<Enter>` = 全部 TX，`none` = 不启动任何 TX 线程，逗号列表选择部分 TX；stdin EOF 默认全部 TX）；
   - TX 线程：从 queue 对应的 raw pool 分配单段 mbuf 发包，同一 TX 线程的多个 queue 用同一 seq/payload 广播；debug 构建填完整 payload，**release 构建（`-DNDEBUG`）只设置 data_len/pkt_len，不写 payload**；`send_burst(copy=true)` 复制到 UB 并释放源 raw；
   - RX 线程：`recv_burst` 通过 ring 配置的 raw pool 把 UB 转回 raw；UB→raw 的 header/priv/data 拷贝走 `enc_copy64`；debug 构建逐 segment 校验 magic/sequence/pattern/length，**release 构建（`-DNDEBUG`）跳过校验**，直接 `rte_pktmbuf_free_bulk`；
+  - TX/RX 线程每秒打印 `Gbps`、`Mpps`、`loops`、`work`、`idle`（RX 还打印 `bad`）；带宽按 payload 字节计算，`work` 为该 interval 内有收发的 loop 数，`idle` 为无收发的 loop 数，`work + idle = loops`；
   - 到时/Ctrl+C 停线程、`rte_ub_mempool_ring_destroy`、`rte_ub_mempool_fini`（内部释放 DSM）。
 - 启动参数：
   - `--pn=a,b,c`（provider hostname 列表，必须全节点一致）；
