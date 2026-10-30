@@ -33,7 +33,7 @@
 - `ub mempool` 对上暴露**标准 `struct rte_mempool *`**；应用用 `rte_mempool_get/put/avail_count`。
 - `rte_ub_mempool_create(struct rte_ub_dsm_handle *h, const struct rte_ub_mempool_cfg *cfg)` 返回 `mp`。
 - `rte_ub_mempool_is_master(mp)`、`rte_ub_mempool_run(mp)`、`rte_ub_mempool_fini(mp)` 都拿 `mp`。
-- `ub mempool ring`：`rte_ub_mempool_ring_create(mp, cfg)` 内部 `rte_ring_create` 创建 8B ring 并封装；`send_burst(q, mbufs, n, copy)`、`recv_burst(q, mbufs, max)`、`rte_ub_mempool_ring_destroy(q)`。应用管理 producer/consumer 线程；库拥有 ring/handle 生命周期，**不拥有线程**。
+- `ub mempool ring`：`rte_ub_mempool_ring_create(ub_mp, raw_mp, cfg)` 内部 `rte_ring_create` 创建 8B ring 并封装；`send_burst(q, mbufs, n, copy)`、`recv_burst(q, mbufs, max)`、`rte_ub_mempool_ring_destroy(q)`。应用管理 producer/consumer 线程；库拥有 ring/handle 生命周期，**不拥有线程**。
   ```c
   struct rte_ub_mempool_ring_cfg {
       const char *name;   /* required, unique */
@@ -184,18 +184,20 @@ struct ub_ctrl_msg {
 - SPSC；单向；应用建 producer/consumer 线程；库 `rte_ub_mempool_ring_create` 内部 `rte_ring_create(name, depth, socket, RING_F_SP_ENQ | RING_F_SC_DEQ)` 并封装；`destroy` 释放 ring/handle；库不拥有线程。
 - `send_burst(q, mbufs, n, copy)`：
   - `copy=false`：按原样入队（raw 或 UB head）；所有权转移给接收端。
-  - `copy=true`：**无论输入是 raw 还是 UB，都手工逐段复制到新的 UB chunk**；修 `buf_addr` / `pool` / `next` / `buf_len` / `buf_iova` / `shinfo`；入队的 m 个输入中，复制成功的原件（raw 或 UB）由库 `rte_pktmbuf_free`。
+  - `copy=true`：**无论输入是 raw 还是 UB，都复制到新的 UB chunk**；入队的 m 个输入中，复制成功的原件（raw 或 UB）由库 `rte_pktmbuf_free`。
+  - 拷贝实现参考 `ub_ring` 的 `enc()`：`rte_ub_mempool_ring_cfg.use_headroom` 决定拷贝方式。为 1 时用 `enc_copy64` 一次性拷贝 **hdr + priv + headroom + data**，长度在拷贝前按 64B 向上取整；为 0 时分两段拷贝 **hdr + priv** 和 **data**（跳过 headroom gap），长度同样 64B 向上取整。两种方式 wire layout 相同（`data_off` 保留）。
+  - 同样采用 `enc()` 的“先改源、后拷贝、再还原”做法：在本地 raw mbuf 的 header 上先写好目的端字段（`buf_addr` 指向 UB chunk、`buf_iova = RTE_BAD_IOVA`、`pool = ub_mp`、`priv_size`、`buf_len`、`next`、`shinfo = NULL`、`refcnt = 1`、清 indirect/external），然后 `enc_copy64` 一次拷到 UB chunk，最后把源 mbuf 整体还原。这样 UB chunk 的 header 拷贝后即为最终值，不再对远端 chunk 做二次字段写入（也避免对 NC 内存做原子/读改写）。源必须是 priv_size 与池一致的普通 direct mbuf；indirect / external / priv 不一致直接返回失败，不做分段回退。
+  - **mbuf 链**：递归从链尾往前拷贝，先得到 UB child，再把 child 指针临时写入父 raw mbuf 的 `next` 后整体拷贝，父 header 的 `next` 无需二次写入；`pkt_len`/`nb_segs`/每段 `data_len` 按源链拷贝；间接 mbuf 不支持。
   - **部分转换失败**：转换成功的 UB 拷贝按输入顺序入队；失败/未转换的原件按原样入队（raw 仍是 raw，UB 仍是 UB）；当前 mbuf 已构建的 partial UB 链 free；不回退、不丢弃，返回实际入队 m。
   - 不调用 `rte_ring_free_count`；直接 `rte_ring_enqueue_burst`，返回实际入队 m；**只消费入队的 m 个**；n-m 的输入（raw 或 UB 原件）留在调用者；n-m 的预复制 UB 拷贝由库 free。
-- `recv_burst(q, mbufs, max)`：`rte_ring_dequeue_burst` 最多 max；返回 m；mbuf head 所有权给应用；应用 `rte_pktmbuf_free`；`m->pool` 路由 raw/UB；链式 `next` 本地；无 dec。
+- `recv_burst(q, mbufs, max)`：`rte_ring_dequeue_burst` 最多 max；返回 m；mbuf head 所有权给应用；应用 `rte_pktmbuf_free`/`rte_pktmbuf_free_bulk`；`m->pool` 路由 raw/UB；链式 `next` 本地；无 dec。
+- `rte_ub_mempool_ring_create(ub_mp, raw_mp, cfg)`：`ub_mp` 是 UB mempool，`raw_mp` 是 **RX raw mempool**（每 ring 一个，启用 cache，可为 NULL 关闭转换）。`recv_burst` 出队后，若 `m->pool == ub_mp`（UB mbuf），从 `raw_mp` 取一个 raw mbuf，拷贝 header + priv + data（`data_off` 放不下时移到 0），释放 UB 链，返回 raw mbuf；非 UB mbuf 原样返回。raw pool 暂时为空时返回原 UB mbuf 并限频告警，不丢包。
 - 手工拷贝字段（最终版）：
-  - 逐段 copy 输入 header + priv + data；
-  - `buf_addr = UB chunk payload + sizeof(struct rte_mbuf) + priv_size`；
-  - `pool = ub_mp`；`next = UB child`（本地）；
-  - `buf_len = UB data room`；`buf_iova = UB chunk local iova` 或 `RTE_BAD_IOVA`；
-  - `shinfo = NULL`；`refcnt = 1`；`nb_segs` / `pkt_len` / `data_len` 按拷贝；
-  - 保留 `data_off` / `ol_flags` / vlan / hash / tx_offload；`userdata` opaque；`priv` 拷贝；
-  - 复制期间输入链不动；失败只 free 已构建的 UB 链。
+  - `use_headroom=1`：一次性 copy `hdr + priv + headroom + data`；`use_headroom=0`：分两段 copy `hdr + priv` 和 `data`，跳过 headroom gap；
+  - 目的字段在 **源 raw mbuf** 上临时赋值后随 header 一起拷贝：`buf_addr = UB chunk payload + sizeof(struct rte_mbuf) + priv_size`；`pool = ub_mp`；`next = UB child`（本地）；`buf_len = UB data room`；`buf_iova = RTE_BAD_IOVA`；`shinfo = NULL`；`refcnt = 1`；清 indirect/external；
+  - 拷贝完成后 `*s = save` 整体还原源 mbuf；`nb_segs` / `pkt_len` / `data_len` 随 header 拷贝；
+  - 保留 `data_off` / `ol_flags` / vlan / hash / tx_offload / dynfield1 / timesync；`priv` 拷贝；
+  - 失败只 free 已构建的 UB 链，源链始终还原。
 - 支持 chained mbuf（多段），每段一个 UB chunk；wire 的 `next` 用本地 UB child；`rte_pktmbuf_free(head)` 释放整链；indirect 不支持。
 - NC import 侧没有原子操作：UB mbuf 的 `refcnt` 必须保持 1，不支持 clone / `rte_pktmbuf_refcnt_update` / indirect；`rte_pktmbuf_free` 的 refcnt==1 快路径是普通 store，NC 可用。
 
@@ -286,16 +288,17 @@ struct ub_ctrl_msg {
 - 每进程：
   - `rte_ub_dsm_provider_init` + `set_data_ready` / `wait_all_data_ready`；
   - `rte_ub_mempool_create`；
-  - 若 `is_master`，在一个专用 lcore 上循环 `rte_ub_mempool_run`；
-  - 创建 N 个 `rte_ub_mempool_ring`；
-  - TX 线程：负责一组 queue，生成/复制 mbuf，`send_burst(copy)`；同一 TX 线程的多个 queue 做广播复制（每个 queue 一份内容相同的 mbuf）；
-  - RX 线程：负责一组 queue，`recv_burst`、校验内容/长度、`rte_pktmbuf_free`；
+  - 若 `is_master`，在 **main lcore** 上循环 `rte_ub_mempool_run`（无独立 run-lcore 参数），每秒打印 calls/s、work、idle、reqs、busy；
+  - 创建 N 个 `rte_ub_mempool_ring`，所有 ring 共用同一个 UB mempool，每个 ring 传一个 **独立的 cached raw mempool**（`rte_pktmbuf_pool_create(..., cache>0, ...)`）；TX 从对应 ring 的 raw pool 分配，RX 转换也放回同一个 pool；
+  - 打印 TX/RX 线程的 lcore/queue 分配，**每次启动都交互询问要激活哪些 TX/RX 线程**（`all`/`<Enter>`、`none`、逗号列表；stdin EOF 默认全部）；
+  - TX 线程：从 queue 对应的 raw pool 分配单段 mbuf 发包，同一 TX 线程的多个 queue 用同一 seq/payload 广播；debug 构建填完整 payload，**release 构建（`-DNDEBUG`）只设置 data_len/pkt_len，不写 payload**；`send_burst(copy=true)` 复制到 UB 并释放源 raw；
+  - RX 线程：`recv_burst` 通过 ring 配置的 raw pool 把 UB 转回 raw；debug 构建逐 segment 校验 magic/sequence/pattern/length，**release 构建（`-DNDEBUG`）跳过校验**，直接 `rte_pktmbuf_free_bulk`；
   - 到时/Ctrl+C 停线程、`rte_ub_mempool_ring_destroy`、`rte_ub_mempool_fini`、`rte_ub_dsm_fini`。
 - 启动参数：
   - `--pn=a,b,c`（provider hostname 列表，必须全节点一致）；
   - `--queues=N`（数据 ring 数）；
   - `--tx-threads=N` / `--rx-threads=M`；queue q 默认映射到 tx `q%N` / rx `q%M`；
-  - `--tx-lcores=` / `--rx-lcores=` / `--run-lcore=`（demo2 风格：EAL `-l` 指定可用 lcore，再用这些参数指定谁工作；不指定则按 enabled lcore 顺序分配）；**给 lcore 列表但没给 `--tx/rx-threads` 时，线程数由列表长度决定**；
+  - `--tx-lcores=` / `--rx-lcores=`（demo2 风格：EAL `-l` 指定可用 lcore，再用这些参数指定谁工作；不指定则按 enabled lcore 顺序分配）；**给 lcore 列表但没给 `--tx/rx-threads` 时，线程数由列表长度决定**；
   - `--time=S`、`--region=`、`--prefix=`、`--socket=`、`--numa=`、`--chunks=`、`--data-room=`、`--priv-size=`、`--cache-size=`、`--raw`（裸写或 `--raw=1`，copy=false）/ 默认 copy=true；`--help` 打印选项。
-- Demo 只做内存池/队列压测与内容校验，不绑定真实 NIC；TX 用本地 raw mbuf 池生成包，RX 校验 sequence/len 后 free。
+- Demo 只做内存池/队列压测与内容校验，不绑定真实 NIC；TX 发单段 mbuf（mbuf 链由库支持，demo 不构造），RX debug 校验后 free_bulk。
 - Ctrl-C：signal handler 调 `rte_ub_mempool_stop()`；worker 从阻塞的 ALLOC 返回 `-ESHUTDOWN`，join 后 `fini`。如果还在 `ub_dsm` 握手阶段（还没有 pool），直接 `_exit(130)`，避免卡在 1800s 握手等待。
