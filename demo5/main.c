@@ -1,10 +1,11 @@
 /* SPDX-License-Identifier: BSD-3-Clause
  *
- * ub_mempool demo: one process per provider node, provider-only ub_dsm,
- * one ub_mempool, N ub_mempool_rings.  TX threads generate raw mbufs and
- * send them (optionally copying into UB chunks); RX threads receive,
- * verify and free them.  A TX thread that owns multiple queues broadcasts
- * the same packet content to each of its queues.
+ * ub_mempool demo: one process per provider node, all endpoints are
+ * ub_mempool providers, one ub_mempool, N ub_mempool_rings.  TX threads
+ * generate raw mbufs and send them (optionally copying into UB chunks);
+ * RX threads receive, verify and free them.  A TX thread that owns
+ * multiple queues broadcasts the same packet content to each of its
+ * queues.
  *
  * Run (one process on each node, same --pn/--prefix/--region):
  *   ./ub_mempool_demo --no-huge -l 1-8 --pn=n1,n2 --queues=4 \
@@ -34,7 +35,6 @@
 #include <rte_pause.h>
 #include <rte_ring.h>
 
-#include <rte_ub_dsm.h>
 #include <rte_ub_mempool.h>
 #include <rte_ub_mempool_ring.h>
 
@@ -57,8 +57,8 @@ static void on_sigint(int sig)
 		rte_ub_mempool_stop(mp);
 		return;
 	}
-	/* No pool yet: we are still in ub_dsm init/phase 2, which may wait
-	 * for an absent peer.  Do not let Ctrl-C hang there. */
+	/* No pool yet: we are still in mempool/transport init, which may
+	 * wait for an absent peer.  Do not let Ctrl-C hang there. */
 	_exit(130);
 }
 
@@ -478,7 +478,7 @@ rx_worker(void *a)
 int
 main(int argc, char **argv)
 {
-	const char *pn[UB_DSM_MAX_ENDPOINTS];
+	const char *pn[UB_MEM_MAX_ENDPOINTS];
 	const char *tx_lcore_csv, *rx_lcore_csv;
 	int nb_pn, tx_lc_n = 0, rx_lc_n = 0;
 	unsigned tx_lc[RTE_MAX_LCORE], rx_lc[RTE_MAX_LCORE];
@@ -489,7 +489,6 @@ main(int argc, char **argv)
 	uint32_t socket_id, numa_id;
 	const char *region, *prefix;
 	int copy;
-	struct rte_ub_dsm_handle *h = NULL;
 	struct rte_mempool *mp = NULL;
 	struct rte_mempool **raw_mps = NULL;
 	struct rte_ub_mempool_ring **rings = NULL;
@@ -528,7 +527,7 @@ main(int argc, char **argv)
 		raw = app_opt_flag(&argc, argv, "--raw");
 	copy = raw ? 0 : 1;
 
-	nb_pn = app_opt_strs(&argc, argv, "--pn", pn, UB_DSM_MAX_ENDPOINTS,
+	nb_pn = app_opt_strs(&argc, argv, "--pn", pn, UB_MEM_MAX_ENDPOINTS,
 			     NULL);
 	if (nb_pn <= 0 || pn[0] == NULL) {
 		fprintf(stderr, "need --pn=host1[,host2...]\n");
@@ -574,7 +573,6 @@ main(int argc, char **argv)
 		rx_threads = 1;
 
 	if (queues == 0 || queues > DEMO_MAX_QUEUES ||
-	    queues > UB_DSM_MAX_QUEUES ||
 	    tx_threads == 0 || rx_threads == 0 ||
 	    tx_threads > queues || rx_threads > queues ||
 	    payload == 0 || payload < sizeof(struct demo_pkt) ||
@@ -587,7 +585,7 @@ main(int argc, char **argv)
 		fprintf(stderr, "bad geometry/thread options\n");
 		return 1;
 	}
-	if (nb_pn <= 0 || (uint32_t)nb_pn > UB_DSM_MAX_ENDPOINTS) {
+	if (nb_pn <= 0 || (uint32_t)nb_pn > UB_MEM_MAX_ENDPOINTS) {
 		fprintf(stderr, "bad --pn list\n");
 		return 1;
 	}
@@ -685,53 +683,23 @@ main(int argc, char **argv)
 	memset(&mp_cfg, 0, sizeof(mp_cfg));
 	mp_cfg.name = "ub_mp_demo";
 	mp_cfg.socket_id = (int)socket_id;
+	mp_cfg.numa_id = numa_id;
 	mp_cfg.cache_size = cache_size;
 	mp_cfg.retry_max = retry_max;
 	mp_cfg.priv_size = (uint16_t)priv_size;
 	mp_cfg.data_room = (uint16_t)data_room;
-	uint32_t elt_size = rte_ub_mempool_elt_size(&mp_cfg);
-	if (elt_size == 0) {
-		fprintf(stderr, "bad mempool cfg (priv/data_room)\n");
-		goto out;
-	}
-
-	struct rte_ub_dsm_provider_cfg pc;
-	memset(&pc, 0, sizeof(pc));
-	pc.common.provider_nodes = pn;
-	pc.common.nb_providers = (uint32_t)nb_pn;
-	pc.common.user_nodes = NULL;
-	pc.common.nb_users = 0;
-	pc.common.region = region;
-	pc.common.shm_prefix = prefix;
-	pc.common.rx_ring_count = 0;
-	pc.common.req_ring_esize = 64;
-	pc.common.req_ring_depth = 256;
-	pc.common.resp_ring_esize = 64;
-	pc.common.resp_ring_depth = 8;
-	pc.common.priv_size = 0;
-	pc.socket_id = socket_id;
-	pc.numa_id = numa_id;
-	pc.chunk_elt_size = elt_size;
-	pc.nb_chunks = chunks;
+	mp_cfg.provider_nodes = pn;
+	mp_cfg.nb_providers = (uint32_t)nb_pn;
+	mp_cfg.region = region;
+	mp_cfg.shm_prefix = prefix;
+	mp_cfg.nb_chunks = chunks;
 
 	printf("ub_mempool demo: %u queues, %u tx, %u rx, chunks=%u "
 	       "data_room=%u priv=%u payload=%u copy=%d\n",
 	       queues, tx_threads, rx_threads, chunks, data_room, priv_size,
 	       payload, copy);
 
-	h = rte_ub_dsm_provider_init(&pc);
-	if (h == NULL) {
-		fprintf(stderr, "ub_dsm provider init failed: %d (%s)\n",
-			rte_errno, rte_strerror(rte_errno));
-		goto out;
-	}
-	rte_ub_dsm_set_data_ready(h);
-	if (rte_ub_dsm_wait_all_data_ready(h) != 0) {
-		fprintf(stderr, "phase 2 timeout\n");
-		goto out;
-	}
-
-	mp = rte_ub_mempool_create(h, &mp_cfg);
+	mp = rte_ub_mempool_create(&mp_cfg);
 	if (mp == NULL) {
 		fprintf(stderr, "ub_mempool_create failed: %d (%s)\n",
 			rte_errno, rte_strerror(rte_errno));
@@ -740,8 +708,9 @@ main(int argc, char **argv)
 	g_mp = mp;
 	int is_master = rte_ub_mempool_is_master(mp);
 
-	printf("endpoint %u/%u, %s\n", rte_ub_dsm_get_endpoint_index(h),
-	       rte_ub_dsm_get_nb_endpoints(h),
+	printf("endpoint %u/%u, %s\n",
+	       rte_ub_mempool_get_endpoint_index(mp),
+	       rte_ub_mempool_get_nb_endpoints(mp),
 	       is_master ? "MASTER" : "slave");
 
 	rings = calloc(queues, sizeof(*rings));
@@ -770,7 +739,7 @@ main(int argc, char **argv)
 		struct rte_ub_mempool_ring_cfg rcfg;
 
 		snprintf(raw_name, sizeof(raw_name), "ub_mp_raw_%u_%u",
-			 rte_ub_dsm_get_endpoint_index(h), q);
+			 rte_ub_mempool_get_endpoint_index(mp), q);
 		raw_mps[q] = rte_pktmbuf_pool_create(raw_name, raw_count,
 				raw_cache, (uint16_t)priv_size,
 				(uint16_t)data_room, (int)socket_id);
@@ -780,7 +749,7 @@ main(int argc, char **argv)
 		}
 
 		snprintf(name, sizeof(name), "ubq_%u_%u",
-			 rte_ub_dsm_get_endpoint_index(h), q);
+			 rte_ub_mempool_get_endpoint_index(mp), q);
 		memset(&rcfg, 0, sizeof(rcfg));
 		rcfg.name = name;
 		rcfg.depth = ring_depth;
@@ -930,8 +899,6 @@ main(int argc, char **argv)
 	g_mp = NULL;
 	rte_ub_mempool_fini(mp);
 	mp = NULL;
-	rte_ub_dsm_fini(h);
-	h = NULL;
 	rc = 0;
 
 out:
@@ -981,8 +948,6 @@ out:
 	free(rings);
 	free(tx_args);
 	free(rx_args);
-	if (h != NULL)
-		rte_ub_dsm_fini(h);
 	rte_eal_cleanup();
 	return rc;
 }

@@ -27,6 +27,14 @@ RTE_LOG_REGISTER_DEFAULT(ub_mempool_logtype, INFO);
 #define UB_MP_LOG(level, ...) \
 	RTE_LOG_LINE_PREFIX(level, UB_MEMPOOL, "%s(): ", __func__, __VA_ARGS__)
 
+/* Internal control-ring sizing: the application never sees the transport
+ * rings.  One ALLOC may be outstanding per pool; FREE is one-way. */
+#define UB_MP_REQ_RING_DEPTH  256U
+#define UB_MP_RESP_RING_DEPTH 8U
+
+_Static_assert(UB_MEM_MAX_ENDPOINTS <= UB_DSM_MAX_ENDPOINTS,
+	       "UB_MEM_MAX_ENDPOINTS exceeds the transport limit");
+
 /* Same 8B ownership word layout as ub_ring_buf_hdr; kept local so
  * ub_mempool does not depend on lib/ub_ring. */
 struct ub_mp_buf_hdr {
@@ -931,7 +939,33 @@ rte_ub_mempool_is_master(struct rte_mempool *mp)
 }
 
 uint32_t
-rte_ub_mempool_elt_size(const struct rte_ub_mempool_cfg *cfg)
+rte_ub_mempool_get_endpoint_index(struct rte_mempool *mp)
+{
+	struct ub_mp_state *st;
+
+	if (mp == NULL || mp->pool_data == NULL) {
+		rte_errno = EINVAL;
+		return UINT32_MAX;
+	}
+	st = mp->pool_data;
+	return st->my_index;
+}
+
+uint32_t
+rte_ub_mempool_get_nb_endpoints(struct rte_mempool *mp)
+{
+	struct ub_mp_state *st;
+
+	if (mp == NULL || mp->pool_data == NULL) {
+		rte_errno = EINVAL;
+		return 0;
+	}
+	st = mp->pool_data;
+	return st->nb_providers;
+}
+
+static uint32_t
+ub_mp_elt_size(const struct rte_ub_mempool_cfg *cfg)
 {
 	uint32_t elt;
 
@@ -980,24 +1014,19 @@ ub_mp_validate_topology(struct rte_ub_dsm_handle *h, uint32_t elt_size,
 	return chunks == 0 ? -EINVAL : 0;
 }
 
-struct rte_mempool *
-rte_ub_mempool_create(struct rte_ub_dsm_handle *h,
-		      const struct rte_ub_mempool_cfg *cfg)
+static struct rte_mempool *
+ub_mp_create(struct rte_ub_dsm_handle *h,
+	     const struct rte_ub_mempool_cfg *cfg, uint32_t elt_size)
 {
 	struct rte_mempool *mp;
 	struct ub_mp_init *init;
 	struct rte_pktmbuf_pool_private mbp;
 	char name[RTE_MEMPOOL_NAMESIZE];
-	uint32_t elt_size, n;
+	uint32_t n;
 	uint32_t cache_size;
 	int rc;
 
 	if (h == NULL || cfg == NULL) {
-		rte_errno = EINVAL;
-		return NULL;
-	}
-	elt_size = rte_ub_mempool_elt_size(cfg);
-	if (elt_size == 0) {
 		rte_errno = EINVAL;
 		return NULL;
 	}
@@ -1027,6 +1056,11 @@ rte_ub_mempool_create(struct rte_ub_dsm_handle *h,
 		return NULL;
 	}
 	init->cfg = *cfg;
+	/* The transport copies its topology strings during provider init;
+	 * do not keep application pointers alive in the pool state. */
+	init->cfg.provider_nodes = NULL;
+	init->cfg.region = NULL;
+	init->cfg.shm_prefix = NULL;
 	init->h = h;
 	init->elt_size = elt_size;
 	init->name = strdup(name);
@@ -1070,6 +1104,64 @@ rte_ub_mempool_create(struct rte_ub_dsm_handle *h,
 	return mp;
 }
 
+struct rte_mempool *
+rte_ub_mempool_create(const struct rte_ub_mempool_cfg *cfg)
+{
+	struct rte_ub_dsm_provider_cfg pc;
+	struct rte_ub_dsm_handle *h;
+	struct rte_mempool *mp;
+	uint32_t elt_size;
+
+	if (cfg == NULL || cfg->provider_nodes == NULL ||
+	    cfg->nb_providers == 0 ||
+	    cfg->nb_providers > UB_MEM_MAX_ENDPOINTS ||
+	    cfg->region == NULL || cfg->shm_prefix == NULL ||
+	    cfg->nb_chunks < UB_SB_CHUNKS ||
+	    (cfg->nb_chunks % UB_SB_CHUNKS) != 0 ||
+	    !rte_is_power_of_2(cfg->nb_chunks)) {
+		rte_errno = EINVAL;
+		return NULL;
+	}
+	elt_size = ub_mp_elt_size(cfg);
+	if (elt_size == 0) {
+		rte_errno = EINVAL;
+		return NULL;
+	}
+
+	memset(&pc, 0, sizeof(pc));
+	pc.common.provider_nodes = cfg->provider_nodes;
+	pc.common.nb_providers = cfg->nb_providers;
+	pc.common.user_nodes = NULL;
+	pc.common.nb_users = 0;
+	pc.common.region = cfg->region;
+	pc.common.shm_prefix = cfg->shm_prefix;
+	pc.common.rx_ring_count = 0;
+	pc.common.req_ring_esize = sizeof(struct ub_mp_ctrl_msg);
+	pc.common.req_ring_depth = UB_MP_REQ_RING_DEPTH;
+	pc.common.resp_ring_esize = sizeof(struct ub_mp_ctrl_msg);
+	pc.common.resp_ring_depth = UB_MP_RESP_RING_DEPTH;
+	pc.common.priv_size = 0;
+	pc.socket_id = (uint32_t)cfg->socket_id;
+	pc.numa_id = cfg->numa_id;
+	pc.chunk_elt_size = elt_size;
+	pc.nb_chunks = cfg->nb_chunks;
+
+	h = rte_ub_dsm_provider_init(&pc);
+	if (h == NULL)
+		return NULL;
+	rte_ub_dsm_set_data_ready(h);
+	if (rte_ub_dsm_wait_all_data_ready(h) != 0) {
+		UB_MP_LOG(ERR, "shared-memory handshake timed out");
+		rte_ub_dsm_fini(h);
+		rte_errno = ETIMEDOUT;
+		return NULL;
+	}
+	mp = ub_mp_create(h, cfg, elt_size);
+	if (mp == NULL)
+		rte_ub_dsm_fini(h);
+	return mp;
+}
+
 static void
 ub_mp_fini_drain(struct ub_mp_state *st)
 {
@@ -1100,6 +1192,7 @@ ub_mp_fini_drain(struct ub_mp_state *st)
 int
 rte_ub_mempool_fini(struct rte_mempool *mp)
 {
+	struct rte_ub_dsm_handle *h;
 	struct ub_mp_state *st;
 	uint32_t leaked = 0;
 
@@ -1108,6 +1201,7 @@ rte_ub_mempool_fini(struct rte_mempool *mp)
 		return -EINVAL;
 	}
 	st = mp->pool_data;
+	h = st->h;
 
 	/* Flush all per-lcore caches while the master can still process
 	 * the FREE messages this may generate. */
@@ -1156,6 +1250,7 @@ rte_ub_mempool_fini(struct rte_mempool *mp)
 			  "chunks at fini; application leaked mbufs", leaked);
 
 	rte_mempool_free(mp);
+	rte_ub_dsm_fini(h);
 	return 0;
 }
 

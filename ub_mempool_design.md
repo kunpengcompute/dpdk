@@ -26,13 +26,13 @@
 ```text
 应用
   ├─ ub mempool ring：8B data ring，send_burst / recv_burst
-  ├─ ub mempool：标准 rte_mempool + custom ops，get/put，is_master / run / fini
-  └─ ub_dsm：provider init / 握手 / phase 2 / 拓扑 / shm / 64B control rings
+  └─ ub mempool：标准 rte_mempool + custom ops，get/put，is_master / run / fini
+       └─ ub_dsm（库内部）：provider init / 握手 / phase 2 / 拓扑 / shm / 64B control rings
 ```
 
 - `ub mempool` 对上暴露**标准 `struct rte_mempool *`**；应用用 `rte_mempool_get/put/avail_count`。
-- `rte_ub_mempool_create(struct rte_ub_dsm_handle *h, const struct rte_ub_mempool_cfg *cfg)` 返回 `mp`。
-- `rte_ub_mempool_is_master(mp)`、`rte_ub_mempool_run(mp)`、`rte_ub_mempool_fini(mp)` 都拿 `mp`。
+- `ub mempool` 把 `ub_dsm` 完全包在内部：应用不包含 `rte_ub_dsm.h`、不持有 DSM handle、不调用任何 `rte_ub_dsm_*`。`rte_ub_mempool_create(const struct rte_ub_mempool_cfg *cfg)` 内部完成 provider init、phase 2 和 pool 创建；`rte_ub_mempool_fini(mp)` 在释放 pool 后释放 DSM。
+- `rte_ub_mempool_is_master(mp)`、`rte_ub_mempool_get_endpoint_index(mp)`、`rte_ub_mempool_get_nb_endpoints(mp)`、`rte_ub_mempool_run(mp)`、`rte_ub_mempool_fini(mp)` 都拿 `mp`。
 - `ub mempool ring`：`rte_ub_mempool_ring_create(ub_mp, raw_mp, cfg)` 内部 `rte_ring_create` 创建 8B ring 并封装；`send_burst(q, mbufs, n, copy)`、`recv_burst(q, mbufs, max)`、`rte_ub_mempool_ring_destroy(q)`。应用管理 producer/consumer 线程；库拥有 ring/handle 生命周期，**不拥有线程**。
   ```c
   struct rte_ub_mempool_ring_cfg {
@@ -42,7 +42,7 @@
   };
   ```
 - 应用流程：
-  `ub_dsm` provider init + phase 2 → `rte_ub_mempool_create` → 若 `is_master`，应用起线程跑 `run` → `rte_ub_mempool_ring_create` → send/recv → destroy/fini → `rte_ub_dsm_fini`。
+  `rte_ub_mempool_create(cfg)` → 若 `is_master`，应用起线程跑 `run` → `rte_ub_mempool_ring_create` → send/recv → destroy → `rte_ub_mempool_fini`。应用不再单独做 DSM init/phase 2/fini。
 
 ---
 
@@ -55,8 +55,8 @@
   - 编译期宏 `UB_SB_CHUNKS`，默认 64，可配；**编译期检查 `<= 64` 且 2 的幂**；bitmap 为单个 `uint64_t`。
   - 所有 provider 用同一个 `UB_SB_CHUNKS` 编译；`chunk_count % UB_SB_CHUNKS == 0`、`chunk_index % UB_SB_CHUNKS == 0` 由 `ub_mempool` 校验。v1 不做运行时 SB 发布/交换，避免把 SB 概念带进 `ub_dsm`。
 - 每个 chunk 的 64B `ub_dsm` header 前 8B 存 `{owner:8, offset:56}`（复用 `ub_ring_buf_hdr` 布局）。**master 在 `mem_init` 时一次写所有 provider 的 header**；`.val == 0` 在 provider 0 / chunk 0 时合法，新 ops 必须按字段读，**不能当 NULL**。
-- UB chunk payload 承载 mbuf 对象；mempool cfg 给出 per-mbuf `priv_size` 和 `data_room`；`rte_ub_mempool_elt_size(cfg) = sizeof(struct rte_mbuf) + priv_size + data_room`；应用在 `rte_ub_dsm_provider_init()` **之前**把这个值填进 `ub_dsm_provider_cfg.chunk_elt_size`，`ub_dsm` 内部按 64B 对齐得到 `chunk_stride`。`ub_dsm` 的 `priv_size` 是“response ring 和 chunk 区之间的全局私有区”，和 per-mbuf priv 无关。
-- 跨 provider 约束（`mem_init` 校验）：所有 provider 的 `chunk_elt_size` 必须等于 `rte_ub_mempool_elt_size(cfg)`（per-mbuf `priv_size`/`data_room` 来自 mempool cfg，所有节点应使用相同值）；`chunk_count` 可以不同；每个 provider 要求 `chunk_count >= SB` 且 `chunk_count % SB == 0`，否则没有完整 super-block，`mem_init` 返回 `-EINVAL`。全 pool 统一 `elt_size`/`data_room`，`send_burst` 的 UB mbuf 容量可预测。
+- UB chunk payload 承载 mbuf 对象；mempool cfg 给出 per-mbuf `priv_size` 和 `data_room`；`rte_ub_mempool_create` 内部计算 `elt_size = sizeof(struct rte_mbuf) + priv_size + data_room`，并填进 DSM provider cfg 的 `chunk_elt_size`，`ub_dsm` 内部按 64B 对齐得到 `chunk_stride`。应用不再接触 `ub_dsm_provider_cfg`。`ub_dsm` 的 `priv_size` 是“response ring 和 chunk 区之间的全局私有区”，和 per-mbuf priv 无关；`ub_mempool` 把它设为 0。
+- 跨 provider 约束（`mem_init` 校验）：所有 provider 的 `chunk_elt_size` 必须等于库内部计算的 `elt_size`（per-mbuf `priv_size`/`data_room` 来自 mempool cfg，所有节点应使用相同值）；`chunk_count` 可以不同；每个 provider 要求 `chunk_count >= SB` 且 `chunk_count % SB == 0`，否则没有完整 super-block，`mem_init` 返回 `-EINVAL`。全 pool 统一 `elt_size`/`data_room`，`send_burst` 的 UB mbuf 容量可预测。
 - `n` = 全局 chunk 数（所有 provider `chunk_count` 之和）；UB pool 的 `rte_mempool` 用这个 `n`。
 
 ---
@@ -67,15 +67,23 @@
   ```c
   struct rte_ub_mempool_cfg {
       const char *name;      /* NULL -> "ub_mp_<endpoint_index>" */
-      int socket_id;         /* -1 -> SOCKET_ID_ANY */
+      int socket_id;         /* mempool/transport socket; -1 -> any */
+      uint32_t numa_id;      /* transport NUMA id */
       uint32_t cache_size;   /* 0 -> UB_MEM_CACHE_SIZE (63) */
       uint32_t retry_max;    /* 0 -> UB_MEM_RETRY_MAX (1000) */
       uint16_t priv_size;    /* per-mbuf private data, RTE_MBUF_PRIV_ALIGN */
       uint16_t data_room;    /* per-mbuf data room */
+
+      const char **provider_nodes; /* provider hostnames */
+      uint32_t nb_providers;       /* 1..UB_MEM_MAX_ENDPOINTS */
+      const char *region;          /* transport region */
+      const char *shm_prefix;      /* shm name prefix */
+      uint32_t nb_chunks;          /* this provider's chunks, power of two,
+                                    * multiple of UB_SB_CHUNKS */
   };
   ```
-  `rte_ub_mempool_elt_size(cfg)` 计算 `sizeof(struct rte_mbuf) + priv_size + data_room`；应用在 `rte_ub_dsm_provider_init()` 之前用它填 `ub_dsm_provider_cfg.chunk_elt_size`；`mem_init` 校验 `meta->chunk_elt_size == elt_size`。`ub_dsm` 的 `priv_size` 是全局私有区，和这里不是同一个东西。
-- 配置所有权：`rte_ub_mempool_create` 堆拷贝 cfg（含 name），把拷贝传给 `set_ops_byname`；`ops->alloc` 把它存进 state（接管所有权）；`ops->free` 释放 name/cfg/state，且必须容忍 `pool_data == NULL`；alloc 失败时 `create` 释放拷贝、把 `mp->pool_config` 置 NULL、调 `rte_mempool_free(mp)`。
+  库内部计算 `elt_size`；应用不再调用 `rte_ub_mempool_elt_size()`，也不填 DSM cfg。`socket_id` 同时用于 mempool 和 transport，`numa_id` 用于 transport。控制 ring 的 element size/depth（64B/256/8）是库内部常量。
+- 配置所有权：`rte_ub_mempool_create` 堆拷贝 cfg（含 name），把拷贝传给 `set_ops_byname`；`ops->alloc` 把它存进 state（接管所有权）；`ops->free` 释放 name/cfg/state，且必须容忍 `pool_data == NULL`；alloc 失败时 `create` 释放拷贝、把 `mp->pool_config` 置 NULL、调 `rte_mempool_free(mp)`。堆拷贝里的 `provider_nodes`/`region`/`shm_prefix` 指针在 DSM init 完成后清空，避免长期持有应用字符串。
 - 创建：
   `rte_mempool_create_empty(name, n, elt_size, cache_size, sizeof(struct rte_pktmbuf_pool_private), socket, 0)`；
   `rte_mempool_set_ops_byname(mp, "ub_mempool", cfg_copy)`；
@@ -164,7 +172,7 @@ struct ub_ctrl_msg {
   - **ALLOC**：per-provider 总 free >= k（all-or-nothing）；**own-first fill**：先从 requester 自己的 provider 取 `min(k, own_free)`，不够再按 `(free_count desc, index asc)` 从其他 provider 补；provider 顺序在请求开始时算一次，按 cursor 扫描；pop k 个 block，标记 allocated；response；总 free < k → ENOMEM。
   - **FREE**：校验 `chunk_index % SB == 0`、在 owner 范围、block 当前 allocated；标记 free 并压回 owner 的 free list；非法/重复 log + drop；无 response。
   - **response ring 满**：`run` 用 `rte_pause()` 重试，每次检查 stop flag；stop 置位 → 把刚分配的块退回 free list、丢弃 response，`run` 返回 `-ESHUTDOWN`。这里**不受 `UB_MEM_RETRY_MAX` 限制**（该宏只用于 requester 把请求送进 ring）。requester 线程死亡/不 fini 在 v1 不处理（master 会卡在该 EP），文档要求 requester 必须正常 fini。
-- 所有节点生命周期一致：`run` 的存活期覆盖所有 slave 的 FREE；master `fini` 在 `run` 停止后做一次 best-effort final drain（只处理 FREE，丢弃残留 ALLOC），覆盖本地 cache flush 产生的 FREE；v1 不加 `BARRIER`/`FREE_ACK` op。`FREE` 无响应，slave `mem_fini` 返回时块可能还在 request ring 里，master 的 final drain 会收尾。
+- 所有节点生命周期一致：`run` 的存活期覆盖所有 slave 的 FREE；master `fini` 在 `run` 停止后做一次 best-effort final drain（只处理 FREE，丢弃残留 ALLOC），覆盖本地 cache flush 产生的 FREE；v1 不加 `BARRIER`/`FREE_ACK` op。`FREE` 无响应，slave `rte_ub_mempool_fini` 返回时块可能还在 request ring 里，master 的 final drain 会收尾。
 - Master free list：per-provider **环形数组 + cursor**；`ALLOC count=k` 从 cursor 向前扫描（尾回绕）找 k 个 free block；总 free < k → ENOMEM；`FREE` 写回原索引；per-provider free count；`run` 单线程。
 - Master `mem_init` 顺序：
   1. 写所有 provider ownership header；
@@ -192,6 +200,7 @@ struct ub_ctrl_msg {
   - 不调用 `rte_ring_free_count`；直接 `rte_ring_enqueue_burst`，返回实际入队 m；**只消费入队的 m 个**；n-m 的输入（raw 或 UB 原件）留在调用者；n-m 的预复制 UB 拷贝由库 free。
 - `recv_burst(q, mbufs, max)`：`rte_ring_dequeue_burst` 最多 max；返回 m；mbuf head 所有权给应用；应用 `rte_pktmbuf_free`/`rte_pktmbuf_free_bulk`；`m->pool` 路由 raw/UB；链式 `next` 本地；无 dec。
 - `rte_ub_mempool_ring_create(ub_mp, raw_mp, cfg)`：`ub_mp` 是 UB mempool，`raw_mp` 是 **RX raw mempool**（每 ring 一个，启用 cache，可为 NULL 关闭转换）。`recv_burst` 出队后，若 `m->pool == ub_mp`（UB mbuf），从 `raw_mp` 取一个 raw mbuf，拷贝 header + priv + data（`data_off` 放不下时移到 0），释放 UB 链，返回 raw mbuf；非 UB mbuf 原样返回。raw pool 暂时为空时返回原 UB mbuf 并限频告警，不丢包。
+- **与 UB 内存之间的拷贝统一走 `enc_copy64`**：发送侧的 header/priv/data、接收侧 UB→raw 的 header/priv/data 都用 `enc_copy64`，长度按 64B 向上取整；`to_raw` 的 priv 尾部仍用 `memset` 清零。这样 AArch64 上使用 paired NEON load/store，其他架构由 `enc_copy64` 回退到 `memcpy`，调用点不再直接写 `memcpy`。
 - 手工拷贝字段（最终版）：
   - `use_headroom=1`：一次性 copy `hdr + priv + headroom + data`；`use_headroom=0`：分两段 copy `hdr + priv` 和 `data`，跳过 headroom gap；
   - 目的字段在 **源 raw mbuf** 上临时赋值后随 header 一起拷贝：`buf_addr = UB chunk payload + sizeof(struct rte_mbuf) + priv_size`；`pool = ub_mp`；`next = UB child`（本地）；`buf_len = UB data room`；`buf_iova = RTE_BAD_IOVA`；`shinfo = NULL`；`refcnt = 1`；
@@ -205,19 +214,19 @@ struct ub_ctrl_msg {
 
 ## 9. 生命周期
 
-- 应用先填 `rte_ub_mempool_cfg`，用 `rte_ub_mempool_elt_size(cfg)` 得到 elt_size，填进 `ub_dsm_provider_cfg.chunk_elt_size`。
-- 应用：`rte_ub_dsm_provider_init` + `set_data_ready` / `wait_all_data_ready`（phase 2）→ `rte_ub_mempool_create`（校验 meta 的 `chunk_elt_size`）。
+- 应用填 `rte_ub_mempool_cfg`（pool geometry + provider 列表 + region/prefix + chunks）。
+- 应用：`rte_ub_mempool_create(cfg)` 内部完成 DSM provider init、`set_data_ready` / `wait_all_data_ready`（phase 2）和 pool 创建；应用不持有 DSM handle。
 - `mem_init`：算 master；master 写 header / 建 free list / 建 UB pool；slave 建 UB pool。
 - 应用：`is_master` 为真 → 起线程跑 `rte_ub_mempool_run`；创建 `rte_ub_mempool_ring`；起 producer/consumer；send/recv。
-- 应用 shutdown 顺序：`rte_ub_mempool_stop(mp)` → join 所有 worker → `rte_ub_mempool_fini(mp)` → 销毁 ring → `rte_ub_dsm_fini()`。`stop` 可以在 signal handler 里调用，只置 atomic flag。
+- 应用 shutdown 顺序：`rte_ub_mempool_stop(mp)` → join 所有 worker → 销毁 ring → `rte_ub_mempool_fini(mp)`。`fini` 内部释放 DSM；应用不再调用 `rte_ub_dsm_fini()`。`stop` 可以在 signal handler 里调用，只置 atomic flag。
 - `mem_fini`（v1 简单版）：
   - 应用必须先 join 所有 worker，保证没有线程在 `get/put` 里；库不做 outstanding ALLOC reconcile、不发 CANCEL，这些约束写进接口注释；
   - flush 所有 lcore 的 native cache：`lcore 0..RTE_MAX_LCORE-1`，`rte_mempool_default_cache(mp, lcore)` + `rte_mempool_cache_flush(cache, mp)`；master 在置 stop **之前** flush（自己的 FREE 还要靠 `run` 处理），slave 在返回前 flush（master 的 `run` 仍活着）；
   - `mem_fini` 置 stop 并等 `run` 退出；master 在 `run` 停止后做一次 best-effort final drain（只处理 request ring 里的 FREE，丢弃残留 ALLOC）；
   - 遍历本地 descriptors，全空闲 block 归还（master 本地 push；slave FREE）；仍有 allocated chunk 的 block 记日志/泄漏；
-  - 释放 UB pool；应用最后 `rte_ub_dsm_fini`。
-- **`rte_ub_mempool_fini` 是唯一 destructor**；应用不要直接调 `rte_mempool_free()`。
-- **建议** shutdown 顺序：worker → slave `mem_fini`（master `run` 仍在跑，处理 FREE）→ master `mem_fini`（停 `run`）。
+  - 释放 UB pool，然后 `rte_ub_dsm_fini()`（都在 `rte_ub_mempool_fini` 内部完成）。
+- **`rte_ub_mempool_fini` 是唯一 destructor**；应用不要直接调 `rte_mempool_free()`，也不要单独调 `rte_ub_dsm_fini()`。
+- **建议** shutdown 顺序：worker → slave `rte_ub_mempool_fini`（master `run` 仍在跑，处理 FREE）→ master `rte_ub_mempool_fini`（停 `run` 并释放 DSM）。
 
 ---
 
@@ -256,7 +265,8 @@ struct ub_ctrl_msg {
 | copy=true 跳过/拒绝 UB 输入 | **始终复制，包括 UB 输入；失败按原样入队** |
 | `private_data_size=0`，不初始化 mbuf pool private | **`sizeof(struct rte_pktmbuf_pool_private)` + `rte_pktmbuf_pool_init`；标准 `rte_pktmbuf_priv_size`/`data_room_size` 可用** |
 | `ub_dsm.metadata.priv_size` 当 per-mbuf priv | **`ub_dsm.priv_size` 是全局私有区；mempool cfg 新增 per-mbuf `priv_size` + `data_room`** |
-| `data_room` 从 `chunk_elt_size` 推导 | **cfg 同时给 `priv_size`/`data_room`；`rte_ub_mempool_elt_size(cfg)` 先算好，应用再填给 dsm** |
+| `data_room` 从 `chunk_elt_size` 推导 | **cfg 同时给 `priv_size`/`data_room`；`rte_ub_mempool_create` 内部算 elt_size 并填给 DSM** |
+| 应用持有 `rte_ub_dsm_handle`，自己 init/phase 2/fini | **`ub_mempool` 把 DSM 包在内部；应用只看到 `rte_ub_mempool_create/fini`** |
 | `fini` 做 outstanding ALLOC reconcile / CANCEL | **不做；应用先 join worker，接口注释约束** |
 | v1 统计 API | **不做；只在协议违规/retry 耗尽/泄漏时打日志** |
 | 0-user 要求 `user_nodes` 非 NULL | **允许 `user_nodes == NULL`** |
@@ -286,14 +296,13 @@ struct ub_ctrl_msg {
 
 - 多节点，每节点一个进程；所有节点都是 provider-only，`nb_users=0`。
 - 每进程：
-  - `rte_ub_dsm_provider_init` + `set_data_ready` / `wait_all_data_ready`；
-  - `rte_ub_mempool_create`；
+  - `rte_ub_mempool_create(&cfg)`：cfg 带 provider 列表、region/prefix、chunks；库内部完成 DSM provider init + phase 2；
   - 若 `is_master`，在 **main lcore** 上循环 `rte_ub_mempool_run`（无独立 run-lcore 参数），每秒打印 calls/s、work、idle、reqs、busy；
   - 创建 N 个 `rte_ub_mempool_ring`，所有 ring 共用同一个 UB mempool，每个 ring 传一个 **独立的 cached raw mempool**（`rte_pktmbuf_pool_create(..., cache>0, ...)`）；TX 从对应 ring 的 raw pool 分配，RX 转换也放回同一个 pool；
   - 打印 TX/RX 线程的 lcore/queue 分配，**每次启动都交互询问要激活哪些 TX/RX 线程**（`all`/`<Enter>`、`none`、逗号列表；stdin EOF 默认全部）；
   - TX 线程：从 queue 对应的 raw pool 分配单段 mbuf 发包，同一 TX 线程的多个 queue 用同一 seq/payload 广播；debug 构建填完整 payload，**release 构建（`-DNDEBUG`）只设置 data_len/pkt_len，不写 payload**；`send_burst(copy=true)` 复制到 UB 并释放源 raw；
-  - RX 线程：`recv_burst` 通过 ring 配置的 raw pool 把 UB 转回 raw；debug 构建逐 segment 校验 magic/sequence/pattern/length，**release 构建（`-DNDEBUG`）跳过校验**，直接 `rte_pktmbuf_free_bulk`；
-  - 到时/Ctrl+C 停线程、`rte_ub_mempool_ring_destroy`、`rte_ub_mempool_fini`、`rte_ub_dsm_fini`。
+  - RX 线程：`recv_burst` 通过 ring 配置的 raw pool 把 UB 转回 raw；UB→raw 的 header/priv/data 拷贝走 `enc_copy64`；debug 构建逐 segment 校验 magic/sequence/pattern/length，**release 构建（`-DNDEBUG`）跳过校验**，直接 `rte_pktmbuf_free_bulk`；
+  - 到时/Ctrl+C 停线程、`rte_ub_mempool_ring_destroy`、`rte_ub_mempool_fini`（内部释放 DSM）。
 - 启动参数：
   - `--pn=a,b,c`（provider hostname 列表，必须全节点一致）；
   - `--queues=N`（数据 ring 数）；
