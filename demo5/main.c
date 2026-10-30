@@ -11,10 +11,9 @@
  *       --tx-threads=2 --rx-threads=2 --time=10
  *
  * Thread selection follows demo2's model: EAL -l selects usable lcores;
- * --tx-lcores/--rx-lcores/--run-lcore then select who works.  If the
- * lcore lists are omitted, enabled non-main lcores are assigned in order
- * (tx first, then rx).  If --run-lcore is omitted, the main lcore runs
- * rte_ub_mempool_run() on the master.
+ * --tx-lcores/--rx-lcores then select who works.  If the lcore lists are
+ * omitted, enabled non-main lcores are assigned in order (tx first, then
+ * rx).  The master always runs rte_ub_mempool_run() on the main lcore.
  */
 #include <errno.h>
 #include <signal.h>
@@ -177,7 +176,6 @@ static void usage(const char *prog)
 	       "  --rx-threads=M          RX threads (default 1 or rx-lcore count)\n"
 	       "  --tx-lcores=2,3         explicit TX lcores; implies --tx-threads\n"
 	       "  --rx-lcores=4,5         explicit RX lcores; implies --rx-threads\n"
-	       "  --run-lcore=6           master scheduler lcore (default: main)\n"
 	       "  --raw[=1]               copy=false; bare --raw is accepted\n"
 	       "  --time=S                0 = run until Ctrl-C\n"
 	       "  --chunks=N              provider chunks (power of two, SB multiple)\n"
@@ -204,17 +202,27 @@ struct demo_pkt {
 static void
 fill_payload(uint8_t *buf, uint32_t len, uint64_t seq, uint32_t src)
 {
+#ifndef NDEBUG
 	struct demo_pkt p = { .seq = seq, .src = src, .magic = DEMO_MAGIC };
+	const uint8_t *hp = (const uint8_t *)&p;
+	uint32_t i;
 
-	memcpy(buf, &p, sizeof(p));
-	for (uint32_t i = sizeof(p); i < len; i++)
-		buf[i] = (uint8_t)(seq + i);
+	for (i = 0; i < len; i++)
+		buf[i] = i < sizeof(p) ? hp[i] : (uint8_t)(seq + i);
+#else
+	/* Release throughput mode: the demo only sets data_len/pkt_len;
+	 * the library copy path still copies whatever bytes are there. */
+	(void)buf;
+	(void)len;
+	(void)seq;
+	(void)src;
+#endif
 }
 
 /* ---- workers ---- */
 
 struct tx_arg {
-	struct rte_mempool *raw_mp;
+	struct rte_mempool **raw_mps;
 	struct rte_ub_mempool_ring **rings;
 	uint32_t *qids;
 	uint32_t nq;
@@ -283,64 +291,110 @@ run_stats_account(struct run_stats *s, int n)
 	s->reqs = 0;
 }
 
+static void
+select_all(uint8_t *active, uint32_t n)
+{
+	memset(active, 1, n);
+}
+
+/* Ask which TX/RX threads to activate.  Mirrors demo2's sender prompt:
+ * <Enter> or "all" selects all, "none" selects none, otherwise a comma
+ * separated index list.  Returns the count, or -1 on EOF (stdin closed). */
+static int
+prompt_select_threads(const char *what, uint32_t n, uint8_t *active)
+{
+	char line[128];
+
+	while (1) {
+		char *p, *save = NULL;
+		size_t len;
+		uint32_t n_sel = 0;
+		int bad = 0;
+
+		printf("Select %s threads to run (comma list e.g. 0,2, "
+		       "'all' or <Enter> = all, 'none' = none): ", what);
+		fflush(stdout);
+		if (!fgets(line, sizeof(line), stdin))
+			return -1;
+		p = line;
+		while (*p == ' ' || *p == '\t')
+			p++;
+		len = strlen(p);
+		while (len && (p[len - 1] == '\n' || p[len - 1] == '\r' ||
+			       p[len - 1] == ' ' || p[len - 1] == '\t'))
+			p[--len] = '\0';
+		memset(active, 0, n);
+		if (len == 0 || strcmp(p, "all") == 0) {
+			select_all(active, n);
+			return (int)n;
+		}
+		if (strcmp(p, "none") == 0)
+			return 0;
+		for (char *t = strtok_r(p, ",", &save); t;
+		     t = strtok_r(NULL, ",", &save)) {
+			char *end = NULL;
+			unsigned long v = strtoul(t, &end, 0);
+			uint32_t idx;
+
+			if (*t == '\0' || *end != '\0' || v >= n) {
+				bad = 1;
+				continue;
+			}
+			idx = (uint32_t)v;
+			if (!active[idx]) {
+				active[idx] = 1;
+				n_sel++;
+			}
+		}
+		if (n_sel != 0)
+			return (int)n_sel;
+		if (bad)
+			printf("(no valid %s thread index — try again)\n", what);
+	}
+}
+
 static int
 tx_worker(void *a)
 {
 	struct tx_arg *tx = a;
-	uint8_t tmpl[DEMO_MAX_PAYLOAD];
 	uint64_t hz = rte_get_tsc_hz(), last = rte_rdtsc();
 	uint64_t sent = 0;
 
 	while (g_running) {
 		struct rte_mbuf *pkts[DEMO_MAX_QUEUES][BS];
-		uint32_t nq = tx->nq;
 
-		if (nq > DEMO_MAX_QUEUES)
-			nq = DEMO_MAX_QUEUES;
-		for (uint32_t q = 0; q < nq; q++)
+		for (uint32_t q = 0; q < tx->nq; q++)
 			for (uint32_t i = 0; i < BS; i++)
 				pkts[q][i] = NULL;
-
 		for (uint32_t i = 0; i < BS; i++) {
 			uint64_t seq = tx->seq++;
-			uint32_t made = 0;
 
-			fill_payload(tmpl, tx->payload, seq, tx->tx_id);
-			for (uint32_t q = 0; q < nq; q++) {
+			for (uint32_t q = 0; q < tx->nq; q++) {
 				struct rte_mbuf *m =
-					rte_pktmbuf_alloc(tx->raw_mp);
+					rte_pktmbuf_alloc(
+						tx->raw_mps[tx->qids[q]]);
 
 				if (m == NULL)
-					break;
+					goto send;
 				if (rte_pktmbuf_append(m, tx->payload) == NULL) {
 					rte_pktmbuf_free(m);
-					break;
+					goto send;
 				}
-				memcpy(rte_pktmbuf_mtod(m, void *), tmpl,
-				       tx->payload);
+				fill_payload(rte_pktmbuf_mtod(m, uint8_t *),
+					     tx->payload, seq, tx->tx_id);
 				pkts[q][i] = m;
-				made++;
-			}
-			if (made != nq) {
-				for (uint32_t q = 0; q < nq; q++) {
-					if (pkts[q][i]) {
-						rte_pktmbuf_free(pkts[q][i]);
-						pkts[q][i] = NULL;
-					}
-				}
-				break;
 			}
 		}
-
-		for (uint32_t q = 0; q < nq; q++) {
+send:
+		for (uint32_t q = 0; q < tx->nq; q++) {
 			uint16_t n = 0, m;
 
 			while (n < BS && pkts[q][n] != NULL)
 				n++;
 			if (n == 0)
 				continue;
-			m = rte_ub_mempool_ring_send_burst(tx->rings[tx->qids[q]],
-					pkts[q], n, tx->copy);
+			m = rte_ub_mempool_ring_send_burst(
+				tx->rings[tx->qids[q]], pkts[q], n, tx->copy);
 			for (uint16_t i = m; i < n; i++)
 				rte_pktmbuf_free(pkts[q][i]);
 			sent += m;
@@ -351,7 +405,7 @@ tx_worker(void *a)
 			double secs = (double)(now - last) / (double)hz;
 
 			printf("[tx%u] %.2f Mpps (queues=%u copy=%d)\n",
-			       tx->tx_id, (double)sent / secs / 1e6, nq,
+			       tx->tx_id, (double)sent / secs / 1e6, tx->nq,
 			       tx->copy);
 			last = now;
 			sent = 0;
@@ -373,31 +427,36 @@ rx_worker(void *a)
 			uint16_t n = rte_ub_mempool_ring_recv_burst(
 				rx->rings[rx->qids[q]], pkts, BS);
 
+			if (n == 0)
+				continue;
+			got += n;
+#ifndef NDEBUG
 			for (uint16_t i = 0; i < n; i++) {
 				struct rte_mbuf *m = pkts[i];
 				const struct demo_pkt *p;
 				const uint8_t *b;
 				int ok = 1;
 
-				got++;
 				if (m->pkt_len != rx->payload ||
 				    m->pkt_len < sizeof(*p)) {
 					bad++;
-					rte_pktmbuf_free(m);
 					continue;
 				}
 				p = rte_pktmbuf_mtod(m, const struct demo_pkt *);
 				b = rte_pktmbuf_mtod(m, const uint8_t *);
 				if (p->magic != DEMO_MAGIC)
 					ok = 0;
-				for (uint32_t k = sizeof(*p); ok && k < rx->payload;
-				     k++)
+				for (uint32_t k = sizeof(*p);
+				     ok && k < rx->payload; k++)
 					if (b[k] != (uint8_t)(p->seq + k))
 						ok = 0;
 				if (!ok)
 					bad++;
-				rte_pktmbuf_free(m);
 			}
+#endif
+			/* Release builds skip validation and free the whole
+			 * burst at once. */
+			rte_pktmbuf_free_bulk(pkts, n);
 		}
 		uint64_t now = rte_rdtsc();
 		if (now - last >= hz) {
@@ -414,25 +473,6 @@ rx_worker(void *a)
 	return 0;
 }
 
-static int
-run_worker(void *a)
-{
-	struct rte_mempool *mp = a;
-	struct run_stats stats;
-
-	run_stats_init(&stats);
-	for (;;) {
-		int n = rte_ub_mempool_run(mp);
-
-		if (n < 0)
-			break;
-		run_stats_account(&stats, n);
-		if (n == 0)
-			rte_pause();
-	}
-	return 0;
-}
-
 /* ---- main ---- */
 
 int
@@ -442,22 +482,25 @@ main(int argc, char **argv)
 	const char *tx_lcore_csv, *rx_lcore_csv;
 	int nb_pn, tx_lc_n = 0, rx_lc_n = 0;
 	unsigned tx_lc[RTE_MAX_LCORE], rx_lc[RTE_MAX_LCORE];
-	unsigned run_lcore = UINT32_MAX;
 	uint32_t queues, tx_threads, rx_threads;
 	uint32_t chunks, data_room, priv_size, payload, ring_depth;
 	uint32_t cache_size, retry_max, drain_wait;
+	uint32_t raw_count, raw_cache;
 	uint32_t socket_id, numa_id;
 	const char *region, *prefix;
 	int copy;
 	struct rte_ub_dsm_handle *h = NULL;
 	struct rte_mempool *mp = NULL;
-	struct rte_mempool *raw_mp = NULL;
+	struct rte_mempool **raw_mps = NULL;
 	struct rte_ub_mempool_ring **rings = NULL;
 	struct tx_arg *tx_args = NULL;
 	struct rx_arg *rx_args = NULL;
 	unsigned main_lcore, lcore;
 	uint64_t end_tsc = 0;
-	int tx_launched = 0, rx_launched = 0, run_launched = 0;
+	uint8_t tx_active[DEMO_MAX_QUEUES] = {0};
+	uint8_t rx_active[DEMO_MAX_QUEUES] = {0};
+	uint8_t tx_started[DEMO_MAX_QUEUES] = {0};
+	uint8_t rx_started[DEMO_MAX_QUEUES] = {0};
 	int rc = 1;
 
 	queues = app_opt_uint(&argc, argv, "--queues", 4);
@@ -494,12 +537,6 @@ main(int argc, char **argv)
 	}
 	tx_lcore_csv = app_opt_str(&argc, argv, "--tx-lcores", NULL);
 	rx_lcore_csv = app_opt_str(&argc, argv, "--rx-lcores", NULL);
-	{
-		const char *v = app_opt_str(&argc, argv, "--run-lcore", NULL);
-
-		if (v != NULL)
-			run_lcore = (unsigned)strtoul(v, NULL, 0);
-	}
 	region = app_opt_str(&argc, argv, "--region", "region1");
 	prefix = app_opt_str(&argc, argv, "--prefix", "ubmp");
 
@@ -540,7 +577,8 @@ main(int argc, char **argv)
 	    queues > UB_DSM_MAX_QUEUES ||
 	    tx_threads == 0 || rx_threads == 0 ||
 	    tx_threads > queues || rx_threads > queues ||
-	    payload == 0 || payload > DEMO_MAX_PAYLOAD ||
+	    payload == 0 || payload < sizeof(struct demo_pkt) ||
+	    payload > DEMO_MAX_PAYLOAD ||
 	    data_room < payload || data_room > UINT16_MAX ||
 	    priv_size > UINT16_MAX ||
 	    chunks < UB_SB_CHUNKS || chunks % UB_SB_CHUNKS != 0 ||
@@ -558,16 +596,15 @@ main(int argc, char **argv)
 		fprintf(stderr, "rte_eal_init failed\n");
 		return 1;
 	}
-	signal(SIGINT, on_sigint);
-	signal(SIGTERM, on_sigint);
+	struct sigaction sa;
+
+	memset(&sa, 0, sizeof(sa));
+	sa.sa_handler = on_sigint;
+	sigemptyset(&sa.sa_mask);
+	sa.sa_flags = 0; /* no SA_RESTART: Ctrl-C must break the prompt */
+	sigaction(SIGINT, &sa, NULL);
+	sigaction(SIGTERM, &sa, NULL);
 	main_lcore = rte_get_main_lcore();
-	if (run_lcore != UINT32_MAX &&
-	    (run_lcore >= RTE_MAX_LCORE ||
-	     !rte_lcore_is_enabled(run_lcore) ||
-	     run_lcore == main_lcore)) {
-		fprintf(stderr, "bad --run-lcore %u\n", run_lcore);
-		goto out;
-	}
 
 	if (tx_lcore_csv == NULL || rx_lcore_csv == NULL) {
 		unsigned avail[RTE_MAX_LCORE];
@@ -577,7 +614,7 @@ main(int argc, char **argv)
 			int used = 0;
 
 			if (!rte_lcore_is_enabled(lcore) ||
-			    lcore == main_lcore || lcore == run_lcore)
+			    lcore == main_lcore)
 				continue;
 			for (int j = 0; j < tx_lc_n; j++)
 				if (tx_lc[j] == lcore)
@@ -612,7 +649,7 @@ main(int argc, char **argv)
 	for (int i = 0; i < tx_lc_n; i++) {
 		if (tx_lc[i] >= RTE_MAX_LCORE ||
 		    !rte_lcore_is_enabled(tx_lc[i]) ||
-		    tx_lc[i] == main_lcore || tx_lc[i] == run_lcore) {
+		    tx_lc[i] == main_lcore) {
 			fprintf(stderr, "bad tx lcore %u\n", tx_lc[i]);
 			goto out;
 		}
@@ -626,7 +663,7 @@ main(int argc, char **argv)
 	for (int i = 0; i < rx_lc_n; i++) {
 		if (rx_lc[i] >= RTE_MAX_LCORE ||
 		    !rte_lcore_is_enabled(rx_lc[i]) ||
-		    rx_lc[i] == main_lcore || rx_lc[i] == run_lcore) {
+		    rx_lc[i] == main_lcore) {
 			fprintf(stderr, "bad rx lcore %u\n", rx_lc[i]);
 			goto out;
 		}
@@ -708,15 +745,39 @@ main(int argc, char **argv)
 	       is_master ? "MASTER" : "slave");
 
 	rings = calloc(queues, sizeof(*rings));
+	raw_mps = calloc(queues, sizeof(*raw_mps));
 	tx_args = calloc(tx_threads, sizeof(*tx_args));
 	rx_args = calloc(rx_threads, sizeof(*rx_args));
-	if (rings == NULL || tx_args == NULL || rx_args == NULL) {
+	if (rings == NULL || raw_mps == NULL || tx_args == NULL ||
+	    rx_args == NULL) {
 		fprintf(stderr, "oom\n");
 		goto out;
 	}
+	/* One cached raw pool per ring: TX allocates from it and the RX
+	 * conversion puts the mbufs back there, so each SPSC pair keeps its
+	 * own pool cache. */
+	raw_count = chunks / queues;
+	if (raw_count < 4 * BS)
+		raw_count = 4 * BS;
+	if (raw_count > 8192)
+		raw_count = 8192;
+	raw_cache = raw_count / 2;
+	if (raw_cache > 256)
+		raw_cache = 256;
 	for (uint32_t q = 0; q < queues; q++) {
 		char name[RTE_RING_NAMESIZE];
+		char raw_name[RTE_MEMPOOL_NAMESIZE];
 		struct rte_ub_mempool_ring_cfg rcfg;
+
+		snprintf(raw_name, sizeof(raw_name), "ub_mp_raw_%u_%u",
+			 rte_ub_dsm_get_endpoint_index(h), q);
+		raw_mps[q] = rte_pktmbuf_pool_create(raw_name, raw_count,
+				raw_cache, (uint16_t)priv_size,
+				(uint16_t)data_room, (int)socket_id);
+		if (raw_mps[q] == NULL) {
+			fprintf(stderr, "raw pool %u create failed\n", q);
+			goto out;
+		}
 
 		snprintf(name, sizeof(name), "ubq_%u_%u",
 			 rte_ub_dsm_get_endpoint_index(h), q);
@@ -724,21 +785,16 @@ main(int argc, char **argv)
 		rcfg.name = name;
 		rcfg.depth = ring_depth;
 		rcfg.socket_id = (int)socket_id;
-		rings[q] = rte_ub_mempool_ring_create(mp, &rcfg);
+		rcfg.use_headroom = 0; /* demo never writes into headroom */
+		rings[q] = rte_ub_mempool_ring_create(mp, raw_mps[q],
+						      &rcfg);
 		if (rings[q] == NULL) {
 			fprintf(stderr, "ring %u create failed\n", q);
 			goto out;
 		}
 	}
-	raw_mp = rte_pktmbuf_pool_create("ub_mp_raw",
-		queues * 2048 < 8192 ? 8192 : queues * 2048, 256,
-		(uint16_t)priv_size, (uint16_t)data_room, (int)socket_id);
-	if (raw_mp == NULL) {
-		fprintf(stderr, "raw pool create failed\n");
-		goto out;
-	}
 	for (uint32_t t = 0; t < tx_threads; t++) {
-		tx_args[t].raw_mp = raw_mp;
+		tx_args[t].raw_mps = raw_mps;
 		tx_args[t].rings = rings;
 		tx_args[t].qids = calloc(queues, sizeof(uint32_t));
 		tx_args[t].tx_id = t;
@@ -762,34 +818,71 @@ main(int argc, char **argv)
 				rx_args[r].qids[rx_args[r].nq++] = q;
 	}
 
+	if (!g_running)
+		goto out;
+
+	printf("\nThread assignment:\n");
 	for (uint32_t t = 0; t < tx_threads; t++) {
+		printf("  tx%u [lcore %u]:", t, tx_lc[t]);
+		for (uint32_t i = 0; i < tx_args[t].nq; i++)
+			printf(" q%u", tx_args[t].qids[i]);
+		printf("\n");
+	}
+	for (uint32_t r = 0; r < rx_threads; r++) {
+		printf("  rx%u [lcore %u]:", r, rx_lc[r]);
+		for (uint32_t i = 0; i < rx_args[r].nq; i++)
+			printf(" q%u", rx_args[r].qids[i]);
+		printf("\n");
+	}
+	if (is_master)
+		printf("  master scheduler: main lcore %u\n", main_lcore);
+	else
+		printf("  master scheduler: not this node\n");
+
+	int ntx = prompt_select_threads("TX", tx_threads, tx_active);
+
+	if (ntx < 0) {
+		select_all(tx_active, tx_threads);
+		ntx = (int)tx_threads;
+		printf("(stdin unavailable — running all TX)\n");
+	}
+	if (!g_running)
+		goto out;
+	int nrx = prompt_select_threads("RX", rx_threads, rx_active);
+
+	if (nrx < 0) {
+		select_all(rx_active, rx_threads);
+		nrx = (int)rx_threads;
+		printf("(stdin unavailable — running all RX)\n");
+	}
+	printf("Running %d/%u TX, %d/%u RX\n", ntx, tx_threads,
+	       nrx, rx_threads);
+	if (!g_running)
+		goto out;
+
+	for (uint32_t t = 0; t < tx_threads; t++) {
+		if (!tx_active[t])
+			continue;
 		if (rte_eal_remote_launch(tx_worker, &tx_args[t],
 					  tx_lc[t]) != 0) {
 			fprintf(stderr, "launch tx%u failed\n", t);
 			goto out;
 		}
-		tx_launched++;
+		tx_started[t] = 1;
 	}
 	for (uint32_t r = 0; r < rx_threads; r++) {
+		if (!rx_active[r])
+			continue;
 		if (rte_eal_remote_launch(rx_worker, &rx_args[r],
 					  rx_lc[r]) != 0) {
 			fprintf(stderr, "launch rx%u failed\n", r);
 			goto out;
 		}
-		rx_launched++;
+		rx_started[r] = 1;
 	}
-	int run_on_lcore = run_lcore != UINT32_MAX;
-	if (is_master && run_on_lcore) {
-		if (rte_eal_remote_launch(run_worker, mp, run_lcore) != 0) {
-			fprintf(stderr, "launch run failed\n");
-			goto out;
-		}
-		run_launched = 1;
-	}
-
 	if (duration != 0)
 		end_tsc = rte_rdtsc() + (uint64_t)duration * rte_get_tsc_hz();
-	if (is_master && !run_on_lcore) {
+	if (is_master) {
 		struct run_stats stats;
 
 		run_stats_init(&stats);
@@ -812,12 +905,18 @@ main(int argc, char **argv)
 	if (mp != NULL)
 		rte_ub_mempool_stop(mp);
 
-	for (uint32_t t = 0; t < tx_threads; t++)
+	for (uint32_t t = 0; t < tx_threads; t++) {
+		if (!tx_started[t])
+			continue;
 		rte_eal_wait_lcore(tx_lc[t]);
-	for (uint32_t r = 0; r < rx_threads; r++)
+		tx_started[t] = 0;
+	}
+	for (uint32_t r = 0; r < rx_threads; r++) {
+		if (!rx_started[r])
+			continue;
 		rte_eal_wait_lcore(rx_lc[r]);
-	tx_launched = 0;
-	rx_launched = 0;
+		rx_started[r] = 0;
+	}
 
 	/* Give slaves time to enqueue their final FREE messages; the master's
 	 * run() is already stopped, so rte_ub_mempool_fini() drains them. */
@@ -831,20 +930,24 @@ main(int argc, char **argv)
 	g_mp = NULL;
 	rte_ub_mempool_fini(mp);
 	mp = NULL;
-	if (run_launched) {
-		rte_eal_wait_lcore(run_lcore);
-		run_launched = 0;
-	}
 	rte_ub_dsm_fini(h);
 	h = NULL;
 	rc = 0;
 
 out:
 	g_running = 0;
-	for (int t = 0; t < tx_launched; t++)
+	for (uint32_t t = 0; t < tx_threads; t++) {
+		if (!tx_started[t])
+			continue;
 		rte_eal_wait_lcore(tx_lc[t]);
-	for (int r = 0; r < rx_launched; r++)
+		tx_started[t] = 0;
+	}
+	for (uint32_t r = 0; r < rx_threads; r++) {
+		if (!rx_started[r])
+			continue;
 		rte_eal_wait_lcore(rx_lc[r]);
+		rx_started[r] = 0;
+	}
 	if (rings != NULL) {
 		for (uint32_t q = 0; q < queues; q++)
 			if (rings[q] != NULL) {
@@ -857,13 +960,15 @@ out:
 		rte_ub_mempool_fini(mp);
 		mp = NULL;
 	}
-	if (run_launched) {
-		rte_eal_wait_lcore(run_lcore);
-		run_launched = 0;
-	}
-	if (raw_mp != NULL) {
-		rte_mempool_free(raw_mp);
-		raw_mp = NULL;
+	if (raw_mps != NULL) {
+		for (uint32_t q = 0; q < queues; q++) {
+			if (raw_mps[q] != NULL) {
+				rte_mempool_free(raw_mps[q]);
+				raw_mps[q] = NULL;
+			}
+		}
+		free(raw_mps);
+		raw_mps = NULL;
 	}
 	if (tx_args != NULL) {
 		for (uint32_t t = 0; t < tx_threads; t++)

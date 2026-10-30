@@ -5,6 +5,7 @@
 #include <string.h>
 
 #include <rte_common.h>
+#include <rte_cycles.h>
 #include <rte_errno.h>
 #include <rte_log.h>
 #include <rte_malloc.h>
@@ -27,17 +28,20 @@ RTE_LOG_REGISTER_DEFAULT(ub_mempool_ring_logtype, INFO);
 struct rte_ub_mempool_ring {
 	struct rte_ring *ring;
 	struct rte_mempool *mp;
+	struct rte_mempool *raw_mp;
 	uint32_t depth;
+	int use_headroom;
 };
 
 struct rte_ub_mempool_ring *
 rte_ub_mempool_ring_create(struct rte_mempool *mp,
+			   struct rte_mempool *raw_mp,
 			   const struct rte_ub_mempool_ring_cfg *cfg)
 {
 	struct rte_ub_mempool_ring *q;
 	struct rte_ring *ring;
 
-	if (mp == NULL || cfg == NULL || cfg->name == NULL ||
+	if (mp == NULL || raw_mp == mp || cfg == NULL || cfg->name == NULL ||
 	    cfg->name[0] == '\0' || cfg->depth < 2 ||
 	    cfg->depth > RTE_RING_SZ_MASK ||
 	    !rte_is_power_of_2(cfg->depth)) {
@@ -57,7 +61,9 @@ rte_ub_mempool_ring_create(struct rte_mempool *mp,
 	}
 	q->ring = ring;
 	q->mp = mp;
+	q->raw_mp = raw_mp;
 	q->depth = cfg->depth;
+	q->use_headroom = cfg->use_headroom != 0;
 	return q;
 }
 
@@ -77,63 +83,240 @@ ub_mpr_free_chain(struct rte_mbuf *m)
 		rte_pktmbuf_free(m);
 }
 
-/* Copy one direct mbuf chain into fresh UB chunks.  On failure the partial
- * destination chain is freed and NULL is returned. */
+/* Same 64B-chunk copy idea as ub_ring's enc_copy64().  AArch64 uses the
+ * paired NEON loads/stores; other architectures fall back to memcpy. */
+#if defined(__aarch64__)
+static inline void
+enc_copy64(void *dst, const void *src, uint32_t nb)
+{
+	uint64_t *d = dst;
+	const uint64_t *s = src;
+	uint32_t n = nb >> 3;
+
+	while (n >= 8) {
+		asm volatile(
+			"ldp q0, q1, [%0], #32\n"
+			"ldp q2, q3, [%0], #32\n"
+			"stp q0, q1, [%1], #32\n"
+			"stp q2, q3, [%1], #32\n"
+			: "+r"(s), "+r"(d)
+			:
+			: "q0", "q1", "q2", "q3", "memory");
+		n -= 8;
+	}
+}
+#else
+static inline void
+enc_copy64(void *dst, const void *src, uint32_t nb)
+{
+	memcpy(dst, src, nb);
+}
+#endif
+
+/* Copy one direct mbuf into a fresh UB chunk, same layout idea as
+ * ub_ring's enc(): the chunk is header + priv + data area and the copied
+ * header keeps data_off, so the wire layout does not depend on the
+ * headroom mode.  use_headroom only decides whether the gap is written:
+ * one shot for header+priv+headroom+data, or two segments skipping it.
+ *
+ * Like enc(), patch the destination-only fields in the LOCAL source mbuf
+ * before the bulk copy, so the copied header is already final and the
+ * remote UB chunk needs no separate post-copy writes.  The source mbuf
+ * is restored right after the copy.
+ *
+ * Sources must be plain direct mbufs with the pool's private size. */
 static struct rte_mbuf *
-ub_mpr_copy_chain(struct rte_mempool *mp, struct rte_mbuf *src)
+ub_mpr_copy_one(struct rte_mempool *mp, struct rte_mbuf *s,
+		uint16_t priv, uint16_t room, int use_headroom,
+		struct rte_mbuf *next)
+{
+	struct rte_mbuf save;
+	struct rte_mbuf *d;
+	uint32_t hdr = (uint32_t)sizeof(*d) + priv;
+
+	if ((s->ol_flags & (RTE_MBUF_F_INDIRECT | RTE_MBUF_F_EXTERNAL)) ||
+	    s->priv_size != priv)
+		return NULL;
+	if (s->data_off > room || s->data_len > room - s->data_off)
+		return NULL;
+	if (s->data_off > s->buf_len ||
+	    s->data_len > s->buf_len - s->data_off)
+		return NULL;
+	if (rte_mempool_get(mp, (void **)&d) < 0)
+		return NULL;
+
+	save = *s;
+	s->buf_addr = (char *)d + hdr;
+	rte_mbuf_iova_set(s, RTE_BAD_IOVA);
+	s->pool = mp;
+	s->priv_size = priv;
+	s->buf_len = room;
+	s->next = next;
+	s->shinfo = NULL;
+	s->ol_flags &= ~(RTE_MBUF_F_INDIRECT | RTE_MBUF_F_EXTERNAL);
+	rte_mbuf_refcnt_set(s, 1);
+
+	if (use_headroom) {
+		enc_copy64(d, s,
+			   RTE_ALIGN_CEIL(hdr + s->data_off + s->data_len, 64));
+	} else {
+		enc_copy64(d, s, RTE_ALIGN_CEIL(hdr, 64));
+		if (s->data_len != 0)
+			enc_copy64((char *)d + hdr + s->data_off,
+				   (char *)s + hdr + s->data_off,
+				   RTE_ALIGN_CEIL(s->data_len, 64));
+	}
+
+	*s = save;
+	return d;
+}
+
+/* Copy a direct mbuf chain into fresh UB chunks.  The child is copied
+ * first so its UB pointer can be patched into the parent header before
+ * the parent's bulk copy.  On failure the partial chain is freed. */
+static struct rte_mbuf *
+ub_mpr_copy_chain(struct rte_mempool *mp, struct rte_mbuf *src,
+		  uint16_t priv, uint16_t room, int use_headroom)
+{
+	struct rte_mbuf *child = NULL, *d;
+
+	if (src->next != NULL) {
+		child = ub_mpr_copy_chain(mp, src->next, priv, room,
+					  use_headroom);
+		if (child == NULL)
+			return NULL;
+	}
+	d = ub_mpr_copy_one(mp, src, priv, room, use_headroom, child);
+	if (d == NULL)
+		ub_mpr_free_chain(child);
+	return d;
+}
+
+/* Keep the ring inline out of this hot path: GCC then cannot see the
+ * caller's stack array and emits bogus -Wmaybe-uninitialized warnings
+ * from the unrolled ring code.  One extra call per burst is noise
+ * compared with the copy. */
+static __rte_noinline uint16_t
+ub_mpr_enqueue(struct rte_ring *ring, struct rte_mbuf *const *objs,
+	       uint16_t n)
+{
+	return (uint16_t)rte_ring_enqueue_burst(ring, (void *const *)objs, n,
+						NULL);
+}
+
+uint16_t
+rte_ub_mempool_ring_send_burst(struct rte_ub_mempool_ring *q,
+			       struct rte_mbuf **mbufs, uint16_t n, int copy)
+{
+	struct rte_mbuf *out[UB_MPR_MAX_BURST];
+	struct rte_mbuf *orig[UB_MPR_MAX_BURST];
+	uint8_t converted[UB_MPR_MAX_BURST];
+	uint16_t priv, room, m;
+
+	if (q == NULL || mbufs == NULL || n == 0)
+		return 0;
+	if (n > UB_MPR_MAX_BURST) {
+		UB_MPR_LOG(WARNING, "burst %u > max %u, clamped", n,
+			   UB_MPR_MAX_BURST);
+		n = UB_MPR_MAX_BURST;
+	}
+	for (uint16_t i = 0; i < n; i++) {
+		if (mbufs[i] == NULL) {
+			UB_MPR_LOG(WARNING, "NULL mbuf at index %u", i);
+			return 0;
+		}
+	}
+	if (!copy) {
+		m = ub_mpr_enqueue(q->ring, mbufs, n);
+		return m;
+	}
+	priv = rte_pktmbuf_priv_size(q->mp);
+	room = rte_pktmbuf_data_room_size(q->mp);
+
+	for (uint16_t i = 0; i < n; i++) {
+		struct rte_mbuf *dst = NULL;
+
+		orig[i] = mbufs[i];
+		converted[i] = 0;
+		out[i] = mbufs[i];
+		if (orig[i] == NULL)
+			continue;
+		dst = ub_mpr_copy_chain(q->mp, orig[i], priv, room,
+					q->use_headroom);
+		if (dst != NULL) {
+			out[i] = dst;
+			converted[i] = 1;
+		}
+	}
+	m = ub_mpr_enqueue(q->ring, out, n);
+	for (uint16_t i = 0; i < n; i++) {
+		if (i < m) {
+			if (converted[i])
+				rte_pktmbuf_free(orig[i]);
+		} else if (converted[i]) {
+			rte_pktmbuf_free(out[i]);
+		}
+	}
+	return m;
+}
+
+/* Convert one UB mbuf into a raw mbuf from raw_mp.  Header, priv and
+ * payload are copied; the source data_off is kept when it fits in the
+ * raw data room, otherwise the payload moves to offset 0. */
+static struct rte_mbuf *
+ub_mpr_to_raw_one(struct rte_mempool *raw_mp, struct rte_mbuf *s)
+{
+	struct rte_mbuf *d;
+	uint16_t priv = rte_pktmbuf_priv_size(raw_mp);
+	uint16_t room = rte_pktmbuf_data_room_size(raw_mp);
+	uint16_t copy_priv = s->priv_size < priv ? s->priv_size : priv;
+	uint32_t data_off = s->data_off;
+	uint32_t data_len = s->data_len;
+	uint32_t hdr = (uint32_t)sizeof(*d) + priv;
+
+	if (data_len > room)
+		return NULL;
+	if (data_off > room - data_len)
+		data_off = 0;
+	if (rte_mempool_get(raw_mp, (void **)&d) < 0)
+		return NULL;
+
+	memcpy(d, s, sizeof(*d));
+	if (copy_priv != 0)
+		memcpy((char *)d + sizeof(*d), (char *)s + sizeof(*s),
+		       copy_priv);
+	if (copy_priv < priv)
+		memset((char *)d + sizeof(*d) + copy_priv, 0,
+		       priv - copy_priv);
+	if (data_len != 0)
+		memcpy((char *)d + hdr + data_off,
+		       rte_pktmbuf_mtod(s, const void *), data_len);
+
+	d->buf_addr = (char *)d + hdr;
+	rte_mbuf_iova_set(d, rte_mempool_virt2iova(d) + hdr);
+	d->pool = raw_mp;
+	d->priv_size = priv;
+	d->buf_len = room;
+	d->data_off = (uint16_t)data_off;
+	d->next = NULL;
+	d->shinfo = NULL;
+	d->ol_flags &= ~(RTE_MBUF_F_INDIRECT | RTE_MBUF_F_EXTERNAL);
+	rte_mbuf_refcnt_set(d, 1);
+	return d;
+}
+
+/* Convert a UB mbuf chain into a raw chain.  On failure the partial raw
+ * chain is freed and NULL is returned; the source chain stays intact. */
+static struct rte_mbuf *
+ub_mpr_to_raw(struct rte_mempool *raw_mp, struct rte_mbuf *src)
 {
 	struct rte_mbuf *head = NULL, *tail = NULL;
-	uint16_t priv = rte_pktmbuf_priv_size(mp);
-	uint16_t room = rte_pktmbuf_data_room_size(mp);
 
 	for (struct rte_mbuf *s = src; s != NULL; s = s->next) {
-		struct rte_mbuf *d;
-		uint16_t copy_priv;
+		struct rte_mbuf *d = ub_mpr_to_raw_one(raw_mp, s);
 
-		if (s->ol_flags & RTE_MBUF_F_INDIRECT)
+		if (d == NULL)
 			goto fail;
-		if (rte_mempool_get(mp, (void **)&d) < 0)
-			goto fail;
-		memset(d, 0, sizeof(*d));
-		d->buf_addr = (char *)d + sizeof(*d) + priv;
-		d->buf_len = room;
-		d->buf_iova = RTE_BAD_IOVA;
-		d->pool = mp;
-		d->priv_size = priv;
-		d->data_off = s->data_off;
-		d->data_len = s->data_len;
-		if ((uint32_t)s->data_off + s->data_len > room ||
-		    s->data_len > s->buf_len) {
-			rte_pktmbuf_free(d);
-			goto fail;
-		}
-		d->pkt_len = s->pkt_len;
-		d->nb_segs = s->nb_segs;
-		d->ol_flags = s->ol_flags &
-			~(RTE_MBUF_F_INDIRECT | RTE_MBUF_F_EXTERNAL);
-		d->vlan_tci = s->vlan_tci;
-		d->vlan_tci_outer = s->vlan_tci_outer;
-		d->tx_offload = s->tx_offload;
-		d->hash = s->hash;
-		d->port = s->port;
-		d->packet_type = s->packet_type;
-		memcpy(d->dynfield1, s->dynfield1, sizeof(d->dynfield1));
-		d->timesync = s->timesync;
-		d->shinfo = NULL;
-		d->next = NULL;
-		rte_mbuf_refcnt_set(d, 1);
-
-		copy_priv = s->priv_size < priv ? s->priv_size : priv;
-		if (copy_priv != 0)
-			memcpy((char *)d + sizeof(*d),
-			       (char *)s + sizeof(*s), copy_priv);
-		if (copy_priv < priv)
-			memset((char *)d + sizeof(*d) + copy_priv, 0,
-			       priv - copy_priv);
-		if (s->data_len != 0)
-			memcpy(rte_pktmbuf_mtod(d, void *),
-			       rte_pktmbuf_mtod(s, void *), s->data_len);
-
 		if (tail != NULL)
 			tail->next = d;
 		else
@@ -147,67 +330,49 @@ fail:
 	return NULL;
 }
 
-uint16_t
-rte_ub_mempool_ring_send_burst(struct rte_ub_mempool_ring *q,
-			       struct rte_mbuf **mbufs, uint16_t n, int copy)
+static void
+ub_mpr_log_no_raw(void)
 {
-	struct rte_mbuf *out[UB_MPR_MAX_BURST];
-	struct rte_mbuf *orig[UB_MPR_MAX_BURST];
-	uint8_t converted[UB_MPR_MAX_BURST];
-	uint16_t m;
+	static uint64_t last;
+	uint64_t now = rte_rdtsc();
 
-	if (q == NULL || mbufs == NULL || n == 0)
-		return 0;
-	for (uint16_t i = 0; i < n; i++) {
-		if (mbufs[i] == NULL) {
-			UB_MPR_LOG(WARNING, "NULL mbuf at index %u", i);
-			return 0;
-		}
+	if (now - last >= rte_get_tsc_hz()) {
+		last = now;
+		UB_MPR_LOG(WARNING,
+			   "raw mempool empty, returning UB mbuf unchanged");
 	}
-	if (n > UB_MPR_MAX_BURST) {
-		UB_MPR_LOG(WARNING, "burst %u > max %u, clamped", n,
-			   UB_MPR_MAX_BURST);
-		n = UB_MPR_MAX_BURST;
-	}
-	if (!copy) {
-		m = (uint16_t)rte_ring_enqueue_burst(q->ring,
-				(void *const *)mbufs, n, NULL);
-		return m;
-	}
-
-	for (uint16_t i = 0; i < n; i++) {
-		struct rte_mbuf *dst = NULL;
-
-		orig[i] = mbufs[i];
-		converted[i] = 0;
-		out[i] = mbufs[i];
-		if (orig[i] == NULL)
-			continue;
-		dst = ub_mpr_copy_chain(q->mp, orig[i]);
-		if (dst != NULL) {
-			out[i] = dst;
-			converted[i] = 1;
-		}
-	}
-	m = (uint16_t)rte_ring_enqueue_burst(q->ring, (void *const *)out, n,
-					     NULL);
-	for (uint16_t i = 0; i < n; i++) {
-		if (i < m) {
-			if (converted[i])
-				rte_pktmbuf_free(orig[i]);
-		} else if (converted[i]) {
-			rte_pktmbuf_free(out[i]);
-		}
-	}
-	return m;
 }
 
 uint16_t
 rte_ub_mempool_ring_recv_burst(struct rte_ub_mempool_ring *q,
 			       struct rte_mbuf **mbufs, uint16_t max)
 {
+	uint16_t n, out;
+
 	if (q == NULL || mbufs == NULL || max == 0)
 		return 0;
-	return (uint16_t)rte_ring_dequeue_burst(q->ring, (void **)mbufs, max,
-						NULL);
+	n = (uint16_t)rte_ring_dequeue_burst(q->ring, (void **)mbufs, max,
+					     NULL);
+	if (q->raw_mp == NULL || n == 0)
+		return n;
+
+	out = 0;
+	for (uint16_t i = 0; i < n; i++) {
+		struct rte_mbuf *m = mbufs[i];
+		struct rte_mbuf *r;
+
+		if (m->pool != q->mp) {
+			mbufs[out++] = m;
+			continue;
+		}
+		r = ub_mpr_to_raw(q->raw_mp, m);
+		if (r == NULL) {
+			ub_mpr_log_no_raw();
+			mbufs[out++] = m;
+			continue;
+		}
+		rte_pktmbuf_free(m);
+		mbufs[out++] = r;
+	}
+	return out;
 }

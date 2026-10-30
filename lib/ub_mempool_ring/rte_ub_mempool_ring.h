@@ -8,8 +8,10 @@
  *
  * ub_mempool_ring: a process-local SPSC ring carrying mbuf pointers.
  * The producer either forwards raw mbufs as-is (copy=false) or copies
- * their contents into ub_mempool chunks (copy=true); the consumer frees
- * them with rte_pktmbuf_free() and m->pool routes raw/UB automatically.
+ * their contents into ub_mempool chunks (copy=true).  The consumer can
+ * either receive those mbufs directly or, when a raw pool is passed to
+ * rte_ub_mempool_ring_create(), convert every UB mbuf back into a raw mbuf
+ * from that pool.  Either way m->pool routes the final free.
  *
  * The application owns the producer and consumer threads.  One ring has
  * exactly one producer and one consumer.
@@ -28,12 +30,38 @@ struct rte_ub_mempool_ring_cfg {
 	const char *name;   /* required, unique in this process */
 	uint32_t depth;     /* power of two, >= 2 */
 	int socket_id;      /* -1 -> SOCKET_ID_ANY */
+	/* Nonzero when the application writes into the mbuf headroom
+	 * (e.g. rte_pktmbuf_prepend): the copy then writes header + priv +
+	 * headroom + data in one shot.  Zero skips the headroom gap and
+	 * copies header+priv and payload as two segments.  The wire layout
+	 * is identical either way (data_off is preserved). */
+	int use_headroom;
 };
 
 struct rte_ub_mempool_ring;
 
+/**
+ * Create a ring bound to a UB mempool and an optional RX raw mempool.
+ *
+ * @param mp       UB mempool that copy=true sends into and that identifies
+ *                 UB mbufs on receive.
+ * @param raw_mp   Optional raw mbuf pool.  When non-NULL,
+ *                 rte_ub_mempool_ring_recv_burst() converts each dequeued
+ *                 UB mbuf into a raw mbuf allocated from this pool: header,
+ *                 priv and payload are copied and the UB mbuf (chain) is
+ *                 freed.  Mbufs that do not belong to mp are returned
+ *                 unchanged.  If the raw pool is temporarily empty the UB
+ *                 mbuf is returned unchanged (with a rate-limited warning),
+ *                 so no packet is dropped.  The pool is owned by the
+ *                 application and must outlive the ring; it must differ
+ *                 from mp.  NULL disables the conversion.
+ * @param cfg      Ring name/depth/socket/headroom settings.
+ *
+ * @return The ring handle, or NULL with rte_errno set.
+ */
 struct rte_ub_mempool_ring *
 rte_ub_mempool_ring_create(struct rte_mempool *mp,
+			   struct rte_mempool *raw_mp,
 			   const struct rte_ub_mempool_ring_cfg *cfg);
 
 void rte_ub_mempool_ring_destroy(struct rte_ub_mempool_ring *q);
@@ -59,6 +87,9 @@ uint16_t rte_ub_mempool_ring_send_burst(struct rte_ub_mempool_ring *q,
 /**
  * Dequeue up to max mbuf heads.  Ownership is transferred to the caller;
  * the application frees each head with rte_pktmbuf_free().
+ *
+ * If a raw mempool was passed to rte_ub_mempool_ring_create(), UB mbufs
+ * are converted to raw mbufs before being returned.
  */
 uint16_t rte_ub_mempool_ring_recv_burst(struct rte_ub_mempool_ring *q,
 					struct rte_mbuf **mbufs,
