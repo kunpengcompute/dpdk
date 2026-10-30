@@ -201,6 +201,7 @@ struct ub_ctrl_msg {
 - `recv_burst(q, mbufs, max)`：`rte_ring_dequeue_burst` 最多 max；返回 m；mbuf head 所有权给应用；应用 `rte_pktmbuf_free`/`rte_pktmbuf_free_bulk`；`m->pool` 路由 raw/UB；链式 `next` 本地；无 dec。
 - `rte_ub_mempool_ring_create(ub_mp, raw_mp, cfg)`：`ub_mp` 是 UB mempool，`raw_mp` 是 **RX raw mempool**（每 ring 一个，启用 cache，可为 NULL 关闭转换）。`recv_burst` 出队后，若 `m->pool == ub_mp`（UB mbuf），从 `raw_mp` 取一个 raw mbuf，拷贝 header + priv + data（`data_off` 放不下时移到 0），释放 UB 链，返回 raw mbuf；非 UB mbuf 原样返回。raw pool 暂时为空时返回原 UB mbuf 并限频告警，不丢包。
 - **与 UB 内存之间的拷贝统一走 `enc_copy64`**：发送侧的 header/priv/data、接收侧 UB→raw 的 header/priv/data 都用 `enc_copy64`，长度按 64B 向上取整；`to_raw` 的 priv 尾部仍用 `memset` 清零。这样 AArch64 上使用 paired NEON load/store，其他架构由 `enc_copy64` 回退到 `memcpy`，调用点不再直接写 `memcpy`。
+- **RX 先本地化 header 再读字段**：`to_raw` 先 `enc_copy64` 把 128B fixed header 拷到本地 raw mbuf，然后从本地副本读 `priv_size` / `data_off` / `data_len` / `buf_addr` / `next`；payload 源地址用本地副本里的 `buf_addr + data_off`，链式遍历也用本地副本里的 `next` 前进。这样热路径只对 UB 内存做 header/priv/payload 块拷贝，不再逐个 scalar 读 UB 字段。
 - 手工拷贝字段（最终版）：
   - `use_headroom=1`：一次性 copy `hdr + priv + headroom + data`；`use_headroom=0`：分两段 copy `hdr + priv` 和 `data`，跳过 headroom gap；
   - 目的字段在 **源 raw mbuf** 上临时赋值后随 header 一起拷贝：`buf_addr = UB chunk payload + sizeof(struct rte_mbuf) + priv_size`；`pool = ub_mp`；`next = UB child`（本地）；`buf_len = UB data room`；`buf_iova = RTE_BAD_IOVA`；`shinfo = NULL`；`refcnt = 1`；

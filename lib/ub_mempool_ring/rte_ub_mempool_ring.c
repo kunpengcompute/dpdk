@@ -296,37 +296,57 @@ rte_ub_mempool_ring_send_burst(struct rte_ub_mempool_ring *q,
 	return m;
 }
 
-/* Convert one UB mbuf into a raw mbuf from raw_mp.  Header, priv and
- * payload are copied; the source data_off is kept when it fits in the
- * raw data room, otherwise the payload moves to offset 0. */
+/* Convert one UB mbuf into a raw mbuf from raw_mp.
+ *
+ * Copy the fixed header into the local raw mbuf first; priv_size,
+ * data_off/data_len and the source payload pointer are then read from the
+ * local copy, so the hot path does one 128B header load from UB memory
+ * instead of several scalar loads.  The source data_off is kept when it
+ * fits in the raw data room, otherwise the payload moves to offset 0. */
 static struct rte_mbuf *
-ub_mpr_to_raw_one(struct rte_mempool *raw_mp, struct rte_mbuf *s)
+ub_mpr_to_raw_one(struct rte_mempool *raw_mp, struct rte_mbuf *s,
+		  struct rte_mbuf **wire_next)
 {
 	struct rte_mbuf *d;
 	uint16_t priv = rte_pktmbuf_priv_size(raw_mp);
 	uint16_t room = rte_pktmbuf_data_room_size(raw_mp);
-	uint16_t copy_priv = s->priv_size < priv ? s->priv_size : priv;
-	uint32_t data_off = s->data_off;
-	uint32_t data_len = s->data_len;
+	uint16_t wire_priv, copy_priv;
+	char *src_buf;
+	uint32_t wire_off, data_off, data_len;
 	uint32_t hdr = (uint32_t)sizeof(*d) + priv;
 
-	if (data_len > room)
-		return NULL;
-	if (data_off > room - data_len)
-		data_off = 0;
 	if (rte_mempool_get(raw_mp, (void **)&d) < 0)
 		return NULL;
 
-	memcpy(d, s, sizeof(*d));
+	RTE_BUILD_BUG_ON(sizeof(struct rte_mbuf) % 64 != 0);
+
+	enc_copy64(d, s, (uint32_t)sizeof(*d));
+
+	/* All geometry and the chain link below come from the local copy. */
+	wire_priv = d->priv_size;
+	src_buf = d->buf_addr;
+	wire_off = d->data_off;
+	data_len = d->data_len;
+	*wire_next = d->next;
+	if (data_len > room) {
+		rte_mempool_put(raw_mp, d);
+		return NULL;
+	}
+	data_off = wire_off;
+	if (data_off > room - data_len)
+		data_off = 0;
+
+	copy_priv = wire_priv < priv ? wire_priv : priv;
 	if (copy_priv != 0)
-		memcpy((char *)d + sizeof(*d), (char *)s + sizeof(*s),
-		       copy_priv);
+		enc_copy64((char *)d + sizeof(*d), (char *)s + sizeof(*s),
+			   RTE_ALIGN_CEIL(copy_priv, 64));
 	if (copy_priv < priv)
 		memset((char *)d + sizeof(*d) + copy_priv, 0,
 		       priv - copy_priv);
 	if (data_len != 0)
-		memcpy((char *)d + hdr + data_off,
-		       rte_pktmbuf_mtod(s, const void *), data_len);
+		enc_copy64((char *)d + hdr + data_off,
+			   src_buf + wire_off,
+			   RTE_ALIGN_CEIL(data_len, 64));
 
 	d->buf_addr = (char *)d + hdr;
 	rte_mbuf_iova_set(d, rte_mempool_virt2iova(d) + hdr);
@@ -347,9 +367,11 @@ static struct rte_mbuf *
 ub_mpr_to_raw(struct rte_mempool *raw_mp, struct rte_mbuf *src)
 {
 	struct rte_mbuf *head = NULL, *tail = NULL;
+	struct rte_mbuf *s = src;
 
-	for (struct rte_mbuf *s = src; s != NULL; s = s->next) {
-		struct rte_mbuf *d = ub_mpr_to_raw_one(raw_mp, s);
+	while (s != NULL) {
+		struct rte_mbuf *wire_next;
+		struct rte_mbuf *d = ub_mpr_to_raw_one(raw_mp, s, &wire_next);
 
 		if (d == NULL)
 			goto fail;
@@ -358,6 +380,7 @@ ub_mpr_to_raw(struct rte_mempool *raw_mp, struct rte_mbuf *src)
 		else
 			head = d;
 		tail = d;
+		s = wire_next;
 	}
 	return head;
 
