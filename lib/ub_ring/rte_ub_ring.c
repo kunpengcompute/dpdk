@@ -71,17 +71,45 @@ RTE_LOG_REGISTER_DEFAULT(ub_ring_logtype, INFO);
 	} \
 } while (0)
 
-/* Destination-provider shared-slice cache (user only). Shared buffers of
- * the DESTINATION provider use a small per-lcore cache with a bulk refill;
- * they are borrowable by many queues, so this cache cuts shared-ring
- * traffic without owning any queue's exclusive memory. Shared buffers
- * borrowed from OTHER providers stay uncached: they may be used by queues
- * that never target the owning provider, so a private cache could strand
- * them on the wrong lcore. */
-#define UB_RING_SHARED_CACHE_SIZE 64
-struct shared_cache {
+/*
+ * Shared-slice allocation caches (user only), one per rxq. Level 2 (the
+ * destination provider's shared slice) and level 3 (another provider's
+ * shared slice) both use a 512-entry bulk-refill cache. A queue has exactly
+ * one allocating sender, so the caches are single-owner and need no lock.
+ * Refills and flushes are 512-wide, matching one collect batch, so a
+ * steady-state sender does not probe the shared ring per packet.
+ */
+#define UB_RING_SHARED_CACHE_SIZE 512
+
+/*
+ * Retire the fallback caches from the hit counters. N1 consecutive level-1
+ * hits return both L2 and L3; N2 consecutive level-1 + level-2 hits return
+ * L3. The two runs use independent counters: a level-2 hit breaks the
+ * level-1 run but continues the combined run; a level-3 hit breaks both.
+ */
+#define UB_RING_CACHE_L1_RUN  256
+#define UB_RING_CACHE_L1L2_RUN 256
+
+struct __rte_cache_aligned shared_cache {
 	uint32_t len;
-	void *offs[UB_RING_SHARED_CACHE_SIZE];
+	void *elems[UB_RING_SHARED_CACHE_SIZE];
+};
+
+/*
+ * Per-rxq allocation state. L2 is the target provider's shared slice; L3
+ * is any other provider's shared slice (SUPER_NODE only). The run counters
+ * implement the cache-retirement policy in rte_ub_ring_alloc_buf_ex().
+ */
+struct __rte_cache_aligned rxq_cache {
+	uint32_t l1_run; /* strictly consecutive level-1 hits */
+	/*
+	 * Independent counter incremented by both level-1 and level-2 hits.
+	 * It is not derived from l1_run, so clearing l1_run on a level-2
+	 * hit does not reset the combined run.
+	 */
+	uint32_t l1l2_run;
+	struct shared_cache l2;
+	struct shared_cache l3;
 };
 
 /* Per-{provider, queue} exclusive allocation cache. Each queue has exactly
@@ -167,21 +195,29 @@ struct rte_ub_ring_handle {
 	 * Resolved at provider init after validating nb_users == 1. */
 	uint32_t return_user_ep;
 
-	/* local data rings (user only): data_rings[pi][q] is the
-	 * free-list of provider pi's queue q exclusive share. Each queue
-	 * owns a contiguous offset range; the return path recovers q from
-	 * the packed element's offset. */
-	struct rte_ring ***data_rings;
+	/*
+	 * Local data rings (user only), flat and indexed by global queue
+	 * id: data_rings[qid] is the free-list of the target provider's
+	 * queue q exclusive share. The return path recovers q from the
+	 * packed element's offset and maps it back through
+	 * provider_base_qid[].
+	 */
+	struct rte_ring **data_rings;
 	/* shared-slice rings (user only): borrowable buffers of each
 	 * provider, filled by user_init populate from the provider's
 	 * shared ratio */
 	struct rte_ring **shared_rings;
 
-	/* per-lcore caches for the destination provider's SHARED slice
-	 * (user only, one per provider) */
-	struct shared_cache *shared_caches[UB_RING_MAX_NODES];
-	/* per-{provider, queue} exclusive allocation caches (user only) */
-	struct data_cache *data_caches[UB_RING_MAX_NODES];
+	/*
+	 * Per-rxq L2/L3 allocation caches (user only), indexed by global
+	 * queue id.
+	 */
+	struct rxq_cache *qcache;
+	/*
+	 * Per-queue exclusive allocation caches (user only), flat and
+	 * indexed by global queue id.
+	 */
+	struct data_cache *data_caches;
 
 	/* data-plane rx rings, indexed by global queue id:
 	 *  - user: the provider's rx ring = this endpoint's local tx view
@@ -198,6 +234,12 @@ struct rte_ub_ring_handle {
 	struct tx_pending *tx_pending;
 	bool mpmc_enabled;
 	uint32_t total_queues;
+	/*
+	 * Providers that actually participate, recorded at init so the L3
+	 * refill walks a compact list instead of all endpoint slots.
+	 */
+	uint32_t nb_providers;
+	uint32_t provider_idx[UB_RING_MAX_NODES];
 	/* enum rte_ub_ring_share_level; UINT32_MAX until validated at init */
 	uint32_t share_level;
 	uint32_t queue_to_provider[UB_RING_MAX_QUEUES];
@@ -280,18 +322,18 @@ static struct rte_ring *
 data_ring(struct rte_ub_ring_handle *h, uint32_t pi, uint32_t q)
 {
 	if (!h->data_rings || pi >= UB_RING_MAX_NODES ||
-	    !h->data_rings[pi] || q >= h->peers[pi].nb_queues)
+	    q >= h->peers[pi].nb_queues)
 		return NULL;
-	return h->data_rings[pi][q];
+	return h->data_rings[h->provider_base_qid[pi] + q];
 }
 
 static struct data_cache *
 data_cache(struct rte_ub_ring_handle *h, uint32_t pi, uint32_t q)
 {
-	if (pi >= UB_RING_MAX_NODES || !h->data_caches[pi] ||
+	if (!h->data_caches || pi >= UB_RING_MAX_NODES ||
 	    q >= h->peers[pi].nb_queues)
 		return NULL;
-	return &h->data_caches[pi][q];
+	return &h->data_caches[h->provider_base_qid[pi] + q];
 }
 
 /* Publish this provider's ub_ring policy in the dsm-reserved private area.
@@ -659,7 +701,7 @@ rte_ub_ring_user_init(const struct rte_ub_ring_user_cfg *cfg)
 	/* local data rings (one per provider queue) + shared rings (one per
 	 * provider) */
 	h->data_rings = rte_zmalloc(NULL,
-		UB_RING_MAX_NODES * sizeof(*h->data_rings), 0);
+		sizeof(h->data_rings[0]) * UB_RING_MAX_QUEUES, 0);
 	h->shared_rings = rte_zmalloc(NULL,
 		UB_RING_MAX_NODES * sizeof(*h->shared_rings), 0);
 	if (!h->data_rings || !h->shared_rings) {
@@ -672,6 +714,7 @@ rte_ub_ring_user_init(const struct rte_ub_ring_user_cfg *cfg)
 	 * the user does NOT pass them), create one local data ring per
 	 * provider queue and one shared ring, populate every chunk. */
 	uint32_t nb_prov = 0;
+	uint32_t gq = 0;
 	uint32_t pi_arr[UB_RING_MAX_NODES], pq_arr[UB_RING_MAX_NODES];
 	uint32_t first_elt = 0, first_stride = 0;
 	for (uint32_t i = 0; i < h->nb_endpoints; i++) {
@@ -733,32 +776,11 @@ rte_ub_ring_user_init(const struct rte_ub_ring_user_cfg *cfg)
 		nb_prov++;
 
 		uint32_t nq = h->peers[pi].nb_queues;
-		uint32_t nrings = nq ? nq : 1;
-		/* One array per provider; keep a dummy slot when nq == 0 so
-		 * shared-buffer routing still works for that provider. */
-		h->data_rings[pi] = rte_zmalloc(NULL,
-			nrings * sizeof(*h->data_rings[pi]), 0);
-		if (!h->data_rings[pi]) {
-			UB_RING_LOG(ERR, "local data ring array fail");
-			goto fail;
-		}
-		h->data_caches[pi] = rte_zmalloc(NULL,
-			nrings * sizeof(*h->data_caches[pi]), 0);
-		if (!h->data_caches[pi]) {
-			UB_RING_LOG(ERR, "data cache array fail");
-			goto fail;
-		}
 		char sn2[64];
 		snprintf(sn2, 64, "shrd_e%u", pi);
 		h->shared_rings[pi] = rte_ring_create(sn2, mx, rte_socket_id(), 0);
 		if (!h->shared_rings[pi]) {
 			UB_RING_LOG(ERR, "shared ring fail");
-			goto fail;
-		}
-		h->shared_caches[pi] = rte_zmalloc(NULL,
-			RTE_MAX_LCORE * sizeof(struct shared_cache), 0);
-		if (!h->shared_caches[pi]) {
-			UB_RING_LOG(ERR, "shared cache fail");
 			goto fail;
 		}
 
@@ -801,13 +823,19 @@ rte_ub_ring_user_init(const struct rte_ub_ring_user_cfg *cfg)
 
 			if (depth < 2)
 				depth = 2;
+			if (gq >= UB_RING_MAX_QUEUES) {
+				UB_RING_LOG(ERR, "total queues exceed %u",
+					UB_RING_MAX_QUEUES);
+				rte_errno = EINVAL;
+				goto fail;
+			}
 			snprintf(dn, sizeof(dn), "data_e%u_q%u", pi, q);
 			/* MP/SC: collect/free paths may enqueue from several
 			 * threads, but each queue has exactly one allocating
 			 * sender. */
-			h->data_rings[pi][q] = rte_ring_create(dn, depth,
+			h->data_rings[gq] = rte_ring_create(dn, depth,
 				rte_socket_id(), RING_F_SC_DEQ);
-			if (!h->data_rings[pi][q]) {
+			if (!h->data_rings[gq]) {
 				UB_RING_LOG(ERR, "data ring ep%u q%u fail",
 					pi, q);
 				goto fail;
@@ -822,10 +850,11 @@ rte_ub_ring_user_init(const struct rte_ub_ring_user_cfg *cfg)
 					e[k] = ub_ring_elem_pack((uint8_t)pi,
 						((uint64_t)idx + k) *
 						(uint64_t)stride);
-				rte_ring_enqueue_burst(h->data_rings[pi][q],
+				rte_ring_enqueue_burst(h->data_rings[gq],
 					e, n, NULL);
 			}
 			start += cnt;
+			gq++;
 		}
 		for (uint32_t idx = n_excl + 1; idx < mx; idx += 1024) {
 			void *e[1024];
@@ -851,6 +880,9 @@ rte_ub_ring_user_init(const struct rte_ub_ring_user_cfg *cfg)
 		rte_errno = EINVAL;
 		goto fail;
 	}
+	h->nb_providers = nb_prov;
+	for (uint32_t i = 0; i < nb_prov; i++)
+		h->provider_idx[i] = pi_arr[i];
 
 	/* data-plane tx view: global queue id = provider order x subqueue.
 	 * Each entry is the provider's rx ring (what this user writes). */
@@ -869,7 +901,19 @@ rte_ub_ring_user_init(const struct rte_ub_ring_user_cfg *cfg)
 		rte_errno = EINVAL;
 		goto fail;
 	}
+	if (gq != tq) {
+		UB_RING_LOG(ERR, "queue count mismatch: built %u expected %u",
+			gq, tq);
+		rte_errno = EINVAL;
+		goto fail;
+	}
 	h->total_queues = tq;
+	h->data_caches = rte_zmalloc(NULL,
+		sizeof(h->data_caches[0]) * tq, 0);
+	if (!h->data_caches) {
+		UB_RING_LOG(ERR, "data cache array alloc failed (tq=%u)", tq);
+		goto fail;
+	}
 	h->rx_rings = rte_malloc(NULL, tq * sizeof(void *), 0);
 	if (!h->rx_rings) {
 		UB_RING_LOG(ERR, "ring array alloc failed (tq=%u)", tq);
@@ -884,6 +928,11 @@ rte_ub_ring_user_init(const struct rte_ub_ring_user_cfg *cfg)
 			h->queue_to_provider[idx] = pi;
 			idx++;
 		}
+	}
+	h->qcache = rte_zmalloc(NULL, sizeof(h->qcache[0]) * tq, 0);
+	if (!h->qcache) {
+		UB_RING_LOG(ERR, "rxq cache array alloc failed (tq=%u)", tq);
+		goto fail;
 	}
 
 	/* phase 2: data rings populated — set our own bit and wait for every
@@ -910,22 +959,24 @@ fail:
 /* Level 1: one queue's exclusive share. Returns the app-visible pointer,
  * or NULL when the queue's data ring and its per-queue cache are empty. */
 static void *
-alloc_exclusive(struct rte_ub_ring_handle *h, uint32_t pi, uint32_t q)
+alloc_exclusive(struct rte_ub_ring_handle *h, uint32_t queue_id)
 {
+	uint32_t pi = h->queue_to_provider[queue_id];
 	uint32_t lcore;
-	struct data_cache *c;
-	struct rte_ring *r = data_ring(h, pi, q);
+	struct data_cache *c = &h->data_caches[queue_id];
+	struct rte_ring *r = h->data_rings[queue_id];
 	void *e;
 
 	if (!r)
 		return NULL;
 
-	/* Per-{provider, queue} cache: one SC bulk dequeue fills 512
-	 * slots, then the hot path is an array pop. The cache is owned by
-	 * this queue's single sender; do not share it with another lcore. */
+	/*
+	 * Per-queue cache: one SC bulk dequeue fills 512 slots, then the
+	 * hot path is an array pop. The cache is owned by this queue's
+	 * single sender; do not share it with another lcore.
+	 */
 	lcore = rte_lcore_id();
-	c = data_cache(h, pi, q);
-	if (c && lcore < RTE_MAX_LCORE) {
+	if (lcore < RTE_MAX_LCORE) {
 		if (!c->owner_set) {
 			c->owner_set = true;
 			c->owner_lcore = lcore;
@@ -955,112 +1006,217 @@ alloc_exclusive(struct rte_ub_ring_handle *h, uint32_t pi, uint32_t q)
 		ub_ring_elem_get_offset(e));
 }
 
-static void *alloc_shared_uncached(struct rte_ub_ring_handle *h, uint32_t pi);
-static void *alloc_shared_cached(struct rte_ub_ring_handle *h, uint32_t pi);
+static void *alloc_shared_l2(struct rte_ub_ring_handle *h, uint32_t pi,
+			     struct rxq_cache *qc);
+static void *alloc_shared_l3(struct rte_ub_ring_handle *h, uint32_t target,
+			     struct rxq_cache *qc, uint32_t *provider_index);
+
+/*
+ * Return a single-owner cache's elements to its shared ring. The cache owns
+ * buffers that are no longer in the ring, so a full ring means the cache
+ * accounting is off; keep the unsent tail and retry next time instead of
+ * dropping it.
+ */
+static void
+shared_cache_flush(struct rte_ub_ring_handle *h, uint32_t pi,
+		   struct shared_cache *c)
+{
+	struct rte_ring *r;
+	uint32_t s, remain;
+
+	if (!c->len)
+		return;
+	r = h->shared_rings ? h->shared_rings[pi] : NULL;
+	if (!r)
+		return;
+	s = rte_ring_mp_enqueue_burst(r, c->elems, c->len, NULL);
+	if (s == c->len) {
+		c->len = 0;
+		return;
+	}
+	remain = c->len - s;
+	memmove(c->elems, &c->elems[s], remain * sizeof(c->elems[0]));
+	c->len = remain;
+}
+
+/*
+ * L3 entries may belong to different providers; enqueue consecutive runs by
+ * owner. Fills append providers in order and pops take from the tail, so the
+ * remaining prefix stays grouped.
+ */
+static void
+l3_cache_flush(struct rte_ub_ring_handle *h, struct shared_cache *c)
+{
+	uint32_t k = 0;
+
+	if (!c->len || !h->shared_rings)
+		return;
+	while (k < c->len) {
+		uint32_t pi = ub_ring_elem_get_node(c->elems[k]);
+		uint32_t run = 1;
+		uint32_t s, remain;
+		struct rte_ring *r;
+
+		while (k + run < c->len &&
+		       ub_ring_elem_get_node(c->elems[k + run]) == pi)
+			run++;
+		r = h->shared_rings[pi];
+		if (!r) {
+			remain = c->len - k;
+			memmove(c->elems, &c->elems[k],
+				remain * sizeof(c->elems[0]));
+			c->len = remain;
+			return;
+		}
+		s = rte_ring_mp_enqueue_burst(r, &c->elems[k], run, NULL);
+		if (s < run) {
+			remain = c->len - k - s;
+			memmove(c->elems, &c->elems[k + s],
+				remain * sizeof(c->elems[0]));
+			c->len = remain;
+			return;
+		}
+		k += run;
+	}
+	c->len = 0;
+}
 
 void *
 rte_ub_ring_alloc_buf_ex(struct rte_ub_ring_handle *h, uint32_t queue_id,
 			 uint32_t *provider_index)
 {
-	uint32_t target, q;
+	uint32_t target;
+	struct rxq_cache *qc;
 	void *buf;
 
 	if (!h || h->role != UB_RING_ROLE_USER ||
 	    queue_id >= h->total_queues || !h->data_rings)
 		return NULL;
 	target = h->queue_to_provider[queue_id];
-	q = queue_id - h->provider_base_qid[target];
+	qc = &h->qcache[queue_id];
 
 	/* Level 1: this queue's exclusive share. */
-	buf = alloc_exclusive(h, target, q);
+	buf = alloc_exclusive(h, queue_id);
 	if (buf) {
+		qc->l1_run++;
+		qc->l1l2_run++;
+		if (qc->l1_run >= UB_RING_CACHE_L1_RUN) {
+			/*
+			 * Strictly consecutive L1: both fallback caches
+			 * are no longer needed.
+			 */
+			shared_cache_flush(h, target, &qc->l2);
+			l3_cache_flush(h, &qc->l3);
+			qc->l1_run = 0;
+			qc->l1l2_run = 0;
+		} else if (qc->l1l2_run >= UB_RING_CACHE_L1L2_RUN) {
+			/*
+			 * L1+L2 is carrying the queue; drop the foreign
+			 * borrow cache. The L1 run may continue.
+			 */
+			l3_cache_flush(h, &qc->l3);
+			qc->l1l2_run = 0;
+		}
 		if (provider_index)
 			*provider_index = target;
 		return buf;
 	}
+	qc->l1_run = 0;
 
-	/* Level 2: the target provider's shared slice, per-lcore cached. */
+	/* Level 2: the target provider's shared slice. */
 	if (h->shared_rings && h->shared_rings[target]) {
-		buf = alloc_shared_cached(h, target);
+		buf = alloc_shared_l2(h, target, qc);
 		if (buf) {
+			/* An L2 hit breaks the consecutive L1 run. */
+			qc->l1_run = 0;
+			qc->l1l2_run++;
+			if (qc->l1l2_run >= UB_RING_CACHE_L1L2_RUN) {
+				l3_cache_flush(h, &qc->l3);
+				qc->l1l2_run = 0;
+			}
 			if (provider_index)
 				*provider_index = target;
 			return buf;
 		}
 	}
 
-	/* Level 3: another provider's shared slice, uncached. NODE mode
-	 * deliberately stops after level 2. */
+	/*
+	 * Level 3: another provider's shared slice. NODE mode deliberately
+	 * stops after level 2.
+	 */
 	if (h->share_level == RTE_UB_RING_SHARE_LEVEL_SUPER_NODE &&
 	    h->shared_rings) {
-		for (uint32_t pi = 0; pi < UB_RING_MAX_NODES; pi++) {
-			if (pi == target)
-				continue;
-			buf = alloc_shared_uncached(h, pi);
-			if (buf) {
-				if (provider_index)
-					*provider_index = pi;
-				return buf;
-			}
+		buf = alloc_shared_l3(h, target, qc, provider_index);
+		if (buf) {
+			qc->l1_run = 0;
+			qc->l1l2_run = 0;
+			return buf;
 		}
 	}
+	qc->l1_run = 0;
+	qc->l1l2_run = 0;
 	return NULL;
 }
 
+/*
+ * Level 2: the destination provider's shared slice, staged in the rxq's
+ * L2 cache. Refill is one 512-wide MC dequeue; the hot path is an array
+ * pop.
+ */
 static void *
-alloc_shared_uncached(struct rte_ub_ring_handle *h, uint32_t pi)
+alloc_shared_l2(struct rte_ub_ring_handle *h, uint32_t pi,
+		struct rxq_cache *qc)
 {
-	if (!h || pi >= UB_RING_MAX_NODES || !h->shared_rings ||
-	    !h->shared_rings[pi])
+	if (!h->shared_rings || !h->shared_rings[pi])
 		return NULL;
-	/* Uncached shared-slice allocation. Level 3 uses this for a
-	 * provider OTHER than the current TX destination: such buffers may
-	 * be used by a queue that never targets this provider again, so
-	 * they must not sit in a private lcore cache. The cached level-2
-	 * path also falls back here for non-EAL threads. */
-	void *e = NULL;
+	if (qc->l2.len == 0) {
+		uint32_t n = rte_ring_mc_dequeue_burst(h->shared_rings[pi],
+			qc->l2.elems, UB_RING_SHARED_CACHE_SIZE, NULL);
+		if (n == 0)
+			return NULL;
+		qc->l2.len = n;
+		UB_RING_FLOW_N("alloc_buf_shared_cached", n);
+	}
+	void *e = qc->l2.elems[--qc->l2.len];
 
-	if (rte_ring_mc_dequeue(h->shared_rings[pi], &e) != 0)
-		return NULL;
-	UB_RING_FLOW_N("alloc_buf_shared", 1);
 	return ub_ring_buf_ptr(h->peers[pi].chunk_base,
 		ub_ring_elem_get_offset(e));
 }
 
-/* Destination-provider variant: the buffer comes from the provider's
- * SHARED slice, staged in a dedicated per-lcore shared cache. It never
- * holds exclusive elements: those use the per-queue data cache. Refills
- * are deliberately small (64) so a TX lcore does not park a large batch of
- * borrowable buffers.
- *
- * This is level 2 of rte_ub_ring_alloc_buf_ex(). */
+/*
+ * Level 3: another provider's shared slice, staged in the rxq's L3 cache.
+ * A refill walks the providers once and takes up to 512 elements total, so
+ * a steady-state borrow does not scan/probe per packet.
+ */
 static void *
-alloc_shared_cached(struct rte_ub_ring_handle *h, uint32_t pi)
+alloc_shared_l3(struct rte_ub_ring_handle *h, uint32_t target,
+		struct rxq_cache *qc, uint32_t *provider_index)
 {
-	if (!h || pi >= UB_RING_MAX_NODES || !h->shared_rings ||
-	    !h->shared_rings[pi] || !h->shared_caches[pi])
+	if (!h->shared_rings)
 		return NULL;
+	if (qc->l3.len == 0) {
+		uint32_t total = 0;
 
-	uint32_t lcore = rte_lcore_id();
+		for (uint32_t k = 0; k < h->nb_providers &&
+				     total < UB_RING_SHARED_CACHE_SIZE; k++) {
+			uint32_t pi = h->provider_idx[k];
 
-	if (lcore >= RTE_MAX_LCORE) {
-		/* no per-lcore cache slot (non-EAL thread): use the
-		 * uncached path, which is safe from any thread */
-		return alloc_shared_uncached(h, pi);
-	}
-
-	struct shared_cache *c = &h->shared_caches[pi][lcore];
-
-	if (c->len == 0) {
-		uint32_t n = rte_ring_mc_dequeue_burst(h->shared_rings[pi],
-			c->offs, UB_RING_SHARED_CACHE_SIZE, NULL);
-		if (n == 0)
+			if (pi == target || !h->shared_rings[pi])
+				continue;
+			total += rte_ring_mc_dequeue_burst(
+				h->shared_rings[pi], &qc->l3.elems[total],
+				UB_RING_SHARED_CACHE_SIZE - total, NULL);
+		}
+		if (total == 0)
 			return NULL;
-		c->len = n;
-		UB_RING_FLOW_N("alloc_buf_shared_cached", n);
+		qc->l3.len = total;
+		UB_RING_FLOW_N("alloc_buf_shared", total);
 	}
-	void *e = c->offs[--c->len];
+	void *e = qc->l3.elems[--qc->l3.len];
+	uint32_t pi = ub_ring_elem_get_node(e);
 
+	if (provider_index)
+		*provider_index = pi;
 	return ub_ring_buf_ptr(h->peers[pi].chunk_base,
 		ub_ring_elem_get_offset(e));
 }
@@ -1080,8 +1236,7 @@ rte_ub_ring_return_buf(struct rte_ub_ring_handle *h, void *buf)
 	 *  - provider handle: the buffer is packed and returned via the
 	 *    USER's request ring — the new return path (return ring is
 	 *    gone). The user's single collect lcore picks it up. */
-	if (h->role == UB_RING_ROLE_USER && h->data_rings &&
-	    h->data_rings[pi]) {
+	if (h->role == UB_RING_ROLE_USER && h->data_rings) {
 		void *e = buf_elem(buf);
 		struct rte_ring *r;
 
@@ -1181,8 +1336,7 @@ rte_ub_ring_free_buf(struct rte_ub_ring_handle *h, void *buf)
 	/* user: return to the owning provider's queue data ring (exclusive)
 	 * or shared ring (MP, concurrent with collect); provider: return via
 	 * the USER's request ring as a packed {pi, offset} element */
-	if (h->role == UB_RING_ROLE_USER && h->data_rings &&
-	    h->data_rings[ni]) {
+	if (h->role == UB_RING_ROLE_USER && h->data_rings) {
 		struct rte_ring *r;
 
 		if (elem_is_shared(h, e))
@@ -1218,7 +1372,7 @@ rte_ub_ring_free_elem_cached(struct rte_ub_ring_handle *h, void *elem)
 	uint32_t pi = ub_ring_elem_get_node(elem);
 	bool sh = elem_is_shared(h, elem);
 
-	if (!h->data_rings || !h->data_rings[pi]) {
+	if (!h->data_rings) {
 		/* no local data ring (e.g. provider role): fall back to the
 		 * header-based free path */
 		void *buf = ub_ring_buf_ptr(
@@ -1272,7 +1426,7 @@ rte_ub_ring_collect(struct rte_ub_ring_handle *h)
 	/* Single-thread collect: SC-dequeue this endpoint's OWN request
 	 * rings (one slot per peer endpoint — the return channel) and
 	 * route each packed {pi, offset} element into pi's local ring by
-	 * slice and exclusive queue: exclusive to data_rings[pi][q]
+	 * slice and exclusive queue: exclusive to data_rings[qid]
 	 * (q recovered from offset), shared to the shared ring, AS-IS (all
 	 * rings share one element format). This replaces the old
 	 * fetch->mid->dispatch two-stage pipeline. */
@@ -1611,15 +1765,23 @@ void rte_ub_ring_fini(struct rte_ub_ring_handle *h)
 {
 	if (!h)
 		return;
-	if (h->data_rings) {
-		for (uint32_t i = 0; i < UB_RING_MAX_NODES; i++) {
-			if (!h->data_rings[i])
-				continue;
-			for (uint32_t q = 0; q < h->peers[i].nb_queues; q++)
-				if (h->data_rings[i][q])
-					rte_ring_free(h->data_rings[i][q]);
-			rte_free(h->data_rings[i]);
+	/*
+	 * Data plane must already be stopped. Return the L2/L3 prefetch
+	 * before the shared rings disappear; otherwise those buffers stay
+	 * parked in a queue cache that is about to be freed.
+	 */
+	if (h->qcache) {
+		for (uint32_t qid = 0; qid < h->total_queues; qid++) {
+			uint32_t pi = h->queue_to_provider[qid];
+
+			shared_cache_flush(h, pi, &h->qcache[qid].l2);
+			l3_cache_flush(h, &h->qcache[qid].l3);
 		}
+	}
+	if (h->data_rings) {
+		for (uint32_t i = 0; i < UB_RING_MAX_QUEUES; i++)
+			if (h->data_rings[i])
+				rte_ring_free(h->data_rings[i]);
 		rte_free(h->data_rings);
 	}
 	if (h->shared_rings) {
@@ -1628,10 +1790,8 @@ void rte_ub_ring_fini(struct rte_ub_ring_handle *h)
 				rte_ring_free(h->shared_rings[i]);
 		rte_free(h->shared_rings);
 	}
-	for (uint32_t i = 0; i < UB_RING_MAX_NODES; i++) {
-		rte_free(h->shared_caches[i]);
-		rte_free(h->data_caches[i]);
-	}
+	rte_free(h->data_caches);
+	rte_free(h->qcache);
 	if (h->shadow_tx) {
 		for (uint32_t q = 0; q < h->total_queues; q++)
 			rte_ring_free(h->shadow_tx[q]);
@@ -1643,3 +1803,4 @@ void rte_ub_ring_fini(struct rte_ub_ring_handle *h)
 		rte_ub_dsm_fini(h->dsm);
 	rte_free(h);
 }
+

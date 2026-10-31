@@ -131,10 +131,17 @@ chunk_stride   : UB_DSM_CHUNK_HDR_SIZE + ALIGN(chunk_elt_size, 64)
   `rte_ring_sc_dequeue_burst()` 一次 refill 512 个，热路径从数组取；
   cache 容量 1024，给 TX 失败回退留余量。ring 本身仍是 MP/SC：
   collect/free 等生产路径是 MP enqueue，consumer 只有 owner sender。
-- 目的 provider 的 shared 仍有一份 per-lcore 小 cache，一次 refill 64 个；
-  `super` 模式下其他 provider 的 shared 无 cache：内部 uncached path 每次
-  用 `rte_ring_mc_dequeue()` 直接从 `shrd_e<pi>` 取一个元素，避免借来的
-  buffer 搁浅在不相关的 lcore 上。`node` 模式不会调用这条路径。
+- 每个 rxq 有独立的 L2/L3 cache，容量和 refill 都是 512：
+  - L2 缓存目标 provider 的 shared slice，`mc_dequeue_burst(512)` 一次填充；
+  - L3 缓存 `super` 模式下其他 provider 的 shared slice，一次 refill 按
+    provider 顺序最多取 512 个，热路径从数组 pop。
+  两者都由该 queue 的唯一 sender 独占，不需要锁；非 owner lcore 走 uncached
+  路径。`node` 模式不会填充 L3。
+- 为防止突发结束后 fallback cache 长期占用 buffer，`alloc_buf_ex()` 内做
+  连续命中计数：连续 256 次 L1 命中，归还该 rxq 的 L2+L3 cache；连续
+  256 次 L1 或 L2 命中，归还该 rxq 的 L3 cache。L2 命中会打断 L1 连续
+  计数，L3 命中会打断两个计数。这样 burst 退去、L1/L2 恢复后，之前预取
+  的 shared buffer 会自动释放。
 - 共享策略由 `data_shared_ratio` 和 `data_share_level` 两个**正交**参数
   控制：
   - `data_shared_ratio`：每个 provider 的 chunk 中有多少进入 shared
@@ -145,9 +152,9 @@ chunk_stride   : UB_DSM_CHUNK_HDR_SIZE + ALIGN(chunk_elt_size, 64)
   - 两者互不推导：`node + ratio>0` 仍然保留本地 shared slice，只是不跨
     节点借用。
 - 三级分配现在全部封装在 ub_ring 的 `rte_ub_ring_alloc_buf_ex()` 里：
-  目标 queue 的 exclusive -> 目标 provider 的 shared（独立 shared
-  cache，小批量 refill） -> `super` 模式下其他任意 provider 的 shared
-  （无 cache）。`node` 模式在目标 shared 失败后直接返回 NULL。
+  目标 queue 的 exclusive -> 目标 provider 的 shared（rxq L2 cache） ->
+  `super` 模式下其他任意 provider 的 shared（rxq L3 cache）。`node`
+  模式在目标 shared 失败后直接返回 NULL。
   `_ex()` 同时返回实际 owner `pi`，PMD 用它打包 `{pi,off}`，因此跨
   provider 借用也能正确归还。不会借用同一 provider 其他 queue 的
   exclusive 份额。所有 provider 的 chunk 几何必须一致，因此借用时不再

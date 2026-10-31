@@ -360,10 +360,15 @@ uint32_t rte_ub_ring_get_total_bufs(struct rte_ub_ring_handle *h);
  *
  *  1. the queue's exclusive share, through its per-{provider, queue}
  *     single-owner cache;
- *  2. the target provider's shared slice, through its per-lcore shared
- *     cache;
- *  3. another provider's shared slice (uncached), but only when the
- *     instance sharing level is SUPER_NODE. NODE mode stops after level 2.
+ *  2. the target provider's shared slice, through the rxq's 512-entry
+ *     L2 cache;
+ *  3. another provider's shared slice, through the rxq's 512-entry L3
+ *     cache, but only when the instance sharing level is SUPER_NODE.
+ *     NODE mode stops after level 2.
+ *
+ * L2/L3 refills are 512-wide. To avoid parking a finished burst's prefetch,
+ * 256 consecutive level-1 hits return both caches, and 256 consecutive
+ * level-1 or level-2 hits return L3.
  *
  * The shared ratio and level are orthogonal: ratio 0 leaves levels 2/3
  * empty, while NODE with a nonzero ratio still uses the target provider's
@@ -379,10 +384,11 @@ uint32_t rte_ub_ring_get_total_bufs(struct rte_ub_ring_handle *h);
  *        SUPER_NODE mode. May be NULL if the caller does not need it.
  *
  * Level 1 has one sender per {provider, queue}: a bulk dequeue of 512
- * fills its cache, then most calls are an array pop. The queue data rings
- * are MP/SC (RING_F_SC_DEQ): collect/free paths may enqueue from multiple
- * threads, but only the queue's owning sender may dequeue. The caller must
- * not call this for the same queue from two threads concurrently.
+ * fills its cache, then most calls are an array pop. The same sender owns
+ * the queue's L2/L3 caches. The queue data rings are MP/SC
+ * (RING_F_SC_DEQ): collect/free paths may enqueue from multiple threads,
+ * but only the queue's owning sender may dequeue. The caller must not call
+ * this for the same queue from two threads concurrently.
  *
  * The PMD uses the reported owner to build the packed {pi, offset} ring
  * element without reading the buffer's ownership header. Allocation is
