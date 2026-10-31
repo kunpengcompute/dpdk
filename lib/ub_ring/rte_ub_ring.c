@@ -82,13 +82,25 @@ RTE_LOG_REGISTER_DEFAULT(ub_ring_logtype, INFO);
 #define UB_RING_SHARED_CACHE_SIZE 512
 
 /*
- * Retire the fallback caches from the hit counters. N1 consecutive level-1
- * hits return both L2 and L3; N2 consecutive level-1 + level-2 hits return
- * L3. The two runs use independent counters: a level-2 hit breaks the
- * level-1 run but continues the combined run; a level-3 hit breaks both.
+ * Retire the fallback caches from recovery signals and a local-hit credit.
+ *
+ *  - A meaningful L1 refill means the exclusive share is supplying again:
+ *    return both L2 and L3.
+ *  - A meaningful L2 refill means the target provider's shared ring is
+ *    supplying again: return L3.
+ *  - Otherwise, L1/L2 hits add one credit and L3 hits subtract a penalty.
+ *    At UB_RING_CACHE_L3_RUN the L3 cache is returned. This lets an
+ *    occasional L3 hit expire quickly without letting a queue that depends
+ *    on L3 churn its cache.
+ *
+ * UB_RING_CACHE_L1_RUN is kept as a backstop for a long L1 run that never
+ * empties its data cache.
  */
-#define UB_RING_CACHE_L1_RUN  256
-#define UB_RING_CACHE_L1L2_RUN 256
+#define UB_RING_CACHE_L1_RUN       256
+#define UB_RING_CACHE_L3_RUN        32
+#define UB_RING_CACHE_L3_PENALTY     8
+/* A refill below this is a trickle, not evidence that the level recovered. */
+#define UB_RING_CACHE_RECOVER_MIN   32
 
 struct __rte_cache_aligned shared_cache {
 	uint32_t len;
@@ -97,17 +109,19 @@ struct __rte_cache_aligned shared_cache {
 
 /*
  * Per-rxq allocation state. L2 is the target provider's shared slice; L3
- * is any other provider's shared slice (SUPER_NODE only). The run counters
- * implement the cache-retirement policy in rte_ub_ring_alloc_buf_ex().
+ * is any other provider's shared slice (SUPER_NODE only). The run counter
+ * and the L3 credit implement the cache-retirement policy in
+ * rte_ub_ring_alloc_buf_ex().
  */
 struct __rte_cache_aligned rxq_cache {
 	uint32_t l1_run; /* strictly consecutive level-1 hits */
 	/*
-	 * Independent counter incremented by both level-1 and level-2 hits.
-	 * It is not derived from l1_run, so clearing l1_run on a level-2
-	 * hit does not reset the combined run.
+	 * Local hits since the last L3 borrow. L1/L2 hits credit it, L3
+	 * hits debit it by UB_RING_CACHE_L3_PENALTY. Unlike a reset, a
+	 * single L3 hit does not erase the evidence that L1/L2 is carrying
+	 * the queue.
 	 */
-	uint32_t l1l2_run;
+	int32_t l3_credit;
 	struct shared_cache l2;
 	struct shared_cache l3;
 };
@@ -957,9 +971,13 @@ fail:
 /* ---- Alloc / Return / Collect ---- */
 
 /* Level 1: one queue's exclusive share. Returns the app-visible pointer,
- * or NULL when the queue's data ring and its per-queue cache are empty. */
+ * or NULL when the queue's data ring and its per-queue cache are empty.
+ * refilled is set when a bulk refill brought back a meaningful batch, which
+ * is the recovery signal used to retire the fallback caches.
+ */
 static void *
-alloc_exclusive(struct rte_ub_ring_handle *h, uint32_t queue_id)
+alloc_exclusive(struct rte_ub_ring_handle *h, uint32_t queue_id,
+		bool *refilled)
 {
 	uint32_t pi = h->queue_to_provider[queue_id];
 	uint32_t lcore;
@@ -967,6 +985,8 @@ alloc_exclusive(struct rte_ub_ring_handle *h, uint32_t queue_id)
 	struct rte_ring *r = h->data_rings[queue_id];
 	void *e;
 
+	if (refilled)
+		*refilled = false;
 	if (!r)
 		return NULL;
 
@@ -989,6 +1009,9 @@ alloc_exclusive(struct rte_ub_ring_handle *h, uint32_t queue_id)
 				if (n == 0)
 					return NULL;
 				c->len = n;
+				if (refilled &&
+				    n >= UB_RING_CACHE_RECOVER_MIN)
+					*refilled = true;
 				UB_RING_FLOW_N("alloc_buf", n);
 			}
 			e = c->offs[--c->len];
@@ -1007,9 +1030,10 @@ alloc_exclusive(struct rte_ub_ring_handle *h, uint32_t queue_id)
 }
 
 static void *alloc_shared_l2(struct rte_ub_ring_handle *h, uint32_t pi,
-			     struct rxq_cache *qc);
+			     struct rxq_cache *qc, bool *refilled);
 static void *alloc_shared_l3(struct rte_ub_ring_handle *h, uint32_t target,
-			     struct rxq_cache *qc, uint32_t *provider_index);
+			     struct rxq_cache *qc, uint32_t *provider_index,
+			     bool *refilled);
 
 /*
  * Return a single-owner cache's elements to its shared ring. The cache owns
@@ -1081,12 +1105,62 @@ l3_cache_flush(struct rte_ub_ring_handle *h, struct shared_cache *c)
 	c->len = 0;
 }
 
+/*
+ * Return the L3 cache. If a shared ring was full, keep the credit at the
+ * threshold so the next local hit retries the flush.
+ */
+static void
+l3_cache_retire(struct rte_ub_ring_handle *h, struct rxq_cache *qc)
+{
+	l3_cache_flush(h, &qc->l3);
+	qc->l3_credit = qc->l3.len ? UB_RING_CACHE_L3_RUN : 0;
+}
+
+/* L1 has recovered: neither fallback cache is needed any more. */
+static void
+fallback_cache_retire(struct rte_ub_ring_handle *h, uint32_t target,
+		      struct rxq_cache *qc)
+{
+	shared_cache_flush(h, target, &qc->l2);
+	l3_cache_flush(h, &qc->l3);
+	qc->l1_run = 0;
+	qc->l3_credit = qc->l3.len ? UB_RING_CACHE_L3_RUN : 0;
+}
+
+/*
+ * A local hit is evidence that L3 is no longer needed; an L3 hit is
+ * evidence that it still is. Keep both signals in one credit instead of
+ * letting a single L3 hit erase a long local run.
+ */
+static void
+l3_cache_credit(struct rte_ub_ring_handle *h, struct rxq_cache *qc)
+{
+	if (!qc->l3.len) {
+		qc->l3_credit = 0;
+		return;
+	}
+	if (++qc->l3_credit >= UB_RING_CACHE_L3_RUN)
+		l3_cache_retire(h, qc);
+}
+
+static void
+l3_cache_debit(struct rxq_cache *qc)
+{
+	if (qc->l3_credit > UB_RING_CACHE_L3_PENALTY)
+		qc->l3_credit -= UB_RING_CACHE_L3_PENALTY;
+	else
+		qc->l3_credit = 0;
+	if (qc->l3.len == 0)
+		qc->l3_credit = 0;
+}
+
 void *
 rte_ub_ring_alloc_buf_ex(struct rte_ub_ring_handle *h, uint32_t queue_id,
 			 uint32_t *provider_index)
 {
 	uint32_t target;
 	struct rxq_cache *qc;
+	bool l1_refilled, l2_refilled, l3_refilled;
 	void *buf;
 
 	if (!h || h->role != UB_RING_ROLE_USER ||
@@ -1096,26 +1170,18 @@ rte_ub_ring_alloc_buf_ex(struct rte_ub_ring_handle *h, uint32_t queue_id,
 	qc = &h->qcache[queue_id];
 
 	/* Level 1: this queue's exclusive share. */
-	buf = alloc_exclusive(h, queue_id);
+	buf = alloc_exclusive(h, queue_id, &l1_refilled);
 	if (buf) {
 		qc->l1_run++;
-		qc->l1l2_run++;
-		if (qc->l1_run >= UB_RING_CACHE_L1_RUN) {
+		if (l1_refilled || qc->l1_run >= UB_RING_CACHE_L1_RUN) {
 			/*
-			 * Strictly consecutive L1: both fallback caches
-			 * are no longer needed.
+			 * The exclusive share supplied a fresh batch, or
+			 * has carried a long consecutive run: neither
+			 * fallback cache is needed.
 			 */
-			shared_cache_flush(h, target, &qc->l2);
-			l3_cache_flush(h, &qc->l3);
-			qc->l1_run = 0;
-			qc->l1l2_run = 0;
-		} else if (qc->l1l2_run >= UB_RING_CACHE_L1L2_RUN) {
-			/*
-			 * L1+L2 is carrying the queue; drop the foreign
-			 * borrow cache. The L1 run may continue.
-			 */
-			l3_cache_flush(h, &qc->l3);
-			qc->l1l2_run = 0;
+			fallback_cache_retire(h, target, qc);
+		} else {
+			l3_cache_credit(h, qc);
 		}
 		if (provider_index)
 			*provider_index = target;
@@ -1125,14 +1191,18 @@ rte_ub_ring_alloc_buf_ex(struct rte_ub_ring_handle *h, uint32_t queue_id,
 
 	/* Level 2: the target provider's shared slice. */
 	if (h->shared_rings && h->shared_rings[target]) {
-		buf = alloc_shared_l2(h, target, qc);
+		buf = alloc_shared_l2(h, target, qc, &l2_refilled);
 		if (buf) {
 			/* An L2 hit breaks the consecutive L1 run. */
 			qc->l1_run = 0;
-			qc->l1l2_run++;
-			if (qc->l1l2_run >= UB_RING_CACHE_L1L2_RUN) {
-				l3_cache_flush(h, &qc->l3);
-				qc->l1l2_run = 0;
+			if (l2_refilled) {
+				/*
+				 * The target provider's shared ring is
+				 * supplying again: drop the foreign cache.
+				 */
+				l3_cache_retire(h, qc);
+			} else {
+				l3_cache_credit(h, qc);
 			}
 			if (provider_index)
 				*provider_index = target;
@@ -1146,15 +1216,19 @@ rte_ub_ring_alloc_buf_ex(struct rte_ub_ring_handle *h, uint32_t queue_id,
 	 */
 	if (h->share_level == RTE_UB_RING_SHARE_LEVEL_SUPER_NODE &&
 	    h->shared_rings) {
-		buf = alloc_shared_l3(h, target, qc, provider_index);
+		buf = alloc_shared_l3(h, target, qc, provider_index,
+				      &l3_refilled);
 		if (buf) {
 			qc->l1_run = 0;
-			qc->l1l2_run = 0;
+			if (l3_refilled)
+				qc->l3_credit = 0;
+			else
+				l3_cache_debit(qc);
 			return buf;
 		}
 	}
 	qc->l1_run = 0;
-	qc->l1l2_run = 0;
+	qc->l3_credit = 0;
 	return NULL;
 }
 
@@ -1165,8 +1239,10 @@ rte_ub_ring_alloc_buf_ex(struct rte_ub_ring_handle *h, uint32_t queue_id,
  */
 static void *
 alloc_shared_l2(struct rte_ub_ring_handle *h, uint32_t pi,
-		struct rxq_cache *qc)
+		struct rxq_cache *qc, bool *refilled)
 {
+	if (refilled)
+		*refilled = false;
 	if (!h->shared_rings || !h->shared_rings[pi])
 		return NULL;
 	if (qc->l2.len == 0) {
@@ -1175,6 +1251,8 @@ alloc_shared_l2(struct rte_ub_ring_handle *h, uint32_t pi,
 		if (n == 0)
 			return NULL;
 		qc->l2.len = n;
+		if (refilled && n >= UB_RING_CACHE_RECOVER_MIN)
+			*refilled = true;
 		UB_RING_FLOW_N("alloc_buf_shared_cached", n);
 	}
 	void *e = qc->l2.elems[--qc->l2.len];
@@ -1190,8 +1268,10 @@ alloc_shared_l2(struct rte_ub_ring_handle *h, uint32_t pi,
  */
 static void *
 alloc_shared_l3(struct rte_ub_ring_handle *h, uint32_t target,
-		struct rxq_cache *qc, uint32_t *provider_index)
+		struct rxq_cache *qc, uint32_t *provider_index, bool *refilled)
 {
+	if (refilled)
+		*refilled = false;
 	if (!h->shared_rings)
 		return NULL;
 	if (qc->l3.len == 0) {
@@ -1210,6 +1290,8 @@ alloc_shared_l3(struct rte_ub_ring_handle *h, uint32_t target,
 		if (total == 0)
 			return NULL;
 		qc->l3.len = total;
+		if (refilled)
+			*refilled = true;
 		UB_RING_FLOW_N("alloc_buf_shared", total);
 	}
 	void *e = qc->l3.elems[--qc->l3.len];

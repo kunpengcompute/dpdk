@@ -137,11 +137,12 @@ chunk_stride   : UB_DSM_CHUNK_HDR_SIZE + ALIGN(chunk_elt_size, 64)
     provider 顺序最多取 512 个，热路径从数组 pop。
   两者都由该 queue 的唯一 sender 独占，不需要锁；非 owner lcore 走 uncached
   路径。`node` 模式不会填充 L3。
-- 为防止突发结束后 fallback cache 长期占用 buffer，`alloc_buf_ex()` 内做
-  连续命中计数：连续 256 次 L1 命中，归还该 rxq 的 L2+L3 cache；连续
-  256 次 L1 或 L2 命中，归还该 rxq 的 L3 cache。L2 命中会打断 L1 连续
-  计数，L3 命中会打断两个计数。这样 burst 退去、L1/L2 恢复后，之前预取
-  的 shared buffer 会自动释放。
+- 为防止突发结束后 fallback cache 长期占用 buffer，`alloc_buf_ex()` 使用
+  恢复信号 + 本地命中信用回收：L1 一次 refill 拿到至少 32 个，就归还该
+  rxq 的 L2+L3；L2 一次 refill 拿到至少 32 个，就归还 L3；其余情况下
+  L1/L2 命中加 1 分，L3 命中扣 8 分，信用达到 32 就归还 L3。L3 命中不再
+  把回收进度清零，因此偶发借用能较快归还，持续借用则保持 L3。连续 256
+  次 L1 命中仍作为兜底。
 - 共享策略由 `data_shared_ratio` 和 `data_share_level` 两个**正交**参数
   控制：
   - `data_shared_ratio`：每个 provider 的 chunk 中有多少进入 shared
