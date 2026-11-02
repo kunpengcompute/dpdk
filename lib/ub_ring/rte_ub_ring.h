@@ -367,11 +367,8 @@ uint32_t rte_ub_ring_get_total_bufs(struct rte_ub_ring_handle *h);
  *     NODE mode stops after level 2.
  *
  * L2/L3 refills are 512-wide. To avoid parking a finished burst's prefetch,
- * a meaningful L1 refill returns both caches, and a meaningful L2 refill
- * returns L3. L3 hits debit a small local-hit credit instead of resetting
- * it, so an occasional foreign borrow is retired after a short net level-1/2
- * run; a queue that depends on L3 keeps its cache. 256 consecutive level-1
- * hits remain a backstop.
+ * 256 consecutive level-1 hits return both caches, and 256 consecutive
+ * level-1 or level-2 hits return L3.
  *
  * The shared ratio and level are orthogonal: ratio 0 leaves levels 2/3
  * empty, while NODE with a nonzero ratio still uses the target provider's
