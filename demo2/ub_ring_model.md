@@ -126,23 +126,25 @@ chunk_stride   : UB_DSM_CHUNK_HDR_SIZE + ALIGN(chunk_elt_size, 64)
 - `shrd_e<pi>` 是 provider `pi` 的 shared slice 空闲表，仍然全局共享，
   不按 queue 拆分。`data_shared_ratio == 0` 时该 ring 为空；非 0 时无论
   `data_share_level` 是 node 还是 super，都会正常创建并填充。
-- 每个 `{provider, queue}` 有一份 **single-owner alloc cache**：该 queue
-  的唯一 sender 第一次 `alloc_buf_ex(q, &pi)` 时成为 owner，之后用
+- 每个 `{provider, queue}` 有一份 **single-owner alloc cache**：由该 queue
+  的唯一 lcore worker sender 访问，不做 lcore/owner 检查；用
   `rte_ring_sc_dequeue_burst()` 一次 refill 512 个，热路径从数组取；
   cache 容量 1024，给 TX 失败回退留余量。ring 本身仍是 MP/SC：
-  collect/free 等生产路径是 MP enqueue，consumer 只有 owner sender。
+  collect/free 等生产路径是 MP enqueue，consumer 只有该 sender。
 - 每个 rxq 有独立的 L2/L3 cache，容量和 refill 都是 512：
   - L2 缓存目标 provider 的 shared slice，`mc_dequeue_burst(512)` 一次填充；
   - L3 缓存 `super` 模式下其他 provider 的 shared slice，一次 refill 按
     provider 顺序最多取 512 个，热路径从数组 pop。
-  两者都由该 queue 的唯一 sender 独占，不需要锁；非 owner lcore 走 uncached
-  路径。`node` 模式不会填充 L3。
-- 为防止突发结束后 fallback cache 长期占用 buffer，`alloc_buf_ex()` 使用
-  恢复信号 + 本地命中信用回收：L1 一次 refill 拿到至少 32 个，就归还该
-  rxq 的 L2+L3；L2 一次 refill 拿到至少 32 个，就归还 L3；其余情况下
-  L1/L2 命中加 1 分，L3 命中扣 8 分，信用达到 32 就归还 L3。L3 命中不再
-  把回收进度清零，因此偶发借用能较快归还，持续借用则保持 L3。连续 256
-  次 L1 命中仍作为兜底。
+  两者都由该 queue 的唯一 sender 独占，不需要锁。`node` 模式不会填充 L3。
+- 为防止突发结束后 fallback cache 长期占用 buffer，`alloc_buf_ex()` 只对
+  L3 做显式回收：L1 或 L2 ring 一次 refill 拿到至少 32 个，立即 flush 该
+  rxq 的 L3；如果 L3 cache 非空，但 L1/L2 只是连续小批量命中，则累计 32
+  次 **L1/L2 cache 命中** 后 flush L3。小 refill 本身不算一次命中，不会
+  推进这个连续计数；L3 命中会把计数清零。这样既能在本地恢复时立即释放
+  L3，也能避免少量缓存命中一直把 L3 钉住。L1/L2 cache 本身由分配自然
+  消耗，不做额外 flush。分配时先把 L1 cache 和 L2 cache 用光：只要任一
+  cache 里还有 buffer，就不碰任何 ring；两个 cache 都空后才按 L1 data
+  ring -> L2 shared ring -> L3 shared ring 的顺序 refill。
 - 共享策略由 `data_shared_ratio` 和 `data_share_level` 两个**正交**参数
   控制：
   - `data_shared_ratio`：每个 provider 的 chunk 中有多少进入 shared
