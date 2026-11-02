@@ -366,13 +366,12 @@ uint32_t rte_ub_ring_get_total_bufs(struct rte_ub_ring_handle *h);
  *     cache, but only when the instance sharing level is SUPER_NODE.
  *     NODE mode stops after level 2.
  *
- * L2/L3 refills are 512-wide. Allocation drains the L1/L2 caches first:
- * while either cache has a buffer, no ring is touched. When both are empty,
- * the rings are refilled in level order (L1 data ring, target shared ring,
- * foreign shared rings). An L1 or L2 refill that brings back enough buffers
- * returns the queue's L3 cache; while L3 is cached, a run of L1/L2 cache
- * hits also returns it, and an L3 hit resets that run. A small refill itself
- * is not counted as a cache hit.
+ * L2/L3 refills are 512-wide. To avoid parking a finished burst's prefetch,
+ * a meaningful L1 refill returns both caches, and a meaningful L2 refill
+ * returns L3. L3 hits debit a small local-hit credit instead of resetting
+ * it, so an occasional foreign borrow is retired after a short net level-1/2
+ * run; a queue that depends on L3 keeps its cache. 256 consecutive level-1
+ * hits remain a backstop.
  *
  * The shared ratio and level are orthogonal: ratio 0 leaves levels 2/3
  * empty, while NODE with a nonzero ratio still uses the target provider's
@@ -387,10 +386,11 @@ uint32_t rte_ub_ring_get_total_bufs(struct rte_ub_ring_handle *h);
  *        returned buffer. It may differ from the queue's target in
  *        SUPER_NODE mode. May be NULL if the caller does not need it.
  *
- * Each rxq is accessed by exactly one lcore-worker sender. Level 1 has one
- * sender per {provider, queue}: a bulk dequeue of 512 fills its cache, then
- * most calls are an array pop. The same sender owns the queue's L1/L2/L3
- * caches; no lcore or owner checks are performed. The caller must not call
+ * Level 1 has one sender per {provider, queue}: a bulk dequeue of 512
+ * fills its cache, then most calls are an array pop. The same sender owns
+ * the queue's L2/L3 caches. The queue data rings are MP/SC
+ * (RING_F_SC_DEQ): collect/free paths may enqueue from multiple threads,
+ * but only the queue's owning sender may dequeue. The caller must not call
  * this for the same queue from two threads concurrently.
  *
  * The PMD uses the reported owner to build the packed {pi, offset} ring
@@ -415,12 +415,8 @@ void rte_ub_ring_free_buf(struct rte_ub_ring_handle *h, void *buf);
  * Return a FINAL packed {pi, offset} element to the appropriate free
  * list (user side). No 64B header read — the element already carries
  * the owning pi. Exclusive elements go to the owning queue's single-owner
- * allocation cache when called by that queue's sender; otherwise they go
- * to the queue's data ring. Shared elements go to the shared ring.
- *
- * The exclusive cached path is only valid on the queue's single sender (the
- * lcore-worker that owns its allocation caches). Other threads must use
- * rte_ub_ring_free_buf() or rte_ub_ring_return_buf().
+ * allocation cache when called on that queue's sender lcore; otherwise
+ * they go to the queue's data ring. Shared elements go to the shared ring.
  */
 void rte_ub_ring_free_elem_cached(struct rte_ub_ring_handle *h,
 				  void *elem);
