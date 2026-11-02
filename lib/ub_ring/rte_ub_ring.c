@@ -99,6 +99,7 @@ struct __rte_cache_aligned shared_cache {
  * Per-rxq allocation state. L2 is the target provider's shared slice; L3
  * is any other provider's shared slice (SUPER_NODE only). The run counters
  * implement the cache-retirement policy in rte_ub_ring_alloc_buf_ex().
+ * inflight_* drive the once-per-second in-flight diagnostic log.
  */
 struct __rte_cache_aligned rxq_cache {
 	uint32_t l1_run; /* strictly consecutive level-1 hits */
@@ -108,6 +109,8 @@ struct __rte_cache_aligned rxq_cache {
 	 * hit does not reset the combined run.
 	 */
 	uint32_t l1l2_run;
+	uint32_t inflight_log_count;
+	uint64_t inflight_log_tsc;
 	struct shared_cache l2;
 	struct shared_cache l3;
 };
@@ -1081,6 +1084,54 @@ l3_cache_flush(struct rte_ub_ring_handle *h, struct shared_cache *c)
 	c->len = 0;
 }
 
+/* Check time after this many allocations per queue (~10 ms at 0.4 Mpps). */
+#define UB_RING_INFLIGHT_LOG_CHECK 4096
+
+/*
+ * Once-per-second diagnostic: exclusive buffers owned by this queue that are
+ * not in its free data ring or local cache, i.e. currently in flight. This is
+ * the L_q sample used to size the exclusive slice without measuring T_q.
+ */
+static void
+log_inflight(struct rte_ub_ring_handle *h, uint32_t queue_id,
+	     struct rxq_cache *qc)
+{
+	uint32_t pi = h->queue_to_provider[queue_id];
+	uint32_t local_q = queue_id - h->provider_base_qid[pi];
+	uint32_t excl = h->peers[pi].q_base +
+		(local_q < h->peers[pi].q_rem);
+	uint32_t ring = h->data_rings[queue_id] ?
+		rte_ring_count(h->data_rings[queue_id]) : 0;
+	uint32_t cache = h->data_caches[queue_id].len;
+	uint32_t free = ring + cache;
+	uint32_t inflight = free < excl ? excl - free : 0;
+	uint32_t shared = 0;
+
+	if (h->shared_rings && h->shared_rings[pi])
+		shared = rte_ring_count(h->shared_rings[pi]);
+
+	UB_RING_LOG(INFO, "[inflight] q=%u pi=%u excl=%u ring=%u cache=%u "
+		"inflight=%u l2=%u l3=%u shared=%u",
+		queue_id, pi, excl, ring, cache, inflight,
+		qc->l2.len, qc->l3.len, shared);
+}
+
+static inline void
+log_inflight_tick(struct rte_ub_ring_handle *h, uint32_t queue_id,
+		  struct rxq_cache *qc)
+{
+	uint64_t now;
+
+	if (++qc->inflight_log_count < UB_RING_INFLIGHT_LOG_CHECK)
+		return;
+	qc->inflight_log_count = 0;
+	now = rte_rdtsc();
+	if (now < qc->inflight_log_tsc)
+		return;
+	qc->inflight_log_tsc = now + rte_get_tsc_hz();
+	log_inflight(h, queue_id, qc);
+}
+
 void *
 rte_ub_ring_alloc_buf_ex(struct rte_ub_ring_handle *h, uint32_t queue_id,
 			 uint32_t *provider_index)
@@ -1094,6 +1145,7 @@ rte_ub_ring_alloc_buf_ex(struct rte_ub_ring_handle *h, uint32_t queue_id,
 		return NULL;
 	target = h->queue_to_provider[queue_id];
 	qc = &h->qcache[queue_id];
+	log_inflight_tick(h, queue_id, qc);
 
 	/* Level 1: this queue's exclusive share. */
 	buf = alloc_exclusive(h, queue_id);
