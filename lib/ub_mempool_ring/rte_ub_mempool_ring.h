@@ -72,13 +72,16 @@ void rte_ub_mempool_ring_destroy(struct rte_ub_mempool_ring *q);
  * copy=false: the m enqueued mbufs are transferred to the consumer; the
  *             remaining n-m stay with the caller.
  *
- * copy=true:  every input is copied into ub_mempool chunks (even if it is
- *             already a UB mbuf).  For the m enqueued entries the original
- *             input (raw or UB) is freed by the library; for the n-m
- *             entries the original stays with the caller and the prepared
- *             UB copies are freed.  A failed conversion falls back to the
- *             original input (raw stays raw, UB stays UB); it never rolls
- *             back the whole burst.
+ * copy=true:  inputs are copied into ub_mempool chunks (even if already UB
+ *             mbufs) until the first conversion failure, then conversion
+ *             stops.  Only the successfully converted prefix is enqueued.
+ *             For the m enqueued entries the original input is freed by the
+ *             library; the n-m inputs from index m onward stay with the
+ *             caller, and any prepared UB copies that were not enqueued are
+ *             freed.  There is no raw fallback for a failed conversion.
+ *
+ * An incomplete send (m < n), whether caused by a conversion failure or a
+ * full ring, is reported with a rate-limited warning.
  */
 uint16_t rte_ub_mempool_ring_send_burst(struct rte_ub_mempool_ring *q,
 					struct rte_mbuf **mbufs,

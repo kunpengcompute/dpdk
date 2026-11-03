@@ -240,14 +240,37 @@ ub_mpr_enqueue(struct rte_ring *ring, struct rte_mbuf *const *objs,
 						NULL);
 }
 
+/* Rate-limited: send_burst returns short when conversion stops at the
+ * first failed mbuf or when the ring cannot take the converted prefix. */
+static void
+ub_mpr_log_short_send(uint16_t n, uint16_t m, uint16_t cvt_n)
+{
+	static uint64_t last;
+	uint64_t now = rte_rdtsc();
+
+	if (now - last < rte_get_tsc_hz())
+		return;
+	last = now;
+	if (cvt_n < n) {
+		if (m < cvt_n)
+			UB_MPR_LOG(WARNING, "conversion failed at index %u "
+				   "and ring enqueue short: sent %u/%u",
+				   cvt_n, m, n);
+		else
+			UB_MPR_LOG(WARNING, "conversion failed at index %u: "
+				   "sent %u/%u", cvt_n, m, n);
+	} else {
+		UB_MPR_LOG(WARNING, "ring enqueue short: sent %u/%u", m, n);
+	}
+}
+
 uint16_t
 rte_ub_mempool_ring_send_burst(struct rte_ub_mempool_ring *q,
 			       struct rte_mbuf **mbufs, uint16_t n, int copy)
 {
 	struct rte_mbuf *out[UB_MPR_MAX_BURST];
 	struct rte_mbuf *orig[UB_MPR_MAX_BURST];
-	uint8_t converted[UB_MPR_MAX_BURST];
-	uint16_t priv, room, m;
+	uint16_t priv, room, m, cvt_n;
 
 	if (q == NULL || mbufs == NULL || n == 0)
 		return 0;
@@ -264,35 +287,36 @@ rte_ub_mempool_ring_send_burst(struct rte_ub_mempool_ring *q,
 	}
 	if (!copy) {
 		m = ub_mpr_enqueue(q->ring, mbufs, n);
+		if (m != n)
+			ub_mpr_log_short_send(n, m, n);
 		return m;
 	}
 	priv = rte_pktmbuf_priv_size(q->mp);
 	room = rte_pktmbuf_data_room_size(q->mp);
 
+	/* Stop at the first conversion failure: the failed and all later
+	 * inputs stay with the caller instead of being enqueued as raw. */
+	cvt_n = 0;
 	for (uint16_t i = 0; i < n; i++) {
-		struct rte_mbuf *dst = NULL;
+		struct rte_mbuf *dst =
+			ub_mpr_copy_chain(q->mp, mbufs[i], priv, room,
+					  q->use_headroom);
 
-		orig[i] = mbufs[i];
-		converted[i] = 0;
-		out[i] = mbufs[i];
-		if (orig[i] == NULL)
-			continue;
-		dst = ub_mpr_copy_chain(q->mp, orig[i], priv, room,
-					q->use_headroom);
-		if (dst != NULL) {
-			out[i] = dst;
-			converted[i] = 1;
-		}
+		if (dst == NULL)
+			break;
+		orig[cvt_n] = mbufs[i];
+		out[cvt_n] = dst;
+		cvt_n++;
 	}
-	m = ub_mpr_enqueue(q->ring, out, n);
-	for (uint16_t i = 0; i < n; i++) {
-		if (i < m) {
-			if (converted[i])
-				rte_pktmbuf_free(orig[i]);
-		} else if (converted[i]) {
+	m = cvt_n != 0 ? ub_mpr_enqueue(q->ring, out, cvt_n) : 0;
+	for (uint16_t i = 0; i < cvt_n; i++) {
+		if (i < m)
+			rte_pktmbuf_free(orig[i]);
+		else
 			rte_pktmbuf_free(out[i]);
-		}
 	}
+	if (m != n)
+		ub_mpr_log_short_send(n, m, cvt_n);
 	return m;
 }
 
