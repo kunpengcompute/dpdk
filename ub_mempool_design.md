@@ -95,7 +95,7 @@
   active descriptors 数组 `n/SB`、每块 64-bit bitmap、free count、`ub_dsm` handle、master flag、控制 ring 指针、三把锁；
   `mp->pool_data = state`。
 - descriptor 的 bitmap 在 **从 master 拿到 block 时初始化为 0（全部 free）**；`dequeue` 置 bit（chunk 交给调用者），`enqueue` 清 bit；全 0 表示整块空闲。
-- 并发：三把锁——`state_lock`（短临界区，保护 active list/descriptor/bitmap/free count）、`req_lock`（短临界区，保护 request ring 的 producer，ALLOC/FREE 入 ring 都走它）、`alloc_lock`（one-outstanding，保护 ALLOC 的 `seq` 和 response poll；等待 response 期间持有，但**不持** `req_lock`/`state_lock`）。`enqueue` 只碰 `state_lock` 和 `req_lock`，所以一个 lcore 等 ALLOC response 不会挡住其他 lcore 发 FREE。`run` 线程不能调用 `rte_mempool_get/put`，否则会在 `alloc_lock` 上自己等自己。
+- 并发：三把锁——`state_lock`（短临界区，保护 active list/descriptor/bitmap/free count）、`req_lock`（短临界区，保护 request ring 的 producer，ALLOC/FREE 入 ring 都走它）、`alloc_lock`（one-outstanding，保护 ALLOC 的 `seq` 和 response poll；等待 response 期间持有，但**不持** `req_lock`/`state_lock`）。`enqueue` 只碰 `state_lock` 和 `req_lock`，所以一个 lcore 等 ALLOC response 不会挡住其他 lcore 发 FREE；`enqueue` 按 `UB_MP_FREE_BURST`（32）批处理：锁外解析 chunk header，一次 `state_lock` 更新整批 bitmap，释放后发 FREE，再一次锁提交/回滚。`run` 线程不能调用 `rte_mempool_get/put`，否则会在 `alloc_lock` 上自己等自己。
 - `get_count` **只返回本地** active descriptors 的 free bits；不含 master free；`rte_mempool_avail_count` 保守。
 - 每进程一个 UB pool；不做 primary/secondary 共享 `struct rte_mempool`（一节点一进程）。
 
@@ -114,9 +114,11 @@
 
 ### 5.2 enqueue（free）
 
-- 对每个 VA：读 `m - 64` header（`owner`, `offset`），`chunk_index = offset / stride`；`state_lock` 下找 active descriptor、清 bit、free count++。
-- bitmap 全 0（整块全空闲）→ 标记 descriptor `returning`（暂时不能再被本地分配）、从 active list 摘除；释放 `state_lock`。
-- 拿 `req_lock`，发一个 `FREE_SUPERBLOCK {owner, chunk_index}`；ring 满就 retry（`rte_pause`），达到 `UB_MEM_RETRY_MAX` 仍失败 → 拿回 `state_lock` 清除 `returning`、把 descriptor 放回 active list，**block 留在本地继续使用**；`enqueue` 永远返回 0。
+- `enqueue` 按 `UB_MP_FREE_BURST`（32）分批；每批先在**锁外**读 `m - 64` header（`owner`, `offset`），算好 `block_id` / `bit`。
+- 一次 `state_lock` 更新整批 bitmap：清 bit、free count++；bitmap 全 0 的 block 标记 `returning`（暂时不能再被本地分配）、从 active list 摘除，收集到 `blocks[]`；释放 `state_lock`。
+- 锁外逐块发 `FREE_SUPERBLOCK {owner, chunk_index}`；ring 满就 retry（`rte_pause`），达到 `UB_MEM_RETRY_MAX` 仍失败的块记为失败。
+- 再一次 `state_lock` 批量提交/回滚：成功的 descriptor 置 `active=0, returning=0`；失败的清 `returning`、放回 active list、`local_free += SB`，**block 留在本地继续使用**；`enqueue` 永远返回 0。
+- 如果 FREE 已发出、但本地还没提交，master 又把同一个 block 分配给本进程：`ub_mp_insert_block()` 允许 `returning` 的 block 重新插入（说明 master 已处理 FREE）；提交时发现 `returning` 已被清就跳过，避免把刚重新拿到的 block 又标成 inactive。
 - 发 FREE 成功 → 释放 descriptor；`req_lock` 只保护 request ring 的 producer（FREE 无响应）。
 - **不做 pending 队列**（最新决定）；只 retry。
 - free 走 native cache + `ops->enqueue` 批量；all-free 立即发 `FREE_SUPERBLOCK`；`rte_mempool_put` 无失败路径。

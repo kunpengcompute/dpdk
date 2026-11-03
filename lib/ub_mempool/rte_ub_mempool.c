@@ -32,6 +32,9 @@ RTE_LOG_REGISTER_DEFAULT(ub_mempool_logtype, INFO);
 #define UB_MP_REQ_RING_DEPTH  256U
 #define UB_MP_RESP_RING_DEPTH 8U
 
+/* Objects freed per state_lock critical section in ub_mp_enqueue(). */
+#define UB_MP_FREE_BURST      32U
+
 _Static_assert(UB_MEM_MAX_ENDPOINTS <= UB_DSM_MAX_ENDPOINTS,
 	       "UB_MEM_MAX_ENDPOINTS exceeds the transport limit");
 
@@ -273,11 +276,15 @@ ub_mp_insert_block(struct ub_mp_state *st, uint8_t owner, uint32_t first_chunk)
 		return -EINVAL;
 	block_id = st->eps[owner].block_base + local;
 	d = &st->descs[block_id];
-	if (d->active || d->returning) {
+	if (d->active) {
 		UB_MP_LOG(ERR, "duplicate block owner=%u first_chunk=%u",
 			  owner, first_chunk);
 		return -EIO;
 	}
+	/* A returning block was already handed to the master.  If it comes
+	 * back in an ALLOC response, the master processed our FREE and
+	 * reallocated it before the local commit ran; take it back instead
+	 * of failing the get. */
 	d->bitmap = 0;
 	d->owner = owner;
 	d->first_chunk = first_chunk;
@@ -367,94 +374,179 @@ ub_mp_dequeue(struct rte_mempool *mp, void **obj_table, unsigned n)
 	}
 }
 
-static void
-ub_mp_free_one(struct ub_mp_state *st, void *obj)
+struct ub_mp_free_prep {
+	uint8_t owner;
+	uint32_t block_id;
+	uint32_t chunk;
+	uint64_t bit;
+};
+
+struct ub_mp_free_block {
+	uint8_t owner;
+	uint32_t block_id;
+	uint32_t first_chunk;
+};
+
+/* Decode one object's chunk header and block geometry.  The chunk header
+ * and the provider layout are immutable after init, so this runs before
+ * state_lock. */
+static int
+ub_mp_free_prepare(struct ub_mp_state *st, void *obj,
+		   struct ub_mp_free_prep *prep)
 {
 	struct ub_mp_buf_hdr *hdr =
 		(struct ub_mp_buf_hdr *)((char *)obj - UB_DSM_CHUNK_HDR_SIZE);
 	uint8_t owner = hdr->node_index;
 	uint64_t off = hdr->offset;
-	uint32_t stride, chunk, block_id;
-	struct ub_mp_desc *d;
-	uint64_t bit;
-	bool send_free = false;
+	uint32_t stride, chunk;
 
 	if (owner >= st->nb_providers) {
 		UB_MP_LOG(ERR, "free with bad owner %u", owner);
-		return;
+		return -EINVAL;
 	}
 	stride = st->eps[owner].chunk_stride;
 	if (stride == 0 || off % stride != 0) {
 		UB_MP_LOG(ERR, "free with bad offset %" PRIu64, off);
-		return;
+		return -EINVAL;
 	}
 	chunk = (uint32_t)(off / stride);
 	if (chunk >= st->eps[owner].chunk_count) {
 		UB_MP_LOG(ERR, "free chunk %u out of range (owner %u)", chunk,
 			  owner);
-		return;
+		return -EINVAL;
 	}
-	block_id = st->eps[owner].block_base + chunk / st->sb;
-	bit = 1ULL << (chunk % st->sb);
-	d = &st->descs[block_id];
+	prep->owner = owner;
+	prep->block_id = st->eps[owner].block_base + chunk / st->sb;
+	prep->chunk = chunk;
+	prep->bit = 1ULL << (chunk % st->sb);
+	return 0;
+}
 
-	rte_spinlock_lock(&st->state_lock);
-	if (!d->active || d->returning || (d->bitmap & bit) == 0) {
-		rte_spinlock_unlock(&st->state_lock);
-		UB_MP_LOG(WARNING, "invalid/double free owner=%u chunk=%u",
-			  owner, chunk);
-		return;
-	}
-	d->bitmap &= ~bit;
+/* Free one prepared chunk.  state_lock must be held.  Returns 1 when the
+ * whole block became free (and fills @p block), 0 when other chunks in the
+ * block are still allocated, -1 on an invalid/double free. */
+static int
+ub_mp_free_locked(struct ub_mp_state *st,
+		  const struct ub_mp_free_prep *prep,
+		  struct ub_mp_free_block *block)
+{
+	struct ub_mp_desc *d = &st->descs[prep->block_id];
+
+	if (!d->active || d->returning || (d->bitmap & prep->bit) == 0)
+		return -1;
+	d->bitmap &= ~prep->bit;
 	st->local_free++;
-	if (d->bitmap == 0) {
-		d->returning = 1;
-		ub_mp_active_remove(st, block_id);
-		st->local_free -= st->sb;
-		send_free = true;
-	}
-	rte_spinlock_unlock(&st->state_lock);
+	if (d->bitmap != 0)
+		return 0;
+	d->returning = 1;
+	ub_mp_active_remove(st, prep->block_id);
+	st->local_free -= st->sb;
+	block->owner = prep->owner;
+	block->block_id = prep->block_id;
+	block->first_chunk = d->first_chunk;
+	return 1;
+}
 
-	if (!send_free)
-		return;
+static int
+ub_mp_send_free(struct ub_mp_state *st, uint8_t owner, uint32_t first_chunk)
+{
+	struct ub_mp_ctrl_msg msg;
 
-	{
-		struct ub_mp_ctrl_msg msg;
-
-		memset(&msg, 0, sizeof(msg));
-		msg.op = UB_MEM_OP_FREE;
-		msg.count = 1;
-		msg.u.free.block.owner = owner;
-		msg.u.free.block.chunk_index = d->first_chunk;
-		if (ub_mp_send_req(st, &msg, 1) == 0) {
-			rte_spinlock_lock(&st->state_lock);
-			d->active = 0;
-			d->returning = 0;
-			rte_spinlock_unlock(&st->state_lock);
-		} else {
-			/* Keep the block local and usable; the master still
-			 * thinks it is allocated, so this is not lost. */
-			rte_spinlock_lock(&st->state_lock);
-			d->returning = 0;
-			ub_mp_active_add(st, block_id);
-			st->local_free += st->sb;
-			rte_spinlock_unlock(&st->state_lock);
-			UB_MP_LOG(WARNING, "FREE failed, keep block owner=%u "
-				  "first_chunk=%u local", owner,
-				  d->first_chunk);
-		}
-	}
+	memset(&msg, 0, sizeof(msg));
+	msg.op = UB_MEM_OP_FREE;
+	msg.count = 1;
+	msg.u.free.block.owner = owner;
+	msg.u.free.block.chunk_index = first_chunk;
+	return ub_mp_send_req(st, &msg, 1);
 }
 
 static int
 ub_mp_enqueue(struct rte_mempool *mp, void *const *obj_table, unsigned n)
 {
 	struct ub_mp_state *st = mp->pool_data;
+	struct ub_mp_free_prep prep[UB_MP_FREE_BURST];
+	struct ub_mp_free_block blocks[UB_MP_FREE_BURST];
+	bool sent[UB_MP_FREE_BURST];
+	unsigned i = 0;
 
 	if (st == NULL)
 		return -EINVAL;
-	for (unsigned i = 0; i < n; i++)
-		ub_mp_free_one(st, obj_table[i]);
+
+	while (i < n) {
+		unsigned cnt = n - i;
+		unsigned nprep = 0, nblocks = 0, nbad = 0;
+		uint8_t bad_owner = 0;
+		uint32_t bad_chunk = 0;
+
+		if (cnt > UB_MP_FREE_BURST)
+			cnt = UB_MP_FREE_BURST;
+
+		for (unsigned j = 0; j < cnt; j++)
+			if (ub_mp_free_prepare(st, obj_table[i + j],
+					       &prep[nprep]) == 0)
+				nprep++;
+
+		/* One lock for the whole burst's bitmap updates. */
+		rte_spinlock_lock(&st->state_lock);
+		for (unsigned j = 0; j < nprep; j++) {
+			int rc = ub_mp_free_locked(st, &prep[j],
+						   &blocks[nblocks]);
+
+			if (rc > 0) {
+				nblocks++;
+			} else if (rc < 0) {
+				if (nbad++ == 0) {
+					bad_owner = prep[j].owner;
+					bad_chunk = prep[j].chunk;
+				}
+			}
+		}
+		rte_spinlock_unlock(&st->state_lock);
+
+		/* FREE is a control message: send it outside state_lock. */
+		for (unsigned j = 0; j < nblocks; j++)
+			sent[j] = (ub_mp_send_free(st, blocks[j].owner,
+						   blocks[j].first_chunk) == 0);
+
+		/* Commit successful returns and roll back failed ones with
+		 * one more lock. */
+		if (nblocks != 0) {
+			rte_spinlock_lock(&st->state_lock);
+			for (unsigned j = 0; j < nblocks; j++) {
+				struct ub_mp_desc *d =
+					&st->descs[blocks[j].block_id];
+
+				/* The master may have reallocated the block
+				 * after processing our FREE and a get may
+				 * have inserted it again; leave it active. */
+				if (!d->returning)
+					continue;
+				if (sent[j]) {
+					d->active = 0;
+					d->returning = 0;
+				} else {
+					d->returning = 0;
+					ub_mp_active_add(st,
+							 blocks[j].block_id);
+					st->local_free += st->sb;
+				}
+			}
+			rte_spinlock_unlock(&st->state_lock);
+		}
+
+		if (nbad != 0)
+			UB_MP_LOG(WARNING, "%u invalid/double free object(s), "
+				  "first owner=%u chunk=%u", nbad, bad_owner,
+				  bad_chunk);
+		for (unsigned j = 0; j < nblocks; j++) {
+			if (!sent[j])
+				UB_MP_LOG(WARNING, "FREE failed, keep block "
+					  "owner=%u first_chunk=%u local",
+					  blocks[j].owner,
+					  blocks[j].first_chunk);
+		}
+		i += cnt;
+	}
 	return 0;
 }
 
