@@ -35,6 +35,11 @@ RTE_LOG_REGISTER_DEFAULT(ub_mempool_logtype, INFO);
 /* Objects freed per state_lock critical section in ub_mp_enqueue(). */
 #define UB_MP_FREE_BURST      32U
 
+/* Fully free blocks kept locally before returning the excess to master.
+ * A block is 64 chunks, so 4 blocks is a tiny reserve that avoids the
+ * FREE/ALLOC round trip when TX and RX are momentarily out of phase. */
+#define UB_MP_EMPTY_RESERVE   4U
+
 _Static_assert(UB_MEM_MAX_ENDPOINTS <= UB_DSM_MAX_ENDPOINTS,
 	       "UB_MEM_MAX_ENDPOINTS exceeds the transport limit");
 
@@ -84,9 +89,12 @@ struct ub_mp_desc {
 	uint64_t bitmap;      /* 1 = chunk handed out, 0 = free in this pool */
 	uint32_t owner;
 	uint32_t first_chunk;
+	uint32_t active_pos;  /* index in active_ids */
+	uint32_t free_pos;    /* index in free_ids when on_free */
 	uint8_t  active;
 	uint8_t  returning;
-	uint16_t pad;
+	uint8_t  on_free;
+	uint8_t  pad;
 };
 
 struct ub_mp_block {
@@ -130,6 +138,10 @@ struct ub_mp_state {
 	struct ub_mp_desc *descs;
 	uint32_t *active_ids;
 	uint32_t nb_active;
+	uint32_t *free_ids;      /* active blocks with some free chunks */
+	uint32_t nb_free_blocks;
+	uint32_t *empty_ids;     /* active blocks with all chunks free */
+	uint32_t nb_empty_blocks;
 	uint32_t local_free;
 
 	rte_spinlock_t state_lock;
@@ -171,19 +183,59 @@ ub_mp_chunk_stride(uint32_t elt_size)
 static void
 ub_mp_active_add(struct ub_mp_state *st, uint32_t block_id)
 {
+	struct ub_mp_desc *d = &st->descs[block_id];
+
+	d->active_pos = st->nb_active;
 	st->active_ids[st->nb_active++] = block_id;
 }
 
 static void
 ub_mp_active_remove(struct ub_mp_state *st, uint32_t block_id)
 {
-	for (uint32_t i = 0; i < st->nb_active; i++) {
-		if (st->active_ids[i] != block_id)
-			continue;
-		st->active_ids[i] = st->active_ids[st->nb_active - 1];
-		st->nb_active--;
+	struct ub_mp_desc *d = &st->descs[block_id];
+	uint32_t pos = d->active_pos;
+	uint32_t last;
+
+	last = st->active_ids[--st->nb_active];
+	st->active_ids[pos] = last;
+	st->descs[last].active_pos = pos;
+}
+
+/* free_ids: active blocks with at least one allocated chunk and at least
+ * one free chunk.  Fully free blocks live on empty_ids instead, so the two
+ * lists stay disjoint.  Both lists are indexed by the descriptor's cached
+ * position, keeping every add/remove O(1). */
+static void
+ub_mp_free_add(struct ub_mp_state *st, uint32_t block_id)
+{
+	struct ub_mp_desc *d = &st->descs[block_id];
+
+	if (d->on_free)
 		return;
-	}
+	d->free_pos = st->nb_free_blocks;
+	st->free_ids[st->nb_free_blocks++] = block_id;
+	d->on_free = 1;
+}
+
+static void
+ub_mp_free_remove(struct ub_mp_state *st, uint32_t block_id)
+{
+	struct ub_mp_desc *d = &st->descs[block_id];
+	uint32_t pos, last;
+
+	if (!d->on_free)
+		return;
+	pos = d->free_pos;
+	last = st->free_ids[--st->nb_free_blocks];
+	st->free_ids[pos] = last;
+	st->descs[last].free_pos = pos;
+	d->on_free = 0;
+}
+
+static void
+ub_mp_empty_add(struct ub_mp_state *st, uint32_t block_id)
+{
+	st->empty_ids[st->nb_empty_blocks++] = block_id;
 }
 
 static int
@@ -242,18 +294,58 @@ ub_mp_fill_local(struct ub_mp_state *st, void **obj_table, unsigned n)
 	uint64_t mask = ub_mp_mask(st);
 	unsigned got = 0;
 
-	for (uint32_t i = 0; i < st->nb_active && got < n; i++) {
-		struct ub_mp_desc *d = &st->descs[st->active_ids[i]];
-		uint64_t free_bits = mask & ~d->bitmap;
+	while (got < n) {
+		struct ub_mp_desc *d;
+		uint64_t free_bits;
+		uint32_t block_id;
 
-		while (free_bits && got < n) {
-			unsigned b = (unsigned)__builtin_ctzll(free_bits);
+		if (st->nb_free_blocks != 0) {
+			block_id = st->free_ids[st->nb_free_blocks - 1];
+			d = &st->descs[block_id];
+			free_bits = mask & ~d->bitmap;
+			if (unlikely(!d->on_free || !d->active ||
+				     d->returning || free_bits == 0)) {
+				if (d->on_free)
+					ub_mp_free_remove(st, block_id);
+				else
+					st->nb_free_blocks--;
+				continue;
+			}
+			while (free_bits && got < n) {
+				unsigned b =
+					(unsigned)__builtin_ctzll(free_bits);
 
-			d->bitmap |= 1ULL << b;
-			obj_table[got++] = ub_mp_chunk_ptr(st, d->owner,
-							  d->first_chunk + b);
-			free_bits &= free_bits - 1;
+				d->bitmap |= 1ULL << b;
+				obj_table[got++] = ub_mp_chunk_ptr(st,
+						d->owner, d->first_chunk + b);
+				free_bits &= free_bits - 1;
+			}
+			if (d->bitmap == mask)
+				ub_mp_free_remove(st, block_id);
+			continue;
 		}
+
+		if (st->nb_empty_blocks != 0) {
+			block_id = st->empty_ids[--st->nb_empty_blocks];
+			d = &st->descs[block_id];
+			free_bits = mask & ~d->bitmap;
+			if (unlikely(!d->active || d->returning ||
+				     free_bits == 0))
+				continue;
+			while (free_bits && got < n) {
+				unsigned b =
+					(unsigned)__builtin_ctzll(free_bits);
+
+				d->bitmap |= 1ULL << b;
+				obj_table[got++] = ub_mp_chunk_ptr(st,
+						d->owner, d->first_chunk + b);
+				free_bits &= free_bits - 1;
+			}
+			if (d->bitmap != mask)
+				ub_mp_free_add(st, block_id);
+			continue;
+		}
+		break;
 	}
 	if (got < n)
 		UB_MP_LOG(ERR, "local bitmap/free count mismatch: got %u of %u",
@@ -276,7 +368,7 @@ ub_mp_insert_block(struct ub_mp_state *st, uint8_t owner, uint32_t first_chunk)
 		return -EINVAL;
 	block_id = st->eps[owner].block_base + local;
 	d = &st->descs[block_id];
-	if (d->active) {
+	if (d->active && !d->returning) {
 		UB_MP_LOG(ERR, "duplicate block owner=%u first_chunk=%u",
 			  owner, first_chunk);
 		return -EIO;
@@ -290,7 +382,9 @@ ub_mp_insert_block(struct ub_mp_state *st, uint8_t owner, uint32_t first_chunk)
 	d->first_chunk = first_chunk;
 	d->active = 1;
 	d->returning = 0;
+	d->on_free = 0;
 	ub_mp_active_add(st, block_id);
+	ub_mp_empty_add(st, block_id);
 	st->local_free += st->sb;
 	return 0;
 }
@@ -423,21 +517,36 @@ ub_mp_free_prepare(struct ub_mp_state *st, void *obj,
 }
 
 /* Free one prepared chunk.  state_lock must be held.  Returns 1 when the
- * whole block became free (and fills @p block), 0 when other chunks in the
- * block are still allocated, -1 on an invalid/double free. */
+ * block must be returned to the master (and fills @p block), 0 when the
+ * chunk was recycled locally (other chunks are still allocated, or the
+ * block joined the local empty reserve), -1 on an invalid/double free. */
 static int
 ub_mp_free_locked(struct ub_mp_state *st,
 		  const struct ub_mp_free_prep *prep,
 		  struct ub_mp_free_block *block)
 {
 	struct ub_mp_desc *d = &st->descs[prep->block_id];
+	bool was_full;
 
 	if (!d->active || d->returning || (d->bitmap & prep->bit) == 0)
 		return -1;
+	was_full = d->bitmap == ub_mp_mask(st);
 	d->bitmap &= ~prep->bit;
 	st->local_free++;
-	if (d->bitmap != 0)
+
+	if (d->bitmap != 0) {
+		if (was_full)
+			ub_mp_free_add(st, prep->block_id);
 		return 0;
+	}
+
+	/* The block is fully free.  Keep a small reserve locally and
+	 * return only the excess to the master. */
+	ub_mp_free_remove(st, prep->block_id);
+	if (st->nb_empty_blocks < UB_MP_EMPTY_RESERVE) {
+		ub_mp_empty_add(st, prep->block_id);
+		return 0;
+	}
 	d->returning = 1;
 	ub_mp_active_remove(st, prep->block_id);
 	st->local_free -= st->sb;
@@ -528,6 +637,8 @@ ub_mp_enqueue(struct rte_mempool *mp, void *const *obj_table, unsigned n)
 					d->returning = 0;
 					ub_mp_active_add(st,
 							 blocks[j].block_id);
+					ub_mp_empty_add(st,
+							blocks[j].block_id);
 					st->local_free += st->sb;
 				}
 			}
@@ -654,7 +765,14 @@ ub_mp_cache_eps(struct ub_mp_state *st, uint32_t elt_size)
 	st->active_ids = rte_malloc_socket("ub_mp_active",
 		(size_t)block_base * sizeof(*st->active_ids), RTE_CACHE_LINE_SIZE,
 		st->mp->socket_id);
-	if (st->descs == NULL || st->active_ids == NULL)
+	st->free_ids = rte_malloc_socket("ub_mp_free_ids",
+		(size_t)block_base * sizeof(*st->free_ids), RTE_CACHE_LINE_SIZE,
+		st->mp->socket_id);
+	st->empty_ids = rte_malloc_socket("ub_mp_empty_ids",
+		(size_t)block_base * sizeof(*st->empty_ids), RTE_CACHE_LINE_SIZE,
+		st->mp->socket_id);
+	if (st->descs == NULL || st->active_ids == NULL ||
+	    st->free_ids == NULL || st->empty_ids == NULL)
 		return -ENOMEM;
 
 	st->req_to_master = st->is_master ?
@@ -764,6 +882,8 @@ ub_mp_ops_alloc(struct rte_mempool *mp)
 	return 0;
 fail:
 	rte_free(st->active_ids);
+	rte_free(st->free_ids);
+	rte_free(st->empty_ids);
 	rte_free(st->descs);
 	rte_free(st->eps);
 	rte_free(st);
@@ -783,6 +903,8 @@ ub_mp_ops_free(struct rte_mempool *mp)
 		rte_free(st->master);
 	}
 	rte_free(st->active_ids);
+	rte_free(st->free_ids);
+	rte_free(st->empty_ids);
 	rte_free(st->descs);
 	rte_free(st->eps);
 	if (st->init != NULL) {
