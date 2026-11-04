@@ -506,7 +506,20 @@ rte_ub_mempool_ring_recv_burst(struct rte_ub_mempool_ring *q,
 		return 0;
 	n = (uint16_t)rte_ring_dequeue_burst(q->ring, (void **)mbufs, max,
 					     NULL);
-	if (q->raw_mp == NULL || n == 0)
+	if (n == 0) {
+		/* The DPDK per-lcore cache can hide up to flushthresh-1
+		 * freed UB objects.  If the ring is empty, the producer may
+		 * be waiting for exactly those objects to refill its own
+		 * cache; flush them now so a full refill batch becomes
+		 * visible instead of deadlocking the two sides. */
+		struct rte_mempool_cache *cache =
+			rte_mempool_default_cache(q->mp, rte_lcore_id());
+
+		if (cache != NULL && cache->len != 0)
+			rte_mempool_cache_flush(cache, q->mp);
+		return 0;
+	}
+	if (q->raw_mp == NULL)
 		return n;
 
 	out = 0;
