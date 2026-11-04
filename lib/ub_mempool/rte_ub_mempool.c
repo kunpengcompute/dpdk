@@ -35,10 +35,13 @@ RTE_LOG_REGISTER_DEFAULT(ub_mempool_logtype, INFO);
 /* Objects freed per state_lock critical section in ub_mp_enqueue(). */
 #define UB_MP_FREE_BURST      32U
 
-/* Fully free blocks kept locally before returning the excess to master.
- * A block is 64 chunks, so 4 blocks is a tiny reserve that avoids the
- * FREE/ALLOC round trip when TX and RX are momentarily out of phase. */
-#define UB_MP_EMPTY_RESERVE   4U
+/* Keep empty blocks locally while the local free pool is below
+ * total_chunks / UB_MP_EMPTY_HIGH_DIV; an idle endpoint returns the
+ * excess to the master.  This keeps a busy endpoint's freed blocks
+ * available to its own TX without a master round trip, while a mostly
+ * idle endpoint still releases memory for its peers. */
+#define UB_MP_EMPTY_HIGH_DIV   32U
+#define UB_MP_EMPTY_MIN_BLOCKS 4U
 
 _Static_assert(UB_MEM_MAX_ENDPOINTS <= UB_DSM_MAX_ENDPOINTS,
 	       "UB_MEM_MAX_ENDPOINTS exceeds the transport limit");
@@ -142,6 +145,7 @@ struct ub_mp_state {
 	uint32_t nb_free_blocks;
 	uint32_t *empty_ids;     /* active blocks with all chunks free */
 	uint32_t nb_empty_blocks;
+	uint32_t empty_high;     /* keep empty blocks below this free count */
 	uint32_t local_free;
 
 	rte_spinlock_t state_lock;
@@ -540,10 +544,11 @@ ub_mp_free_locked(struct ub_mp_state *st,
 		return 0;
 	}
 
-	/* The block is fully free.  Keep a small reserve locally and
-	 * return only the excess to the master. */
+	/* The block is fully free.  Keep it local while this endpoint still
+	 * has little free capacity; an idle endpoint returns the excess to
+	 * the master so a busy peer can use it. */
 	ub_mp_free_remove(st, prep->block_id);
-	if (st->nb_empty_blocks < UB_MP_EMPTY_RESERVE) {
+	if (st->local_free < st->empty_high) {
 		ub_mp_empty_add(st, prep->block_id);
 		return 0;
 	}
@@ -758,6 +763,12 @@ ub_mp_cache_eps(struct ub_mp_state *st, uint32_t elt_size)
 			  block_base, total_chunks / sb);
 		return -EINVAL;
 	}
+	st->empty_high = (uint32_t)((uint64_t)block_base * sb /
+				    UB_MP_EMPTY_HIGH_DIV);
+	if (st->empty_high < UB_MP_EMPTY_MIN_BLOCKS * sb)
+		st->empty_high = UB_MP_EMPTY_MIN_BLOCKS * sb;
+	if (st->empty_high > total_chunks / 2)
+		st->empty_high = (uint32_t)(total_chunks / 2);
 
 	st->descs = rte_zmalloc_socket("ub_mp_descs",
 		(size_t)block_base * sizeof(*st->descs), RTE_CACHE_LINE_SIZE,
