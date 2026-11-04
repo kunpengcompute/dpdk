@@ -10,10 +10,10 @@
  * The producer either forwards raw mbufs as-is (copy=false) or copies
  * their contents into ub_mempool chunks (copy=true).  The consumer can
  * either receive those mbufs directly or, when a raw pool is passed to
- * rte_ub_mempool_ring_create(), convert UB mbufs whose chunks live on
- * another physical node back into raw mbufs from that pool.  UB mbufs
- * owned by a provider on this node are returned unchanged.  Either way
- * m->pool routes the final free.
+ * rte_ub_mempool_ring_create(), convert UB segments whose chunks live on
+ * another physical node back into raw mbufs from that pool.  UB segments
+ * owned by a provider on this node are kept as-is, so a returned chain may
+ * mix UB and raw segments.  Either way m->pool routes the final free.
  *
  * The application owns the producer and consumer threads.  One ring has
  * exactly one producer and one consumer.
@@ -48,18 +48,18 @@ struct rte_ub_mempool_ring;
  * @param mp       UB mempool that copy=true sends into and that identifies
  *                 UB mbufs on receive.
  * @param raw_mp   Optional raw mbuf pool.  When non-NULL,
- *                 rte_ub_mempool_ring_recv_burst() converts each dequeued
- *                 UB mbuf whose chunks live on another physical node into
- *                 a raw mbuf allocated from this pool: header, priv and
- *                 payload are copied and the UB mbuf (chain) is freed.  UB
- *                 mbufs owned by a provider on this node are returned
- *                 unchanged, so the application can read them directly.
- *                 Mbufs that do not belong to mp are also returned
- *                 unchanged.  If the raw pool is temporarily empty the UB
- *                 mbuf is returned unchanged (with a rate-limited warning),
- *                 so no packet is dropped.  The pool is owned by the
- *                 application and must outlive the ring; it must differ
- *                 from mp.  NULL disables the conversion.
+ *                 rte_ub_mempool_ring_recv_burst() walks each dequeued UB
+ *                 chain: segments whose chunks live on this physical node
+ *                 are kept as-is, and segments from another node are copied
+ *                 into raw mbufs allocated from this pool and released back
+ *                 to the UB pool.  The returned chain may therefore mix UB
+ *                 and raw segments, and m->pool routes the free of each
+ *                 segment.  Mbufs that do not belong to mp are returned
+ *                 unchanged.  If the raw pool is temporarily empty the
+ *                 original UB chain is returned unchanged (with a
+ *                 rate-limited warning), so no packet is dropped.  The pool
+ *                 is owned by the application and must outlive the ring; it
+ *                 must differ from mp.  NULL disables the conversion.
  * @param cfg      Ring name/depth/socket/headroom settings.
  *
  * @return The ring handle, or NULL with rte_errno set.
@@ -96,10 +96,10 @@ uint16_t rte_ub_mempool_ring_send_burst(struct rte_ub_mempool_ring *q,
  * Dequeue up to max mbuf heads.  Ownership is transferred to the caller;
  * the application frees each head with rte_pktmbuf_free().
  *
- * If a raw mempool was passed to rte_ub_mempool_ring_create(), UB mbufs
+ * If a raw mempool was passed to rte_ub_mempool_ring_create(), UB segments
  * whose chunks live on another physical node are converted to raw mbufs
- * before being returned; UB mbufs owned by a provider on this node are
- * returned unchanged.
+ * before being returned; UB segments owned by a provider on this node are
+ * kept as-is.  A returned chain may mix UB and raw segments.
  */
 uint16_t rte_ub_mempool_ring_recv_burst(struct rte_ub_mempool_ring *q,
 					struct rte_mbuf **mbufs,

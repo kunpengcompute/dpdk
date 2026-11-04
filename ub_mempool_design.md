@@ -201,8 +201,8 @@ struct ub_ctrl_msg {
   - **部分转换失败**：从第一个 `ub_mpr_copy_chain()` 失败开始**停止转换**；只把失败前成功转换的 UB 拷贝按输入顺序入队（返回 m）。失败点及后续原件**不入队**，留在调用者；已准备但未入队的 UB 拷贝由库 free；**不回退到 raw**。
   - 不调用 `rte_ring_free_count`；直接 `rte_ring_enqueue_burst`，返回实际入队 m；**只消费入队的 m 个**；n-m 的输入（转换失败点及之后、或 ring 满未入队）留在调用者；已准备但未入队的 UB 拷贝由库 free。`m < n` 时限频告警，区分“转换失败”和“ring 入队不足”。
 - `recv_burst(q, mbufs, max)`：`rte_ring_dequeue_burst` 最多 max；返回 m；mbuf head 所有权给应用；应用 `rte_pktmbuf_free`/`rte_pktmbuf_free_bulk`；`m->pool` 路由 raw/UB；链式 `next` 本地；无 dec。
-- `rte_ub_mempool_ring_create(ub_mp, raw_mp, cfg)`：`ub_mp` 是 UB mempool，`raw_mp` 是 **RX raw mempool**（每 ring 一个，启用 cache，可为 NULL 关闭转换）。`recv_burst` 出队后，若 `m->pool == ub_mp`（UB mbuf）且整条链的 chunk 都属于**本物理节点**的 provider，则原样返回 UB mbuf（零拷贝，应用直接读）；否则若 `m->pool == ub_mp`，从 `raw_mp` 取一个 raw mbuf，拷贝 header + priv + data（`data_off` 放不下时移到 0），释放 UB 链，返回 raw mbuf；非 UB mbuf 原样返回。raw pool 暂时为空时返回原 UB mbuf 并限频告警，不丢包。
-- **本地节点判定与 `ub_ring` 的 `dec()` 一致**：mempool init 时缓存每个 provider 的 `local` 标志（`node_name` 与本 endpoint 的 `node_name` 相同即为本地，允许同一物理节点有多个 endpoint）；`rte_ub_mempool_obj_is_local()` 先用 provider 地址区间找到 owner，再查该标志。整个过程只做指针运算，不读 chunk header / mbuf header，避免 NC 访问。
+- `rte_ub_mempool_ring_create(ub_mp, raw_mp, cfg)`：`ub_mp` 是 UB mempool，`raw_mp` 是 **RX raw mempool**（每 ring 一个，启用 cache，可为 NULL 关闭转换）。`recv_burst` 出队后，逐 segment 处理 `m->pool == ub_mp` 的 UB 链：属于**本物理节点** provider 的 segment 原样保留（零拷贝，应用直接读）；其他节点的 segment 从 `raw_mp` 取一个 raw mbuf，拷贝 header + priv + data（`data_off` 放不下时移到 0），并释放对应的源 UB segment。最终返回的链**可以是 UB/raw 混合链**，每段的 `m->pool` 负责释放路由；非 UB mbuf 原样返回。raw pool 暂时为空时返回原 UB 链并限频告警，不丢包。
+- **本地节点判定与 `ub_ring` 的 `dec()` 一致**：mempool init 时缓存每个 provider 的 `local` 标志（`node_name` 与本 endpoint 的 `node_name` 相同即为本地，允许同一物理节点有多个 endpoint）；`rte_ub_mempool_obj_is_local()` 先用 provider 地址区间找到 owner，再查该标志。整个过程只做指针运算，不读 chunk header / mbuf header，避免 NC 访问。`recv_burst` 对每个 segment 单独判定，因此同一条链里本地段和远端段可以分别处理。
 - **与 UB 内存之间的拷贝统一走 `enc_copy64`**：发送侧的 header/priv/data、接收侧 UB→raw 的 header/priv/data 都用 `enc_copy64`，长度按 64B 向上取整；`to_raw` 的 priv 尾部仍用 `memset` 清零。这样 AArch64 上使用 paired NEON load/store，其他架构由 `enc_copy64` 回退到 `memcpy`，调用点不再直接写 `memcpy`。
 - **RX 先本地化 header 再读字段**：`to_raw` 先 `enc_copy64` 把 128B fixed header 拷到本地 raw mbuf，然后从本地副本读 `priv_size` / `data_off` / `data_len` / `buf_addr` / `next`；payload 源地址用本地副本里的 `buf_addr + data_off`，链式遍历也用本地副本里的 `next` 前进。这样热路径只对 UB 内存做 header/priv/payload 块拷贝，不再逐个 scalar 读 UB 字段。
 - 手工拷贝字段（最终版）：
@@ -305,7 +305,7 @@ struct ub_ctrl_msg {
   - 创建 N 个 `rte_ub_mempool_ring`，所有 ring 共用同一个 UB mempool，每个 ring 传一个 **独立的 cached raw mempool**（`rte_pktmbuf_pool_create(..., cache>0, ...)`）；TX 从对应 ring 的 raw pool 分配，RX 转换也放回同一个 pool；
   - 打印 TX/RX 线程的 lcore/queue 分配，**RX 默认全部启用、不询问；只询问 TX**（`all`/`<Enter>` = 全部 TX，`none` = 不启动任何 TX 线程，逗号列表选择部分 TX；stdin EOF 默认全部 TX）；
   - TX 线程：从 queue 对应的 raw pool 分配单段 mbuf 发包，同一 TX 线程的多个 queue 用同一 seq/payload 广播；debug 构建填完整 payload，**release 构建（`-DNDEBUG`）只设置 data_len/pkt_len，不写 payload**；`send_burst(copy=true)` 复制到 UB 并释放源 raw；
-  - RX 线程：`recv_burst` 通过 ring 配置的 raw pool 把**远端节点**的 UB 转回 raw；本节点 UB mbuf 直接返回；UB→raw 的 header/priv/data 拷贝走 `enc_copy64`；debug 构建逐 segment 校验 magic/sequence/pattern/length，**release 构建（`-DNDEBUG`）跳过校验**，直接 `rte_pktmbuf_free_bulk`；
+  - RX 线程：`recv_burst` 逐 segment 处理：本节点 UB segment 原样保留，远端 UB segment 转成 raw；返回链可能混合 UB/raw；UB→raw 的 header/priv/data 拷贝走 `enc_copy64`；debug 构建逐 segment 校验 magic/sequence/pattern/length，**release 构建（`-DNDEBUG`）跳过校验**，直接 `rte_pktmbuf_free_bulk`；
   - TX/RX 线程每秒打印 `Gbps`、`Mpps`、`loops`、`work`、`idle`（RX 还打印 `bad`）；带宽按 payload 字节计算，`work` 为该 interval 内有收发的 loop 数，`idle` 为无收发的 loop 数，`work + idle = loops`；
   - 到时/Ctrl+C 停线程、`rte_ub_mempool_ring_destroy`、`rte_ub_mempool_fini`（内部释放 DSM）。
 - 启动参数：

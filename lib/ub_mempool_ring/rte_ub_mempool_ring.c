@@ -423,23 +423,77 @@ ub_mpr_log_no_raw(void)
 	if (now - last >= rte_get_tsc_hz()) {
 		last = now;
 		UB_MPR_LOG(WARNING,
-			   "raw mempool empty, returning UB mbuf unchanged");
+			   "raw mempool empty, returning UB chain unchanged");
 	}
 }
 
-/* A packet may skip the UB->raw copy only when every segment is backed by
- * a provider on this physical node.  The range test is pure pointer
- * arithmetic and the locality table is cached at mempool init, so a remote
- * packet costs one test on its head; only a local head makes us walk a
- * chain, and those headers are local too.  This mirrors ub_ring's dec():
- * local_node[] comes from comparing the provider's node_name with ours. */
-static int
-ub_mpr_chain_is_local(struct rte_mempool *mp, struct rte_mbuf *m)
+/* Segments handled per packet by the mixed-chain path.  Longer chains
+ * fall back to copying the whole chain into raw_mp. */
+#define UB_MPR_MAX_CHAIN_SEGS 64U
+
+/* Build one app-usable chain from a UB chain.  Segments owned by a provider
+ * on this physical node are kept as-is; remote segments are copied into
+ * raw_mp.  The returned chain can therefore mix UB and raw segments, and
+ * m->pool routes the final free of each one.
+ *
+ * On success the consumed source segments are released: local ones are part
+ * of the returned chain, remote ones have been replaced by raw copies.  On
+ * failure nothing is consumed and NULL is returned, so the caller can hand
+ * the original UB chain back unchanged. */
+static struct rte_mbuf *
+ub_mpr_mix_chain(struct rte_mempool *ub_mp, struct rte_mempool *raw_mp,
+		 struct rte_mbuf *src)
 {
-	for (; m != NULL; m = m->next)
-		if (!rte_ub_mempool_obj_is_local(mp, m))
-			return 0;
-	return 1;
+	struct rte_mbuf *out[UB_MPR_MAX_CHAIN_SEGS];
+	struct rte_mbuf *segs[UB_MPR_MAX_CHAIN_SEGS];
+	uint64_t remote = 0;
+	uint32_t n = 0;
+	struct rte_mbuf *s = src;
+
+	while (s != NULL) {
+		struct rte_mbuf *next, *d;
+
+		if (n == UB_MPR_MAX_CHAIN_SEGS) {
+			/* Too long for the mixed path: undo the temporary
+			 * raw copies and copy the whole chain instead. */
+			for (uint32_t i = 0; i < n; i++)
+				if (remote & (1ULL << i))
+					rte_pktmbuf_free_seg(out[i]);
+			out[0] = ub_mpr_to_raw(raw_mp, src);
+			if (out[0] != NULL)
+				rte_pktmbuf_free(src);
+			return out[0];
+		}
+
+		segs[n] = s;
+		if (rte_ub_mempool_obj_is_local(ub_mp, s)) {
+			out[n++] = s;
+			s = s->next;
+			continue;
+		}
+
+		d = ub_mpr_to_raw_one(raw_mp, s, &next);
+		if (d == NULL) {
+			for (uint32_t i = 0; i < n; i++)
+				if (remote & (1ULL << i))
+					rte_pktmbuf_free_seg(out[i]);
+			return NULL;
+		}
+		out[n] = d;
+		remote |= 1ULL << n;
+		n++;
+		s = next;
+	}
+
+	/* Link the output before releasing the remote sources: a local
+	 * source's next now points at the mixed chain, so the source walk
+	 * for freeing must use segs[] instead of following next. */
+	for (uint32_t i = 0; i < n; i++)
+		out[i]->next = i + 1 < n ? out[i + 1] : NULL;
+	for (uint32_t i = 0; i < n; i++)
+		if (remote & (1ULL << i))
+			rte_pktmbuf_free_seg(segs[i]);
+	return n != 0 ? out[0] : NULL;
 }
 
 uint16_t
@@ -460,25 +514,19 @@ rte_ub_mempool_ring_recv_burst(struct rte_ub_mempool_ring *q,
 		struct rte_mbuf *m = mbufs[i];
 		struct rte_mbuf *r;
 
-		/* Packets whose chunks are all owned by providers on this
-		 * physical node are directly usable: return the UB mbuf
-		 * as-is instead of copying it into raw_mp.  Remote chunks
-		 * still take the copy path. */
-		if (ub_mpr_chain_is_local(q->mp, m)) {
+		/* A local head is a UB chain from this pool; a remote UB
+		 * head is recognised by its pool.  Everything else (raw
+		 * mbufs, other pools) passes through untouched. */
+		if (!rte_ub_mempool_obj_is_local(q->mp, m) &&
+		    m->pool != q->mp) {
 			mbufs[out++] = m;
 			continue;
 		}
-		if (m->pool != q->mp) {
-			mbufs[out++] = m;
-			continue;
-		}
-		r = ub_mpr_to_raw(q->raw_mp, m);
+		r = ub_mpr_mix_chain(q->mp, q->raw_mp, m);
 		if (r == NULL) {
 			ub_mpr_log_no_raw();
-			mbufs[out++] = m;
-			continue;
+			r = m;
 		}
-		rte_pktmbuf_free(m);
 		mbufs[out++] = r;
 	}
 	return out;
