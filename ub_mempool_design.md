@@ -115,7 +115,7 @@
 ### 5.2 enqueue（free）
 
 - `enqueue` 按 `UB_MP_FREE_BURST`（32）分批；每批先在**锁外**读 `m - 64` header（`owner`, `offset`），算好 `block_id` / `bit`。
-- 一次 `state_lock` 更新整批 bitmap/list：清 bit、free count++；block 从满变非满 → 加入 `free_ids`；block 从非满变全空 → 从 `free_ids` 摘除，然后看本地空闲压力：`local_free < total_chunks/32`（且至少 4 个 block）就加入 `empty_ids` 继续本地使用；否则标记 `returning`、从 `active_ids` 摘除、`local_free -= SB`，收集到 `blocks[]`；释放 `state_lock`。
+- 一次 `state_lock` 更新整批 bitmap/list：清 bit、free count++；block 从满变非满 → 加入 `free_ids`；block 从非满变全空 → 从 `free_ids` 摘除，然后看本地压力：endpoint 最近 `UB_MP_ACTIVE_WINDOW_MS`（100ms）内有过分配且 `local_free < total_chunks/2`，或 `local_free < 4*SB` 时，加入 `empty_ids` 继续本地使用；否则标记 `returning`、从 `active_ids` 摘除、`local_free -= SB`，收集到 `blocks[]`；释放 `state_lock`。
 - 锁外逐块发 `FREE_SUPERBLOCK {owner, chunk_index}`；ring 满就 retry（`rte_pause`），达到 `UB_MEM_RETRY_MAX` 仍失败的块记为失败。
 - 再一次 `state_lock` 批量提交/回滚：成功的 descriptor 置 `active=0, returning=0`；失败的清 `returning`、放回 `active_ids` 和 `empty_ids`、`local_free += SB`，**block 留在本地继续使用**；`enqueue` 永远返回 0。
 - 如果 FREE 已发出、但本地还没提交，master 又把同一个 block 分配给本进程：`ub_mp_insert_block()` 允许 `returning` 的 block 重新插入（说明 master 已处理 FREE），并把它加入 `active_ids` / `empty_ids`；提交时发现 `returning` 已被清就跳过，避免把刚重新拿到的 block 又标成 inactive。
