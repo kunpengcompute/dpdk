@@ -129,6 +129,24 @@ uint32_t rte_ub_mempool_get_endpoint_index(struct rte_mempool *mp);
 uint32_t rte_ub_mempool_get_nb_endpoints(struct rte_mempool *mp);
 
 /**
+ * Check whether an object belongs to a provider on this physical node.
+ *
+ * The owning provider is derived from the object's address range, then
+ * locality uses the same rule as ub_ring: a provider whose node_name
+ * (hostname written by the transport) matches this endpoint's is local,
+ * even when it is a different endpoint.  Objects on this node can be used
+ * directly; objects from another node are mapped non-cacheable and callers
+ * normally copy them out first.  The check uses only the cached provider
+ * layout, so it does not read the object.
+ *
+ * @param mp  ub_mempool that owns the object.
+ * @param obj object previously returned by rte_mempool_get() on @p mp.
+ * @return 1 if @p obj is on this physical node, 0 otherwise (or if an
+ *         argument is invalid, in which case rte_errno is EINVAL).
+ */
+int rte_ub_mempool_obj_is_local(struct rte_mempool *mp, const void *obj);
+
+/**
  * Stop the data path without freeing the pool.
  *
  * Sets the stop flag consulted by ALLOC waits, FREE retries and run().

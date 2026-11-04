@@ -13,6 +13,7 @@
 #include <rte_mempool.h>
 #include <rte_ring.h>
 
+#include <rte_ub_mempool.h>
 #include <rte_ub_mempool_ring.h>
 
 RTE_LOG_REGISTER_DEFAULT(ub_mempool_ring_logtype, INFO);
@@ -426,6 +427,21 @@ ub_mpr_log_no_raw(void)
 	}
 }
 
+/* A packet may skip the UB->raw copy only when every segment is backed by
+ * a provider on this physical node.  The range test is pure pointer
+ * arithmetic and the locality table is cached at mempool init, so a remote
+ * packet costs one test on its head; only a local head makes us walk a
+ * chain, and those headers are local too.  This mirrors ub_ring's dec():
+ * local_node[] comes from comparing the provider's node_name with ours. */
+static int
+ub_mpr_chain_is_local(struct rte_mempool *mp, struct rte_mbuf *m)
+{
+	for (; m != NULL; m = m->next)
+		if (!rte_ub_mempool_obj_is_local(mp, m))
+			return 0;
+	return 1;
+}
+
 uint16_t
 rte_ub_mempool_ring_recv_burst(struct rte_ub_mempool_ring *q,
 			       struct rte_mbuf **mbufs, uint16_t max)
@@ -444,6 +460,14 @@ rte_ub_mempool_ring_recv_burst(struct rte_ub_mempool_ring *q,
 		struct rte_mbuf *m = mbufs[i];
 		struct rte_mbuf *r;
 
+		/* Packets whose chunks are all owned by providers on this
+		 * physical node are directly usable: return the UB mbuf
+		 * as-is instead of copying it into raw_mp.  Remote chunks
+		 * still take the copy path. */
+		if (ub_mpr_chain_is_local(q->mp, m)) {
+			mbufs[out++] = m;
+			continue;
+		}
 		if (m->pool != q->mp) {
 			mbufs[out++] = m;
 			continue;

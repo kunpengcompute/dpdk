@@ -10,8 +10,10 @@
  * The producer either forwards raw mbufs as-is (copy=false) or copies
  * their contents into ub_mempool chunks (copy=true).  The consumer can
  * either receive those mbufs directly or, when a raw pool is passed to
- * rte_ub_mempool_ring_create(), convert every UB mbuf back into a raw mbuf
- * from that pool.  Either way m->pool routes the final free.
+ * rte_ub_mempool_ring_create(), convert UB mbufs whose chunks live on
+ * another physical node back into raw mbufs from that pool.  UB mbufs
+ * owned by a provider on this node are returned unchanged.  Either way
+ * m->pool routes the final free.
  *
  * The application owns the producer and consumer threads.  One ring has
  * exactly one producer and one consumer.
@@ -47,9 +49,12 @@ struct rte_ub_mempool_ring;
  *                 UB mbufs on receive.
  * @param raw_mp   Optional raw mbuf pool.  When non-NULL,
  *                 rte_ub_mempool_ring_recv_burst() converts each dequeued
- *                 UB mbuf into a raw mbuf allocated from this pool: header,
- *                 priv and payload are copied and the UB mbuf (chain) is
- *                 freed.  Mbufs that do not belong to mp are returned
+ *                 UB mbuf whose chunks live on another physical node into
+ *                 a raw mbuf allocated from this pool: header, priv and
+ *                 payload are copied and the UB mbuf (chain) is freed.  UB
+ *                 mbufs owned by a provider on this node are returned
+ *                 unchanged, so the application can read them directly.
+ *                 Mbufs that do not belong to mp are also returned
  *                 unchanged.  If the raw pool is temporarily empty the UB
  *                 mbuf is returned unchanged (with a rate-limited warning),
  *                 so no packet is dropped.  The pool is owned by the
@@ -92,7 +97,9 @@ uint16_t rte_ub_mempool_ring_send_burst(struct rte_ub_mempool_ring *q,
  * the application frees each head with rte_pktmbuf_free().
  *
  * If a raw mempool was passed to rte_ub_mempool_ring_create(), UB mbufs
- * are converted to raw mbufs before being returned.
+ * whose chunks live on another physical node are converted to raw mbufs
+ * before being returned; UB mbufs owned by a provider on this node are
+ * returned unchanged.
  */
 uint16_t rte_ub_mempool_ring_recv_burst(struct rte_ub_mempool_ring *q,
 					struct rte_mbuf **mbufs,

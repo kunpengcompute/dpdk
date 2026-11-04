@@ -77,7 +77,7 @@ struct ub_mp_ep {
 	uint32_t chunk_count;
 	uint32_t chunk_stride;
 	uint32_t block_base;
-	uint32_t pad;
+	uint32_t local;     /* provider runs on this physical node */
 };
 
 struct ub_mp_desc {
@@ -628,6 +628,11 @@ ub_mp_cache_eps(struct ub_mp_state *st, uint32_t elt_size)
 		st->eps[i].chunk_count = pm->chunk_count;
 		st->eps[i].chunk_stride = pm->chunk_stride;
 		st->eps[i].block_base = block_base;
+		/* Same "same physical node" test as ub_ring: the hostname
+		 * written into the metadata by ub_dsm.  Cache it so the data
+		 * path never compares strings. */
+		st->eps[i].local =
+			strcmp(pm->node_name, self->node_name) == 0;
 		block_base += pm->chunk_count / sb;
 		total_chunks += pm->chunk_count;
 	}
@@ -1054,6 +1059,34 @@ rte_ub_mempool_get_nb_endpoints(struct rte_mempool *mp)
 	}
 	st = mp->pool_data;
 	return st->nb_providers;
+}
+
+int
+rte_ub_mempool_obj_is_local(struct rte_mempool *mp, const void *obj)
+{
+	struct ub_mp_state *st;
+	uintptr_t p;
+
+	if (mp == NULL || mp->pool_data == NULL || obj == NULL) {
+		rte_errno = EINVAL;
+		return 0;
+	}
+	st = mp->pool_data;
+	/* The chunk header would tell us the owner, but that is an extra
+	 * (possibly non-cacheable) load.  The provider regions are cached
+	 * and disjoint, so a range walk finds the owner with plain pointer
+	 * arithmetic and no memory access. */
+	p = (uintptr_t)obj - UB_DSM_CHUNK_HDR_SIZE;
+	for (uint32_t i = 0; i < st->nb_providers; i++) {
+		const struct ub_mp_ep *ep = &st->eps[i];
+		uintptr_t start = (uintptr_t)ep->shm_base + ep->chunk_base;
+		uint64_t span = (uint64_t)ep->chunk_count *
+				ep->chunk_stride;
+
+		if (p >= start && (uint64_t)(p - start) < span)
+			return ep->local ? 1 : 0;
+	}
+	return 0;
 }
 
 static uint32_t
