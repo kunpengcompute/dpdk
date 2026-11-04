@@ -94,7 +94,7 @@
 - `ops->alloc` 用 `rte_malloc` 分配本地 `ub_mempool_state`：
   active descriptors 数组 `n/SB`、每块 64-bit bitmap、`active_ids` / `free_ids` / `empty_ids`、free count、`ub_dsm` handle、master flag、控制 ring 指针、三把锁；
   `mp->pool_data = state`。
-- descriptor 的 bitmap 在 **从 master 拿到 block 时初始化为 0（全部 free）**；`dequeue` 置 bit（chunk 交给调用者），`enqueue` 清 bit；全 0 表示整块空闲。`active_ids` 保存本进程持有的全部 block；`free_ids` 保存有部分空闲 chunk 的 block；`empty_ids` 保存整块空闲、留在本地做 reserve 的 block。两个 free list 用 descriptor 里缓存的 `active_pos` / `free_pos` 做 O(1) 增删。
+- descriptor 的 bitmap 在 **从 master 拿到 block 时初始化为 0（全部 free）**；`dequeue` 置 bit（chunk 交给调用者），`enqueue` 清 bit；全 0 表示整块空闲。`active_ids` 保存本进程当前管理的 block（`returning` 的 block 已摘除）；`free_ids` 保存有部分空闲 chunk 的 block；`empty_ids` 保存整块空闲、留在本地做 reserve 的 block。两个 free list 用 descriptor 里缓存的 `active_pos` / `free_pos` 做 O(1) 增删。
 - 并发：三把锁——`state_lock`（短临界区，保护 active/free/empty list、descriptor、bitmap、free count）、`req_lock`（短临界区，保护 request ring 的 producer，ALLOC/FREE 入 ring 都走它）、`alloc_lock`（one-outstanding，保护 ALLOC 的 `seq` 和 response poll；等待 response 期间持有，但**不持** `req_lock`/`state_lock`）。`enqueue` 只碰 `state_lock` 和 `req_lock`，所以一个 lcore 等 ALLOC response 不会挡住其他 lcore 发 FREE；`enqueue` 按 `UB_MP_FREE_BURST`（32）批处理：锁外解析 chunk header，一次 `state_lock` 更新整批 bitmap/list，释放后发 FREE，再一次锁提交/回滚。所有 list 操作都是 O(1)，`state_lock` 临界区不再随 `nb_active` 增长。`run` 线程不能调用 `rte_mempool_get/put`，否则会在 `alloc_lock` 上自己等死。
 - `get_count` **只返回本地**可分配 chunk 数（部分空闲 block + 本地空 block reserve）；不含 master free；`rte_mempool_avail_count` 保守。
 - 每进程一个 UB pool；不做 primary/secondary 共享 `struct rte_mempool`（一节点一进程）。
