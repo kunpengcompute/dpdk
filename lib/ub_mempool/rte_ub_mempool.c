@@ -35,6 +35,11 @@ RTE_LOG_REGISTER_DEFAULT(ub_mempool_logtype, INFO);
 /* Objects freed per state_lock critical section in ub_mp_enqueue(). */
 #define UB_MP_FREE_BURST      32U
 
+/* rte_pause iterations to wait for local RX frees after the master
+ * reports ENOMEM.  This avoids turning a short local shortfall into a
+ * master ALLOC retry storm. */
+#define UB_MP_LOCAL_WAIT      4096U
+
 /* Keep empty blocks locally while this endpoint is actively allocating.
  * A busy endpoint can recycle its whole in-flight window without putting
  * the master on the refill path.  "Active" is tracked without timestamps:
@@ -452,7 +457,32 @@ ub_mp_dequeue(struct rte_mempool *mp, void **obj_table, unsigned n)
 				return rc;
 			}
 			if (resp.status != UB_MEM_OK) {
+				unsigned i;
+
+				/* The master has no free block.  The local RX
+				 * may be about to recycle chunks into this
+				 * endpoint's free lists; wait for them instead
+				 * of returning immediately and re-requesting
+				 * the master.  With two TX threads this used
+				 * to become a 100k+/s ALLOC retry storm. */
 				rte_spinlock_unlock(&st->alloc_lock);
+				for (i = 0; i < UB_MP_LOCAL_WAIT; i++) {
+					unsigned got;
+
+					rte_spinlock_lock(&st->state_lock);
+					if (st->local_free >= n) {
+						got = ub_mp_fill_local(st,
+								obj_table, n);
+						rte_spinlock_unlock(
+							&st->state_lock);
+						return got == n ? 0 : -EIO;
+					}
+					rte_spinlock_unlock(&st->state_lock);
+					if (__atomic_load_n(&st->stop,
+							    __ATOMIC_RELAXED))
+						return -ESHUTDOWN;
+					rte_pause();
+				}
 				return -ENOENT;
 			}
 			if (resp.count != k) {
