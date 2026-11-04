@@ -9,7 +9,6 @@
 
 #include <rte_atomic.h>
 #include <rte_common.h>
-#include <rte_cycles.h>
 #include <rte_errno.h>
 #include <rte_log.h>
 #include <rte_malloc.h>
@@ -38,9 +37,11 @@ RTE_LOG_REGISTER_DEFAULT(ub_mempool_logtype, INFO);
 
 /* Keep empty blocks locally while this endpoint is actively allocating.
  * A busy endpoint can recycle its whole in-flight window without putting
- * the master on the refill path; an endpoint idle for this long falls back
- * to a small reserve and returns the rest to its peers. */
-#define UB_MP_ACTIVE_WINDOW_MS 100U
+ * the master on the refill path.  "Active" is tracked without timestamps:
+ * if the RX frees UB_MP_IDLE_BLOCKS complete blocks without a single
+ * local allocation attempt in between, the endpoint is considered idle
+ * and falls back to a small reserve. */
+#define UB_MP_IDLE_BLOCKS      4096U
 #define UB_MP_EMPTY_MIN_BLOCKS 4U
 
 _Static_assert(UB_MEM_MAX_ENDPOINTS <= UB_DSM_MAX_ENDPOINTS,
@@ -145,8 +146,9 @@ struct ub_mp_state {
 	uint32_t nb_free_blocks;
 	uint32_t *empty_ids;     /* active blocks with all chunks free */
 	uint32_t nb_empty_blocks;
-	uint64_t alloc_tsc;      /* last local allocation attempt */
-	uint64_t active_window;  /* cycles before an endpoint is idle */
+	uint32_t alloc_gen;      /* incremented on every local dequeue */
+	uint32_t alloc_gen_seen; /* alloc_gen at the last block-free event */
+	uint32_t idle_blocks;    /* block frees without an allocation */
 	uint32_t active_high;    /* keep empty blocks below this free count */
 	uint32_t idle_high;      /* small reserve for an idle endpoint */
 	uint32_t local_free;
@@ -404,9 +406,8 @@ ub_mp_dequeue(struct rte_mempool *mp, void **obj_table, unsigned n)
 	if (st == NULL || n == 0)
 		return -EINVAL;
 
-	__atomic_store_n(&st->alloc_tsc, rte_rdtsc(), __ATOMIC_RELAXED);
-
 	rte_spinlock_lock(&st->state_lock);
+	st->alloc_gen++;
 	if (st->local_free >= n) {
 		unsigned got = ub_mp_fill_local(st, obj_table, n);
 
@@ -535,9 +536,8 @@ ub_mp_free_locked(struct ub_mp_state *st,
 		  struct ub_mp_free_block *block)
 {
 	struct ub_mp_desc *d = &st->descs[prep->block_id];
-	uint64_t now, last;
 	uint32_t high;
-	bool was_full;
+	bool active, was_full;
 
 	if (!d->active || d->returning || (d->bitmap & prep->bit) == 0)
 		return -1;
@@ -553,13 +553,20 @@ ub_mp_free_locked(struct ub_mp_state *st,
 
 	/* The block is fully free.  Keep it local while this endpoint is
 	 * actively allocating; an idle endpoint returns the excess so a
-	 * busy peer can use it. */
+	 * busy peer can use it.  Activity is a counter, not a timestamp:
+	 * a block-free event with no local allocation since the previous
+	 * one advances idle_blocks; any dequeue resets it. */
 	ub_mp_free_remove(st, prep->block_id);
-	now = rte_rdtsc();
-	last = __atomic_load_n(&st->alloc_tsc, __ATOMIC_RELAXED);
-	high = st->idle_high;
-	if (now - last < st->active_window)
-		high = st->active_high;
+	if (st->alloc_gen != st->alloc_gen_seen) {
+		st->alloc_gen_seen = st->alloc_gen;
+		st->idle_blocks = 0;
+		active = true;
+	} else {
+		if (st->idle_blocks < UB_MP_IDLE_BLOCKS)
+			st->idle_blocks++;
+		active = st->idle_blocks < UB_MP_IDLE_BLOCKS;
+	}
+	high = active ? st->active_high : st->idle_high;
 	if (st->local_free < high) {
 		ub_mp_empty_add(st, prep->block_id);
 		return 0;
@@ -775,8 +782,6 @@ ub_mp_cache_eps(struct ub_mp_state *st, uint32_t elt_size)
 			  block_base, total_chunks / sb);
 		return -EINVAL;
 	}
-	st->active_window = (uint64_t)rte_get_tsc_hz() *
-			    UB_MP_ACTIVE_WINDOW_MS / 1000U;
 	st->active_high = (uint32_t)(total_chunks / 2);
 	st->idle_high = UB_MP_EMPTY_MIN_BLOCKS * sb;
 	if (st->idle_high > total_chunks / 2)
