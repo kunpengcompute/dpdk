@@ -500,25 +500,28 @@ uint16_t
 rte_ub_mempool_ring_recv_burst(struct rte_ub_mempool_ring *q,
 			       struct rte_mbuf **mbufs, uint16_t max)
 {
+	struct rte_mempool_cache *cache;
 	uint16_t n, out;
 
 	if (q == NULL || mbufs == NULL || max == 0)
 		return 0;
+
+	/* Flush the previous receive loop's frees before taking more work.
+	 * The DPDK per-lcore cache can hide up to flushthresh-1 freed UB
+	 * objects, and the producer's cache refill asks for cache_size+1
+	 * chunks.  If TX and RX are in the same process and the local pool
+	 * is drained, those hidden objects can leave the producer one chunk
+	 * short while the ring is not empty, so it never reaches the
+	 * empty-ring flush below.  One flush per receive call keeps the
+	 * hidden window to a single loop. */
+	cache = rte_mempool_default_cache(q->mp, rte_lcore_id());
+	if (cache != NULL && cache->len != 0)
+		rte_mempool_cache_flush(cache, q->mp);
+
 	n = (uint16_t)rte_ring_dequeue_burst(q->ring, (void **)mbufs, max,
 					     NULL);
-	if (n == 0) {
-		/* The DPDK per-lcore cache can hide up to flushthresh-1
-		 * freed UB objects.  If the ring is empty, the producer may
-		 * be waiting for exactly those objects to refill its own
-		 * cache; flush them now so a full refill batch becomes
-		 * visible instead of deadlocking the two sides. */
-		struct rte_mempool_cache *cache =
-			rte_mempool_default_cache(q->mp, rte_lcore_id());
-
-		if (cache != NULL && cache->len != 0)
-			rte_mempool_cache_flush(cache, q->mp);
+	if (n == 0)
 		return 0;
-	}
 	if (q->raw_mp == NULL)
 		return n;
 

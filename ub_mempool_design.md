@@ -109,7 +109,7 @@
 - 本地不够：拿 `alloc_lock`（one-outstanding），按 `count = min(4, blocks)` 分批；每批在 `req_lock` 下 enqueue 64B ALLOC，释放 `req_lock` 后 poll 自己的 response ring，校验 `seq`；同一时刻只有一个 outstanding，`seq` 每批递增。
 - 同一 pool 同时只有一个 ALLOC outstanding；其他 lcore 的 ALLOC 在 `alloc_lock` 上等待；FREE 走 `req_lock`，不受 ALLOC 等待影响。
 - 每批成功后先不碰 `obj_table`，但立刻在 `state_lock` 下把该批 block 插入 descriptors（避免后续批次失败时丢失已拿到的块）；所有批次结束再填 `obj_table`。任一批失败（all-or-nothing ENOMEM 或 `req_lock` 入 ring 超限）→ `obj_table` 一字不动，已插入的 block 留在 descriptors 作为本地 free；释放 `alloc_lock` 返回错误。
-- `UB_MEM_RETRY_MAX` 默认 **1000**，每次 `rte_pause()`；`cfg->retry_max` 可覆盖。**它只限制“把请求送进 request ring”**：`req_lock` 下 ring 满时最多重试 `retry_max` 次，仍满返回 `-EAGAIN`；请求一旦入 ring，等 response **不限时**（每次 `rte_pause` + 检查 stop），直到收到 `seq` 匹配的 response 或 stop → `-ESHUTDOWN`。master 回 ENOMEM → `-ENOENT`；`send_burst` copy 路径据此降级 raw。因为 response 不会因为超时被丢弃，不需要额外的 outstanding 状态/回收逻辑。
+- `UB_MEM_RETRY_MAX` 默认 **1000**，每次 `rte_pause()`；`cfg->retry_max` 可覆盖。**它只限制“把请求送进 request ring”**：`req_lock` 下 ring 满时最多重试 `retry_max` 次，仍满返回 `-EAGAIN`；请求一旦入 ring，等 response **不限时**（每次 `rte_pause` + 检查 stop），直到收到 `seq` 匹配的 response 或 stop → `-ESHUTDOWN`。master 回 ENOMEM → 先释放 `alloc_lock`，等待本地 `local_free` 达到 n（最多 `UB_MP_LOCAL_WAIT` 次 `rte_pause`）；本地 RX 的 free 可以把这次请求补上，超时才返回 `-ENOENT`，避免 100k+/s 的 master ALLOC 重试风暴。因为 response 不会因为超时被丢弃，不需要额外的 outstanding 状态/回收逻辑。
 - `run` 线程不能调用 `rte_mempool_get/put`（会在 `alloc_lock` 上自己等自己）。
 
 ### 5.2 enqueue（free）
@@ -201,7 +201,7 @@ struct ub_ctrl_msg {
   - **部分转换失败**：从第一个 `ub_mpr_copy_chain()` 失败开始**停止转换**；只把失败前成功转换的 UB 拷贝按输入顺序入队（返回 m）。失败点及后续原件**不入队**，留在调用者；已准备但未入队的 UB 拷贝由库 free；**不回退到 raw**。
   - 不调用 `rte_ring_free_count`；直接 `rte_ring_enqueue_burst`，返回实际入队 m；**只消费入队的 m 个**；n-m 的输入（转换失败点及之后、或 ring 满未入队）留在调用者；已准备但未入队的 UB 拷贝由库 free。`m < n` 时限频告警，区分“转换失败”和“ring 入队不足”。
 - `recv_burst(q, mbufs, max)`：`rte_ring_dequeue_burst` 最多 max；返回 m；mbuf head 所有权给应用；应用 `rte_pktmbuf_free`/`rte_pktmbuf_free_bulk`；`m->pool` 路由 raw/UB；链式 `next` 本地；无 dec。
-- **ring 空时 flush RX 的 UB mempool cache**：DPDK per-lcore cache 最多可以隐藏 `flushthresh-1` 个已释放对象；TX 的 cache refill 需要一整批。如果 ring 已经空了而 RX cache 里还压着 64~93 个 UB 对象，TX 会看不到它们并向 master 反复 ALLOC/ENOMEM。`recv_burst` 在 dequeue 返回 0 时调用 `rte_mempool_cache_flush()`，把这些对象立即交给共享 free list，打断 TX/RX 互相等待。
+- **每次 recv 前 flush RX 的 UB mempool cache**：DPDK per-lcore cache 最多可以隐藏 `flushthresh-1` 个已释放对象；TX 的 cache refill 需要一整批。如果 ring 一直非空，RX cache 可能压着 64~93 个 UB 对象但还没到 flush 阈值，TX 会看不到它们并向 master 反复 ALLOC/ENOMEM。`recv_burst` 在 dequeue 之前调用 `rte_mempool_cache_flush()`，把上一次循环释放的对象立即交给本地 free list，把隐藏窗口限制在一个 RX loop 内。
 - `rte_ub_mempool_ring_create(ub_mp, raw_mp, cfg)`：`ub_mp` 是 UB mempool，`raw_mp` 是 **RX raw mempool**（每 ring 一个，启用 cache，可为 NULL 关闭转换）。`recv_burst` 出队后，逐 segment 处理 `m->pool == ub_mp` 的 UB 链：属于**本物理节点** provider 的 segment 原样保留（零拷贝，应用直接读）；其他节点的 segment 从 `raw_mp` 取一个 raw mbuf，拷贝 header + priv + data（`data_off` 放不下时移到 0），并释放对应的源 UB segment。最终返回的链**可以是 UB/raw 混合链**，每段的 `m->pool` 负责释放路由；非 UB mbuf 原样返回。raw pool 暂时为空时返回原 UB 链并限频告警，不丢包。
 - **本地节点判定与 `ub_ring` 的 `dec()` 一致**：mempool init 时缓存每个 provider 的 `local` 标志（`node_name` 与本 endpoint 的 `node_name` 相同即为本地，允许同一物理节点有多个 endpoint）；`rte_ub_mempool_obj_is_local()` 先用 provider 地址区间找到 owner，再查该标志。整个过程只做指针运算，不读 chunk header / mbuf header，避免 NC 访问。`recv_burst` 对每个 segment 单独判定，因此同一条链里本地段和远端段可以分别处理。
 - **与 UB 内存之间的拷贝统一走 `enc_copy64`**：发送侧的 header/priv/data、接收侧 UB→raw 的 header/priv/data 都用 `enc_copy64`，长度按 64B 向上取整；`to_raw` 的 priv 尾部仍用 `memset` 清零。这样 AArch64 上使用 paired NEON load/store，其他架构由 `enc_copy64` 回退到 `memcpy`，调用点不再直接写 `memcpy`。
