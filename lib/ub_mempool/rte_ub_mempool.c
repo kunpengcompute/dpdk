@@ -165,6 +165,8 @@ struct ub_mp_state {
 	struct ub_mp_master *master;
 
 	uint32_t seq;
+	uint32_t outstanding_seq;
+	uint32_t alloc_outstanding;
 	volatile uint32_t stop;
 	volatile uint32_t running;
 };
@@ -276,29 +278,6 @@ ub_mp_send_req(struct ub_mp_state *st, const struct ub_mp_ctrl_msg *msg,
 	return -EAGAIN;
 }
 
-static int
-ub_mp_wait_resp(struct ub_mp_state *st, uint32_t seq,
-		struct ub_mp_ctrl_msg *out)
-{
-	struct ub_mp_ctrl_msg msg;
-
-	for (;;) {
-		if (rte_ring_dequeue_burst_elem(st->resp_from_master, &msg,
-						sizeof(msg), 1, NULL) == 1) {
-			if (msg.op == UB_MEM_OP_ALLOC_RESP && msg.seq == seq) {
-				*out = msg;
-				return 0;
-			}
-			UB_MP_LOG(WARNING, "drop stale response op=%u seq=%u "
-				  "(want %u)", msg.op, msg.seq, seq);
-			continue;
-		}
-		if (__atomic_load_n(&st->stop, __ATOMIC_RELAXED))
-			return -ESHUTDOWN;
-		rte_pause();
-	}
-}
-
 static unsigned
 ub_mp_fill_local(struct ub_mp_state *st, void **obj_table, unsigned n)
 {
@@ -402,6 +381,79 @@ ub_mp_insert_block(struct ub_mp_state *st, uint8_t owner, uint32_t first_chunk)
 
 static void ub_mp_trim(struct ub_mp_state *st);
 
+/* Poll the response ring for the single outstanding ALLOC.
+ * Called with alloc_lock held.  Returns:
+ *   0  no matching response yet
+ *   1  successful response, blocks inserted
+ *   2  master returned ENOMEM
+ *  -1  malformed response
+ */
+static int
+ub_mp_poll_resp(struct ub_mp_state *st)
+{
+	struct ub_mp_ctrl_msg resp;
+
+	while (rte_ring_dequeue_burst_elem(st->resp_from_master, &resp,
+					   sizeof(resp), 1, NULL) == 1) {
+		if (!st->alloc_outstanding ||
+		    resp.op != UB_MEM_OP_ALLOC_RESP ||
+		    resp.seq != st->outstanding_seq) {
+			UB_MP_LOG(WARNING, "drop stale response op=%u seq=%u "
+				  "(outstanding seq=%u)", resp.op, resp.seq,
+				  st->alloc_outstanding ?
+				  st->outstanding_seq : 0);
+			continue;
+		}
+		st->alloc_outstanding = 0;
+		if (resp.status != UB_MEM_OK) {
+			if (resp.count != 0)
+				UB_MP_LOG(ERR, "bad ENOMEM response count %u",
+					  resp.count);
+			return 2;
+		}
+		if (resp.count == 0 || resp.count > 4) {
+			UB_MP_LOG(ERR, "bad ALLOC response count %u",
+				  resp.count);
+			return -1;
+		}
+		rte_spinlock_lock(&st->state_lock);
+		for (uint32_t i = 0; i < resp.count; i++) {
+			int rc = ub_mp_insert_block(st,
+					resp.u.alloc.blocks[i].owner,
+					resp.u.alloc.blocks[i].chunk_index);
+
+			if (rc != 0) {
+				rte_spinlock_unlock(&st->state_lock);
+				return -1;
+			}
+		}
+		rte_spinlock_unlock(&st->state_lock);
+		return 1;
+	}
+	return 0;
+}
+
+/* Wait for the local RX to release n chunks.  Used after the master says
+ * ENOMEM; the request is satisfied from the endpoint's own free list. */
+static int
+ub_mp_wait_local(struct ub_mp_state *st, void **obj_table, unsigned n)
+{
+	for (unsigned i = 0; i < UB_MP_LOCAL_WAIT; i++) {
+		rte_spinlock_lock(&st->state_lock);
+		if (st->local_free >= n) {
+			unsigned got = ub_mp_fill_local(st, obj_table, n);
+
+			rte_spinlock_unlock(&st->state_lock);
+			return got == n ? 0 : -EIO;
+		}
+		rte_spinlock_unlock(&st->state_lock);
+		if (__atomic_load_n(&st->stop, __ATOMIC_RELAXED))
+			return -ESHUTDOWN;
+		rte_delay_us_sleep(10);
+	}
+	return -ENOENT;
+}
+
 static int
 ub_mp_dequeue(struct rte_mempool *mp, void **obj_table, unsigned n)
 {
@@ -425,7 +477,21 @@ ub_mp_dequeue(struct rte_mempool *mp, void **obj_table, unsigned n)
 
 	rte_spinlock_lock(&st->alloc_lock);
 	for (;;) {
-		uint32_t need, blocks;
+		uint32_t need, blocks, k;
+		int pr;
+
+		/* Drain the single outstanding ALLOC, if any. */
+		pr = st->alloc_outstanding ? ub_mp_poll_resp(st) : 0;
+		if (pr < 0) {
+			rte_spinlock_unlock(&st->alloc_lock);
+			return -EIO;
+		}
+		if (pr == 2) {
+			/* Master has no free block.  Wait for the local RX
+			 * to recycle chunks; do not re-request immediately. */
+			rte_spinlock_unlock(&st->alloc_lock);
+			return ub_mp_wait_local(st, obj_table, n);
+		}
 
 		rte_spinlock_lock(&st->state_lock);
 		if (st->local_free >= n) {
@@ -439,9 +505,53 @@ ub_mp_dequeue(struct rte_mempool *mp, void **obj_table, unsigned n)
 		blocks = (need + st->sb - 1) / st->sb;
 		rte_spinlock_unlock(&st->state_lock);
 
-		while (blocks > 0) {
-			uint32_t k = blocks > 4 ? 4 : blocks;
-			struct ub_mp_ctrl_msg req, resp;
+		if (st->alloc_outstanding) {
+			/* An ALLOC is in flight.  Wait for either its
+			 * response or enough local RX frees; never block
+			 * only on the master.  If the response is late,
+			 * return -ENOENT with the request still outstanding;
+			 * the next call drains it and inserts the granted
+			 * blocks. */
+			unsigned waits;
+
+			for (waits = 0; waits < UB_MP_LOCAL_WAIT; waits++) {
+				pr = ub_mp_poll_resp(st);
+				if (pr != 0)
+					break;
+				rte_spinlock_lock(&st->state_lock);
+				if (st->local_free >= n) {
+					unsigned got = ub_mp_fill_local(st,
+							obj_table, n);
+
+					rte_spinlock_unlock(&st->state_lock);
+					rte_spinlock_unlock(&st->alloc_lock);
+					return got == n ? 0 : -EIO;
+				}
+				rte_spinlock_unlock(&st->state_lock);
+				if (__atomic_load_n(&st->stop,
+						    __ATOMIC_RELAXED)) {
+					rte_spinlock_unlock(&st->alloc_lock);
+					return -ESHUTDOWN;
+				}
+				rte_delay_us_sleep(10);
+			}
+			if (pr < 0) {
+				rte_spinlock_unlock(&st->alloc_lock);
+				return -EIO;
+			}
+			if (pr == 2) {
+				rte_spinlock_unlock(&st->alloc_lock);
+				return ub_mp_wait_local(st, obj_table, n);
+			}
+			if (pr == 1)
+				continue; /* blocks inserted; fill locally */
+			rte_spinlock_unlock(&st->alloc_lock);
+			return -ENOENT;
+		}
+
+		k = blocks > 4 ? 4 : blocks;
+		{
+			struct ub_mp_ctrl_msg req;
 			int rc;
 
 			memset(&req, 0, sizeof(req));
@@ -453,59 +563,8 @@ ub_mp_dequeue(struct rte_mempool *mp, void **obj_table, unsigned n)
 				rte_spinlock_unlock(&st->alloc_lock);
 				return rc;
 			}
-			rc = ub_mp_wait_resp(st, req.seq, &resp);
-			if (rc != 0) {
-				rte_spinlock_unlock(&st->alloc_lock);
-				return rc;
-			}
-			if (resp.status != UB_MEM_OK) {
-				unsigned i;
-
-				/* The master has no free block.  The local RX
-				 * may be about to recycle chunks into this
-				 * endpoint's free lists; wait for them instead
-				 * of returning immediately and re-requesting
-				 * the master.  With two TX threads this used
-				 * to become a 100k+/s ALLOC retry storm. */
-				rte_spinlock_unlock(&st->alloc_lock);
-				for (i = 0; i < UB_MP_LOCAL_WAIT; i++) {
-					unsigned got;
-
-					rte_spinlock_lock(&st->state_lock);
-					if (st->local_free >= n) {
-						got = ub_mp_fill_local(st,
-								obj_table, n);
-						rte_spinlock_unlock(
-							&st->state_lock);
-						return got == n ? 0 : -EIO;
-					}
-					rte_spinlock_unlock(&st->state_lock);
-					if (__atomic_load_n(&st->stop,
-							    __ATOMIC_RELAXED))
-						return -ESHUTDOWN;
-					rte_delay_us_sleep(10);
-				}
-				return -ENOENT;
-			}
-			if (resp.count != k) {
-				UB_MP_LOG(ERR, "short ALLOC response %u/%u",
-					  resp.count, k);
-				rte_spinlock_unlock(&st->alloc_lock);
-				return -EIO;
-			}
-			rte_spinlock_lock(&st->state_lock);
-			for (uint32_t i = 0; i < k; i++) {
-				rc = ub_mp_insert_block(st,
-					resp.u.alloc.blocks[i].owner,
-					resp.u.alloc.blocks[i].chunk_index);
-				if (rc != 0) {
-					rte_spinlock_unlock(&st->state_lock);
-					rte_spinlock_unlock(&st->alloc_lock);
-					return rc;
-				}
-			}
-			rte_spinlock_unlock(&st->state_lock);
-			blocks -= k;
+			st->outstanding_seq = req.seq;
+			st->alloc_outstanding = 1;
 		}
 	}
 }
@@ -1527,6 +1586,24 @@ rte_ub_mempool_fini(struct rte_mempool *mp)
 		if (cache != NULL)
 			rte_mempool_cache_flush(cache, mp);
 	}
+
+	/* A TX may have returned -ENOENT with an ALLOC response still
+	 * outstanding.  Drain it now (while the master can still answer)
+	 * so granted blocks are not lost and are returned by the loop
+	 * below. */
+	for (unsigned i = 0; i < 100 && st->alloc_outstanding; i++) {
+		rte_spinlock_lock(&st->alloc_lock);
+		if (ub_mp_poll_resp(st) != 0) {
+			rte_spinlock_unlock(&st->alloc_lock);
+			break;
+		}
+		rte_spinlock_unlock(&st->alloc_lock);
+		rte_delay_us_sleep(1000);
+	}
+	if (st->alloc_outstanding)
+		UB_MP_LOG(WARNING, "outstanding ALLOC at fini (seq=%u)",
+			  st->outstanding_seq);
+
 	if (st->is_master) {
 		__atomic_store_n(&st->stop, 1, __ATOMIC_RELEASE);
 		while (__atomic_load_n(&st->running, __ATOMIC_ACQUIRE))

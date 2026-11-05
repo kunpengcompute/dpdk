@@ -106,10 +106,14 @@
 ### 5.1 dequeue
 
 - `state_lock` 下先看本地：`local_free >= n` 时 `ub_mp_fill_local()` 直接从 `free_ids`（部分空闲 block）尾部取，取空了再取 `empty_ids`（本地空 block reserve）；每取一个 bit 是 O(1)，不再扫描 `active_ids`，所以耗时和 `nb_active` 无关。否则算 `need = n - local_free`、`blocks = ceil(need / SB)`，释放 `state_lock`。
-- 本地不够：拿 `alloc_lock`（one-outstanding），按 `count = min(4, blocks)` 分批；每批在 `req_lock` 下 enqueue 64B ALLOC，释放 `req_lock` 后 poll 自己的 response ring，校验 `seq`；同一时刻只有一个 outstanding，`seq` 每批递增。
-- 同一 pool 同时只有一个 ALLOC outstanding；其他 lcore 的 ALLOC 在 `alloc_lock` 上等待；FREE 走 `req_lock`，不受 ALLOC 等待影响。
-- 每批成功后先不碰 `obj_table`，但立刻在 `state_lock` 下把该批 block 插入 descriptors（避免后续批次失败时丢失已拿到的块）；所有批次结束再填 `obj_table`。任一批失败（all-or-nothing ENOMEM 或 `req_lock` 入 ring 超限）→ `obj_table` 一字不动，已插入的 block 留在 descriptors 作为本地 free；释放 `alloc_lock` 返回错误。
-- `UB_MEM_RETRY_MAX` 默认 **1000**，每次 `rte_pause()`；`cfg->retry_max` 可覆盖。**它只限制“把请求送进 request ring”**：`req_lock` 下 ring 满时最多重试 `retry_max` 次，仍满返回 `-EAGAIN`；请求一旦入 ring，等 response **不限时**（每次 `rte_pause` + 检查 stop），直到收到 `seq` 匹配的 response 或 stop → `-ESHUTDOWN`。master 回 ENOMEM → 先释放 `alloc_lock`，等待本地 `local_free` 达到 n（最多 `UB_MP_LOCAL_WAIT`（100）次、每次 10us sleep；ARM 上 `rte_pause` 只是 yield，不能当计时用）；本地 RX 的 free 可以把这次请求补上，超时才返回 `-ENOENT`，避免 100k+/s 的 master ALLOC 重试风暴。因为 response 不会因为超时被丢弃，不需要额外的 outstanding 状态/回收逻辑。
+- 本地不够：拿 `alloc_lock`（one-outstanding），按 `count = min(4, blocks)` 发 64B ALLOC，记录 `outstanding_seq`；同一时刻最多一个 ALLOC 在途。
+- TX **不会只等 master response**：等待期间同时 poll response ring 和本地 `local_free`。
+  - 本地 `local_free` 达到 n → 直接从本地 fill 并返回，ALLOC 继续 outstanding；下一次慢路径 poll 到 response 后把 master 授予的 block 插入本地（不会丢）。
+  - response 成功 → 插入 block，继续 fill。
+  - response ENOMEM → 清 outstanding，等待本地 free（`UB_MP_LOCAL_WAIT`（100）次、每次 10us sleep；ARM 上 `rte_pause` 只是 yield，不能当计时用）；本地补上就成功，否则返回 `-ENOENT`。
+  - response 迟到 → 返回 `-ENOENT` 但保留 outstanding；下一次调用先 drain，不会重复发 ALLOC，避免 100k+/s 的重试风暴。
+- `UB_MEM_RETRY_MAX` 默认 **1000**，每次 `rte_pause()`；`cfg->retry_max` 可覆盖。**它只限制“把请求送进 request ring”**：`req_lock` 下 ring 满时最多重试 `retry_max` 次，仍满返回 `-EAGAIN`。
+- `fini` 时会 drain 遗留的 outstanding response，避免 master 已授予的 block 丢失。
 - `run` 线程不能调用 `rte_mempool_get/put`（会在 `alloc_lock` 上自己等自己）。
 
 ### 5.2 enqueue（free）
