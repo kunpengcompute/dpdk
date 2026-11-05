@@ -27,6 +27,11 @@ RTE_LOG_REGISTER_DEFAULT(ub_mempool_ring_logtype, INFO);
  * mempool's private header, so repeat the small burst bound here. */
 #define UB_MPR_MAX_BURST 256U
 
+/* Aggressive RX fast path: copy this many payload bytes at the standard
+ * headroom offset before reading data_len, so the header stores have time
+ * to settle and the first payload read overlaps them. */
+#define UB_MPR_SPEC_COPY 128U
+
 /* 8B ring element:
  *
  *   bit 0 = 1: raw mbuf pointer.  The pointer is at least 8B aligned, so
@@ -396,8 +401,8 @@ rte_ub_mempool_ring_send_burst(struct rte_ub_mempool_ring *q,
  * instead of several scalar loads.  The source data_off is kept when it
  * fits in the raw data room, otherwise the payload moves to offset 0. */
 static struct rte_mbuf *
-ub_mpr_to_raw_one(struct rte_mempool *raw_mp, struct rte_mbuf *s,
-		  struct rte_mbuf **wire_next)
+ub_mpr_to_raw_one(struct rte_mempool *raw_mp, uint32_t src_room,
+		  struct rte_mbuf *s, struct rte_mbuf **wire_next)
 {
 	struct rte_mbuf *d;
 	uint16_t priv = rte_pktmbuf_priv_size(raw_mp);
@@ -406,6 +411,7 @@ ub_mpr_to_raw_one(struct rte_mempool *raw_mp, struct rte_mbuf *s,
 	char *src_buf;
 	uint32_t wire_off, data_off, data_len;
 	uint32_t hdr = (uint32_t)sizeof(*d) + priv;
+	uint32_t spec = 0;
 
 	if (rte_mempool_get(raw_mp, (void **)&d) < 0)
 		return NULL;
@@ -413,6 +419,20 @@ ub_mpr_to_raw_one(struct rte_mempool *raw_mp, struct rte_mbuf *s,
 	RTE_BUILD_BUG_ON(sizeof(struct rte_mbuf) % 64 != 0);
 
 	enc_copy64(d, s, (uint32_t)sizeof(*d));
+
+	/* Aggressive fast path: while the header stores are still settling,
+	 * copy the first 128B at the standard headroom offset.  The source
+	 * bound is conservative for any wire priv_size: the local priv_size
+	 * must leave HEADROOM + 128 bytes in the UB data room.  If the wire
+	 * data_off/priv_size differ, the copy is discarded and the normal
+	 * path re-copies the whole payload. */
+	if ((uint32_t)priv + RTE_PKTMBUF_HEADROOM + UB_MPR_SPEC_COPY <=
+	    src_room &&
+	    RTE_PKTMBUF_HEADROOM + UB_MPR_SPEC_COPY <= room) {
+		spec = UB_MPR_SPEC_COPY;
+		enc_copy64((char *)d + hdr + RTE_PKTMBUF_HEADROOM,
+			   (char *)s + hdr + RTE_PKTMBUF_HEADROOM, spec);
+	}
 
 	/* All geometry and the chain link below come from the local copy. */
 	wire_priv = d->priv_size;
@@ -435,10 +455,21 @@ ub_mpr_to_raw_one(struct rte_mempool *raw_mp, struct rte_mbuf *s,
 	if (copy_priv < priv)
 		memset((char *)d + sizeof(*d) + copy_priv, 0,
 		       priv - copy_priv);
-	if (data_len != 0)
-		enc_copy64((char *)d + hdr + data_off,
-			   src_buf + wire_off,
-			   RTE_ALIGN_CEIL(data_len, 64));
+
+	if (data_len != 0) {
+		if (spec != 0 && wire_priv == priv &&
+		    wire_off == RTE_PKTMBUF_HEADROOM &&
+		    data_off == RTE_PKTMBUF_HEADROOM) {
+			if (data_len > spec)
+				enc_copy64((char *)d + hdr + data_off + spec,
+					   (char *)s + hdr + wire_off + spec,
+					   RTE_ALIGN_CEIL(data_len - spec, 64));
+		} else {
+			enc_copy64((char *)d + hdr + data_off,
+				   src_buf + wire_off,
+				   RTE_ALIGN_CEIL(data_len, 64));
+		}
+	}
 
 	d->buf_addr = (char *)d + hdr;
 	rte_mbuf_iova_set(d, rte_mempool_virt2iova(d) + hdr);
@@ -456,14 +487,16 @@ ub_mpr_to_raw_one(struct rte_mempool *raw_mp, struct rte_mbuf *s,
 /* Convert a UB mbuf chain into a raw chain.  On failure the partial raw
  * chain is freed and NULL is returned; the source chain stays intact. */
 static struct rte_mbuf *
-ub_mpr_to_raw(struct rte_mempool *raw_mp, struct rte_mbuf *src)
+ub_mpr_to_raw(struct rte_mempool *raw_mp, uint32_t src_room,
+	      struct rte_mbuf *src)
 {
 	struct rte_mbuf *head = NULL, *tail = NULL;
 	struct rte_mbuf *s = src;
 
 	while (s != NULL) {
 		struct rte_mbuf *wire_next;
-		struct rte_mbuf *d = ub_mpr_to_raw_one(raw_mp, s, &wire_next);
+		struct rte_mbuf *d = ub_mpr_to_raw_one(raw_mp, src_room, s,
+						      &wire_next);
 
 		if (d == NULL)
 			goto fail;
@@ -514,6 +547,7 @@ ub_mpr_mix_chain(struct rte_mempool *ub_mp, struct rte_mempool *raw_mp,
 	struct rte_mbuf *out[UB_MPR_MAX_CHAIN_SEGS];
 	struct rte_mbuf *segs[UB_MPR_MAX_CHAIN_SEGS];
 	uint64_t remote = 0;
+	uint32_t src_room = rte_pktmbuf_data_room_size(ub_mp);
 	uint32_t n = 0;
 	struct rte_mbuf *s = src;
 
@@ -527,7 +561,7 @@ ub_mpr_mix_chain(struct rte_mempool *ub_mp, struct rte_mempool *raw_mp,
 			for (uint32_t i = 0; i < n; i++)
 				if (remote & (1ULL << i))
 					rte_pktmbuf_free_seg(out[i]);
-			out[0] = ub_mpr_to_raw(raw_mp, src);
+			out[0] = ub_mpr_to_raw(raw_mp, src_room, src);
 			if (out[0] != NULL)
 				rte_pktmbuf_free(src);
 			return out[0];
@@ -557,7 +591,7 @@ ub_mpr_mix_chain(struct rte_mempool *ub_mp, struct rte_mempool *raw_mp,
 			continue;
 		}
 
-		d = ub_mpr_to_raw_one(raw_mp, s, &next);
+		d = ub_mpr_to_raw_one(raw_mp, src_room, s, &next);
 		if (d == NULL) {
 			for (uint32_t i = 0; i < n; i++)
 				if (remote & (1ULL << i))
