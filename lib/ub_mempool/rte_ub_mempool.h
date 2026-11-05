@@ -147,18 +147,39 @@ uint32_t rte_ub_mempool_get_nb_endpoints(struct rte_mempool *mp);
 int rte_ub_mempool_obj_is_local(struct rte_mempool *mp, const void *obj);
 
 /**
- * Check whether an object belongs to this ub_mempool, local or remote.
+ * Encode a UB chunk object as {owner, chunk}.
  *
- * This is a pure address-range check: unlike reading obj->pool, it does
- * not dereference the object, which matters for remote, non-cacheable
- * chunks on the receive path.
+ * The body pointer is pure address arithmetic: it does not read the chunk
+ * header or the mbuf.  This is what a packed ring element stores, so the
+ * receiver can classify the packet and find its node without touching
+ * remote memory.
  *
- * @param mp  ub_mempool that owns the object.
- * @param obj object pointer to test.
- * @return 1 if @p obj is a chunk of @p mp, 0 otherwise (or if an argument
- *         is invalid, in which case rte_errno is EINVAL).
+ * @param mp     ub_mempool that owns the object.
+ * @param obj    object pointer previously returned by the pool.
+ * @param owner  output provider index.
+ * @param chunk  output chunk index within that provider.
+ * @return 0 on success, -1 if @p obj is not a chunk of @p mp (no errno is
+ *         set; the caller may treat it as a non-UB object), -EINVAL with
+ *         rte_errno=EINVAL if an argument is invalid.
  */
-int rte_ub_mempool_obj_is_ub(struct rte_mempool *mp, const void *obj);
+int rte_ub_mempool_obj_chunk(struct rte_mempool *mp, const void *obj,
+			     uint8_t *owner, uint32_t *chunk);
+
+/**
+ * Resolve {owner, chunk} to the mbuf pointer in this process's mapping.
+ *
+ * @return the object pointer, or NULL with rte_errno=EINVAL if the
+ *         provider/chunk is out of range.
+ */
+void *rte_ub_mempool_chunk_obj(struct rte_mempool *mp, uint8_t owner,
+			       uint32_t chunk);
+
+/**
+ * Check whether a provider runs on this physical node.
+ *
+ * @return 1 if local, 0 if remote or invalid (rte_errno=EINVAL).
+ */
+int rte_ub_mempool_owner_is_local(struct rte_mempool *mp, uint8_t owner);
 
 /** Local allocator counters, useful for debugging and telemetry. */
 struct rte_ub_mempool_stats {

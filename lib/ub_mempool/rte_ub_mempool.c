@@ -1279,16 +1279,67 @@ rte_ub_mempool_obj_is_local(struct rte_mempool *mp, const void *obj)
 }
 
 int
-rte_ub_mempool_obj_is_ub(struct rte_mempool *mp, const void *obj)
+rte_ub_mempool_obj_chunk(struct rte_mempool *mp, const void *obj,
+			 uint8_t *owner, uint32_t *chunk)
+{
+	struct ub_mp_state *st;
+	uintptr_t start;
+	uint64_t off;
+	uint32_t stride;
+	int o;
+
+	if (mp == NULL || mp->pool_data == NULL || obj == NULL ||
+	    owner == NULL || chunk == NULL) {
+		rte_errno = EINVAL;
+		return -EINVAL;
+	}
+	st = mp->pool_data;
+	o = ub_mp_obj_owner(st, obj);
+	if (o < 0)
+		return -1;
+	start = (uintptr_t)st->eps[o].shm_base + st->eps[o].chunk_base;
+	off = (uintptr_t)obj - UB_DSM_CHUNK_HDR_SIZE - start;
+	stride = st->eps[o].chunk_stride;
+	if (stride == 0 || off % stride != 0)
+		return -1;
+	*owner = (uint8_t)o;
+	*chunk = (uint32_t)(off / stride);
+	return 0;
+}
+
+void *
+rte_ub_mempool_chunk_obj(struct rte_mempool *mp, uint8_t owner, uint32_t chunk)
 {
 	struct ub_mp_state *st;
 
-	if (mp == NULL || mp->pool_data == NULL || obj == NULL) {
+	if (mp == NULL || mp->pool_data == NULL) {
+		rte_errno = EINVAL;
+		return NULL;
+	}
+	st = mp->pool_data;
+	if (owner >= st->nb_providers ||
+	    chunk >= st->eps[owner].chunk_count) {
+		rte_errno = EINVAL;
+		return NULL;
+	}
+	return ub_mp_chunk_ptr(st, owner, chunk);
+}
+
+int
+rte_ub_mempool_owner_is_local(struct rte_mempool *mp, uint8_t owner)
+{
+	struct ub_mp_state *st;
+
+	if (mp == NULL || mp->pool_data == NULL) {
 		rte_errno = EINVAL;
 		return 0;
 	}
 	st = mp->pool_data;
-	return ub_mp_obj_owner(st, obj) >= 0;
+	if (owner >= st->nb_providers) {
+		rte_errno = EINVAL;
+		return 0;
+	}
+	return st->eps[owner].local != 0;
 }
 
 int

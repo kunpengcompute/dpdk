@@ -12,6 +12,7 @@
 #include <rte_mbuf.h>
 #include <rte_mempool.h>
 #include <rte_ring.h>
+#include <rte_ring_elem.h>
 
 #include <rte_ub_mempool.h>
 #include <rte_ub_mempool_ring.h>
@@ -25,6 +26,57 @@ RTE_LOG_REGISTER_DEFAULT(ub_mempool_ring_logtype, INFO);
 /* Keep in sync with rte_ub_mempool.h: the ring does not include the
  * mempool's private header, so repeat the small burst bound here. */
 #define UB_MPR_MAX_BURST 256U
+
+/* 8B ring element:
+ *
+ *   bit 0 = 1: raw mbuf pointer.  The pointer is at least 8B aligned, so
+ *              bit 0 is free for the tag; clear it to recover the pointer.
+ *   bit 0 = 0: packed UB chunk.  bits 1..55 hold the chunk index and
+ *              bits 56..63 hold the provider/owner index.
+ *
+ * The UB form is location-independent: the receiver resolves {owner, chunk}
+ * through its own mapping and immediately knows whether the provider is
+ * local, without reading m->pool or walking provider ranges.
+ */
+#define UB_MPR_ELEM_RAW       1ULL
+#define UB_MPR_ELEM_CHUNK_BITS 55U
+#define UB_MPR_ELEM_CHUNK_MASK ((1ULL << UB_MPR_ELEM_CHUNK_BITS) - 1ULL)
+
+static inline uint64_t
+ub_mpr_pack_raw(const struct rte_mbuf *m)
+{
+	return (uint64_t)(uintptr_t)m | UB_MPR_ELEM_RAW;
+}
+
+static inline uint64_t
+ub_mpr_pack_ub(uint8_t owner, uint32_t chunk)
+{
+	return ((uint64_t)owner << 56) | ((uint64_t)chunk << 1);
+}
+
+static inline int
+ub_mpr_elem_is_raw(uint64_t elem)
+{
+	return (elem & UB_MPR_ELEM_RAW) != 0;
+}
+
+static inline struct rte_mbuf *
+ub_mpr_unpack_raw(uint64_t elem)
+{
+	return (struct rte_mbuf *)(uintptr_t)(elem & ~UB_MPR_ELEM_RAW);
+}
+
+static inline uint8_t
+ub_mpr_elem_owner(uint64_t elem)
+{
+	return (uint8_t)(elem >> 56);
+}
+
+static inline uint32_t
+ub_mpr_elem_chunk(uint64_t elem)
+{
+	return (uint32_t)((elem >> 1) & UB_MPR_ELEM_CHUNK_MASK);
+}
 
 struct rte_ub_mempool_ring {
 	struct rte_ring *ring;
@@ -49,8 +101,9 @@ rte_ub_mempool_ring_create(struct rte_mempool *mp,
 		rte_errno = EINVAL;
 		return NULL;
 	}
-	ring = rte_ring_create(cfg->name, cfg->depth, cfg->socket_id,
-			       RING_F_SP_ENQ | RING_F_SC_DEQ);
+	ring = rte_ring_create_elem(cfg->name, sizeof(uint64_t), cfg->depth,
+				    cfg->socket_id,
+				    RING_F_SP_ENQ | RING_F_SC_DEQ);
 	if (ring == NULL)
 		return NULL;
 	q = rte_zmalloc_socket("ub_mempool_ring", sizeof(*q),
@@ -234,11 +287,10 @@ ub_mpr_copy_chain(struct rte_mempool *mp, struct rte_mbuf *src,
  * from the unrolled ring code.  One extra call per burst is noise
  * compared with the copy. */
 static __rte_noinline uint16_t
-ub_mpr_enqueue(struct rte_ring *ring, struct rte_mbuf *const *objs,
-	       uint16_t n)
+ub_mpr_enqueue(struct rte_ring *ring, const uint64_t *elems, uint16_t n)
 {
-	return (uint16_t)rte_ring_enqueue_burst(ring, (void *const *)objs, n,
-						NULL);
+	return (uint16_t)rte_ring_enqueue_burst_elem(ring, elems,
+						     sizeof(*elems), n, NULL);
 }
 
 /* Rate-limited: send_burst returns short when conversion stops at the
@@ -271,7 +323,10 @@ rte_ub_mempool_ring_send_burst(struct rte_ub_mempool_ring *q,
 {
 	struct rte_mbuf *out[UB_MPR_MAX_BURST];
 	struct rte_mbuf *orig[UB_MPR_MAX_BURST];
+	uint64_t elems[UB_MPR_MAX_BURST];
 	uint16_t priv, room, m, cvt_n;
+	uint8_t owner;
+	uint32_t chunk;
 
 	if (q == NULL || mbufs == NULL || n == 0)
 		return 0;
@@ -287,7 +342,14 @@ rte_ub_mempool_ring_send_burst(struct rte_ub_mempool_ring *q,
 		}
 	}
 	if (!copy) {
-		m = ub_mpr_enqueue(q->ring, mbufs, n);
+		for (uint16_t i = 0; i < n; i++) {
+			if (rte_ub_mempool_obj_chunk(q->mp, mbufs[i],
+						     &owner, &chunk) == 0)
+				elems[i] = ub_mpr_pack_ub(owner, chunk);
+			else
+				elems[i] = ub_mpr_pack_raw(mbufs[i]);
+		}
+		m = ub_mpr_enqueue(q->ring, elems, n);
 		if (m != n)
 			ub_mpr_log_short_send(n, m, n);
 		return m;
@@ -305,11 +367,16 @@ rte_ub_mempool_ring_send_burst(struct rte_ub_mempool_ring *q,
 
 		if (dst == NULL)
 			break;
+		if (rte_ub_mempool_obj_chunk(q->mp, dst, &owner, &chunk) != 0) {
+			rte_pktmbuf_free(dst);
+			break;
+		}
 		orig[cvt_n] = mbufs[i];
 		out[cvt_n] = dst;
+		elems[cvt_n] = ub_mpr_pack_ub(owner, chunk);
 		cvt_n++;
 	}
-	m = cvt_n != 0 ? ub_mpr_enqueue(q->ring, out, cvt_n) : 0;
+	m = cvt_n != 0 ? ub_mpr_enqueue(q->ring, elems, cvt_n) : 0;
 	for (uint16_t i = 0; i < cvt_n; i++) {
 		if (i < m)
 			rte_pktmbuf_free(orig[i]);
@@ -442,7 +509,7 @@ ub_mpr_log_no_raw(void)
  * the original UB chain back unchanged. */
 static struct rte_mbuf *
 ub_mpr_mix_chain(struct rte_mempool *ub_mp, struct rte_mempool *raw_mp,
-		 struct rte_mbuf *src)
+		 struct rte_mbuf *src, int head_local)
 {
 	struct rte_mbuf *out[UB_MPR_MAX_CHAIN_SEGS];
 	struct rte_mbuf *segs[UB_MPR_MAX_CHAIN_SEGS];
@@ -452,6 +519,7 @@ ub_mpr_mix_chain(struct rte_mempool *ub_mp, struct rte_mempool *raw_mp,
 
 	while (s != NULL) {
 		struct rte_mbuf *next, *d;
+		int local;
 
 		if (n == UB_MPR_MAX_CHAIN_SEGS) {
 			/* Too long for the mixed path: undo the temporary
@@ -466,7 +534,24 @@ ub_mpr_mix_chain(struct rte_mempool *ub_mp, struct rte_mempool *raw_mp,
 		}
 
 		segs[n] = s;
-		if (rte_ub_mempool_obj_is_local(ub_mp, s)) {
+		/* The ring element already told us the head's owner.  Only
+		 * child segments need the range walk.  A non-UB child (raw
+		 * mbuf from a copy=false chain) passes through unchanged. */
+		if (n == 0) {
+			local = head_local;
+		} else {
+			uint8_t owner;
+			uint32_t chunk;
+
+			if (rte_ub_mempool_obj_chunk(ub_mp, s, &owner,
+						     &chunk) != 0) {
+				out[n++] = s;
+				s = s->next;
+				continue;
+			}
+			local = rte_ub_mempool_owner_is_local(ub_mp, owner);
+		}
+		if (local) {
 			out[n++] = s;
 			s = s->next;
 			continue;
@@ -504,12 +589,15 @@ uint16_t
 rte_ub_mempool_ring_recv_burst(struct rte_ub_mempool_ring *q,
 			       struct rte_mbuf **mbufs, uint16_t max)
 {
+	uint64_t elems[UB_MPR_MAX_BURST];
 	uint16_t n, out;
 
 	if (q == NULL || mbufs == NULL || max == 0)
 		return 0;
-	n = (uint16_t)rte_ring_dequeue_burst(q->ring, (void **)mbufs, max,
-					     NULL);
+	if (max > UB_MPR_MAX_BURST)
+		max = UB_MPR_MAX_BURST;
+	n = (uint16_t)rte_ring_dequeue_burst_elem(q->ring, elems,
+						  sizeof(elems[0]), max, NULL);
 	if (n == 0) {
 		/* The DPDK per-lcore cache can hide up to flushthresh-1
 		 * freed UB objects.  If the ring is empty, the producer may
@@ -523,24 +611,38 @@ rte_ub_mempool_ring_recv_burst(struct rte_ub_mempool_ring *q,
 			rte_mempool_cache_flush(cache, q->mp);
 		return 0;
 	}
-	if (q->raw_mp == NULL)
-		return n;
 
 	out = 0;
 	for (uint16_t i = 0; i < n; i++) {
-		struct rte_mbuf *m = mbufs[i];
-		struct rte_mbuf *r;
+		struct rte_mbuf *m, *r;
+		uint8_t owner;
+		int local;
 
-		/* Only objects inside one of this pool's provider ranges are
-		 * UB chunks.  The range check is local; it avoids reading
-		 * m->pool from remote (non-cacheable) memory just to classify
-		 * the packet.  Everything else (raw mbufs, other pools)
-		 * passes through untouched. */
-		if (!rte_ub_mempool_obj_is_ub(q->mp, m)) {
+		if (ub_mpr_elem_is_raw(elems[i])) {
+			mbufs[out++] = ub_mpr_unpack_raw(elems[i]);
+			continue;
+		}
+
+		owner = ub_mpr_elem_owner(elems[i]);
+		m = rte_ub_mempool_chunk_obj(q->mp, owner,
+					     ub_mpr_elem_chunk(elems[i]));
+		if (m == NULL) {
+			UB_MPR_LOG(WARNING, "invalid ring element owner=%u "
+				   "chunk=%u", owner,
+				   ub_mpr_elem_chunk(elems[i]));
+			continue;
+		}
+		if (q->raw_mp == NULL) {
 			mbufs[out++] = m;
 			continue;
 		}
-		r = ub_mpr_mix_chain(q->mp, q->raw_mp, m);
+
+		local = rte_ub_mempool_owner_is_local(q->mp, owner);
+		if (local && m->next == NULL) {
+			mbufs[out++] = m;
+			continue;
+		}
+		r = ub_mpr_mix_chain(q->mp, q->raw_mp, m, local);
 		if (r == NULL) {
 			ub_mpr_log_no_raw();
 			r = m;

@@ -6,7 +6,9 @@ DPDK_25 {
 	rte_ub_mempool_get_endpoint_index;
 	rte_ub_mempool_get_nb_endpoints;
 	rte_ub_mempool_obj_is_local;
-	rte_ub_mempool_obj_is_ub;
+	rte_ub_mempool_obj_chunk;
+	rte_ub_mempool_chunk_obj;
+	rte_ub_mempool_owner_is_local;
 	rte_ub_mempool_get_stats;
 	rte_ub_mempool_stop;
 	rte_ub_mempool_run;

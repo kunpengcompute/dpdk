@@ -6,14 +6,18 @@
 /**
  * @file
  *
- * ub_mempool_ring: a process-local SPSC ring carrying mbuf pointers.
- * The producer either forwards raw mbufs as-is (copy=false) or copies
- * their contents into ub_mempool chunks (copy=true).  The consumer can
- * either receive those mbufs directly or, when a raw pool is passed to
- * rte_ub_mempool_ring_create(), convert UB segments whose chunks live on
- * another physical node back into raw mbufs from that pool.  UB segments
- * owned by a provider on this node are kept as-is, so a returned chain may
- * mix UB and raw segments.  Either way m->pool routes the final free.
+ * ub_mempool_ring: a process-local SPSC ring carrying 8B tagged elements.
+ * An element is either a raw mbuf pointer (tag bit set) or a packed
+ * {provider, chunk} pair for a UB mbuf (tag bit clear).  The packed form
+ * lets the consumer identify raw vs UB and the owning node without reading
+ * m->pool or walking provider address ranges.  The producer either forwards
+ * raw mbufs as-is (copy=false) or copies their contents into ub_mempool
+ * chunks (copy=true).  The consumer can either receive those mbufs directly
+ * or, when a raw pool is passed to rte_ub_mempool_ring_create(), convert UB
+ * segments whose chunks live on another physical node back into raw mbufs
+ * from that pool.  UB segments owned by a provider on this node are kept
+ * as-is, so a returned chain may mix UB and raw segments.  Either way
+ * m->pool routes the final free.
  *
  * The application owns the producer and consumer threads.  One ring has
  * exactly one producer and one consumer.

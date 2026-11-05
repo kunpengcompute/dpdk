@@ -32,8 +32,8 @@
 
 - `ub mempool` 对上暴露**标准 `struct rte_mempool *`**；应用用 `rte_mempool_get/put/avail_count`。
 - `ub mempool` 把 `ub_dsm` 完全包在内部：应用不包含 `rte_ub_dsm.h`、不持有 DSM handle、不调用任何 `rte_ub_dsm_*`。`rte_ub_mempool_create(const struct rte_ub_mempool_cfg *cfg)` 内部完成 provider init、phase 2 和 pool 创建；`rte_ub_mempool_fini(mp)` 在释放 pool 后释放 DSM。
-- `rte_ub_mempool_is_master(mp)`、`rte_ub_mempool_get_endpoint_index(mp)`、`rte_ub_mempool_get_nb_endpoints(mp)`、`rte_ub_mempool_obj_is_local(mp, obj)`、`rte_ub_mempool_obj_is_ub(mp, obj)`、`rte_ub_mempool_run(mp)`、`rte_ub_mempool_fini(mp)` 都拿 `mp`。
-- `ub mempool ring`：`rte_ub_mempool_ring_create(ub_mp, raw_mp, cfg)` 内部 `rte_ring_create` 创建 8B ring 并封装；`send_burst(q, mbufs, n, copy)`、`recv_burst(q, mbufs, max)`、`rte_ub_mempool_ring_destroy(q)`。应用管理 producer/consumer 线程；库拥有 ring/handle 生命周期，**不拥有线程**。
+- `rte_ub_mempool_is_master(mp)`、`rte_ub_mempool_get_endpoint_index(mp)`、`rte_ub_mempool_get_nb_endpoints(mp)`、`rte_ub_mempool_obj_is_local(mp, obj)`、`rte_ub_mempool_obj_chunk(mp, obj, &owner, &chunk)`、`rte_ub_mempool_chunk_obj(mp, owner, chunk)`、`rte_ub_mempool_owner_is_local(mp, owner)`、`rte_ub_mempool_run(mp)`、`rte_ub_mempool_fini(mp)` 都拿 `mp`。
+- `ub mempool ring`：`rte_ub_mempool_ring_create(ub_mp, raw_mp, cfg)` 内部 `rte_ring_create_elem` 创建 8B 元素 ring 并封装；`send_burst(q, mbufs, n, copy)`、`recv_burst(q, mbufs, max)`、`rte_ub_mempool_ring_destroy(q)`。应用管理 producer/consumer 线程；库拥有 ring/handle 生命周期，**不拥有线程**。
   ```c
   struct rte_ub_mempool_ring_cfg {
       const char *name;   /* required, unique */
@@ -190,21 +190,24 @@ struct ub_ctrl_msg {
 
 ## 8. Data ring / ub mempool ring
 
-- 单进程内（一节点一进程），**不是** primary/secondary 跨进程；ring 是普通 8B `rte_ring`，存 `struct rte_mbuf *`（raw DPDK mbuf 或 UB memchunk mbuf 指针）；同进程指针有效；**不做 packed / enc / dec**。
-- SPSC；单向；应用建 producer/consumer 线程；库 `rte_ub_mempool_ring_create` 内部 `rte_ring_create(name, depth, socket, RING_F_SP_ENQ | RING_F_SC_DEQ)` 并封装；`destroy` 释放 ring/handle；库不拥有线程。
+- 单进程内（一节点一进程），**不是** primary/secondary 跨进程；ring 是 8B 元素的 `rte_ring`（`rte_ring_create_elem`），元素是自定义 tagged 格式：
+  - bit 0 = 1：raw mbuf 指针；bit 0 清零后还原（mbuf 至少 8B 对齐，bit 0 空闲）。
+  - bit 0 = 0：packed UB chunk；bits 1..55 = chunk index，bits 56..63 = provider/owner index。
+  - 接收端由 tag 直接判断 raw/UB，由 owner 直接判断本节点/远端，不需要读 `m->pool`，也不需要扫描 provider 地址区间。UB 元素与地址无关，接收端用自己的 mapping 还原。
+- SPSC；单向；应用建 producer/consumer 线程；库 `rte_ub_mempool_ring_create` 内部 `rte_ring_create_elem(name, sizeof(uint64_t), depth, socket, RING_F_SP_ENQ | RING_F_SC_DEQ)` 并封装；`destroy` 释放 ring/handle；库不拥有线程。
 - `send_burst(q, mbufs, n, copy)`：
-  - `copy=false`：按原样入队（raw 或 UB head）；所有权转移给接收端。
+  - `copy=false`：raw 输入打 raw tag；UB 输入用 `rte_ub_mempool_obj_chunk()` 打包 `{owner, chunk}`；所有权转移给接收端。
   - `copy=true`：**无论输入是 raw 还是 UB，都复制到新的 UB chunk**；入队的 m 个输入中，复制成功的原件（raw 或 UB）由库 `rte_pktmbuf_free`。
   - 拷贝实现参考 `ub_ring` 的 `enc()`：`rte_ub_mempool_ring_cfg.use_headroom` 决定拷贝方式。为 1 时用 `enc_copy64` 一次性拷贝 **hdr + priv + headroom + data**，长度在拷贝前按 64B 向上取整；为 0 时分两段拷贝 **hdr + priv** 和 **data**（跳过 headroom gap），长度同样 64B 向上取整。两种方式 wire layout 相同（`data_off` 保留）。
   - 同样采用 `enc()` 的“先改源、后拷贝、再还原”做法：在本地 raw mbuf 的 header 上先写好目的端字段（`buf_addr` 指向 UB chunk、`buf_iova = RTE_BAD_IOVA`、`pool = ub_mp`、`buf_len`、`next`、`shinfo = NULL`、`refcnt = 1`），然后 `enc_copy64` 一次拷到 UB chunk，最后按字段还原源 mbuf（只备份这 7 个字段，不再整体拷贝 `struct rte_mbuf`）。`priv_size` 由前置校验保证与池一致，indirect/external 由前置校验直接拒绝，因此不再二次改写。这样 UB chunk 的 header 拷贝后即为最终值，不再对远端 chunk 做二次字段写入（也避免对 NC 内存做原子/读改写）。源必须是 priv_size 与池一致的普通 direct mbuf；indirect / external / priv 不一致直接返回失败，不做分段回退。
   - **mbuf 链**：递归从链尾往前拷贝，先得到 UB child，再把 child 指针临时写入父 raw mbuf 的 `next` 后整体拷贝，父 header 的 `next` 无需二次写入；`pkt_len`/`nb_segs`/每段 `data_len` 按源链拷贝；间接 mbuf 不支持。
   - **部分转换失败**：从第一个 `ub_mpr_copy_chain()` 失败开始**停止转换**；只把失败前成功转换的 UB 拷贝按输入顺序入队（返回 m）。失败点及后续原件**不入队**，留在调用者；已准备但未入队的 UB 拷贝由库 free；**不回退到 raw**。
-  - 不调用 `rte_ring_free_count`；直接 `rte_ring_enqueue_burst`，返回实际入队 m；**只消费入队的 m 个**；n-m 的输入（转换失败点及之后、或 ring 满未入队）留在调用者；已准备但未入队的 UB 拷贝由库 free。`m < n` 时限频告警，区分“转换失败”和“ring 入队不足”。
-- `recv_burst(q, mbufs, max)`：`rte_ring_dequeue_burst` 最多 max；返回 m；mbuf head 所有权给应用；应用 `rte_pktmbuf_free`/`rte_pktmbuf_free_bulk`；`m->pool` 路由 raw/UB；链式 `next` 本地；无 dec。
+  - 不调用 `rte_ring_free_count`；直接 `rte_ring_enqueue_burst_elem`，返回实际入队 m；**只消费入队的 m 个**；n-m 的输入（转换失败点及之后、或 ring 满未入队）留在调用者；已准备但未入队的 UB 拷贝由库 free。`m < n` 时限频告警，区分“转换失败”和“ring 入队不足”。copy=true 的每个新 UB 头用 `rte_ub_mempool_obj_chunk()` 打包；链的 `next` 仍是同进程内指针。
+- `recv_burst(q, mbufs, max)`：`rte_ring_dequeue_burst_elem` 最多 max（内部上限 256）；按 tag 解码：raw 直接还原指针；UB 用 `rte_ub_mempool_chunk_obj()` 还原。本节点且单段直接交付；远端或带链的走 `mix_chain`。mbuf head 所有权给应用；应用 `rte_pktmbuf_free`/`rte_pktmbuf_free_bulk`；`m->pool` 路由 raw/UB；链式 `next` 本地。
 - **ring 空时 flush RX 的 UB mempool cache**：DPDK per-lcore cache 最多可以隐藏 `flushthresh-1` 个已释放对象；TX 的 cache refill 需要一整批。如果 ring 已经空了而 RX cache 里还压着 64~93 个 UB 对象，TX 会看不到它们并向 master 反复 ALLOC/ENOMEM。`recv_burst` 在 dequeue 返回 0 时调用 `rte_mempool_cache_flush()`，把这些对象立即交给共享 free list，打断 TX/RX 互相等待。
-- `rte_ub_mempool_ring_create(ub_mp, raw_mp, cfg)`：`ub_mp` 是 UB mempool，`raw_mp` 是 **RX raw mempool**（每 ring 一个，启用 cache，可为 NULL 关闭转换）。`recv_burst` 出队后，逐 segment 处理属于 `ub_mp` 的 UB 链：属于**本物理节点** provider 的 segment 原样保留（零拷贝，应用直接读）；其他节点的 segment 从 `raw_mp` 取一个 raw mbuf，拷贝 header + priv + data（`data_off` 放不下时移到 0），并释放对应的源 UB segment。最终返回的链**可以是 UB/raw 混合链**，每段的 `m->pool` 负责释放路由；非 UB mbuf 原样返回。raw pool 暂时为空时返回原 UB 链并限频告警，不丢包。
-- **远端 RX 避免额外的 NC 读**：`recv_burst` 用 `rte_ub_mempool_obj_is_ub()` 做纯地址范围判断，不再读远端 mbuf 的 `m->pool`；`mix_chain` 对远端源 segment 直接 `rte_mempool_put(q->mp, s)`，不走 `rte_pktmbuf_free_seg()`（后者会从远端 header 读 `refcnt` / `pool`）；`ub_mp_free_prepare()` 也从 provider 地址区间推导 owner/chunk，不再读 64B ownership header。这样每个远端包只剩 header + payload 两次块拷贝，和 `ub_ring` 的 `dec_copy_one()` 同量级。`ub_ring` 另外用 dummy pool + drain worker 批量归还，ub_mpr 则由 DPDK per-lcore cache 批量 enqueue。
-- **本地节点判定与 `ub_ring` 的 `dec()` 一致**：mempool init 时缓存每个 provider 的 `local` 标志（`node_name` 与本 endpoint 的 `node_name` 相同即为本地，允许同一物理节点有多个 endpoint）；`rte_ub_mempool_obj_is_local()` 先用 provider 地址区间找到 owner，再查该标志。整个过程只做指针运算，不读 chunk header / mbuf header，避免 NC 访问。`recv_burst` 对每个 segment 单独判定，因此同一条链里本地段和远端段可以分别处理。
+- `rte_ub_mempool_ring_create(ub_mp, raw_mp, cfg)`：`ub_mp` 是 UB mempool，`raw_mp` 是 **RX raw mempool**（每 ring 一个，启用 cache，可为 NULL 关闭转换）。`recv_burst` 出队后，raw 元素直接返回；UB 元素先由 `{owner, chunk}` 还原头指针，再逐 segment 处理：属于**本物理节点** provider 的 segment 原样保留（零拷贝，应用直接读）；其他节点的 segment 从 `raw_mp` 取一个 raw mbuf，拷贝 header + priv + data（`data_off` 放不下时移到 0），并释放对应的源 UB segment。最终返回的链**可以是 UB/raw 混合链**，每段的 `m->pool` 负责释放路由；非 UB mbuf 原样返回。raw pool 暂时为空时返回原 UB 链并限频告警，不丢包。
+- **远端 RX 避免额外的 NC 读**：ring 元素自带 raw/UB tag 和 owner，`recv_burst` 不再读 `m->pool`，也不再扫描 provider 地址区间来判断类型；`mix_chain` 对远端源 segment 直接 `rte_mempool_put(q->mp, s)`，不走 `rte_pktmbuf_free_seg()`（后者会从远端 header 读 `refcnt` / `pool`）；`ub_mp_free_prepare()` 也从 provider 地址区间推导 owner/chunk，不再读 64B ownership header。这样每个远端包只剩 header + payload 两次块拷贝，和 `ub_ring` 的 `dec_copy_one()` 同量级。`ub_ring` 另外用 dummy pool + drain worker 批量归还，ub_mpr 则由 DPDK per-lcore cache 批量 enqueue。
+- **本地节点判定**：mempool init 时缓存每个 provider 的 `local` 标志（`node_name` 与本 endpoint 的 `node_name` 相同即为本地，允许同一物理节点有多个 endpoint）。头部 UB 元素的 owner 直接查 `local`；链的子 segment 仍用 `rte_ub_mempool_obj_is_local()` 做地址区间判断。整个过程只做本地指针/数组访问，不读 chunk header / mbuf header，避免 NC 访问。
 - **与 UB 内存之间的拷贝统一走 `enc_copy64`**：发送侧的 header/priv/data、接收侧 UB→raw 的 header/priv/data 都用 `enc_copy64`，长度按 64B 向上取整；`to_raw` 的 priv 尾部仍用 `memset` 清零。这样 AArch64 上使用 paired NEON load/store，其他架构由 `enc_copy64` 回退到 `memcpy`，调用点不再直接写 `memcpy`。
 - **RX 先本地化 header 再读字段**：`to_raw` 先 `enc_copy64` 把 128B fixed header 拷到本地 raw mbuf，然后从本地副本读 `priv_size` / `data_off` / `data_len` / `buf_addr` / `next`；payload 源地址用本地副本里的 `buf_addr + data_off`，链式遍历也用本地副本里的 `next` 前进。这样热路径只对 UB 内存做 header/priv/payload 块拷贝，不再逐个 scalar 读 UB 字段。
 - 手工拷贝字段（最终版）：
@@ -241,8 +244,8 @@ struct ub_ctrl_msg {
 | 早期决定 | 最终决定 |
 |---|---|
 | 一节点 provider + user 两进程 | **一节点一进程 provider-only** |
-| 数据 ring 16B struct / packed `{pi,offset}` / enc-dec / 跨服务器 transport | **8B 标准 `rte_ring` 存 mbuf 指针，同进程两线程，无 enc/dec** |
-| `rte_ring_create_elem` 16B 数据 ring | **标准 `rte_ring_create` 8B**；控制 ring 64B 走 `ub_dsm` |
+| 数据 ring 16B struct / packed `{pi,offset}` / enc-dec / 跨服务器 transport | **8B `rte_ring_create_elem` tagged 元素：raw tag 或 packed `{owner, chunk}`；同进程两线程** |
+| `rte_ring_create_elem` 16B 数据 ring | **8B 元素数据 ring；控制 ring 64B 走 `ub_dsm`** |
 | 物理共享 `struct rte_mempool` + primary/secondary lookup + `cache_size=0` + per-process state/lcore 隔离 | **每进程 UB pool、native cache 63、一进程内 lcore 独立** |
 | `data_shared_ratio` / exclusive 在 `ub_dsm` | **移到 `ub_ring`；新 mempool 全共享、忽略 ratio** |
 | chunk 0 reserved | **chunk 0 可用；super-block 从 0；无 63-chunk 尾/control header** |
@@ -251,7 +254,7 @@ struct ub_ctrl_msg {
 | PARTIAL alloc 响应 | **all-or-nothing** |
 | `cache_size = 64` | **63** |
 | `blocks[4]` 固定 | **64B header + union，后续扩展** |
-| `rte_ring_free_count` 预检查 | **不调用；`rte_ring_enqueue_burst` 返回 m 为准** |
+| `rte_ring_free_count` 预检查 | **不调用；`rte_ring_enqueue_burst_elem` 返回 m 为准** |
 | `send_burst` 失败回退整批 / 保留 raw | **转换成功部分 + 剩余输入（raw/UB）一起发；只消费入队 m；n-m 输入留调用者；预复制 UB free** |
 | pending FREE / pending response | **v1 不做 pending；FREE ring 满 retry；response ring 满 block** |
 | `mem_stop` 被移除，`fini` 才置 stop | **恢复 `rte_ub_mempool_stop()`：先 stop、join worker，再 `fini` 释放** |
