@@ -36,12 +36,10 @@ RTE_LOG_REGISTER_DEFAULT(ub_mempool_logtype, INFO);
 /* Objects freed per state_lock critical section in ub_mp_enqueue(). */
 #define UB_MP_FREE_BURST      32U
 
-/* 10us sleeps to wait for local RX frees after the master reports ENOMEM.
- * rte_pause() is not a sleep on all architectures (on ARM it can be a
- * single yield), so a pause-count loop was far too short to let the RX
- * recycle anything.  This path is only reached when the master is empty,
- * not on the normal allocation path. */
-#define UB_MP_LOCAL_WAIT      100U
+/* Dequeue attempts to skip after the master reports ENOMEM before asking
+ * it again.  The data path never sleeps; the application's retry loop is
+ * the pacing mechanism. */
+#define UB_MP_ALLOC_COOLDOWN  256U
 
 /* Return empty blocks to the master only when the local free pool is
  * above this high watermark.  The free path itself never talks to the
@@ -167,6 +165,7 @@ struct ub_mp_state {
 	uint32_t seq;
 	uint32_t outstanding_seq;
 	uint32_t alloc_outstanding;
+	uint32_t alloc_cooldown;
 	volatile uint32_t stop;
 	volatile uint32_t running;
 };
@@ -433,41 +432,26 @@ ub_mp_poll_resp(struct ub_mp_state *st)
 	return 0;
 }
 
-/* Wait for the local RX to release n chunks.  Used after the master says
- * ENOMEM; the request is satisfied from the endpoint's own free list. */
-static int
-ub_mp_wait_local(struct ub_mp_state *st, void **obj_table, unsigned n)
-{
-	for (unsigned i = 0; i < UB_MP_LOCAL_WAIT; i++) {
-		rte_spinlock_lock(&st->state_lock);
-		if (st->local_free >= n) {
-			unsigned got = ub_mp_fill_local(st, obj_table, n);
-
-			rte_spinlock_unlock(&st->state_lock);
-			return got == n ? 0 : -EIO;
-		}
-		rte_spinlock_unlock(&st->state_lock);
-		if (__atomic_load_n(&st->stop, __ATOMIC_RELAXED))
-			return -ESHUTDOWN;
-		rte_delay_us_sleep(10);
-	}
-	return -ENOENT;
-}
-
 static int
 ub_mp_dequeue(struct rte_mempool *mp, void **obj_table, unsigned n)
 {
 	struct ub_mp_state *st = mp->pool_data;
+	uint32_t need, blocks, k;
+	unsigned got;
+	bool trim;
+	int pr;
 
 	if (st == NULL || n == 0)
 		return -EINVAL;
+	if (__atomic_load_n(&st->stop, __ATOMIC_RELAXED))
+		return -ESHUTDOWN;
 
+	/* Fast path: enough local chunks. */
 	rte_spinlock_lock(&st->state_lock);
 	if (st->local_free >= n) {
-		unsigned got = ub_mp_fill_local(st, obj_table, n);
-		bool trim = st->local_free > st->trim_high &&
-			    st->nb_empty_blocks != 0;
-
+		got = ub_mp_fill_local(st, obj_table, n);
+		trim = st->local_free > st->trim_high &&
+		       st->nb_empty_blocks != 0;
 		rte_spinlock_unlock(&st->state_lock);
 		if (trim)
 			ub_mp_trim(st);
@@ -475,98 +459,66 @@ ub_mp_dequeue(struct rte_mempool *mp, void **obj_table, unsigned n)
 	}
 	rte_spinlock_unlock(&st->state_lock);
 
+	/* Non-blocking control path: poll an outstanding ALLOC, maybe send
+	 * one new request, then return -ENOENT immediately.  The
+	 * application retries; RX frees or a late response will satisfy
+	 * the next attempt.  Never wait for the master or for RX. */
 	rte_spinlock_lock(&st->alloc_lock);
-	for (;;) {
-		uint32_t need, blocks, k;
-		int pr;
-
-		/* Drain the single outstanding ALLOC, if any. */
-		pr = st->alloc_outstanding ? ub_mp_poll_resp(st) : 0;
+	if (st->alloc_outstanding) {
+		pr = ub_mp_poll_resp(st);
 		if (pr < 0) {
 			rte_spinlock_unlock(&st->alloc_lock);
 			return -EIO;
 		}
-		if (pr == 2) {
-			/* Master has no free block.  Wait for the local RX
-			 * to recycle chunks; do not re-request immediately. */
-			rte_spinlock_unlock(&st->alloc_lock);
-			return ub_mp_wait_local(st, obj_table, n);
-		}
-
-		rte_spinlock_lock(&st->state_lock);
-		if (st->local_free >= n) {
-			unsigned got = ub_mp_fill_local(st, obj_table, n);
-
-			rte_spinlock_unlock(&st->state_lock);
-			rte_spinlock_unlock(&st->alloc_lock);
-			return got == n ? 0 : -EIO;
-		}
-		need = n - st->local_free;
-		blocks = (need + st->sb - 1) / st->sb;
-		rte_spinlock_unlock(&st->state_lock);
-
-		if (st->alloc_outstanding) {
-			/* An ALLOC is in flight.  Wait for either its
-			 * response or enough local RX frees; never block
-			 * only on the master.  If the response is late,
-			 * return -ENOENT with the request still outstanding;
-			 * the next call drains it and inserts the granted
-			 * blocks. */
-			unsigned waits;
-
-			for (waits = 0; waits < UB_MP_LOCAL_WAIT; waits++) {
-				pr = ub_mp_poll_resp(st);
-				if (pr != 0)
-					break;
-				rte_spinlock_lock(&st->state_lock);
-				if (st->local_free >= n) {
-					unsigned got = ub_mp_fill_local(st,
-							obj_table, n);
-
-					rte_spinlock_unlock(&st->state_lock);
-					rte_spinlock_unlock(&st->alloc_lock);
-					return got == n ? 0 : -EIO;
-				}
-				rte_spinlock_unlock(&st->state_lock);
-				if (__atomic_load_n(&st->stop,
-						    __ATOMIC_RELAXED)) {
-					rte_spinlock_unlock(&st->alloc_lock);
-					return -ESHUTDOWN;
-				}
-				rte_delay_us_sleep(10);
-			}
-			if (pr < 0) {
-				rte_spinlock_unlock(&st->alloc_lock);
-				return -EIO;
-			}
-			if (pr == 2) {
-				rte_spinlock_unlock(&st->alloc_lock);
-				return ub_mp_wait_local(st, obj_table, n);
-			}
-			if (pr == 1)
-				continue; /* blocks inserted; fill locally */
-			rte_spinlock_unlock(&st->alloc_lock);
-			return -ENOENT;
-		}
-
-		k = blocks > 4 ? 4 : blocks;
-		{
-			struct ub_mp_ctrl_msg req;
-			int rc;
-
-			memset(&req, 0, sizeof(req));
-			req.op = UB_MEM_OP_ALLOC;
-			req.count = (uint16_t)k;
-			req.seq = ++st->seq;
-			rc = ub_mp_send_req(st, &req, 1);
-			if (rc != 0) {
-				rte_spinlock_unlock(&st->alloc_lock);
-				return rc;
-			}
-			st->outstanding_seq = req.seq;
-			st->alloc_outstanding = 1;
-		}
+		if (pr == 2)
+			st->alloc_cooldown = UB_MP_ALLOC_COOLDOWN;
 	}
+
+	rte_spinlock_lock(&st->state_lock);
+	if (st->local_free >= n) {
+		got = ub_mp_fill_local(st, obj_table, n);
+		trim = st->local_free > st->trim_high &&
+		       st->nb_empty_blocks != 0;
+		rte_spinlock_unlock(&st->state_lock);
+		rte_spinlock_unlock(&st->alloc_lock);
+		if (trim)
+			ub_mp_trim(st);
+		return got == n ? 0 : -EIO;
+	}
+	if (st->alloc_outstanding) {
+		rte_spinlock_unlock(&st->state_lock);
+		rte_spinlock_unlock(&st->alloc_lock);
+		return -ENOENT;
+	}
+	if (st->alloc_cooldown != 0) {
+		st->alloc_cooldown--;
+		rte_spinlock_unlock(&st->state_lock);
+		rte_spinlock_unlock(&st->alloc_lock);
+		return -ENOENT;
+	}
+	need = n - st->local_free;
+	blocks = (need + st->sb - 1) / st->sb;
+	rte_spinlock_unlock(&st->state_lock);
+
+	k = blocks > 4 ? 4 : blocks;
+	{
+		struct ub_mp_ctrl_msg req;
+		int rc;
+
+		memset(&req, 0, sizeof(req));
+		req.op = UB_MEM_OP_ALLOC;
+		req.count = (uint16_t)k;
+		req.seq = ++st->seq;
+		rc = ub_mp_send_req(st, &req, 1);
+		if (rc != 0) {
+			rte_spinlock_unlock(&st->alloc_lock);
+			return rc;
+		}
+		st->outstanding_seq = req.seq;
+		st->alloc_outstanding = 1;
+	}
+	rte_spinlock_unlock(&st->alloc_lock);
+	return -ENOENT;
 }
 
 struct ub_mp_free_prep {

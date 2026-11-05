@@ -106,12 +106,10 @@
 ### 5.1 dequeue
 
 - `state_lock` 下先看本地：`local_free >= n` 时 `ub_mp_fill_local()` 直接从 `free_ids`（部分空闲 block）尾部取，取空了再取 `empty_ids`（本地空 block reserve）；每取一个 bit 是 O(1)，不再扫描 `active_ids`，所以耗时和 `nb_active` 无关。否则算 `need = n - local_free`、`blocks = ceil(need / SB)`，释放 `state_lock`。
-- 本地不够：拿 `alloc_lock`（one-outstanding），按 `count = min(4, blocks)` 发 64B ALLOC，记录 `outstanding_seq`；同一时刻最多一个 ALLOC 在途。
-- TX **不会只等 master response**：等待期间同时 poll response ring 和本地 `local_free`。
-  - 本地 `local_free` 达到 n → 直接从本地 fill 并返回，ALLOC 继续 outstanding；下一次慢路径 poll 到 response 后把 master 授予的 block 插入本地（不会丢）。
-  - response 成功 → 插入 block，继续 fill。
-  - response ENOMEM → 清 outstanding，等待本地 free（`UB_MP_LOCAL_WAIT`（100）次、每次 10us sleep；ARM 上 `rte_pause` 只是 yield，不能当计时用）；本地补上就成功，否则返回 `-ENOENT`。
-  - response 迟到 → 返回 `-ENOENT` 但保留 outstanding；下一次调用先 drain，不会重复发 ALLOC，避免 100k+/s 的重试风暴。
+- 本地不够：拿 `alloc_lock`（one-outstanding）。如果已有 outstanding，先**非阻塞** poll response；没有 outstanding 才按 `count = min(4, blocks)` 发一个 64B ALLOC，记录 `outstanding_seq`，然后**立即返回 `-ENOENT`**。
+- 数据路径**不等待 master response，也不等待 RX free**：应用下一次 retry 会再次进入 `dequeue`；如果 response 已到就插入 block 并从本地 fill；如果 RX 已把 chunk free 回本地就直接 fill；两者都没有就继续返回 `-ENOENT`。
+- response 成功 → 插入 block；response ENOMEM → 清 outstanding 并设置 `alloc_cooldown`（256 次 dequeue 尝试），避免应用快速重试时形成 master 请求风暴。
+- outstanding 期间不会重复发 ALLOC；下一次 `dequeue` 先 poll，迟到的 response 会在之后的 retry 中处理，不会丢 block。
 - `UB_MEM_RETRY_MAX` 默认 **1000**，每次 `rte_pause()`；`cfg->retry_max` 可覆盖。**它只限制“把请求送进 request ring”**：`req_lock` 下 ring 满时最多重试 `retry_max` 次，仍满返回 `-EAGAIN`。
 - `fini` 时会 drain 遗留的 outstanding response，避免 master 已授予的 block 丢失。
 - `run` 线程不能调用 `rte_mempool_get/put`（会在 `alloc_lock` 上自己等自己）。
