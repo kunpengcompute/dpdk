@@ -534,23 +534,45 @@ struct ub_mp_free_block {
 	uint32_t first_chunk;
 };
 
-/* Decode one object's chunk header and block geometry.  The chunk header
- * and the provider layout are immutable after init, so this runs before
- * state_lock. */
+/* Return the provider index whose chunk area contains obj, or -1.  The
+ * provider ranges are immutable after init and disjoint, so this is plain
+ * pointer arithmetic: the free path does not need to read the (possibly
+ * remote, non-cacheable) ownership header. */
+static int
+ub_mp_obj_owner(const struct ub_mp_state *st, const void *obj)
+{
+	uintptr_t p = (uintptr_t)obj - UB_DSM_CHUNK_HDR_SIZE;
+
+	for (uint32_t i = 0; i < st->nb_providers; i++) {
+		const struct ub_mp_ep *ep = &st->eps[i];
+		uintptr_t start = (uintptr_t)ep->shm_base + ep->chunk_base;
+		uint64_t span = (uint64_t)ep->chunk_count * ep->chunk_stride;
+
+		if (p >= start && (uint64_t)(p - start) < span)
+			return (int)i;
+	}
+	return -1;
+}
+
+/* Derive one object's block geometry from the provider ranges.  This runs
+ * before state_lock and performs no remote memory access. */
 static int
 ub_mp_free_prepare(struct ub_mp_state *st, void *obj,
 		   struct ub_mp_free_prep *prep)
 {
-	struct ub_mp_buf_hdr *hdr =
-		(struct ub_mp_buf_hdr *)((char *)obj - UB_DSM_CHUNK_HDR_SIZE);
-	uint8_t owner = hdr->node_index;
-	uint64_t off = hdr->offset;
+	uintptr_t start;
+	uint64_t off;
 	uint32_t stride, chunk;
+	int owner;
 
-	if (owner >= st->nb_providers) {
-		UB_MP_LOG(ERR, "free with bad owner %u", owner);
+	owner = ub_mp_obj_owner(st, obj);
+	if (owner < 0) {
+		UB_MP_LOG(ERR, "free with unknown object %p", obj);
 		return -EINVAL;
 	}
+	start = (uintptr_t)st->eps[owner].shm_base +
+		st->eps[owner].chunk_base;
+	off = (uintptr_t)obj - UB_DSM_CHUNK_HDR_SIZE - start;
 	stride = st->eps[owner].chunk_stride;
 	if (stride == 0 || off % stride != 0) {
 		UB_MP_LOG(ERR, "free with bad offset %" PRIu64, off);
@@ -558,11 +580,11 @@ ub_mp_free_prepare(struct ub_mp_state *st, void *obj,
 	}
 	chunk = (uint32_t)(off / stride);
 	if (chunk >= st->eps[owner].chunk_count) {
-		UB_MP_LOG(ERR, "free chunk %u out of range (owner %u)", chunk,
+		UB_MP_LOG(ERR, "free chunk %u out of range (owner %d)", chunk,
 			  owner);
 		return -EINVAL;
 	}
-	prep->owner = owner;
+	prep->owner = (uint8_t)owner;
 	prep->block_id = st->eps[owner].block_base + chunk / st->sb;
 	prep->chunk = chunk;
 	prep->bit = 1ULL << (chunk % st->sb);
@@ -1245,28 +1267,28 @@ int
 rte_ub_mempool_obj_is_local(struct rte_mempool *mp, const void *obj)
 {
 	struct ub_mp_state *st;
-	uintptr_t p;
+	int owner;
 
 	if (mp == NULL || mp->pool_data == NULL || obj == NULL) {
 		rte_errno = EINVAL;
 		return 0;
 	}
 	st = mp->pool_data;
-	/* The chunk header would tell us the owner, but that is an extra
-	 * (possibly non-cacheable) load.  The provider regions are cached
-	 * and disjoint, so a range walk finds the owner with plain pointer
-	 * arithmetic and no memory access. */
-	p = (uintptr_t)obj - UB_DSM_CHUNK_HDR_SIZE;
-	for (uint32_t i = 0; i < st->nb_providers; i++) {
-		const struct ub_mp_ep *ep = &st->eps[i];
-		uintptr_t start = (uintptr_t)ep->shm_base + ep->chunk_base;
-		uint64_t span = (uint64_t)ep->chunk_count *
-				ep->chunk_stride;
+	owner = ub_mp_obj_owner(st, obj);
+	return owner >= 0 ? st->eps[owner].local : 0;
+}
 
-		if (p >= start && (uint64_t)(p - start) < span)
-			return ep->local ? 1 : 0;
+int
+rte_ub_mempool_obj_is_ub(struct rte_mempool *mp, const void *obj)
+{
+	struct ub_mp_state *st;
+
+	if (mp == NULL || mp->pool_data == NULL || obj == NULL) {
+		rte_errno = EINVAL;
+		return 0;
 	}
-	return 0;
+	st = mp->pool_data;
+	return ub_mp_obj_owner(st, obj) >= 0;
 }
 
 int

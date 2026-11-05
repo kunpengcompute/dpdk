@@ -490,9 +490,13 @@ ub_mpr_mix_chain(struct rte_mempool *ub_mp, struct rte_mempool *raw_mp,
 	 * for freeing must use segs[] instead of following next. */
 	for (uint32_t i = 0; i < n; i++)
 		out[i]->next = i + 1 < n ? out[i + 1] : NULL;
+	/* UB mbufs are direct and never cloned, so bypass
+	 * rte_pktmbuf_free_seg(): that helper reads refcnt and pool from the
+	 * (remote, non-cacheable) mbuf header.  rte_mempool_put() only stores
+	 * the pointer in the local cache; the actual enqueue is batched. */
 	for (uint32_t i = 0; i < n; i++)
 		if (remote & (1ULL << i))
-			rte_pktmbuf_free_seg(segs[i]);
+			rte_mempool_put(ub_mp, segs[i]);
 	return n != 0 ? out[0] : NULL;
 }
 
@@ -527,11 +531,12 @@ rte_ub_mempool_ring_recv_burst(struct rte_ub_mempool_ring *q,
 		struct rte_mbuf *m = mbufs[i];
 		struct rte_mbuf *r;
 
-		/* A local head is a UB chain from this pool; a remote UB
-		 * head is recognised by its pool.  Everything else (raw
-		 * mbufs, other pools) passes through untouched. */
-		if (!rte_ub_mempool_obj_is_local(q->mp, m) &&
-		    m->pool != q->mp) {
+		/* Only objects inside one of this pool's provider ranges are
+		 * UB chunks.  The range check is local; it avoids reading
+		 * m->pool from remote (non-cacheable) memory just to classify
+		 * the packet.  Everything else (raw mbufs, other pools)
+		 * passes through untouched. */
+		if (!rte_ub_mempool_obj_is_ub(q->mp, m)) {
 			mbufs[out++] = m;
 			continue;
 		}

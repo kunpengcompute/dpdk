@@ -146,6 +146,20 @@ uint32_t rte_ub_mempool_get_nb_endpoints(struct rte_mempool *mp);
  */
 int rte_ub_mempool_obj_is_local(struct rte_mempool *mp, const void *obj);
 
+/**
+ * Check whether an object belongs to this ub_mempool, local or remote.
+ *
+ * This is a pure address-range check: unlike reading obj->pool, it does
+ * not dereference the object, which matters for remote, non-cacheable
+ * chunks on the receive path.
+ *
+ * @param mp  ub_mempool that owns the object.
+ * @param obj object pointer to test.
+ * @return 1 if @p obj is a chunk of @p mp, 0 otherwise (or if an argument
+ *         is invalid, in which case rte_errno is EINVAL).
+ */
+int rte_ub_mempool_obj_is_ub(struct rte_mempool *mp, const void *obj);
+
 /** Local allocator counters, useful for debugging and telemetry. */
 struct rte_ub_mempool_stats {
 	uint32_t local_free;      /* free chunks available to this endpoint */
