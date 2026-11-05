@@ -9,6 +9,7 @@
 
 #include <rte_atomic.h>
 #include <rte_common.h>
+#include <rte_cycles.h>
 #include <rte_errno.h>
 #include <rte_log.h>
 #include <rte_malloc.h>
@@ -35,19 +36,19 @@ RTE_LOG_REGISTER_DEFAULT(ub_mempool_logtype, INFO);
 /* Objects freed per state_lock critical section in ub_mp_enqueue(). */
 #define UB_MP_FREE_BURST      32U
 
-/* rte_pause iterations to wait for local RX frees after the master
- * reports ENOMEM.  This avoids turning a short local shortfall into a
- * master ALLOC retry storm. */
-#define UB_MP_LOCAL_WAIT      4096U
+/* 10us sleeps to wait for local RX frees after the master reports ENOMEM.
+ * rte_pause() is not a sleep on all architectures (on ARM it can be a
+ * single yield), so a pause-count loop was far too short to let the RX
+ * recycle anything.  This path is only reached when the master is empty,
+ * not on the normal allocation path. */
+#define UB_MP_LOCAL_WAIT      100U
 
-/* Keep empty blocks locally while this endpoint is actively allocating.
- * A busy endpoint can recycle its whole in-flight window without putting
- * the master on the refill path.  "Active" is tracked without timestamps:
- * if the RX frees UB_MP_IDLE_BLOCKS complete blocks without a single
- * local allocation attempt in between, the endpoint is considered idle
- * and falls back to a small reserve. */
-#define UB_MP_IDLE_BLOCKS      4096U
-#define UB_MP_EMPTY_MIN_BLOCKS 4U
+/* Return empty blocks to the master only when the local free pool is
+ * above this high watermark.  The free path itself never talks to the
+ * master; the allocation path trims the excess in small batches. */
+#define UB_MP_TRIM_HIGH_NUM   1U
+#define UB_MP_TRIM_HIGH_DEN   2U
+#define UB_MP_TRIM_BURST      32U
 
 _Static_assert(UB_MEM_MAX_ENDPOINTS <= UB_DSM_MAX_ENDPOINTS,
 	       "UB_MEM_MAX_ENDPOINTS exceeds the transport limit");
@@ -151,11 +152,7 @@ struct ub_mp_state {
 	uint32_t nb_free_blocks;
 	uint32_t *empty_ids;     /* active blocks with all chunks free */
 	uint32_t nb_empty_blocks;
-	uint32_t alloc_gen;      /* incremented on every local dequeue */
-	uint32_t alloc_gen_seen; /* alloc_gen at the last block-free event */
-	uint32_t idle_blocks;    /* block frees without an allocation */
-	uint32_t active_high;    /* keep empty blocks below this free count */
-	uint32_t idle_high;      /* small reserve for an idle endpoint */
+	uint32_t trim_high;      /* trim empty blocks above this free count */
 	uint32_t local_free;
 
 	rte_spinlock_t state_lock;
@@ -403,6 +400,8 @@ ub_mp_insert_block(struct ub_mp_state *st, uint8_t owner, uint32_t first_chunk)
 	return 0;
 }
 
+static void ub_mp_trim(struct ub_mp_state *st);
+
 static int
 ub_mp_dequeue(struct rte_mempool *mp, void **obj_table, unsigned n)
 {
@@ -412,11 +411,14 @@ ub_mp_dequeue(struct rte_mempool *mp, void **obj_table, unsigned n)
 		return -EINVAL;
 
 	rte_spinlock_lock(&st->state_lock);
-	st->alloc_gen++;
 	if (st->local_free >= n) {
 		unsigned got = ub_mp_fill_local(st, obj_table, n);
+		bool trim = st->local_free > st->trim_high &&
+			    st->nb_empty_blocks != 0;
 
 		rte_spinlock_unlock(&st->state_lock);
+		if (trim)
+			ub_mp_trim(st);
 		return got == n ? 0 : -EIO;
 	}
 	rte_spinlock_unlock(&st->state_lock);
@@ -481,7 +483,7 @@ ub_mp_dequeue(struct rte_mempool *mp, void **obj_table, unsigned n)
 					if (__atomic_load_n(&st->stop,
 							    __ATOMIC_RELAXED))
 						return -ESHUTDOWN;
-					rte_pause();
+					rte_delay_us_sleep(10);
 				}
 				return -ENOENT;
 			}
@@ -556,18 +558,16 @@ ub_mp_free_prepare(struct ub_mp_state *st, void *obj,
 	return 0;
 }
 
-/* Free one prepared chunk.  state_lock must be held.  Returns 1 when the
- * block must be returned to the master (and fills @p block), 0 when the
- * chunk was recycled locally (other chunks are still allocated, or the
- * block joined the local empty reserve), -1 on an invalid/double free. */
+/* Free one prepared chunk.  state_lock must be held.  The free path never
+ * communicates with the master: a fully free block joins empty_ids and is
+ * trimmed later from the allocation path.  Returns 0 on success, -1 on an
+ * invalid/double free. */
 static int
 ub_mp_free_locked(struct ub_mp_state *st,
-		  const struct ub_mp_free_prep *prep,
-		  struct ub_mp_free_block *block)
+		  const struct ub_mp_free_prep *prep)
 {
 	struct ub_mp_desc *d = &st->descs[prep->block_id];
-	uint32_t high;
-	bool active, was_full;
+	bool was_full;
 
 	if (!d->active || d->returning || (d->bitmap & prep->bit) == 0)
 		return -1;
@@ -581,33 +581,12 @@ ub_mp_free_locked(struct ub_mp_state *st,
 		return 0;
 	}
 
-	/* The block is fully free.  Keep it local while this endpoint is
-	 * actively allocating; an idle endpoint returns the excess so a
-	 * busy peer can use it.  Activity is a counter, not a timestamp:
-	 * a block-free event with no local allocation since the previous
-	 * one advances idle_blocks; any dequeue resets it. */
+	/* The block is fully free.  Keep it local; ub_mp_trim() decides
+	 * later, from the allocation path, when the local free pool is
+	 * large enough to return whole blocks to the master. */
 	ub_mp_free_remove(st, prep->block_id);
-	if (st->alloc_gen != st->alloc_gen_seen) {
-		st->alloc_gen_seen = st->alloc_gen;
-		st->idle_blocks = 0;
-		active = true;
-	} else {
-		if (st->idle_blocks < UB_MP_IDLE_BLOCKS)
-			st->idle_blocks++;
-		active = st->idle_blocks < UB_MP_IDLE_BLOCKS;
-	}
-	high = active ? st->active_high : st->idle_high;
-	if (st->local_free < high) {
-		ub_mp_empty_add(st, prep->block_id);
-		return 0;
-	}
-	d->returning = 1;
-	ub_mp_active_remove(st, prep->block_id);
-	st->local_free -= st->sb;
-	block->owner = prep->owner;
-	block->block_id = prep->block_id;
-	block->first_chunk = d->first_chunk;
-	return 1;
+	ub_mp_empty_add(st, prep->block_id);
+	return 0;
 }
 
 static int
@@ -623,13 +602,67 @@ ub_mp_send_free(struct ub_mp_state *st, uint8_t owner, uint32_t first_chunk)
 	return ub_mp_send_req(st, &msg, 1);
 }
 
+/* Return whole empty blocks to the master while the local free pool is
+ * above trim_high.  Called from the allocation path only; the free path
+ * never sends control messages. */
+static void
+ub_mp_trim(struct ub_mp_state *st)
+{
+	struct ub_mp_free_block blocks[UB_MP_TRIM_BURST];
+	bool sent[UB_MP_TRIM_BURST];
+	unsigned n = 0;
+
+	rte_spinlock_lock(&st->state_lock);
+	while (st->local_free > st->trim_high &&
+	       st->nb_empty_blocks != 0 && n < UB_MP_TRIM_BURST) {
+		uint32_t block_id = st->empty_ids[--st->nb_empty_blocks];
+		struct ub_mp_desc *d = &st->descs[block_id];
+
+		if (unlikely(!d->active || d->returning || d->bitmap != 0))
+			continue;
+		d->returning = 1;
+		ub_mp_active_remove(st, block_id);
+		st->local_free -= st->sb;
+		blocks[n].owner = d->owner;
+		blocks[n].block_id = block_id;
+		blocks[n].first_chunk = d->first_chunk;
+		n++;
+	}
+	rte_spinlock_unlock(&st->state_lock);
+
+	if (n == 0)
+		return;
+
+	for (unsigned i = 0; i < n; i++)
+		sent[i] = (ub_mp_send_free(st, blocks[i].owner,
+					   blocks[i].first_chunk) == 0);
+
+	rte_spinlock_lock(&st->state_lock);
+	for (unsigned i = 0; i < n; i++) {
+		struct ub_mp_desc *d = &st->descs[blocks[i].block_id];
+
+		/* A concurrent ALLOC response may have reinserted the
+		 * block after the master processed our FREE. */
+		if (!d->returning)
+			continue;
+		if (sent[i]) {
+			d->active = 0;
+			d->returning = 0;
+		} else {
+			d->returning = 0;
+			ub_mp_active_add(st, blocks[i].block_id);
+			ub_mp_empty_add(st, blocks[i].block_id);
+			st->local_free += st->sb;
+		}
+	}
+	rte_spinlock_unlock(&st->state_lock);
+}
+
 static int
 ub_mp_enqueue(struct rte_mempool *mp, void *const *obj_table, unsigned n)
 {
 	struct ub_mp_state *st = mp->pool_data;
 	struct ub_mp_free_prep prep[UB_MP_FREE_BURST];
-	struct ub_mp_free_block blocks[UB_MP_FREE_BURST];
-	bool sent[UB_MP_FREE_BURST];
 	unsigned i = 0;
 
 	if (st == NULL)
@@ -637,7 +670,7 @@ ub_mp_enqueue(struct rte_mempool *mp, void *const *obj_table, unsigned n)
 
 	while (i < n) {
 		unsigned cnt = n - i;
-		unsigned nprep = 0, nblocks = 0, nbad = 0;
+		unsigned nprep = 0, nbad = 0;
 		uint8_t bad_owner = 0;
 		uint32_t bad_chunk = 0;
 
@@ -649,15 +682,11 @@ ub_mp_enqueue(struct rte_mempool *mp, void *const *obj_table, unsigned n)
 					       &prep[nprep]) == 0)
 				nprep++;
 
-		/* One lock for the whole burst's bitmap updates. */
+		/* One lock for the whole burst's bitmap/list updates.
+		 * No control message is generated here. */
 		rte_spinlock_lock(&st->state_lock);
 		for (unsigned j = 0; j < nprep; j++) {
-			int rc = ub_mp_free_locked(st, &prep[j],
-						   &blocks[nblocks]);
-
-			if (rc > 0) {
-				nblocks++;
-			} else if (rc < 0) {
+			if (ub_mp_free_locked(st, &prep[j]) < 0) {
 				if (nbad++ == 0) {
 					bad_owner = prep[j].owner;
 					bad_chunk = prep[j].chunk;
@@ -666,50 +695,10 @@ ub_mp_enqueue(struct rte_mempool *mp, void *const *obj_table, unsigned n)
 		}
 		rte_spinlock_unlock(&st->state_lock);
 
-		/* FREE is a control message: send it outside state_lock. */
-		for (unsigned j = 0; j < nblocks; j++)
-			sent[j] = (ub_mp_send_free(st, blocks[j].owner,
-						   blocks[j].first_chunk) == 0);
-
-		/* Commit successful returns and roll back failed ones with
-		 * one more lock. */
-		if (nblocks != 0) {
-			rte_spinlock_lock(&st->state_lock);
-			for (unsigned j = 0; j < nblocks; j++) {
-				struct ub_mp_desc *d =
-					&st->descs[blocks[j].block_id];
-
-				/* The master may have reallocated the block
-				 * after processing our FREE and a get may
-				 * have inserted it again; leave it active. */
-				if (!d->returning)
-					continue;
-				if (sent[j]) {
-					d->active = 0;
-					d->returning = 0;
-				} else {
-					d->returning = 0;
-					ub_mp_active_add(st,
-							 blocks[j].block_id);
-					ub_mp_empty_add(st,
-							blocks[j].block_id);
-					st->local_free += st->sb;
-				}
-			}
-			rte_spinlock_unlock(&st->state_lock);
-		}
-
 		if (nbad != 0)
 			UB_MP_LOG(WARNING, "%u invalid/double free object(s), "
 				  "first owner=%u chunk=%u", nbad, bad_owner,
 				  bad_chunk);
-		for (unsigned j = 0; j < nblocks; j++) {
-			if (!sent[j])
-				UB_MP_LOG(WARNING, "FREE failed, keep block "
-					  "owner=%u first_chunk=%u local",
-					  blocks[j].owner,
-					  blocks[j].first_chunk);
-		}
 		i += cnt;
 	}
 	return 0;
@@ -812,10 +801,11 @@ ub_mp_cache_eps(struct ub_mp_state *st, uint32_t elt_size)
 			  block_base, total_chunks / sb);
 		return -EINVAL;
 	}
-	st->active_high = (uint32_t)(total_chunks / 2);
-	st->idle_high = UB_MP_EMPTY_MIN_BLOCKS * sb;
-	if (st->idle_high > total_chunks / 2)
-		st->idle_high = (uint32_t)(total_chunks / 2);
+	st->trim_high = (uint32_t)(total_chunks * UB_MP_TRIM_HIGH_NUM /
+				   UB_MP_TRIM_HIGH_DEN);
+	if (st->trim_high == 0)
+		st->trim_high = sb;
+
 	st->descs = rte_zmalloc_socket("ub_mp_descs",
 		(size_t)block_base * sizeof(*st->descs), RTE_CACHE_LINE_SIZE,
 		st->mp->socket_id);
@@ -1265,6 +1255,27 @@ rte_ub_mempool_obj_is_local(struct rte_mempool *mp, const void *obj)
 		if (p >= start && (uint64_t)(p - start) < span)
 			return ep->local ? 1 : 0;
 	}
+	return 0;
+}
+
+int
+rte_ub_mempool_get_stats(struct rte_mempool *mp,
+			 struct rte_ub_mempool_stats *stats)
+{
+	struct ub_mp_state *st;
+
+	if (mp == NULL || mp->pool_data == NULL || stats == NULL) {
+		rte_errno = EINVAL;
+		return -EINVAL;
+	}
+	st = mp->pool_data;
+	rte_spinlock_lock(&st->state_lock);
+	stats->local_free = st->local_free;
+	stats->nb_active = st->nb_active;
+	stats->nb_free_blocks = st->nb_free_blocks;
+	stats->nb_empty_blocks = st->nb_empty_blocks;
+	stats->trim_high = st->trim_high;
+	rte_spinlock_unlock(&st->state_lock);
 	return 0;
 }
 

@@ -146,6 +146,25 @@ uint32_t rte_ub_mempool_get_nb_endpoints(struct rte_mempool *mp);
  */
 int rte_ub_mempool_obj_is_local(struct rte_mempool *mp, const void *obj);
 
+/** Local allocator counters, useful for debugging and telemetry. */
+struct rte_ub_mempool_stats {
+	uint32_t local_free;      /* free chunks available to this endpoint */
+	uint32_t nb_active;       /* blocks currently owned locally */
+	uint32_t nb_free_blocks;  /* blocks with some free chunks */
+	uint32_t nb_empty_blocks; /* fully free blocks kept locally */
+	uint32_t trim_high;       /* local free count that triggers trimming */
+};
+
+/**
+ * Read the local allocator counters.
+ *
+ * @param mp     ub_mempool.
+ * @param stats  output structure.
+ * @return 0 on success, -EINVAL if @p mp or @p stats is invalid.
+ */
+int rte_ub_mempool_get_stats(struct rte_mempool *mp,
+			     struct rte_ub_mempool_stats *stats);
+
 /**
  * Stop the data path without freeing the pool.
  *

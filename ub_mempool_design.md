@@ -109,19 +109,17 @@
 - 本地不够：拿 `alloc_lock`（one-outstanding），按 `count = min(4, blocks)` 分批；每批在 `req_lock` 下 enqueue 64B ALLOC，释放 `req_lock` 后 poll 自己的 response ring，校验 `seq`；同一时刻只有一个 outstanding，`seq` 每批递增。
 - 同一 pool 同时只有一个 ALLOC outstanding；其他 lcore 的 ALLOC 在 `alloc_lock` 上等待；FREE 走 `req_lock`，不受 ALLOC 等待影响。
 - 每批成功后先不碰 `obj_table`，但立刻在 `state_lock` 下把该批 block 插入 descriptors（避免后续批次失败时丢失已拿到的块）；所有批次结束再填 `obj_table`。任一批失败（all-or-nothing ENOMEM 或 `req_lock` 入 ring 超限）→ `obj_table` 一字不动，已插入的 block 留在 descriptors 作为本地 free；释放 `alloc_lock` 返回错误。
-- `UB_MEM_RETRY_MAX` 默认 **1000**，每次 `rte_pause()`；`cfg->retry_max` 可覆盖。**它只限制“把请求送进 request ring”**：`req_lock` 下 ring 满时最多重试 `retry_max` 次，仍满返回 `-EAGAIN`；请求一旦入 ring，等 response **不限时**（每次 `rte_pause` + 检查 stop），直到收到 `seq` 匹配的 response 或 stop → `-ESHUTDOWN`。master 回 ENOMEM → `-ENOENT`；`send_burst` copy 路径据此降级 raw。因为 response 不会因为超时被丢弃，不需要额外的 outstanding 状态/回收逻辑。
+- `UB_MEM_RETRY_MAX` 默认 **1000**，每次 `rte_pause()`；`cfg->retry_max` 可覆盖。**它只限制“把请求送进 request ring”**：`req_lock` 下 ring 满时最多重试 `retry_max` 次，仍满返回 `-EAGAIN`；请求一旦入 ring，等 response **不限时**（每次 `rte_pause` + 检查 stop），直到收到 `seq` 匹配的 response 或 stop → `-ESHUTDOWN`。master 回 ENOMEM → 先释放 `alloc_lock`，等待本地 `local_free` 达到 n（最多 `UB_MP_LOCAL_WAIT`（100）次、每次 10us sleep；ARM 上 `rte_pause` 只是 yield，不能当计时用）；本地 RX 的 free 可以把这次请求补上，超时才返回 `-ENOENT`，避免 100k+/s 的 master ALLOC 重试风暴。因为 response 不会因为超时被丢弃，不需要额外的 outstanding 状态/回收逻辑。
 - `run` 线程不能调用 `rte_mempool_get/put`（会在 `alloc_lock` 上自己等自己）。
 
 ### 5.2 enqueue（free）
 
 - `enqueue` 按 `UB_MP_FREE_BURST`（32）分批；每批先在**锁外**读 `m - 64` header（`owner`, `offset`），算好 `block_id` / `bit`。
-- 一次 `state_lock` 更新整批 bitmap/list：清 bit、free count++；block 从满变非满 → 加入 `free_ids`；block 从非满变全空 → 从 `free_ids` 摘除，然后用**计数器**判断本地压力：每次 `dequeue` 使 `alloc_gen++`；每个整块变空事件如果 `alloc_gen` 没变化就 `idle_blocks++`，否则清零。`idle_blocks < UB_MP_IDLE_BLOCKS`（4096）视为 active，`local_free < total_chunks/2` 就加入 `empty_ids`；否则视为 idle，`local_free < 4*SB` 才保留，其余标记 `returning`、从 `active_ids` 摘除、`local_free -= SB`，收集到 `blocks[]`；释放 `state_lock`。
-- 锁外逐块发 `FREE_SUPERBLOCK {owner, chunk_index}`；ring 满就 retry（`rte_pause`），达到 `UB_MEM_RETRY_MAX` 仍失败的块记为失败。
-- 再一次 `state_lock` 批量提交/回滚：成功的 descriptor 置 `active=0, returning=0`；失败的清 `returning`、放回 `active_ids` 和 `empty_ids`、`local_free += SB`，**block 留在本地继续使用**；`enqueue` 永远返回 0。
-- 如果 FREE 已发出、但本地还没提交，master 又把同一个 block 分配给本进程：`ub_mp_insert_block()` 允许 `returning` 的 block 重新插入（说明 master 已处理 FREE），并把它加入 `active_ids` / `empty_ids`；提交时发现 `returning` 已被清就跳过，避免把刚重新拿到的 block 又标成 inactive。
-- 发 FREE 成功 → 释放 descriptor；`req_lock` 只保护 request ring 的 producer（FREE 无响应）。
-- **不做 pending 队列**；FREE 只 retry。
-- free 走 native cache + `ops->enqueue` 批量；整块全空时按 reserve 懒归还，`rte_mempool_put` 无失败路径。
+- 一次 `state_lock` 更新整批 bitmap/list：清 bit、free count++；block 从满变非满 → 加入 `free_ids`；block 从非满变全空 → 从 `free_ids` 摘除并加入 `empty_ids`。**free 路径不向 master 发任何控制消息**。
+- block 归还由 TX 的分配路径驱动：`ub_mp_dequeue()` 在满足本次分配后，如果 `local_free > trim_high`（默认 `total_chunks/2`），调用 `ub_mp_trim()`：从 `empty_ids` 取最多 `UB_MP_TRIM_BURST`（32）个空 block，标记 `returning`、从 `active_ids` 摘除、`local_free -= SB`；释放 `state_lock` 后逐块发 `FREE_SUPERBLOCK`，再一次锁提交/回滚。失败时清 `returning`、放回 `active_ids` / `empty_ids`、`local_free += SB`。
+- 如果 FREE 已发出、但本地还没提交，master 又把同一个 block 分配给本进程：`ub_mp_insert_block()` 允许 `returning` 的 block 重新插入；trim 提交时发现 `returning` 已被清就跳过。
+- 这样 RX 只把 chunk 还到本地 ring/free list；只有 TX 发现本地空闲 buffer 超过高水位时才批量归还 master，减少同 master 的通信频率。
+- `rte_ub_mempool_get_stats()` 暴露 `local_free` / `nb_active` / `nb_free_blocks` / `nb_empty_blocks` / `trim_high`，用于确认本地回收是否生效。
 
 ---
 
