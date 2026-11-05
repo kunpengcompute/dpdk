@@ -416,15 +416,19 @@ send:
 		uint64_t now = rte_rdtsc();
 		if (now - last >= hz) {
 			double secs = (double)(now - last) / (double)hz;
+			struct rte_mempool_cache *uc =
+				rte_mempool_default_cache(g_mp, rte_lcore_id());
 
 			printf("[tx%u] %.2f Gbps %.2f Mpps loops=%llu "
-			       "work=%llu idle=%llu (queues=%u copy=%d)\n",
+			       "work=%llu idle=%llu ub_cache=%u "
+			       "(queues=%u copy=%d)\n",
 			       tx->tx_id,
 			       (double)bytes * 8.0 / secs / 1e9,
 			       (double)sent / secs / 1e6,
 			       (unsigned long long)loops,
 			       (unsigned long long)work,
 			       (unsigned long long)idle,
+			       uc ? uc->len : 0,
 			       tx->nq, tx->copy);
 			last = now;
 			sent = 0;
@@ -497,16 +501,26 @@ rx_worker(void *a)
 		uint64_t now = rte_rdtsc();
 		if (now - last >= hz) {
 			double secs = (double)(now - last) / (double)hz;
+			struct rte_ub_mempool_stats us;
+			struct rte_mempool_cache *uc =
+				rte_mempool_default_cache(g_mp, rte_lcore_id());
 
+			if (rte_ub_mempool_get_stats(g_mp, &us) != 0)
+				memset(&us, 0, sizeof(us));
 			printf("[rx%u] %.2f Gbps %.2f Mpps loops=%llu "
-			       "work=%llu idle=%llu bad=%llu\n",
+			       "work=%llu idle=%llu bad=%llu "
+			       "ub_free=%u ub_active=%u ub_freeblk=%u "
+			       "ub_empty=%u ub_cache=%u\n",
 			       rx->rx_id,
 			       (double)bytes * 8.0 / secs / 1e9,
 			       (double)got / secs / 1e6,
 			       (unsigned long long)loops,
 			       (unsigned long long)work,
 			       (unsigned long long)idle,
-			       (unsigned long long)bad);
+			       (unsigned long long)bad,
+			       us.local_free, us.nb_active,
+			       us.nb_free_blocks, us.nb_empty_blocks,
+			       uc ? uc->len : 0);
 			last = now;
 			got = 0;
 			bytes = 0;
