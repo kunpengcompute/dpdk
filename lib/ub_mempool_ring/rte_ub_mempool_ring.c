@@ -398,8 +398,10 @@ rte_ub_mempool_ring_send_burst(struct rte_ub_mempool_ring *q,
  * Copy the fixed header into the local raw mbuf first; priv_size,
  * data_off/data_len and the source payload pointer are then read from the
  * local copy, so the hot path does one 128B header load from UB memory
- * instead of several scalar loads.  The source data_off is kept when it
- * fits in the raw data room, otherwise the payload moves to offset 0. */
+ * instead of several scalar loads.  Like ub_ring's dec_copy_one(), the
+ * local payload always goes to RTE_PKTMBUF_HEADROOM; the wire data_off is
+ * used only to locate the source.  The raw pool must therefore be sized
+ * for the largest wire payload; there is no per-packet room check. */
 static struct rte_mbuf *
 ub_mpr_to_raw_one(struct rte_mempool *raw_mp, uint32_t src_room,
 		  struct rte_mbuf *s, struct rte_mbuf **wire_next)
@@ -409,7 +411,7 @@ ub_mpr_to_raw_one(struct rte_mempool *raw_mp, uint32_t src_room,
 	uint16_t room = rte_pktmbuf_data_room_size(raw_mp);
 	uint16_t wire_priv, copy_priv;
 	char *src_buf;
-	uint32_t wire_off, data_off, data_len;
+	uint32_t wire_off, data_len;
 	uint32_t hdr = (uint32_t)sizeof(*d) + priv;
 	uint32_t spec = 0;
 
@@ -438,15 +440,7 @@ ub_mpr_to_raw_one(struct rte_mempool *raw_mp, uint32_t src_room,
 	wire_priv = d->priv_size;
 	src_buf = d->buf_addr;
 	wire_off = d->data_off;
-	data_len = d->data_len;
 	*wire_next = d->next;
-	if (data_len > room) {
-		rte_mempool_put(raw_mp, d);
-		return NULL;
-	}
-	data_off = wire_off;
-	if (data_off > room - data_len)
-		data_off = 0;
 
 	copy_priv = wire_priv < priv ? wire_priv : priv;
 	if (copy_priv != 0)
@@ -456,16 +450,20 @@ ub_mpr_to_raw_one(struct rte_mempool *raw_mp, uint32_t src_room,
 		memset((char *)d + sizeof(*d) + copy_priv, 0,
 		       priv - copy_priv);
 
+	/* Like ub_ring's dec_copy_one(), data_len is read only here, after
+	 * the priv work, and is used only as the payload length.  There is no
+	 * per-packet room check: the raw pool is expected to be large enough
+	 * for the largest wire payload. */
+	data_len = d->data_len;
 	if (data_len != 0) {
 		if (spec != 0 && wire_priv == priv &&
-		    wire_off == RTE_PKTMBUF_HEADROOM &&
-		    data_off == RTE_PKTMBUF_HEADROOM) {
+		    wire_off == RTE_PKTMBUF_HEADROOM) {
 			if (data_len > spec)
-				enc_copy64((char *)d + hdr + data_off + spec,
-					   (char *)s + hdr + wire_off + spec,
+				enc_copy64((char *)d + hdr + RTE_PKTMBUF_HEADROOM + spec,
+					   (char *)s + hdr + RTE_PKTMBUF_HEADROOM + spec,
 					   RTE_ALIGN_CEIL(data_len - spec, 64));
 		} else {
-			enc_copy64((char *)d + hdr + data_off,
+			enc_copy64((char *)d + hdr + RTE_PKTMBUF_HEADROOM,
 				   src_buf + wire_off,
 				   RTE_ALIGN_CEIL(data_len, 64));
 		}
@@ -476,7 +474,7 @@ ub_mpr_to_raw_one(struct rte_mempool *raw_mp, uint32_t src_room,
 	d->pool = raw_mp;
 	d->priv_size = priv;
 	d->buf_len = room;
-	d->data_off = (uint16_t)data_off;
+	d->data_off = RTE_PKTMBUF_HEADROOM;
 	d->next = NULL;
 	d->shinfo = NULL;
 	d->ol_flags &= ~(RTE_MBUF_F_INDIRECT | RTE_MBUF_F_EXTERNAL);
