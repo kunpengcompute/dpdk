@@ -90,6 +90,65 @@ RTE_LOG_REGISTER_DEFAULT(ub_ring_logtype, INFO);
 #define UB_RING_CACHE_L1_RUN  256
 #define UB_RING_CACHE_L1L2_RUN 256
 
+/* Elephant-flow detector windows and thresholds. */
+#define UB_RING_STATS_WINDOW_MS 100
+#define UB_RING_ELEPHANT_CONFIRM_WINDOWS 3
+#define UB_RING_ELEPHANT_END_WINDOWS 3
+#define UB_RING_ELEPHANT_DRAIN_WINDOWS 3
+#define UB_RING_ELEPHANT_RATE_PCT 150
+#define UB_RING_ELEPHANT_END_PCT 120
+#define UB_RING_ELEPHANT_L1_LOW_DIV 8
+#define UB_RING_ELEPHANT_DRAIN_MARGIN_DIV 4
+
+enum ub_ring_flow_state {
+	UB_RING_FLOW_NORMAL,
+	UB_RING_FLOW_SUSPECT,
+	UB_RING_FLOW_ELEPHANT,
+	UB_RING_FLOW_DRAINING,
+};
+
+struct rxq_flow_stats {
+	/* cumulative since init */
+	uint64_t attempts;
+	uint64_t l1_hits;
+	uint64_t l2_hits;
+	uint64_t l3_hits;
+	uint64_t fails;
+	/* current statistics window */
+	uint32_t win_attempts;
+	uint32_t win_l1_hits;
+	uint32_t win_l2_hits;
+	uint32_t win_l3_hits;
+	uint32_t win_fails;
+	uint64_t window_start_tsc;
+	uint64_t next_window_tsc;
+	/* baseline learned in NORMAL */
+	uint64_t base_attempts_ps;
+	uint64_t base_inflight;
+	uint64_t base_total_inflight;
+	/* elephant event state */
+	uint64_t suspect_start_tsc;
+	uint64_t elephant_start_tsc;
+	uint64_t drop_start_tsc;
+	uint64_t end_tsc;
+	uint64_t elephant_start_fails;
+	uint64_t peak_inflight;
+	uint64_t peak_total_inflight;
+	uint64_t peak_rate;
+	uint32_t suspect_windows;
+	uint32_t quiet_windows;
+	uint32_t drain_windows;
+	uint8_t state;
+	bool drop_logged;
+	/* one-second summary snapshots */
+	uint64_t summary_tsc;
+	uint64_t summary_attempts;
+	uint64_t summary_l1_hits;
+	uint64_t summary_l2_hits;
+	uint64_t summary_l3_hits;
+	uint64_t summary_fails;
+};
+
 struct __rte_cache_aligned shared_cache {
 	uint32_t len;
 	void *elems[UB_RING_SHARED_CACHE_SIZE];
@@ -111,6 +170,7 @@ struct __rte_cache_aligned rxq_cache {
 	uint32_t l1l2_run;
 	uint32_t inflight_log_count;
 	uint64_t inflight_log_tsc;
+	struct rxq_flow_stats stats;
 	struct shared_cache l2;
 	struct shared_cache l3;
 };
@@ -1087,49 +1147,300 @@ l3_cache_flush(struct rte_ub_ring_handle *h, struct shared_cache *c)
 /* Check time after this many allocations per queue (~10 ms at 0.4 Mpps). */
 #define UB_RING_INFLIGHT_LOG_CHECK 4096
 
-/*
- * Once-per-second diagnostic: exclusive buffers owned by this queue that are
- * not in its free data ring or local cache, i.e. currently in flight. This is
- * the L_q sample used to size the exclusive slice without measuring T_q.
- */
-static void
-log_inflight(struct rte_ub_ring_handle *h, uint32_t queue_id,
-	     struct rxq_cache *qc)
+static inline uint32_t
+rxq_excl(struct rte_ub_ring_handle *h, uint32_t queue_id)
 {
 	uint32_t pi = h->queue_to_provider[queue_id];
 	uint32_t local_q = queue_id - h->provider_base_qid[pi];
-	uint32_t excl = h->peers[pi].q_base +
+
+	return h->peers[pi].q_base +
 		(local_q < h->peers[pi].q_rem);
+}
+
+/* All buffers owned by the user that are outside every free list/cache. */
+static uint64_t
+total_inflight(struct rte_ub_ring_handle *h)
+{
+	uint64_t total = 0, free = 0;
+	uint32_t pi, q;
+
+	for (pi = 0; pi < UB_RING_MAX_NODES; pi++) {
+		if (!h->peers[pi].is_provider)
+			continue;
+		if (h->peers[pi].chunk_count)
+			total += h->peers[pi].chunk_count - 1;
+		if (h->shared_rings && h->shared_rings[pi])
+			free += rte_ring_count(h->shared_rings[pi]);
+	}
+	for (q = 0; q < h->total_queues; q++) {
+		if (h->data_rings && h->data_rings[q])
+			free += rte_ring_count(h->data_rings[q]);
+		if (h->data_caches)
+			free += h->data_caches[q].len;
+		if (h->qcache) {
+			free += h->qcache[q].l2.len;
+			free += h->qcache[q].l3.len;
+		}
+	}
+	return total > free ? total - free : 0;
+}
+
+static inline uint64_t
+rate_per_sec(uint64_t count, uint64_t elapsed_tsc, uint64_t hz)
+{
+	return elapsed_tsc ? count * hz / elapsed_tsc : 0;
+}
+
+static inline uint64_t
+tsc_to_ms(uint64_t cycles, uint64_t hz)
+{
+	return hz ? cycles * 1000 / hz : 0;
+}
+
+/*
+ * Once-per-second summary: exclusive in-flight buffers plus per-level hit
+ * rates and no-buffer rate. The exclusive in-flight value is the L_q
+ * sample used to size the exclusive slice without measuring T_q.
+ */
+static void
+log_inflight(struct rte_ub_ring_handle *h, uint32_t queue_id,
+	     struct rxq_cache *qc, uint64_t now)
+{
+	struct rxq_flow_stats *st = &qc->stats;
+	uint64_t hz = rte_get_tsc_hz();
+	uint64_t elapsed = st->summary_tsc ? now - st->summary_tsc : 0;
+	uint64_t attempts = st->attempts - st->summary_attempts;
+	uint64_t l1 = st->l1_hits - st->summary_l1_hits;
+	uint64_t l2 = st->l2_hits - st->summary_l2_hits;
+	uint64_t l3 = st->l3_hits - st->summary_l3_hits;
+	uint64_t fails = st->fails - st->summary_fails;
+	uint64_t total = total_inflight(h);
+	uint32_t pi = h->queue_to_provider[queue_id];
+	uint32_t excl = rxq_excl(h, queue_id);
 	uint32_t ring = h->data_rings[queue_id] ?
 		rte_ring_count(h->data_rings[queue_id]) : 0;
 	uint32_t cache = h->data_caches[queue_id].len;
-	uint32_t free = ring + cache;
-	uint32_t inflight = free < excl ? excl - free : 0;
+	uint32_t l1_free = ring + cache;
+	uint32_t inflight = l1_free < excl ? excl - l1_free : 0;
 	uint32_t shared = 0;
 
 	if (h->shared_rings && h->shared_rings[pi])
 		shared = rte_ring_count(h->shared_rings[pi]);
 
 	UB_RING_LOG(INFO, "[inflight] q=%u pi=%u excl=%u ring=%u cache=%u "
-		"inflight=%u l2=%u l3=%u shared=%u",
+		"inflight=%u l2=%u l3=%u shared=%u total=%"PRIu64,
 		queue_id, pi, excl, ring, cache, inflight,
-		qc->l2.len, qc->l3.len, shared);
+		qc->l2.len, qc->l3.len, shared, total);
+	UB_RING_LOG(INFO, "[flow] q=%u attempts=%"PRIu64"/s l1=%"PRIu64
+		"/s l2=%"PRIu64"/s l3=%"PRIu64"/s fail=%"PRIu64"/s",
+		queue_id, rate_per_sec(attempts, elapsed, hz),
+		rate_per_sec(l1, elapsed, hz), rate_per_sec(l2, elapsed, hz),
+		rate_per_sec(l3, elapsed, hz),
+		rate_per_sec(fails, elapsed, hz));
+
+	st->summary_tsc = now;
+	st->summary_attempts = st->attempts;
+	st->summary_l1_hits = st->l1_hits;
+	st->summary_l2_hits = st->l2_hits;
+	st->summary_l3_hits = st->l3_hits;
+	st->summary_fails = st->fails;
+}
+
+static void
+flow_stats_window(struct rte_ub_ring_handle *h, uint32_t queue_id,
+		  struct rxq_cache *qc, uint64_t now)
+{
+	struct rxq_flow_stats *st = &qc->stats;
+	uint64_t hz = rte_get_tsc_hz();
+	uint64_t elapsed = now - st->window_start_tsc;
+	uint64_t rate, total, drops, start_tsc;
+	uint32_t pi = h->queue_to_provider[queue_id];
+	uint32_t excl = rxq_excl(h, queue_id);
+	uint32_t ring = h->data_rings[queue_id] ?
+		rte_ring_count(h->data_rings[queue_id]) : 0;
+	uint32_t cache = h->data_caches[queue_id].len;
+	uint32_t l1_free = ring + cache;
+	uint32_t inflight = l1_free < excl ? excl - l1_free : 0;
+	bool rate_high, l1_low, l2_used, pressure, elephant_like;
+	bool rate_normal, drained;
+	uint64_t inflight_limit, total_limit;
+
+	if (!elapsed)
+		return;
+
+	rate = rate_per_sec(st->win_attempts, elapsed, hz);
+	total = total_inflight(h);
+	drops = st->fails - st->elephant_start_fails;
+
+	rate_high = st->base_attempts_ps &&
+		rate * 100 > st->base_attempts_ps * UB_RING_ELEPHANT_RATE_PCT;
+	l1_low = excl && l1_free < excl / UB_RING_ELEPHANT_L1_LOW_DIV;
+	l2_used = st->win_l2_hits > 0;
+	pressure = l1_low || l2_used ||
+		(excl && inflight >= excl * 3 / 4);
+	elephant_like = rate_high && pressure;
+
+	if (st->state == UB_RING_FLOW_NORMAL ||
+	    st->state == UB_RING_FLOW_SUSPECT) {
+		if (elephant_like) {
+			if (st->state == UB_RING_FLOW_NORMAL) {
+				st->state = UB_RING_FLOW_SUSPECT;
+				st->suspect_start_tsc = now;
+				st->elephant_start_fails = st->fails;
+				st->suspect_windows = 0;
+				st->drop_logged = false;
+			}
+			st->suspect_windows++;
+			if (st->suspect_windows >=
+			    UB_RING_ELEPHANT_CONFIRM_WINDOWS) {
+				st->state = UB_RING_FLOW_ELEPHANT;
+				st->elephant_start_tsc = st->suspect_start_tsc;
+				st->peak_inflight = inflight;
+				st->peak_total_inflight = total;
+				st->peak_rate = rate;
+				st->quiet_windows = 0;
+				st->drain_windows = 0;
+				UB_RING_LOG(INFO, "[elephant] start q=%u pi=%u "
+					"rate=%"PRIu64"/s base=%"PRIu64"/s "
+					"inflight=%u/%u l1_free=%u l2=%u l3=%u "
+					"total=%"PRIu64" drops=%"PRIu64,
+					queue_id, pi, rate,
+					st->base_attempts_ps, inflight, excl,
+					l1_free, qc->l2.len, qc->l3.len, total,
+					drops);
+			}
+		} else if (st->state == UB_RING_FLOW_SUSPECT) {
+			st->state = UB_RING_FLOW_NORMAL;
+			st->suspect_windows = 0;
+			st->drop_logged = false;
+		}
+	}
+
+	if ((st->state == UB_RING_FLOW_SUSPECT ||
+	     st->state == UB_RING_FLOW_ELEPHANT) &&
+	    st->win_fails && !st->drop_logged) {
+		st->drop_start_tsc = now;
+		st->drop_logged = true;
+		start_tsc = st->suspect_start_tsc ?
+			st->suspect_start_tsc : st->elephant_start_tsc;
+		UB_RING_LOG(WARNING, "[elephant] no-buffer q=%u "
+			"elapsed_ms=%"PRIu64" drops=%"PRIu64
+			" inflight=%u/%u l2=%u l3=%u total=%"PRIu64,
+			queue_id, tsc_to_ms(now - start_tsc, hz), drops,
+			inflight, excl, qc->l2.len, qc->l3.len, total);
+	}
+
+	if (st->state == UB_RING_FLOW_ELEPHANT) {
+		if (inflight > st->peak_inflight)
+			st->peak_inflight = inflight;
+		if (total > st->peak_total_inflight)
+			st->peak_total_inflight = total;
+		if (rate > st->peak_rate)
+			st->peak_rate = rate;
+		rate_normal = st->base_attempts_ps ?
+			rate * 100 <= st->base_attempts_ps *
+				UB_RING_ELEPHANT_END_PCT :
+			rate * 2 <= st->peak_rate;
+		if (rate_normal)
+			st->quiet_windows++;
+		else
+			st->quiet_windows = 0;
+		if (st->quiet_windows >= UB_RING_ELEPHANT_END_WINDOWS) {
+			st->state = UB_RING_FLOW_DRAINING;
+			st->end_tsc = now;
+			UB_RING_LOG(INFO, "[elephant] end q=%u "
+				"duration_ms=%"PRIu64" peak_inflight=%"PRIu64
+				" peak_total=%"PRIu64" drops=%"PRIu64,
+				queue_id,
+				tsc_to_ms(now - st->elephant_start_tsc, hz),
+				st->peak_inflight, st->peak_total_inflight,
+				drops);
+		}
+	}
+
+	if (st->state == UB_RING_FLOW_DRAINING) {
+		inflight_limit = st->base_inflight +
+			excl / UB_RING_ELEPHANT_DRAIN_MARGIN_DIV;
+		total_limit = st->base_total_inflight ?
+			st->base_total_inflight +
+				st->base_total_inflight /
+				UB_RING_ELEPHANT_DRAIN_MARGIN_DIV : total;
+		drained = inflight <= inflight_limit &&
+			total <= total_limit &&
+			qc->l2.len == 0 && qc->l3.len == 0;
+		if (drained)
+			st->drain_windows++;
+		else
+			st->drain_windows = 0;
+		if (st->drain_windows >= UB_RING_ELEPHANT_DRAIN_WINDOWS) {
+			UB_RING_LOG(INFO, "[elephant] drained q=%u "
+				"drain_ms=%"PRIu64" inflight=%u/%u l2=%u "
+				"l3=%u total=%"PRIu64,
+				queue_id, tsc_to_ms(now - st->end_tsc, hz),
+				inflight, excl, qc->l2.len, qc->l3.len,
+				total);
+			st->state = UB_RING_FLOW_NORMAL;
+			st->suspect_windows = 0;
+			st->quiet_windows = 0;
+			st->drain_windows = 0;
+			st->drop_logged = false;
+		}
+	}
+
+	if (st->state == UB_RING_FLOW_NORMAL && !rate_high &&
+	    st->win_attempts) {
+		if (!st->base_attempts_ps)
+			st->base_attempts_ps = rate;
+		else
+			st->base_attempts_ps =
+				(st->base_attempts_ps * 7 + rate) / 8;
+		if (!st->base_inflight)
+			st->base_inflight = inflight;
+		else
+			st->base_inflight =
+				(st->base_inflight * 7 + inflight) / 8;
+		if (!st->base_total_inflight)
+			st->base_total_inflight = total;
+		else
+			st->base_total_inflight =
+				(st->base_total_inflight * 7 + total) / 8;
+	}
+
+	st->win_attempts = 0;
+	st->win_l1_hits = 0;
+	st->win_l2_hits = 0;
+	st->win_l3_hits = 0;
+	st->win_fails = 0;
+	st->window_start_tsc = now;
 }
 
 static inline void
-log_inflight_tick(struct rte_ub_ring_handle *h, uint32_t queue_id,
-		  struct rxq_cache *qc)
+flow_stats_tick(struct rte_ub_ring_handle *h, uint32_t queue_id,
+		struct rxq_cache *qc)
 {
-	uint64_t now;
+	uint64_t now, hz, window;
 
 	if (++qc->inflight_log_count < UB_RING_INFLIGHT_LOG_CHECK)
 		return;
 	qc->inflight_log_count = 0;
 	now = rte_rdtsc();
-	if (now < qc->inflight_log_tsc)
+	hz = rte_get_tsc_hz();
+	window = hz * UB_RING_STATS_WINDOW_MS / 1000;
+	if (!qc->stats.window_start_tsc) {
+		qc->stats.window_start_tsc = now;
+		qc->stats.next_window_tsc = now + window;
+		qc->stats.summary_tsc = now;
+		qc->inflight_log_tsc = now + hz;
 		return;
-	qc->inflight_log_tsc = now + rte_get_tsc_hz();
-	log_inflight(h, queue_id, qc);
+	}
+	if (now >= qc->stats.next_window_tsc) {
+		flow_stats_window(h, queue_id, qc, now);
+		qc->stats.next_window_tsc = now + window;
+	}
+	if (now >= qc->inflight_log_tsc) {
+		log_inflight(h, queue_id, qc, now);
+		qc->inflight_log_tsc = now + hz;
+	}
 }
 
 void *
@@ -1145,11 +1456,15 @@ rte_ub_ring_alloc_buf_ex(struct rte_ub_ring_handle *h, uint32_t queue_id,
 		return NULL;
 	target = h->queue_to_provider[queue_id];
 	qc = &h->qcache[queue_id];
-	log_inflight_tick(h, queue_id, qc);
+	flow_stats_tick(h, queue_id, qc);
+	qc->stats.attempts++;
+	qc->stats.win_attempts++;
 
 	/* Level 1: this queue's exclusive share. */
 	buf = alloc_exclusive(h, queue_id);
 	if (buf) {
+		qc->stats.l1_hits++;
+		qc->stats.win_l1_hits++;
 		qc->l1_run++;
 		qc->l1l2_run++;
 		if (qc->l1_run >= UB_RING_CACHE_L1_RUN) {
@@ -1179,6 +1494,8 @@ rte_ub_ring_alloc_buf_ex(struct rte_ub_ring_handle *h, uint32_t queue_id,
 	if (h->shared_rings && h->shared_rings[target]) {
 		buf = alloc_shared_l2(h, target, qc);
 		if (buf) {
+			qc->stats.l2_hits++;
+			qc->stats.win_l2_hits++;
 			/* An L2 hit breaks the consecutive L1 run. */
 			qc->l1_run = 0;
 			qc->l1l2_run++;
@@ -1200,11 +1517,15 @@ rte_ub_ring_alloc_buf_ex(struct rte_ub_ring_handle *h, uint32_t queue_id,
 	    h->shared_rings) {
 		buf = alloc_shared_l3(h, target, qc, provider_index);
 		if (buf) {
+			qc->stats.l3_hits++;
+			qc->stats.win_l3_hits++;
 			qc->l1_run = 0;
 			qc->l1l2_run = 0;
 			return buf;
 		}
 	}
+	qc->stats.fails++;
+	qc->stats.win_fails++;
 	qc->l1_run = 0;
 	qc->l1l2_run = 0;
 	return NULL;
