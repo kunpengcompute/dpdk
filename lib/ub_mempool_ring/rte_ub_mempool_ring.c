@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: BSD-3-Clause */
 
 #include <errno.h>
+#include <inttypes.h>
 #include <stdint.h>
 #include <string.h>
 
@@ -89,6 +90,11 @@ struct rte_ub_mempool_ring {
 	struct rte_mempool *raw_mp;
 	uint32_t depth;
 	int use_headroom;
+	/* send_burst_auto() hysteresis: current mode plus the two
+	 * occupancy thresholds (percent of depth). */
+	int copy_mode;
+	uint32_t copy_enter_pct;
+	uint32_t copy_exit_pct;
 };
 
 struct rte_ub_mempool_ring *
@@ -98,11 +104,22 @@ rte_ub_mempool_ring_create(struct rte_mempool *mp,
 {
 	struct rte_ub_mempool_ring *q;
 	struct rte_ring *ring;
+	uint32_t enter_pct, exit_pct;
 
 	if (mp == NULL || raw_mp == mp || cfg == NULL || cfg->name == NULL ||
 	    cfg->name[0] == '\0' || cfg->depth < 2 ||
 	    cfg->depth > RTE_RING_SZ_MASK ||
 	    !rte_is_power_of_2(cfg->depth)) {
+		rte_errno = EINVAL;
+		return NULL;
+	}
+	enter_pct = cfg->copy_enter_pct != 0 ? cfg->copy_enter_pct :
+		RTE_UB_MEMPOOL_RING_COPY_ENTER_PCT;
+	exit_pct = cfg->copy_exit_pct != 0 ? cfg->copy_exit_pct :
+		RTE_UB_MEMPOOL_RING_COPY_EXIT_PCT;
+	if (enter_pct > 100 || exit_pct >= enter_pct) {
+		UB_MPR_LOG(ERR, "invalid copy hysteresis enter=%u%% exit=%u%%",
+			   enter_pct, exit_pct);
 		rte_errno = EINVAL;
 		return NULL;
 	}
@@ -123,6 +140,9 @@ rte_ub_mempool_ring_create(struct rte_mempool *mp,
 	q->raw_mp = raw_mp;
 	q->depth = cfg->depth;
 	q->use_headroom = cfg->use_headroom != 0;
+	q->copy_mode = 0;
+	q->copy_enter_pct = enter_pct;
+	q->copy_exit_pct = exit_pct;
 	return q;
 }
 
@@ -391,6 +411,39 @@ rte_ub_mempool_ring_send_burst(struct rte_ub_mempool_ring *q,
 	if (m != n)
 		ub_mpr_log_short_send(n, m, cvt_n);
 	return m;
+}
+
+/* Occupancy hysteresis for send_burst_auto(): copy starts above the enter
+ * threshold and stops below the exit threshold.  Compare scaled integers
+ * so the send path has no division. */
+static int
+ub_mpr_auto_copy(struct rte_ub_mempool_ring *q)
+{
+	uint64_t used = rte_ring_count(q->ring);
+	uint64_t depth = q->depth;
+
+	if (!q->copy_mode) {
+		if (used * 100 > depth * q->copy_enter_pct) {
+			q->copy_mode = 1;
+			UB_MPR_LOG(DEBUG, "copy on: ring %" PRIu64 "/%" PRIu64,
+				   used, depth);
+		}
+	} else if (used * 100 < depth * q->copy_exit_pct) {
+		q->copy_mode = 0;
+		UB_MPR_LOG(DEBUG, "copy off: ring %" PRIu64 "/%" PRIu64,
+			   used, depth);
+	}
+	return q->copy_mode;
+}
+
+uint16_t
+rte_ub_mempool_ring_send_burst_auto(struct rte_ub_mempool_ring *q,
+				    struct rte_mbuf **mbufs, uint16_t n)
+{
+	if (q == NULL)
+		return 0;
+	return rte_ub_mempool_ring_send_burst(q, mbufs, n,
+					       ub_mpr_auto_copy(q));
 }
 
 /* Convert one UB mbuf into a raw mbuf from raw_mp.

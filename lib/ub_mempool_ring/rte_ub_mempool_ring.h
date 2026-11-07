@@ -12,12 +12,13 @@
  * lets the consumer identify raw vs UB and the owning node without reading
  * m->pool or walking provider address ranges.  The producer either forwards
  * raw mbufs as-is (copy=false) or copies their contents into ub_mempool
- * chunks (copy=true).  The consumer can either receive those mbufs directly
- * or, when a raw pool is passed to rte_ub_mempool_ring_create(), convert UB
- * segments whose chunks live on another physical node back into raw mbufs
- * from that pool.  UB segments owned by a provider on this node are kept
- * as-is, so a returned chain may mix UB and raw segments.  Either way
- * m->pool routes the final free.
+ * chunks (copy=true); rte_ub_mempool_ring_send_burst_auto() picks between
+ * the two from the ring occupancy.  The consumer can either receive those
+ * mbufs directly or, when a raw pool is passed to
+ * rte_ub_mempool_ring_create(), convert UB segments whose chunks live on
+ * another physical node back into raw mbufs from that pool.  UB segments
+ * owned by a provider on this node are kept as-is, so a returned chain may
+ * mix UB and raw segments.  Either way m->pool routes the final free.
  *
  * The application owns the producer and consumer threads.  One ring has
  * exactly one producer and one consumer.
@@ -32,6 +33,10 @@
 extern "C" {
 #endif
 
+/* Default hysteresis for rte_ub_mempool_ring_send_burst_auto(). */
+#define RTE_UB_MEMPOOL_RING_COPY_ENTER_PCT 20U
+#define RTE_UB_MEMPOOL_RING_COPY_EXIT_PCT  15U
+
 struct rte_ub_mempool_ring_cfg {
 	const char *name;   /* required, unique in this process */
 	uint32_t depth;     /* power of two, >= 2 */
@@ -42,6 +47,14 @@ struct rte_ub_mempool_ring_cfg {
 	 * copies header+priv and payload as two segments.  The wire layout
 	 * is identical either way (data_off is preserved). */
 	int use_headroom;
+	/* Occupancy hysteresis for rte_ub_mempool_ring_send_burst_auto():
+	 * copying starts when the ring occupancy rises above
+	 * copy_enter_pct and stops when it falls below copy_exit_pct.
+	 * Zero selects the default (20 / 15), so a zero-initialised cfg
+	 * works unchanged.  copy_exit_pct must be smaller than
+	 * copy_enter_pct. */
+	uint32_t copy_enter_pct;
+	uint32_t copy_exit_pct;
 };
 
 struct rte_ub_mempool_ring;
@@ -64,7 +77,8 @@ struct rte_ub_mempool_ring;
  *                 rate-limited warning), so no packet is dropped.  The pool
  *                 is owned by the application and must outlive the ring; it
  *                 must differ from mp.  NULL disables the conversion.
- * @param cfg      Ring name/depth/socket/headroom settings.
+ * @param cfg      Ring name/depth/socket/headroom and copy-hysteresis
+ *                 settings.
  *
  * @return The ring handle, or NULL with rte_errno set.
  */
@@ -95,6 +109,30 @@ void rte_ub_mempool_ring_destroy(struct rte_ub_mempool_ring *q);
 uint16_t rte_ub_mempool_ring_send_burst(struct rte_ub_mempool_ring *q,
 					struct rte_mbuf **mbufs,
 					uint16_t n, int copy);
+
+/**
+ * Enqueue up to n mbufs, choosing copy/no-copy from the ring occupancy.
+ *
+ * The occupancy is rte_ring_count() as a percentage of the ring depth and
+ * is sampled once per call, before the burst is enqueued.  A hysteresis
+ * keeps the mode stable near the thresholds: copying starts when the
+ * occupancy rises above cfg->copy_enter_pct (default 20) and stops when it
+ * falls below cfg->copy_exit_pct (default 15).  Between the two thresholds
+ * the previous mode is kept.  A new ring starts in no-copy mode, matching
+ * its empty state.
+ *
+ * The choice applies to the whole burst; the copy/no-copy ownership rules
+ * are the same as rte_ub_mempool_ring_send_burst().  When the no-copy
+ * branch is selected the caller must pass mbufs the consumer can resolve:
+ * UB mbufs of the ring's mempool, or raw mbufs backed by memory both sides
+ * map (same-node setups).  Otherwise the burst is enqueued as raw
+ * pointers, which only works when that memory is shared.
+ *
+ * @return The number of mbufs actually enqueued, as send_burst().
+ */
+uint16_t rte_ub_mempool_ring_send_burst_auto(struct rte_ub_mempool_ring *q,
+					     struct rte_mbuf **mbufs,
+					     uint16_t n);
 
 /**
  * Dequeue up to max mbuf heads.  Ownership is transferred to the caller;
