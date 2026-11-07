@@ -20,6 +20,9 @@
 #  Debug variant: ./scripts/build_debug.sh
 #    (meson -Dbuildtype=debug => -O0 -g for all of DPDK + demo2,
 #     auto-enables UB_RING_FLOW_TRACE; gdb-ready)
+#  Analysis variant: ./scripts/build_analysis.sh
+#    (release + -Dub_ring_analysis=true; enables ub_ring in-flight and
+#     elephant-flow logs; normal release builds compile them out)
 # ============================================================================
 set -euo pipefail
 
@@ -27,9 +30,9 @@ SRC_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 PREFIX="${PREFIX:-$SRC_DIR/install}"          # non-system install prefix
 BUILD_TYPE="release"
 BUILD_DIR="${BUILD_DIR:-$SRC_DIR/build-release}"      # DPDK meson build dir
-DEMO_BUILD_DIR="$SRC_DIR/demo2/build-release"         # demo2 cmake build dir
-DEMO3_BUILD_DIR="$SRC_DIR/demo3/build-release"        # demo3 cmake build dir
-DEMO4_BUILD_DIR="$SRC_DIR/demo4/build-release"        # demo4 cmake build dir
+DEMO_BUILD_DIR="${DEMO_BUILD_DIR:-$SRC_DIR/demo2/build-release}"   # demo2 cmake build dir
+DEMO3_BUILD_DIR="${DEMO3_BUILD_DIR:-$SRC_DIR/demo3/build-release}" # demo3 cmake build dir
+DEMO4_BUILD_DIR="${DEMO4_BUILD_DIR:-$SRC_DIR/demo4/build-release}" # demo4 cmake build dir
 JOBS="$(nproc)"
 LIBDIR="lib"                                  # deterministic layout: $PREFIX/lib
 
@@ -54,6 +57,10 @@ say "    meson=$MESON_VER  ninja=$(ninja --version)  cmake=$(cmake --version | h
 # ------------------------------------------------ [1/5] configure DPDK ------
 say "==> [1/5] meson setup (buildtype=$BUILD_TYPE, prefix=$PREFIX, libdir=$LIBDIR)"
 MESON_OPTS=(--prefix="$PREFIX" --libdir="$LIBDIR" --buildtype=$BUILD_TYPE -Dplatform=generic)
+if [ "${UB_RING_ANALYSIS:-0}" = "1" ]; then
+    MESON_OPTS+=("-Dub_ring_analysis=true")
+    say "    ub_ring analysis logging: enabled"
+fi
 if [ -d "$BUILD_DIR" ]; then
     meson setup --reconfigure "$BUILD_DIR" "$SRC_DIR" "${MESON_OPTS[@]}"
 else

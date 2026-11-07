@@ -9,6 +9,12 @@ if get_option('buildtype').startswith('debug')
     cflags += '-DUB_RING_FLOW_TRACE'
 endif
 
+# Elephant-flow / in-flight analysis logging: opt-in for release-based
+# performance analysis builds.
+if get_option('ub_ring_analysis')
+    cflags += '-DUB_RING_ANALYSIS'
+endif
+
 # External ubsmem dependency.
 # On the target machine ubs_mem.h ships in the default include path
 # (/usr/include) and libubsm_sdk.so in the default lib path (/usr/lib64).

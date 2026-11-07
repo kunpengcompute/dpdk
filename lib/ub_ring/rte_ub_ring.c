@@ -90,6 +90,7 @@ RTE_LOG_REGISTER_DEFAULT(ub_ring_logtype, INFO);
 #define UB_RING_CACHE_L1_RUN  256
 #define UB_RING_CACHE_L1L2_RUN 256
 
+#ifdef UB_RING_ANALYSIS
 /* Elephant-flow detector windows and thresholds. */
 #define UB_RING_STATS_WINDOW_MS 100
 #define UB_RING_ELEPHANT_CONFIRM_WINDOWS 3
@@ -148,6 +149,7 @@ struct rxq_flow_stats {
 	uint64_t summary_l3_hits;
 	uint64_t summary_fails;
 };
+#endif /* UB_RING_ANALYSIS */
 
 struct __rte_cache_aligned shared_cache {
 	uint32_t len;
@@ -158,7 +160,7 @@ struct __rte_cache_aligned shared_cache {
  * Per-rxq allocation state. L2 is the target provider's shared slice; L3
  * is any other provider's shared slice (SUPER_NODE only). The run counters
  * implement the cache-retirement policy in rte_ub_ring_alloc_buf_ex().
- * inflight_* drive the once-per-second in-flight diagnostic log.
+ * Analysis-only builds also keep the in-flight counters and flow stats.
  */
 struct __rte_cache_aligned rxq_cache {
 	uint32_t l1_run; /* strictly consecutive level-1 hits */
@@ -168,9 +170,11 @@ struct __rte_cache_aligned rxq_cache {
 	 * hit does not reset the combined run.
 	 */
 	uint32_t l1l2_run;
+#ifdef UB_RING_ANALYSIS
 	uint32_t inflight_log_count;
 	uint64_t inflight_log_tsc;
 	struct rxq_flow_stats stats;
+#endif
 	struct shared_cache l2;
 	struct shared_cache l3;
 };
@@ -1144,6 +1148,7 @@ l3_cache_flush(struct rte_ub_ring_handle *h, struct shared_cache *c)
 	c->len = 0;
 }
 
+#ifdef UB_RING_ANALYSIS
 /* Check time after this many allocations per queue (~10 ms at 0.4 Mpps). */
 #define UB_RING_INFLIGHT_LOG_CHECK 4096
 
@@ -1442,6 +1447,30 @@ flow_stats_tick(struct rte_ub_ring_handle *h, uint32_t queue_id,
 		qc->inflight_log_tsc = now + hz;
 	}
 }
+#endif /* UB_RING_ANALYSIS */
+
+#ifdef UB_RING_ANALYSIS
+#define UB_RING_STATS_TICK(h, q, qc) flow_stats_tick(h, q, qc)
+#define UB_RING_STATS_ATTEMPT(qc) do { \
+	(qc)->stats.attempts++; \
+	(qc)->stats.win_attempts++; \
+} while (0)
+#define UB_RING_STATS_HIT(qc, lvl) do { \
+	(qc)->stats.lvl##_hits++; \
+	(qc)->stats.win_##lvl##_hits++; \
+} while (0)
+#define UB_RING_STATS_FAIL(qc) do { \
+	(qc)->stats.fails++; \
+	(qc)->stats.win_fails++; \
+} while (0)
+#else
+#define UB_RING_STATS_TICK(h, q, qc) do { \
+	(void)(h); (void)(q); (void)(qc); \
+} while (0)
+#define UB_RING_STATS_ATTEMPT(qc) ((void)(qc))
+#define UB_RING_STATS_HIT(qc, lvl) ((void)(qc))
+#define UB_RING_STATS_FAIL(qc) ((void)(qc))
+#endif
 
 void *
 rte_ub_ring_alloc_buf_ex(struct rte_ub_ring_handle *h, uint32_t queue_id,
@@ -1456,15 +1485,13 @@ rte_ub_ring_alloc_buf_ex(struct rte_ub_ring_handle *h, uint32_t queue_id,
 		return NULL;
 	target = h->queue_to_provider[queue_id];
 	qc = &h->qcache[queue_id];
-	flow_stats_tick(h, queue_id, qc);
-	qc->stats.attempts++;
-	qc->stats.win_attempts++;
+	UB_RING_STATS_TICK(h, queue_id, qc);
+	UB_RING_STATS_ATTEMPT(qc);
 
 	/* Level 1: this queue's exclusive share. */
 	buf = alloc_exclusive(h, queue_id);
 	if (buf) {
-		qc->stats.l1_hits++;
-		qc->stats.win_l1_hits++;
+		UB_RING_STATS_HIT(qc, l1);
 		qc->l1_run++;
 		qc->l1l2_run++;
 		if (qc->l1_run >= UB_RING_CACHE_L1_RUN) {
@@ -1494,8 +1521,7 @@ rte_ub_ring_alloc_buf_ex(struct rte_ub_ring_handle *h, uint32_t queue_id,
 	if (h->shared_rings && h->shared_rings[target]) {
 		buf = alloc_shared_l2(h, target, qc);
 		if (buf) {
-			qc->stats.l2_hits++;
-			qc->stats.win_l2_hits++;
+			UB_RING_STATS_HIT(qc, l2);
 			/* An L2 hit breaks the consecutive L1 run. */
 			qc->l1_run = 0;
 			qc->l1l2_run++;
@@ -1517,15 +1543,13 @@ rte_ub_ring_alloc_buf_ex(struct rte_ub_ring_handle *h, uint32_t queue_id,
 	    h->shared_rings) {
 		buf = alloc_shared_l3(h, target, qc, provider_index);
 		if (buf) {
-			qc->stats.l3_hits++;
-			qc->stats.win_l3_hits++;
+			UB_RING_STATS_HIT(qc, l3);
 			qc->l1_run = 0;
 			qc->l1l2_run = 0;
 			return buf;
 		}
 	}
-	qc->stats.fails++;
-	qc->stats.win_fails++;
+	UB_RING_STATS_FAIL(qc);
 	qc->l1_run = 0;
 	qc->l1l2_run = 0;
 	return NULL;
