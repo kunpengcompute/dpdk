@@ -619,7 +619,19 @@ static struct rte_mempool *mkp(struct rte_ub_ring_handle *h)
 			"drained=%u avail=%u)", (unsigned long long)cap,
 			drained, rte_mempool_avail_count(mp));
 	}
+	rte_ub_ring_account_local_mmap(h, MKP_ANON_SIZE);
 	return mp; }
+
+/* Control-path release also covers probe failures after dummy creation. */
+static void
+free_dummy_pool(struct ub_ring_eth_internals *in)
+{
+	if (!in->dummy_pool)
+		return;
+	rte_ub_ring_account_local_mmap(in->ub_ring_h, -(int64_t)MKP_ANON_SIZE);
+	rte_mempool_free(in->dummy_pool);
+	in->dummy_pool = NULL;
+}
 
 static uint16_t eth_rx(void *q, struct rte_mbuf **b, uint16_t nb) {
 	struct ub_ring_eth_queue *rq=q; struct ub_ring_eth_internals *in=rq->internals;
@@ -683,7 +695,7 @@ static uint16_t eth_tx(void *q, struct rte_mbuf **m, uint16_t nb) {
 static int eth_cfg(struct rte_eth_dev*d __rte_unused){return 0;}
 static int eth_start(struct rte_eth_dev*d){d->data->dev_link.link_status=RTE_ETH_LINK_UP;return 0;}
 static int eth_stop(struct rte_eth_dev*d){d->data->dev_started=0;d->data->dev_link.link_status=RTE_ETH_LINK_DOWN;return 0;}
-static int eth_close(struct rte_eth_dev*d){struct ub_ring_eth_internals*in=d->data->dev_private;eth_stop(d);if(in->dummy_pool){drn(in);rte_mempool_free(in->dummy_pool);}d->data->mac_addrs=NULL;rte_free(in);d->data->dev_private=NULL;return 0;}
+static int eth_close(struct rte_eth_dev*d){struct ub_ring_eth_internals*in=d->data->dev_private;eth_stop(d);if(in->dummy_pool)drn(in);free_dummy_pool(in);d->data->mac_addrs=NULL;rte_free(in);d->data->dev_private=NULL;return 0;}
 static int eth_info(struct rte_eth_dev*d,struct rte_eth_dev_info*i){struct ub_ring_eth_internals*in=d->data->dev_private;uint32_t t=rte_ub_ring_get_total_queues(in->ub_ring_h);i->max_mac_addrs=1;i->max_rx_pktlen=(uint32_t)-1;i->max_rx_queues=in->is_provider?(uint16_t)t:0;i->max_tx_queues=in->is_provider?0:(uint16_t)t;i->min_rx_bufsize=0;i->rx_offload_capa=RTE_ETH_RX_OFFLOAD_SCATTER;i->tx_offload_capa=RTE_ETH_TX_OFFLOAD_MULTI_SEGS;return 0;}
 static int eth_rxq(struct rte_eth_dev *d, uint16_t q, uint16_t nb __rte_unused,
 		unsigned int s __rte_unused, const struct rte_eth_rxconf *c __rte_unused,
@@ -830,7 +842,7 @@ vdev_probe(struct rte_vdev_device *vdev)
 
 	void **rxq = rte_calloc_socket(NULL, nq, sizeof(void *), 0, rte_socket_id());
 	void **txq = rte_calloc_socket(NULL, nq, sizeof(void *), 0, rte_socket_id());
-	if (!rxq || !txq) { rte_free(rxq); rte_free(txq); rte_free(in); return -ENOMEM; }
+	if (!rxq || !txq) { rte_free(rxq); rte_free(txq); free_dummy_pool(in); rte_free(in); return -ENOMEM; }
 	for (uint32_t i = 0; i < nq; i++) {
 		uint32_t pi = rte_ub_ring_queue_to_provider(h, i);
 
@@ -846,7 +858,7 @@ vdev_probe(struct rte_vdev_device *vdev)
 		in->tx_queues[i].internals = in;
 	}
 	struct rte_eth_dev *ed = rte_eth_dev_allocate(dn);
-	if (!ed) { rte_free(rxq); rte_free(txq); rte_free(in); return -ENODEV; }
+	if (!ed) { rte_free(rxq); rte_free(txq); free_dummy_pool(in); rte_free(in); return -ENODEV; }
 	ed->data->rx_queues = rxq; ed->data->tx_queues = txq;
 	ed->data->nb_rx_queues = (uint16_t)nq; ed->data->nb_tx_queues = (uint16_t)nq;
 	ed->data->dev_private = in; ed->data->numa_node = rte_socket_id();

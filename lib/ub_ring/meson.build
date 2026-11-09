@@ -4,8 +4,8 @@ sources = files('rte_ub_ring.c')
 headers = files('rte_ub_ring.h')
 deps += ['ring', 'ub_dsm']
 
-# data-path flow-trace logging: debug builds only
-if get_option('buildtype').startswith('debug')
+# Debug flow traces are also subject to the periodic-summary switch.
+if get_option('buildtype').startswith('debug') and get_option('ub_ring_summary_log')
     cflags += '-DUB_RING_FLOW_TRACE'
 endif
 
@@ -13,6 +13,12 @@ endif
 # performance analysis builds.
 if get_option('ub_ring_analysis')
     cflags += '-DUB_RING_ANALYSIS'
+endif
+if get_option('ub_ring_summary_log')
+    if not get_option('ub_ring_analysis')
+        error('ub_ring_summary_log requires ub_ring_analysis=true')
+    endif
+    cflags += '-DUB_RING_SUMMARY_LOG'
 endif
 
 # External ubsmem dependency.

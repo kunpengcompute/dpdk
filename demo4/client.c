@@ -46,6 +46,7 @@
  *      EOF (stdin redirected) falls back to running all senders.
  */
 #include <stdio.h>
+#include "../examples/ub_demo_log.h"
 #include <stdlib.h>
 #include <string.h>
 #include <stdbool.h>
@@ -530,7 +531,7 @@ static int flush_worker(void *arg)
 
 		uint64_t now = rte_rdtsc();
 		if (now - last >= hz) {
-			printf("[poll flush %u] loops=%llu work=%llu "
+			UB_DEMO_LOG("[poll flush %u] loops=%llu work=%llu "
 				"idle=%llu busy=%.1f%%\n",
 				rte_lcore_id(),
 				(unsigned long long)loops,
@@ -566,7 +567,7 @@ static int collect_worker(void *arg)
 
 		uint64_t now = rte_rdtsc();
 		if (now - last >= hz) {
-			printf("[poll collect] collected %llu/s from own request "
+			UB_DEMO_LOG("[poll collect] collected %llu/s from own request "
 				"rings -> provider data rings | loops=%llu work=%llu "
 				"idle=%llu busy=%.1f%%\n",
 				(unsigned long long)collected,
@@ -587,6 +588,7 @@ static int collect_worker(void *arg)
 struct sarg { int pid; uint32_t q0, nq_own;
 	struct rte_mempool *mp; const struct pcap_store *pcap;
 	uint64_t bw_bytes;	/* per-sender target, bytes/s; 0 = unlimited */
+	struct rte_mbuf **packets; /* prepared before the ready memory snapshot */
 };
 
 static int sender(void *a)
@@ -596,9 +598,7 @@ static int sender(void *a)
 	uint32_t pos = 0;
 
 	/* private mbuf copy of the capture, reused for the whole run */
-	struct rte_mbuf **burst = build_mbufs(sa->pcap, sa->mp);
-	if (!burst)
-		return 0;
+	struct rte_mbuf **burst = sa->packets;
 	log_assign("sender", sa->q0, sa->nq_own, 0);
 
 	/* send the captured packets in file order, wrapping around, round-
@@ -695,7 +695,7 @@ static int sender(void *a)
 			if (now - last >= hz) {
 				double secs = (double)(now - last) / hz;
 				double mpps = window / secs / 1e6;
-				printf("[Cli lc%u] %.2f Mpps, %.2f Mbps | "
+				UB_DEMO_LOG("[Cli lc%u] %.2f Mpps, %.2f Mbps | "
 					"pcap_pos=%u/%u drop_pkts=%llu "
 					"drop_total=%llu fail_bursts=%llu "
 					"loops=%llu work=%llu busy=%.1f%%\n",
@@ -1032,6 +1032,29 @@ int main(int argc, char **argv)
 		printf("Each running sender loads a private copy of all %u "
 		       "packets; senders replay identical sequences\n", pcap.nb);
 	}
+
+	/* Include the live PCAP table/payload and private sender pointer arrays.
+	 * The packet objects themselves are already in the EAL heap totals. */
+	uint64_t app_bytes = (uint64_t)pcap.cap * sizeof(pcap.pkt[0]);
+	for (uint32_t i = 0; i < pcap.nb; i++)
+		app_bytes += pcap.pkt[i].len;
+	for (int i = 0; i < n_run; i++) {
+		uint32_t s = run_s[i];
+		sa[s].packets = build_mbufs(&pcap, mp);
+		if (!sa[s].packets) {
+			for (int j = 0; j < i; j++)
+				free(sa[run_s[j]].packets);
+			rte_mempool_free(mp);
+			pcap_free(&pcap);
+			rte_eth_dev_stop(pid);
+			rte_eth_dev_close(pid);
+			rte_ub_ring_fini(h);
+			rte_eal_cleanup();
+			return 1;
+		}
+		app_bytes += (uint64_t)pcap.nb * sizeof(sa[s].packets[0]);
+	}
+	rte_ub_ring_dump_memory(h, app_bytes);
 
 	/* From here on worker threads exist and g_running can drive a normal
 	 * shutdown; before this point Ctrl-C exits immediately. */

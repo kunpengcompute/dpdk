@@ -25,6 +25,7 @@
  *      EOF (stdin redirected) falls back to running all senders.
  */
 #include <stdio.h>
+#include "../examples/ub_demo_log.h"
 #include <stdlib.h>
 #include <string.h>
 #include <signal.h>
@@ -208,7 +209,7 @@ static int flush_worker(void *arg)
 
 		uint64_t now = rte_rdtsc();
 		if (now - last >= hz) {
-			printf("[poll flush %u] loops=%llu work=%llu "
+			UB_DEMO_LOG("[poll flush %u] loops=%llu work=%llu "
 				"idle=%llu busy=%.1f%%\n",
 				rte_lcore_id(),
 				(unsigned long long)loops,
@@ -244,7 +245,7 @@ static int collect_worker(void *arg)
 
 		uint64_t now = rte_rdtsc();
 		if (now - last >= hz) {
-			printf("[poll collect] collected %llu/s from own request "
+			UB_DEMO_LOG("[poll collect] collected %llu/s from own request "
 				"rings -> provider data rings | loops=%llu work=%llu "
 				"idle=%llu busy=%.1f%%\n",
 				(unsigned long long)collected,
@@ -309,7 +310,7 @@ static int sender(void *a)
 				if (now - last >= hz) {
 					double secs = (double)(now - last) / hz;
 					double mpps = window / secs / 1e6;
-					printf("[Cli lc%u] %.2f Mpps, %.2f Mbps | "
+					UB_DEMO_LOG("[Cli lc%u] %.2f Mpps, %.2f Mbps | "
 						"fail_pkts=%llu loops=%llu work=%llu busy=%.1f%%\n",
 						rte_lcore_id(), mpps,
 						mpps * sa->pkt_len * 8,
@@ -576,6 +577,8 @@ int main(int argc, char **argv)
 		printf("(stdin unavailable — running all %u senders)\n", ns);
 	}
 	printf("Running %d of %u senders\n", n_run, ns);
+
+	rte_ub_ring_dump_memory(h, 0);
 
 	/* flush threads: queues split evenly, each queue owned by exactly
 	 * one flush thread (per-queue SP/SC preserved — see farg above).

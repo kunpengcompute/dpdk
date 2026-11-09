@@ -59,6 +59,8 @@ option('enable_trace_fp', type: 'boolean', value: false, description:
 option('tests', type: 'boolean', value: true, description:
        'build unit tests')
 option('ub_ring_analysis', type: 'boolean', value: false, description:
-       'enable ub_ring elephant-flow and in-flight analysis logging')
+       'enable ub_ring elephant-flow detection and event logging')
+option('ub_ring_summary_log', type: 'boolean', value: false, description:
+       'enable periodic ub_ring inflight/flow summaries (requires ub_ring_analysis)')
 option('use_hpet', type: 'boolean', value: false, description:
        'use HPET timer in EAL')

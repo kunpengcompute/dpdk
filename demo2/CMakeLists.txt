@@ -3,7 +3,11 @@ project(dpdk-ub-ring-demo C)
 
 set(CMAKE_C_STANDARD 11)
 set(CMAKE_C_EXTENSIONS ON)
-set(CMAKE_BUILD_TYPE Release)
+option(UB_RING_SUMMARY_LOG "Enable demo periodic throughput/poll logs" OFF)
+add_compile_definitions(UB_DEMO_PERIODIC_LOGS=$<BOOL:${UB_RING_SUMMARY_LOG}>)
+if(NOT CMAKE_BUILD_TYPE)
+    set(CMAKE_BUILD_TYPE Release)
+endif()
 set(CMAKE_C_FLAGS_RELEASE "-O2 -g")
 
 # ---- DPDK (custom prefix; export PKG_CONFIG_PATH=<prefix>/lib/pkgconfig) ----
