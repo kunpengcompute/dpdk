@@ -4,10 +4,10 @@
 #
 #  Same one-click flow as build_release.sh, but everything is compiled
 #  with -g -O0 so gdb produces useful line info and un-optimized code:
-#    - DPDK meson:        --buildtype=debug   (= -O0 -g; also auto-enables
-#                         UB_RING_FLOW_TRACE flow tracing in
-#                         drivers/net/ub_ring/meson.build)
-#    - demo2/demo3/demo4 cmake: -DCMAKE_BUILD_TYPE=Debug -DCMAKE_C_FLAGS_DEBUG="-g -O0"
+#    - DPDK meson:        --buildtype=debug   (= -O0 -g; tracing requires
+#                         UB_RING_ANALYSIS=1 UB_RING_SUMMARY_LOG=1)
+#    - demo2/demo3/demo4 cmake: Debug, -g -O0; periodic logs follow
+#      UB_RING_SUMMARY_LOG (default 0).
 #
 #  Note: release and debug use SEPARATE build dirs (build-release /
 #  build-debug), so you can switch freely; both install into the same
@@ -34,6 +34,8 @@ export PKG_CONFIG_PATH="$PREFIX/$LIBDIR/pkgconfig"
 say() { printf '\033[1;32m[build:%s] %s\033[0m\n' "$BUILD_TYPE" "$*"; }
 die() { printf '\033[1;31m[build:%s][ERROR] %s\033[0m\n' "$BUILD_TYPE" "$*" >&2; exit 1; }
 
+source "$SRC_DIR/scripts/ub_ring_options.sh"
+
 # ------------------------------------------------ [0/5] prerequisites -------
 say "==> [0/5] checking build tools"
 for t in meson ninja cmake gcc pkg-config python3 gdb; do
@@ -49,7 +51,7 @@ say "    meson=$MESON_VER  ninja=$(ninja --version)  cmake=$(cmake --version | h
 
 # ------------------------------------------------ [1/5] configure DPDK ------
 say "==> [1/5] meson setup (buildtype=$BUILD_TYPE => -O0 -g, prefix=$PREFIX, libdir=$LIBDIR)"
-MESON_OPTS=(--prefix="$PREFIX" --libdir="$LIBDIR" --buildtype=$BUILD_TYPE -Dplatform=generic)
+MESON_OPTS=(--prefix="$PREFIX" --libdir="$LIBDIR" --buildtype=$BUILD_TYPE -Dplatform=generic "${UB_RING_MESON_OPTS[@]}")
 if [ -d "$BUILD_DIR" ]; then
     meson setup --reconfigure "$BUILD_DIR" "$SRC_DIR" "${MESON_OPTS[@]}"
 else
@@ -76,13 +78,16 @@ say "    PMD installed: $PMD_DIR"
 say "==> [4/5] cmake build demo2 + demo3 + demo4 (Debug, -g -O0; fresh build dirs)"
 rm -rf "$DEMO_BUILD_DIR" "$DEMO3_BUILD_DIR" "$DEMO4_BUILD_DIR"
 cmake -S "$SRC_DIR/demo2" -B "$DEMO_BUILD_DIR" \
-    -DCMAKE_BUILD_TYPE=Debug -DCMAKE_C_FLAGS_DEBUG="-g -O0"
+    -DCMAKE_BUILD_TYPE=Debug -DCMAKE_C_FLAGS_DEBUG="-g -O0" \
+    -DUB_RING_SUMMARY_LOG="$UB_RING_CMAKE_SUMMARY"
 cmake --build "$DEMO_BUILD_DIR" -j"$JOBS"
 cmake -S "$SRC_DIR/demo3" -B "$DEMO3_BUILD_DIR" \
-    -DCMAKE_BUILD_TYPE=Debug -DCMAKE_C_FLAGS_DEBUG="-g -O0"
+    -DCMAKE_BUILD_TYPE=Debug -DCMAKE_C_FLAGS_DEBUG="-g -O0" \
+    -DUB_RING_SUMMARY_LOG="$UB_RING_CMAKE_SUMMARY"
 cmake --build "$DEMO3_BUILD_DIR" -j"$JOBS"
 cmake -S "$SRC_DIR/demo4" -B "$DEMO4_BUILD_DIR" \
-    -DCMAKE_BUILD_TYPE=Debug -DCMAKE_C_FLAGS_DEBUG="-g -O0"
+    -DCMAKE_BUILD_TYPE=Debug -DCMAKE_C_FLAGS_DEBUG="-g -O0" \
+    -DUB_RING_SUMMARY_LOG="$UB_RING_CMAKE_SUMMARY"
 cmake --build "$DEMO4_BUILD_DIR" -j"$JOBS"
 
 # ------------------------------------------------ [5/5] verify linkage ------
@@ -100,7 +105,7 @@ readelf -d "$DEMO_BUILD_DIR/client" | grep -E 'RPATH|RUNPATH' || true
 
 printf '%s\n' \
     "" \
-    "Build OK.  ($BUILD_TYPE: -O0 -g, UB_RING_FLOW_TRACE on)" \
+    "Build OK.  ($BUILD_TYPE: -O0 -g, summary_log=$UB_RING_SUMMARY_LOG)" \
     "  DPDK prefix   : $PREFIX   (system DPDK 23.11 in /usr/lib64 untouched)" \
     "  demo2 binaries: $DEMO_BUILD_DIR/client  $DEMO_BUILD_DIR/server" \
     "  demo3 binaries: $DEMO3_BUILD_DIR/client  $DEMO3_BUILD_DIR/server  (ring index only, no mbuf/PMD)" \

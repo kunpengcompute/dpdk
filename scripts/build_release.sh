@@ -19,10 +19,11 @@
 #
 #  Debug variant: ./scripts/build_debug.sh
 #    (meson -Dbuildtype=debug => -O0 -g for all of DPDK + demo2,
-#     auto-enables UB_RING_FLOW_TRACE; gdb-ready)
+#     enables tracing only with UB_RING_SUMMARY_LOG=1; gdb-ready)
 #  Analysis variant: ./scripts/build_analysis.sh
-#    (release + -Dub_ring_analysis=true; enables ub_ring in-flight and
-#     elephant-flow logs; normal release builds compile them out)
+#    (release + -Dub_ring_analysis=true; enables elephant-flow events;
+#     UB_RING_SUMMARY_LOG=1 also enables in-flight/flow summaries and
+#     demo periodic logs)
 # ============================================================================
 set -euo pipefail
 
@@ -41,6 +42,8 @@ export PKG_CONFIG_PATH="$PREFIX/$LIBDIR/pkgconfig"
 say() { printf '\033[1;32m[build:%s] %s\033[0m\n' "$BUILD_TYPE" "$*"; }
 die() { printf '\033[1;31m[build:%s][ERROR] %s\033[0m\n' "$BUILD_TYPE" "$*" >&2; exit 1; }
 
+source "$SRC_DIR/scripts/ub_ring_options.sh"
+
 # ------------------------------------------------ [0/5] prerequisites -------
 say "==> [0/5] checking build tools"
 for t in meson ninja cmake gcc pkg-config python3; do
@@ -56,11 +59,8 @@ say "    meson=$MESON_VER  ninja=$(ninja --version)  cmake=$(cmake --version | h
 
 # ------------------------------------------------ [1/5] configure DPDK ------
 say "==> [1/5] meson setup (buildtype=$BUILD_TYPE, prefix=$PREFIX, libdir=$LIBDIR)"
-MESON_OPTS=(--prefix="$PREFIX" --libdir="$LIBDIR" --buildtype=$BUILD_TYPE -Dplatform=generic)
-if [ "${UB_RING_ANALYSIS:-0}" = "1" ]; then
-    MESON_OPTS+=("-Dub_ring_analysis=true")
-    say "    ub_ring analysis logging: enabled"
-fi
+MESON_OPTS=(--prefix="$PREFIX" --libdir="$LIBDIR" --buildtype=$BUILD_TYPE -Dplatform=generic "${UB_RING_MESON_OPTS[@]}")
+
 if [ -d "$BUILD_DIR" ]; then
     meson setup --reconfigure "$BUILD_DIR" "$SRC_DIR" "${MESON_OPTS[@]}"
 else
@@ -86,11 +86,14 @@ say "    PMD installed: $PMD_DIR"
 # ------------------------------------------------ [4/5] build demos ---------
 say "==> [4/5] cmake build demo2 + demo3 + demo4 (fresh build dirs, avoids stale pkg-config cache)"
 rm -rf "$DEMO_BUILD_DIR" "$DEMO3_BUILD_DIR" "$DEMO4_BUILD_DIR"
-cmake -S "$SRC_DIR/demo2" -B "$DEMO_BUILD_DIR" -DCMAKE_BUILD_TYPE=Release
+cmake -S "$SRC_DIR/demo2" -B "$DEMO_BUILD_DIR" -DCMAKE_BUILD_TYPE=Release \
+    -DUB_RING_SUMMARY_LOG="$UB_RING_CMAKE_SUMMARY"
 cmake --build "$DEMO_BUILD_DIR" -j"$JOBS"
-cmake -S "$SRC_DIR/demo3" -B "$DEMO3_BUILD_DIR" -DCMAKE_BUILD_TYPE=Release
+cmake -S "$SRC_DIR/demo3" -B "$DEMO3_BUILD_DIR" -DCMAKE_BUILD_TYPE=Release \
+    -DUB_RING_SUMMARY_LOG="$UB_RING_CMAKE_SUMMARY"
 cmake --build "$DEMO3_BUILD_DIR" -j"$JOBS"
-cmake -S "$SRC_DIR/demo4" -B "$DEMO4_BUILD_DIR" -DCMAKE_BUILD_TYPE=Release
+cmake -S "$SRC_DIR/demo4" -B "$DEMO4_BUILD_DIR" -DCMAKE_BUILD_TYPE=Release \
+    -DUB_RING_SUMMARY_LOG="$UB_RING_CMAKE_SUMMARY"
 cmake --build "$DEMO4_BUILD_DIR" -j"$JOBS"
 
 # ------------------------------------------------ [5/5] verify linkage ------

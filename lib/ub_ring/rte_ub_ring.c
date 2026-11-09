@@ -109,11 +109,13 @@ enum ub_ring_flow_state {
 };
 
 struct rxq_flow_stats {
-	/* cumulative since init */
+	/* Summary-only cumulative hits; elephant uses window counts. */
+#ifdef UB_RING_SUMMARY_LOG
 	uint64_t attempts;
 	uint64_t l1_hits;
 	uint64_t l2_hits;
 	uint64_t l3_hits;
+#endif
 	uint64_t fails;
 	/* current statistics window */
 	uint32_t win_attempts;
@@ -141,6 +143,8 @@ struct rxq_flow_stats {
 	uint32_t drain_windows;
 	uint8_t state;
 	bool drop_logged;
+
+#ifdef UB_RING_SUMMARY_LOG
 	/* one-second summary snapshots */
 	uint64_t summary_tsc;
 	uint64_t summary_attempts;
@@ -148,6 +152,7 @@ struct rxq_flow_stats {
 	uint64_t summary_l2_hits;
 	uint64_t summary_l3_hits;
 	uint64_t summary_fails;
+#endif
 };
 #endif /* UB_RING_ANALYSIS */
 
@@ -172,7 +177,10 @@ struct __rte_cache_aligned rxq_cache {
 	uint32_t l1l2_run;
 #ifdef UB_RING_ANALYSIS
 	uint32_t inflight_log_count;
+
+#ifdef UB_RING_SUMMARY_LOG
 	uint64_t inflight_log_tsc;
+#endif
 	struct rxq_flow_stats stats;
 #endif
 	struct shared_cache l2;
@@ -312,7 +320,10 @@ struct rte_ub_ring_handle {
 	uint32_t queue_to_provider[UB_RING_MAX_QUEUES];
 	uint32_t provider_base_qid[UB_RING_MAX_NODES];
 	char region_name[UB_DSM_NAME_LEN], shm_prefix[UB_DSM_SHM_NAME_LEN];
+	uint64_t local_mmap_bytes; /* PMD anonymous mappings, outside native EAL heaps */
 };
+
+#include "ub_ring_memory.h"
 
 /* this endpoint's own shm rx ring [sq] (provider reads it; self is not
  * in the dsm peers[] array, so compute from own meta) */
@@ -1202,6 +1213,7 @@ tsc_to_ms(uint64_t cycles, uint64_t hz)
 	return hz ? cycles * 1000 / hz : 0;
 }
 
+#ifdef UB_RING_SUMMARY_LOG
 /*
  * Once-per-second summary: exclusive in-flight buffers plus per-level hit
  * rates and no-buffer rate. The exclusive in-flight value is the L_q
@@ -1250,6 +1262,8 @@ log_inflight(struct rte_ub_ring_handle *h, uint32_t queue_id,
 	st->summary_l3_hits = st->l3_hits;
 	st->summary_fails = st->fails;
 }
+
+#endif /* UB_RING_SUMMARY_LOG */
 
 static void
 flow_stats_window(struct rte_ub_ring_handle *h, uint32_t queue_id,
@@ -1434,29 +1448,40 @@ flow_stats_tick(struct rte_ub_ring_handle *h, uint32_t queue_id,
 	if (!qc->stats.window_start_tsc) {
 		qc->stats.window_start_tsc = now;
 		qc->stats.next_window_tsc = now + window;
+
+#ifdef UB_RING_SUMMARY_LOG
 		qc->stats.summary_tsc = now;
 		qc->inflight_log_tsc = now + hz;
+#endif
 		return;
 	}
 	if (now >= qc->stats.next_window_tsc) {
 		flow_stats_window(h, queue_id, qc, now);
 		qc->stats.next_window_tsc = now + window;
 	}
+
+#ifdef UB_RING_SUMMARY_LOG
 	if (now >= qc->inflight_log_tsc) {
 		log_inflight(h, queue_id, qc, now);
 		qc->inflight_log_tsc = now + hz;
 	}
+#endif
 }
 #endif /* UB_RING_ANALYSIS */
 
 #ifdef UB_RING_ANALYSIS
 #define UB_RING_STATS_TICK(h, q, qc) flow_stats_tick(h, q, qc)
+#ifdef UB_RING_SUMMARY_LOG
+#define UB_RING_SUMMARY_INC(qc, field) ((qc)->stats.field++)
+#else
+#define UB_RING_SUMMARY_INC(qc, field) ((void)(qc))
+#endif
 #define UB_RING_STATS_ATTEMPT(qc) do { \
-	(qc)->stats.attempts++; \
+	UB_RING_SUMMARY_INC(qc, attempts); \
 	(qc)->stats.win_attempts++; \
 } while (0)
 #define UB_RING_STATS_HIT(qc, lvl) do { \
-	(qc)->stats.lvl##_hits++; \
+	UB_RING_SUMMARY_INC(qc, lvl##_hits); \
 	(qc)->stats.win_##lvl##_hits++; \
 } while (0)
 #define UB_RING_STATS_FAIL(qc) do { \
@@ -2200,4 +2225,3 @@ void rte_ub_ring_fini(struct rte_ub_ring_handle *h)
 		rte_ub_dsm_fini(h->dsm);
 	rte_free(h);
 }
-

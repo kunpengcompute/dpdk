@@ -525,9 +525,21 @@ uint64_t rte_ub_ring_flush_tx(struct rte_ub_ring_handle *h, uint32_t qid);
  */
 void rte_ub_ring_flush_tx_all(struct rte_ub_ring_handle *h);
 
-/**
- * Clean up the entire ub_ring subsystem (also tears down ub_dsm).
+/** Initialization-only snapshot. app_bytes is the live requested size of
+ * caller-tracked libc allocations (not DPDK objects). Reports UB ownership
+ * separately from peer mappings, native EAL heap used/reserved and tracked
+ * local allocations. Call after pools/PMD/worker preparation, before traffic.
+ * Does not measure RSS or SDK-internal allocations. INFO log level required.
  */
+void rte_ub_ring_dump_memory(struct rte_ub_ring_handle *h, uint64_t app_bytes);
+
+/** Control-path only: register/release non-EAL anonymous mappings owned by
+ * this handle. Exactly one registration and release per mapping; do not pass
+ * UB mappings or EAL allocations. Not a concurrent fast-path accounting API.
+ */
+void rte_ub_ring_account_local_mmap(struct rte_ub_ring_handle *h, int64_t bytes);
+
+/** Clean up the entire ub_ring subsystem (also tears down ub_dsm). */
 void rte_ub_ring_fini(struct rte_ub_ring_handle *h);
 
 #ifdef __cplusplus

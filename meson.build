@@ -13,6 +13,10 @@ project('DPDK', 'c',
         meson_version: '>= 0.57'
 )
 
+if get_option('ub_ring_summary_log') and not get_option('ub_ring_analysis')
+    error('ub_ring_summary_log requires ub_ring_analysis=true')
+endif
+
 # check for developer mode
 developer_mode = false
 if get_option('developer_mode').auto()

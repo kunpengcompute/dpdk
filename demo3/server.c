@@ -27,6 +27,7 @@
  *      time   = run duration in seconds (0 = run until Ctrl+C)
  */
 #include <stdio.h>
+#include "../examples/ub_demo_log.h"
 #include <stdlib.h>
 #include <string.h>
 #include <signal.h>
@@ -163,7 +164,7 @@ static int worker(void *a)
 		if (now - last >= hz) {
 			double secs = (double)(now - last) / hz;
 			double mpps = window / secs / 1e6;
-			printf("[Srv q%u] %.2f Mpps (recv) | drops=%llu "
+			UB_DEMO_LOG("[Srv q%u] %.2f Mpps (recv) | drops=%llu "
 				"loops=%llu work=%llu busy=%.1f%%\n",
 				ta->qid, mpps, (unsigned long long)drops,
 				(unsigned long long)loops,
@@ -232,7 +233,7 @@ static int drain_worker(void *a)
 
 		uint64_t now = rte_rdtsc();
 		if (now - last >= hz) {
-			printf("[poll drain] returned %llu/s to user request ring "
+			UB_DEMO_LOG("[poll drain] returned %llu/s to user request ring "
 				"(client collect pulls it) | loops=%llu work=%llu "
 				"idle=%llu busy=%.1f%%\n",
 				(unsigned long long)returned,
@@ -369,6 +370,8 @@ int main(int argc, char **argv)
 
 	struct targ ta[UB_RING_MAX_QUEUES];
 	struct darg dg = { ret_stage };
+	rte_ub_ring_dump_memory(g_h, 0);
+
 	rte_eal_remote_launch(drain_worker, &dg, lc[0]);
 	for (uint32_t q = 0; q < g_nq; q++) {
 		ta[q] = (struct targ){ q, ret_stage };
