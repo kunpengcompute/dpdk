@@ -5,6 +5,7 @@ DPDK_25 {
 	rte_ub_mempool_ring_destroy;
 	rte_ub_mempool_ring_send_burst;
 	rte_ub_mempool_ring_send_burst_auto;
+	rte_ub_mempool_ring_send_burst_observed;
 	rte_ub_mempool_ring_recv_burst;
 
 	local: *;

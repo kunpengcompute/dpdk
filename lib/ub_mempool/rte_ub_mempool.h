@@ -200,6 +200,78 @@ struct rte_ub_mempool_stats {
 int rte_ub_mempool_get_stats(struct rte_mempool *mp,
 			     struct rte_ub_mempool_stats *stats);
 
+/* Optional, process-local master diagnostics. No shared protocol changes. */
+#define RTE_UB_MEMPOOL_BORROW_OBSERVE_API 1
+#define RTE_UB_MEMPOOL_BORROW_NAME_LEN 64U
+#define RTE_UB_MEMPOOL_BORROW_BEGIN 1U
+#define RTE_UB_MEMPOOL_BORROW_END 2U
+
+struct rte_ub_mempool_borrow_stats {
+	uint64_t session_id;
+	uint64_t timer_hz;
+	uint64_t observed_cycles;
+	uint64_t held_chunks;
+	uint64_t peak_chunks;
+	uint64_t granted_chunks_total;
+	uint64_t returned_chunks_total;
+	uint64_t episodes_total;
+	uint64_t episode_start_cycles;
+	uint64_t last_change_cycles;
+	uint64_t lost_events;
+	uint32_t requester;
+	uint32_t owner;
+	uint32_t sb_chunks;
+	uint32_t chunk_stride;
+	char requester_name[RTE_UB_MEMPOOL_BORROW_NAME_LEN];
+	char owner_name[RTE_UB_MEMPOOL_BORROW_NAME_LEN];
+};
+
+struct rte_ub_mempool_borrow_event {
+	uint32_t type;
+	uint32_t reserved;
+	uint64_t sequence;
+	uint64_t cycles;
+	uint64_t duration_cycles;
+	struct rte_ub_mempool_borrow_stats stats;
+};
+
+/**
+ * Enable master-side capacity observations, disabled by default.
+ * Call after create(), before any scheduler/allocator operation. Only the
+ * master can enable this facility (-EPERM otherwise). event_capacity must
+ * be a power of two in [2, 65536]. No allocator policy or wire format changes.
+ * Returns 0, -EINVAL, -EBUSY, -ENOMEM or -EPERM. A failed enable leaves the
+ * observer disabled. The application must stop its diagnostic reader before
+ * fini(); no observer API can be used during/after fini(). END events produced
+ * inside fini() consequently cannot be collected afterwards: report held
+ * capacity as incomplete before fini(), rather than claiming it was returned.
+ */
+int rte_ub_mempool_borrow_observe_enable(struct rte_mempool *mp,
+				      uint32_t event_capacity);
+
+/**
+ * Pop BEGIN/END events. One diagnostic reader only (SPSC). Returns count or
+ * a negative error; 0 means empty. Queue-full events increment lost_events
+ * in every pair snapshot; counters remain exact even when events are lost.
+ * Events are emitted for different physical hostnames, at held 0->positive
+ * and positive->0 transitions. They describe granted capacity, not packets.
+ */
+int rte_ub_mempool_borrow_observe_get_events(struct rte_mempool *mp,
+		struct rte_ub_mempool_borrow_event *events, uint32_t max_events);
+
+/**
+ * Read a consistent requester/owner capacity snapshot; all endpoint pairs
+ * (including local ones) are available. Names, session and geometry are fixed
+ * at enable time. held_chunks includes cached/idle capacity. Multiply by
+ * chunk_stride for physical chunk-region bytes, not packet payload bytes.
+ * timer cycles and durations are meaningful only on the master's timer.
+ * Returns 0, -EINVAL, -ENODATA (disabled), or -EAGAIN (concurrent publication).
+ */
+int rte_ub_mempool_borrow_observe_get_pair(struct rte_mempool *mp,
+		uint32_t requester, uint32_t owner,
+		struct rte_ub_mempool_borrow_stats *stats);
+
+
 /**
  * Stop the data path without freeing the pool.
  *

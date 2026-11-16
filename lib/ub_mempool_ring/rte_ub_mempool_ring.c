@@ -245,22 +245,39 @@ ub_mpr_src_restore(struct rte_mbuf *s, const struct ub_mpr_src *save)
 static struct rte_mbuf *
 ub_mpr_copy_one(struct rte_mempool *mp, struct rte_mbuf *s,
 		uint16_t priv, uint16_t room, int use_headroom,
-		struct rte_mbuf *next)
+		struct rte_mbuf *next,
+		enum rte_ub_mempool_ring_conversion_failure *failure)
 {
 	struct ub_mpr_src save;
 	struct rte_mbuf *d;
 	uint32_t hdr = (uint32_t)sizeof(*d) + priv;
 
-	if ((s->ol_flags & (RTE_MBUF_F_INDIRECT | RTE_MBUF_F_EXTERNAL)) ||
-	    s->priv_size != priv)
+	if (s->ol_flags & (RTE_MBUF_F_INDIRECT | RTE_MBUF_F_EXTERNAL)) {
+		if (failure != NULL)
+			*failure = RTE_UB_MEMPOOL_RING_CONVERSION_INDIRECT_OR_EXTERNAL;
 		return NULL;
-	if (s->data_off > room || s->data_len > room - s->data_off)
+	}
+	if (s->priv_size != priv) {
+		if (failure != NULL)
+			*failure = RTE_UB_MEMPOOL_RING_CONVERSION_PRIV_SIZE;
 		return NULL;
+	}
+	if (s->data_off > room || s->data_len > room - s->data_off) {
+		if (failure != NULL)
+			*failure = RTE_UB_MEMPOOL_RING_CONVERSION_DEST_BOUNDS;
+		return NULL;
+	}
 	if (s->data_off > s->buf_len ||
-	    s->data_len > s->buf_len - s->data_off)
+	    s->data_len > s->buf_len - s->data_off) {
+		if (failure != NULL)
+			*failure = RTE_UB_MEMPOOL_RING_CONVERSION_SOURCE_BOUNDS;
 		return NULL;
-	if (rte_mempool_get(mp, (void **)&d) < 0)
+	}
+	if (rte_mempool_get(mp, (void **)&d) < 0) {
+		if (failure != NULL)
+			*failure = RTE_UB_MEMPOOL_RING_CONVERSION_NO_BUFFER;
 		return NULL;
+	}
 
 	ub_mpr_src_save(s, &save);
 	s->buf_addr = (char *)d + hdr;
@@ -291,17 +308,18 @@ ub_mpr_copy_one(struct rte_mempool *mp, struct rte_mbuf *s,
  * the parent's bulk copy.  On failure the partial chain is freed. */
 static struct rte_mbuf *
 ub_mpr_copy_chain(struct rte_mempool *mp, struct rte_mbuf *src,
-		  uint16_t priv, uint16_t room, int use_headroom)
+		  uint16_t priv, uint16_t room, int use_headroom,
+		  enum rte_ub_mempool_ring_conversion_failure *failure)
 {
 	struct rte_mbuf *child = NULL, *d;
 
 	if (src->next != NULL) {
 		child = ub_mpr_copy_chain(mp, src->next, priv, room,
-					  use_headroom);
+					  use_headroom, failure);
 		if (child == NULL)
 			return NULL;
 	}
-	d = ub_mpr_copy_one(mp, src, priv, room, use_headroom, child);
+	d = ub_mpr_copy_one(mp, src, priv, room, use_headroom, child, failure);
 	if (d == NULL)
 		ub_mpr_free_chain(child);
 	return d;
@@ -342,32 +360,75 @@ ub_mpr_log_short_send(uint16_t n, uint16_t m, uint16_t cvt_n)
 	}
 }
 
-uint16_t
-rte_ub_mempool_ring_send_burst(struct rte_ub_mempool_ring *q,
-			       struct rte_mbuf **mbufs, uint16_t n, int copy)
+/* Packet lengths must be captured before enqueue transfers ownership: a
+ * consumer may receive and free an accepted mbuf before enqueue returns. */
+static void
+ub_mpr_observe_accepted(struct rte_ub_mempool_ring *q,
+		const uint64_t *elems, const uint32_t *lengths, uint16_t n,
+		struct rte_ub_mempool_ring_observation *obs)
+{
+	for (uint16_t i = 0; i < n; i++) {
+		if (ub_mpr_elem_is_raw(elems[i])) {
+			obs->raw_pkts++;
+			obs->raw_bytes += lengths[i];
+		} else {
+			uint8_t owner = ub_mpr_elem_owner(elems[i]);
+			if (rte_ub_mempool_owner_is_local(q->mp, owner)) {
+				obs->local_ub_pkts++;
+				obs->local_ub_bytes += lengths[i];
+			} else {
+				obs->remote_ub_pkts++;
+				obs->remote_ub_bytes += lengths[i];
+				if (obs->first_remote_owner == UINT8_MAX)
+					obs->first_remote_owner = owner;
+			}
+		}
+	}
+}
+
+static uint16_t
+ub_mpr_send_burst(struct rte_ub_mempool_ring *q,
+		struct rte_mbuf **mbufs, uint16_t n, int copy,
+		struct rte_ub_mempool_ring_observation *obs)
 {
 	struct rte_mbuf *out[UB_MPR_MAX_BURST];
 	struct rte_mbuf *orig[UB_MPR_MAX_BURST];
 	uint64_t elems[UB_MPR_MAX_BURST];
+	uint32_t lengths[UB_MPR_MAX_BURST];
 	uint16_t priv, room, m, cvt_n;
 	uint8_t owner;
 	uint32_t chunk;
 
-	if (q == NULL || mbufs == NULL || n == 0)
+	if (q == NULL || mbufs == NULL || n == 0) {
+		if (obs != NULL && n != 0) {
+			obs->input_dropped = n;
+			obs->conversion_failure = RTE_UB_MEMPOOL_RING_CONVERSION_INVALID_INPUT;
+		}
 		return 0;
+	}
 	if (n > UB_MPR_MAX_BURST) {
 		UB_MPR_LOG(WARNING, "burst %u > max %u, clamped", n,
 			   UB_MPR_MAX_BURST);
+		if (obs != NULL)
+			obs->input_dropped = n - UB_MPR_MAX_BURST;
 		n = UB_MPR_MAX_BURST;
 	}
+	if (obs != NULL)
+		obs->considered = n;
 	for (uint16_t i = 0; i < n; i++) {
 		if (mbufs[i] == NULL) {
 			UB_MPR_LOG(WARNING, "NULL mbuf at index %u", i);
+			if (obs != NULL) {
+				obs->input_dropped = obs->requested;
+				obs->conversion_failure = RTE_UB_MEMPOOL_RING_CONVERSION_INVALID_INPUT;
+			}
 			return 0;
 		}
 	}
 	if (!copy) {
 		for (uint16_t i = 0; i < n; i++) {
+			if (obs != NULL)
+				lengths[i] = rte_pktmbuf_pkt_len(mbufs[i]);
 			if (rte_ub_mempool_obj_chunk(q->mp, mbufs[i],
 						     &owner, &chunk) == 0)
 				elems[i] = ub_mpr_pack_ub(owner, chunk);
@@ -375,6 +436,11 @@ rte_ub_mempool_ring_send_burst(struct rte_ub_mempool_ring *q,
 				elems[i] = ub_mpr_pack_raw(mbufs[i]);
 		}
 		m = ub_mpr_enqueue(q->ring, elems, n);
+		if (obs != NULL) {
+			obs->accepted = m;
+			obs->ring_dropped = n - m;
+			ub_mpr_observe_accepted(q, elems, lengths, m, obs);
+		}
 		if (m != n)
 			ub_mpr_log_short_send(n, m, n);
 		return m;
@@ -386,14 +452,19 @@ rte_ub_mempool_ring_send_burst(struct rte_ub_mempool_ring *q,
 	 * inputs stay with the caller instead of being enqueued as raw. */
 	cvt_n = 0;
 	for (uint16_t i = 0; i < n; i++) {
-		struct rte_mbuf *dst =
-			ub_mpr_copy_chain(q->mp, mbufs[i], priv, room,
-					  q->use_headroom);
+		struct rte_mbuf *dst;
 
+		if (obs != NULL)
+			lengths[i] = rte_pktmbuf_pkt_len(mbufs[i]);
+		dst = ub_mpr_copy_chain(q->mp, mbufs[i], priv, room,
+				       q->use_headroom,
+				       obs != NULL ? &obs->conversion_failure : NULL);
 		if (dst == NULL)
 			break;
 		if (rte_ub_mempool_obj_chunk(q->mp, dst, &owner, &chunk) != 0) {
 			rte_pktmbuf_free(dst);
+			if (obs != NULL)
+				obs->conversion_failure = RTE_UB_MEMPOOL_RING_CONVERSION_OBJECT_MAP;
 			break;
 		}
 		orig[cvt_n] = mbufs[i];
@@ -402,6 +473,13 @@ rte_ub_mempool_ring_send_burst(struct rte_ub_mempool_ring *q,
 		cvt_n++;
 	}
 	m = cvt_n != 0 ? ub_mpr_enqueue(q->ring, elems, cvt_n) : 0;
+	if (obs != NULL) {
+		obs->accepted = m;
+		obs->converted = cvt_n;
+		obs->conversion_dropped = n - cvt_n;
+		obs->ring_dropped = cvt_n - m;
+		ub_mpr_observe_accepted(q, elems, lengths, m, obs);
+	}
 	for (uint16_t i = 0; i < cvt_n; i++) {
 		if (i < m)
 			rte_pktmbuf_free(orig[i]);
@@ -413,13 +491,19 @@ rte_ub_mempool_ring_send_burst(struct rte_ub_mempool_ring *q,
 	return m;
 }
 
+uint16_t
+rte_ub_mempool_ring_send_burst(struct rte_ub_mempool_ring *q,
+			       struct rte_mbuf **mbufs, uint16_t n, int copy)
+{
+	return ub_mpr_send_burst(q, mbufs, n, copy, NULL);
+}
+
 /* Occupancy hysteresis for send_burst_auto(): copy starts above the enter
  * threshold and stops below the exit threshold.  Compare scaled integers
  * so the send path has no division. */
 static int
-ub_mpr_auto_copy(struct rte_ub_mempool_ring *q)
+ub_mpr_auto_copy(struct rte_ub_mempool_ring *q, uint64_t used)
 {
-	uint64_t used = rte_ring_count(q->ring);
 	uint64_t depth = q->depth;
 
 	if (!q->copy_mode) {
@@ -443,7 +527,50 @@ rte_ub_mempool_ring_send_burst_auto(struct rte_ub_mempool_ring *q,
 	if (q == NULL)
 		return 0;
 	return rte_ub_mempool_ring_send_burst(q, mbufs, n,
-					       ub_mpr_auto_copy(q));
+					       ub_mpr_auto_copy(q, rte_ring_count(q->ring)));
+}
+
+uint16_t
+rte_ub_mempool_ring_send_burst_observed(struct rte_ub_mempool_ring *q,
+		struct rte_mbuf **mbufs, uint16_t n, int copy,
+		struct rte_ub_mempool_ring_observation *obs)
+{
+	uint16_t sent;
+	uint32_t used = 0;
+	int old_mode;
+
+	if (obs != NULL) {
+		memset(obs, 0, sizeof(*obs));
+		obs->requested = n;
+		obs->first_remote_owner = UINT8_MAX;
+		if (q != NULL) {
+			used = rte_ring_count(q->ring);
+			obs->used_before = used;
+			obs->depth = q->depth;
+		}
+	}
+	if (copy < -1 || copy > 1) {
+		if (obs != NULL) {
+			obs->input_dropped = n;
+			obs->conversion_failure = RTE_UB_MEMPOOL_RING_CONVERSION_INVALID_INPUT;
+			obs->used_after = used;
+		}
+		rte_errno = EINVAL;
+		return 0;
+	}
+	if (q != NULL && copy == -1) {
+		old_mode = q->copy_mode;
+		copy = ub_mpr_auto_copy(q, obs != NULL ? used :
+					      rte_ring_count(q->ring));
+		if (obs != NULL)
+			obs->copy_changed = copy != old_mode;
+	}
+	if (obs != NULL)
+		obs->copy_mode = copy > 0;
+	sent = ub_mpr_send_burst(q, mbufs, n, copy, obs);
+	if (obs != NULL && q != NULL)
+		obs->used_after = rte_ring_count(q->ring);
+	return sent;
 }
 
 /* Convert one UB mbuf into a raw mbuf from raw_mp.

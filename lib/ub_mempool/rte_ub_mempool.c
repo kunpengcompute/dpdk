@@ -168,7 +168,293 @@ struct ub_mp_state {
 	uint32_t alloc_cooldown;
 	volatile uint32_t stop;
 	volatile uint32_t running;
+	/* Optional local observer, configured before the scheduler starts. */
+	struct ub_mp_observe *borrow_observe;
+	uint32_t borrow_observe_started;
 };
+
+/* UB_BORROW_OBSERVE_BEGIN: local diagnostics; never stored in DSM. */
+#define UB_MP_OBS_FIELDS(X) \
+	X(session_id) X(timer_hz) X(observed_cycles) X(held_chunks) \
+	X(peak_chunks) X(granted_chunks_total) X(returned_chunks_total) \
+	X(episodes_total) X(episode_start_cycles) X(last_change_cycles) X(lost_events)
+
+struct ub_mp_observe_pair {
+	struct rte_ub_mempool_borrow_stats value; /* scheduler-owned */
+	struct rte_ub_mempool_borrow_stats published;
+	uint64_t serial;
+	uint64_t published_serial;
+	int remote;
+};
+
+struct ub_mp_observe {
+	struct ub_mp_observe_pair *pairs;
+	uint32_t *holders; /* endpoint + 1; 0 = tentative/uncommitted grant */
+	struct rte_ub_mempool_borrow_event *events;
+	uint32_t capacity;
+	uint64_t head;
+	uint64_t tail;
+	uint64_t event_sequence;
+	uint64_t lost_events;
+};
+
+static void
+ub_mp_observe_destroy(struct ub_mp_observe *o)
+{
+	if (o == NULL)
+		return;
+	rte_free(o->events);
+	rte_free(o->holders);
+	rte_free(o->pairs);
+	rte_free(o);
+}
+
+static void
+ub_mp_observe_publish(struct ub_mp_observe_pair *p)
+{
+	/* All numeric accesses on the published copy are atomic, including the
+	 * reader's retry path. This is a C data-race-free sequence snapshot. */
+	__atomic_store_n(&p->published_serial, ++p->serial, __ATOMIC_SEQ_CST);
+#define UB_MP_OBS_STORE(f) \
+	__atomic_store_n(&p->published.f, p->value.f, __ATOMIC_RELAXED);
+	UB_MP_OBS_FIELDS(UB_MP_OBS_STORE)
+#undef UB_MP_OBS_STORE
+	__atomic_store_n(&p->published_serial, ++p->serial, __ATOMIC_RELEASE);
+}
+
+static void
+ub_mp_observe_event(struct ub_mp_observe *o, struct ub_mp_observe_pair *p,
+		    uint32_t type, uint64_t now)
+{
+	struct rte_ub_mempool_borrow_event *e;
+	uint64_t head = __atomic_load_n(&o->head, __ATOMIC_RELAXED);
+	uint64_t tail = __atomic_load_n(&o->tail, __ATOMIC_ACQUIRE);
+	uint64_t sequence = ++o->event_sequence;
+
+	if (head - tail >= o->capacity) {
+		__atomic_fetch_add(&o->lost_events, 1, __ATOMIC_RELAXED);
+		return;
+	}
+	e = &o->events[head & (o->capacity - 1U)];
+	*e = (struct rte_ub_mempool_borrow_event){
+		.type = type, .sequence = sequence, .cycles = now,
+		.duration_cycles = type == RTE_UB_MEMPOOL_BORROW_END ?
+			now - p->value.episode_start_cycles : 0,
+		.stats = p->value,
+	};
+	e->stats.lost_events = __atomic_load_n(&o->lost_events, __ATOMIC_RELAXED);
+	__atomic_store_n(&o->head, head + 1U, __ATOMIC_RELEASE);
+}
+
+static void
+ub_mp_observe_grant(struct ub_mp_state *st, uint32_t requester,
+		    const struct ub_mp_ctrl_block *block)
+{
+	struct ub_mp_observe *o = st->borrow_observe;
+	struct ub_mp_observe_pair *p;
+	uint32_t id;
+	uint64_t now;
+	int begin;
+
+	if (o == NULL || requester >= st->nb_providers ||
+	    block->owner >= st->nb_providers)
+		return;
+	id = st->eps[block->owner].block_base + block->chunk_index / st->sb;
+	if (id >= st->total_blocks || o->holders[id] != 0)
+		return;
+	o->holders[id] = requester + 1U;
+	p = &o->pairs[(size_t)requester * st->nb_providers + block->owner];
+	now = rte_get_timer_cycles();
+	begin = p->value.held_chunks == 0;
+	p->value.held_chunks += st->sb;
+	p->value.granted_chunks_total += st->sb;
+	if (p->value.held_chunks > p->value.peak_chunks)
+		p->value.peak_chunks = p->value.held_chunks;
+	if (begin) {
+		p->value.episodes_total++;
+		p->value.episode_start_cycles = now;
+	}
+	p->value.last_change_cycles = p->value.observed_cycles = now;
+	p->value.lost_events = __atomic_load_n(&o->lost_events, __ATOMIC_RELAXED);
+	ub_mp_observe_publish(p);
+	if (begin && p->remote)
+		ub_mp_observe_event(o, p, RTE_UB_MEMPOOL_BORROW_BEGIN, now);
+}
+
+static void
+ub_mp_observe_return(struct ub_mp_state *st, uint32_t owner, uint32_t id)
+{
+	struct ub_mp_observe *o = st->borrow_observe;
+	struct ub_mp_observe_pair *p;
+	uint32_t requester;
+	uint64_t now;
+
+	if (o == NULL || id >= st->total_blocks || o->holders[id] == 0)
+		return; /* a rollback or an uncommitted response, not a lease */
+	requester = o->holders[id] - 1U;
+	o->holders[id] = 0;
+	p = &o->pairs[(size_t)requester * st->nb_providers + owner];
+	now = rte_get_timer_cycles();
+	p->value.held_chunks -= st->sb;
+	p->value.returned_chunks_total += st->sb;
+	p->value.last_change_cycles = p->value.observed_cycles = now;
+	p->value.lost_events = __atomic_load_n(&o->lost_events, __ATOMIC_RELAXED);
+	ub_mp_observe_publish(p);
+	if (p->value.held_chunks == 0 && p->remote)
+		ub_mp_observe_event(o, p, RTE_UB_MEMPOOL_BORROW_END, now);
+}
+
+int
+rte_ub_mempool_borrow_observe_enable(struct rte_mempool *mp,
+				    uint32_t event_capacity)
+{
+	struct ub_mp_state *st;
+	struct ub_mp_observe *o;
+	struct ub_dsm_metadata *self;
+	uint64_t now;
+
+	if (mp == NULL || mp->pool_data == NULL || event_capacity < 2 ||
+	    event_capacity > 65536U || (event_capacity & (event_capacity - 1U)))
+		return -EINVAL;
+	st = mp->pool_data;
+	if (!st->is_master || st->master == NULL)
+		return -EPERM;
+	if (st->borrow_observe != NULL ||
+	    __atomic_load_n(&st->borrow_observe_started, __ATOMIC_RELAXED))
+		return -EBUSY;
+	for (uint32_t i = 0; i < st->total_blocks; i++)
+		if (st->master->blocks[i].allocated)
+			return -EBUSY;
+	self = rte_ub_dsm_meta(st->h);
+	if (self == NULL)
+		return -EINVAL;
+	/* Everything is prepared before publishing the observer pointer. */
+	o = rte_zmalloc_socket("ub_mp_observe", sizeof(*o), RTE_CACHE_LINE_SIZE,
+		mp->socket_id);
+	if (o == NULL)
+		return -ENOMEM;
+	o->capacity = event_capacity;
+	o->pairs = rte_zmalloc_socket("ub_mp_observe_pairs",
+		(size_t)st->nb_providers * st->nb_providers * sizeof(*o->pairs),
+		RTE_CACHE_LINE_SIZE, mp->socket_id);
+	o->holders = rte_zmalloc_socket("ub_mp_observe_holders",
+		(size_t)st->total_blocks * sizeof(*o->holders),
+		RTE_CACHE_LINE_SIZE, mp->socket_id);
+	o->events = rte_zmalloc_socket("ub_mp_observe_events",
+		(size_t)event_capacity * sizeof(*o->events),
+		RTE_CACHE_LINE_SIZE, mp->socket_id);
+	if (o->pairs == NULL || o->holders == NULL || o->events == NULL) {
+		ub_mp_observe_destroy(o);
+		return -ENOMEM;
+	}
+	now = rte_get_timer_cycles();
+	for (uint32_t r = 0; r < st->nb_providers; r++) {
+		const struct ub_dsm_metadata *rm = st->eps[r].shm_base;
+		if (rm == NULL) {
+			ub_mp_observe_destroy(o);
+			return -EINVAL;
+		}
+		for (uint32_t w = 0; w < st->nb_providers; w++) {
+			const struct ub_dsm_metadata *wm = st->eps[w].shm_base;
+			struct ub_mp_observe_pair *p =
+				&o->pairs[(size_t)r * st->nb_providers + w];
+			if (wm == NULL) {
+				ub_mp_observe_destroy(o);
+				return -EINVAL;
+			}
+			p->value = (struct rte_ub_mempool_borrow_stats){
+				.session_id = self->generation,
+				.timer_hz = rte_get_timer_hz(), .observed_cycles = now,
+				.requester = r, .owner = w, .sb_chunks = st->sb,
+				.chunk_stride = st->eps[w].chunk_stride,
+			};
+			memcpy(p->value.requester_name, rm->node_name,
+				sizeof(p->value.requester_name));
+			memcpy(p->value.owner_name, wm->node_name,
+				sizeof(p->value.owner_name));
+			p->value.requester_name[sizeof(p->value.requester_name)-1] = '\0';
+			p->value.owner_name[sizeof(p->value.owner_name)-1] = '\0';
+			p->remote = strcmp(p->value.requester_name, p->value.owner_name) != 0;
+			p->published = p->value;
+		}
+	}
+	st->borrow_observe = o;
+	return 0;
+}
+
+int
+rte_ub_mempool_borrow_observe_get_events(struct rte_mempool *mp,
+		struct rte_ub_mempool_borrow_event *events, uint32_t max_events)
+{
+	struct ub_mp_state *st;
+	struct ub_mp_observe *o;
+	uint64_t head, tail;
+	uint32_t n;
+
+	if (mp == NULL || mp->pool_data == NULL ||
+	    (events == NULL && max_events != 0))
+		return -EINVAL;
+	st = mp->pool_data;
+	o = st->borrow_observe;
+	if (o == NULL)
+		return -ENODATA;
+	if (max_events == 0)
+		return 0;
+	tail = __atomic_load_n(&o->tail, __ATOMIC_RELAXED);
+	head = __atomic_load_n(&o->head, __ATOMIC_ACQUIRE);
+	n = head - tail < max_events ? (uint32_t)(head - tail) : max_events;
+	for (uint32_t i = 0; i < n; i++)
+		events[i] = o->events[(tail + i) & (o->capacity - 1U)];
+	__atomic_store_n(&o->tail, tail + n, __ATOMIC_RELEASE);
+	return (int)n;
+}
+
+int
+rte_ub_mempool_borrow_observe_get_pair(struct rte_mempool *mp,
+		uint32_t requester, uint32_t owner,
+		struct rte_ub_mempool_borrow_stats *stats)
+{
+	struct ub_mp_state *st;
+	struct ub_mp_observe *o;
+	struct ub_mp_observe_pair *p;
+	uint64_t before, after;
+
+	if (mp == NULL || mp->pool_data == NULL || stats == NULL)
+		return -EINVAL;
+	st = mp->pool_data;
+	o = st->borrow_observe;
+	if (o == NULL)
+		return -ENODATA;
+	if (requester >= st->nb_providers || owner >= st->nb_providers)
+		return -EINVAL;
+	p = &o->pairs[(size_t)requester * st->nb_providers + owner];
+	/* The geometry and names are immutable after enable(). */
+	stats->requester = requester;
+	stats->owner = owner;
+	stats->sb_chunks = p->published.sb_chunks;
+	stats->chunk_stride = p->published.chunk_stride;
+	memcpy(stats->requester_name, p->published.requester_name,
+		sizeof(stats->requester_name));
+	memcpy(stats->owner_name, p->published.owner_name, sizeof(stats->owner_name));
+	for (unsigned attempt = 0; attempt < 8; attempt++) {
+		before = __atomic_load_n(&p->published_serial, __ATOMIC_ACQUIRE);
+		if (before & 1U)
+			continue;
+#define UB_MP_OBS_LOAD(f) \
+		stats->f = __atomic_load_n(&p->published.f, __ATOMIC_RELAXED);
+		UB_MP_OBS_FIELDS(UB_MP_OBS_LOAD)
+#undef UB_MP_OBS_LOAD
+		__atomic_thread_fence(__ATOMIC_ACQUIRE);
+		after = __atomic_load_n(&p->published_serial, __ATOMIC_RELAXED);
+		if (before == after) {
+			stats->lost_events = __atomic_load_n(&o->lost_events, __ATOMIC_RELAXED);
+			return 0;
+		}
+	}
+	return -EAGAIN;
+}
+/* UB_BORROW_OBSERVE_END */
+
 
 static inline uint64_t
 ub_mp_mask(const struct ub_mp_state *st)
@@ -977,6 +1263,7 @@ ub_mp_ops_free(struct rte_mempool *mp)
 
 	if (st == NULL)
 		return;
+	ub_mp_observe_destroy(st->borrow_observe);
 	if (st->master != NULL) {
 		rte_free(st->master->blocks);
 		rte_free(st->master->provs);
@@ -1015,6 +1302,7 @@ ub_mp_master_free(struct ub_mp_state *st, uint8_t owner, uint32_t chunk_index)
 		return -EINVAL;
 	}
 	b->allocated = 0;
+	ub_mp_observe_return(st, owner, m->provs[owner].base + idx);
 	m->provs[owner].free_count++;
 	m->total_free++;
 	return 0;
@@ -1157,6 +1445,10 @@ ub_mp_run_msg(struct ub_mp_state *st, uint32_t from,
 			}
 			return rc;
 		}
+		/* A grant becomes observable only after its response is delivered. */
+		if (st->borrow_observe != NULL && resp.status == UB_MEM_OK)
+			for (uint32_t i = 0; i < resp.count; i++)
+				ub_mp_observe_grant(st, from, &resp.u.alloc.blocks[i]);
 		return 0;
 	}
 	if (msg->op == UB_MEM_OP_FREE) {
@@ -1185,6 +1477,8 @@ rte_ub_mempool_run(struct rte_mempool *mp)
 		rte_errno = EPERM;
 		return -EPERM;
 	}
+	if (!__atomic_load_n(&st->borrow_observe_started, __ATOMIC_RELAXED))
+		__atomic_store_n(&st->borrow_observe_started, 1, __ATOMIC_RELAXED);
 	__atomic_store_n(&st->running, 1, __ATOMIC_RELEASE);
 
 	for (uint32_t i = 0; i < st->nb_providers; i++) {
