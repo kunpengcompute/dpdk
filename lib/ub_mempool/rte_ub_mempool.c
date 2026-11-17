@@ -166,6 +166,11 @@ struct ub_mp_state {
 	uint32_t outstanding_seq;
 	uint32_t alloc_outstanding;
 	uint32_t alloc_cooldown;
+	/* alloc_lock owns supply state and diagnostics. The successful get/put
+	 * paths do not update these counters or take another lock. */
+	uint32_t supply_low, supply_high, supply_refilling;
+	uint64_t alloc_started;
+	struct rte_ub_mempool_supply_stats alloc_stats;
 	volatile uint32_t stop;
 	volatile uint32_t running;
 	/* Optional local observer, configured before the scheduler starts. */
@@ -683,6 +688,7 @@ ub_mp_poll_resp(struct ub_mp_state *st)
 		if (!st->alloc_outstanding ||
 		    resp.op != UB_MEM_OP_ALLOC_RESP ||
 		    resp.seq != st->outstanding_seq) {
+			st->alloc_stats.response_errors++;
 			UB_MP_LOG(WARNING, "drop stale response op=%u seq=%u "
 				  "(outstanding seq=%u)", resp.op, resp.seq,
 				  st->alloc_outstanding ?
@@ -690,13 +696,23 @@ ub_mp_poll_resp(struct ub_mp_state *st)
 			continue;
 		}
 		st->alloc_outstanding = 0;
+		uint64_t rtt = rte_get_timer_cycles() - st->alloc_started;
+		st->alloc_stats.rtt_count++;
+		st->alloc_stats.rtt_cycles += rtt;
+		if (rtt > st->alloc_stats.rtt_max_cycles)
+			st->alloc_stats.rtt_max_cycles = rtt;
 		if (resp.status != UB_MEM_OK) {
-			if (resp.count != 0)
+			if (resp.status != UB_MEM_ENOMEM || resp.count != 0) {
+				st->alloc_stats.response_errors++;
 				UB_MP_LOG(ERR, "bad ENOMEM response count %u",
 					  resp.count);
+				return -1;
+			}
+			st->alloc_stats.nomem++;
 			return 2;
 		}
 		if (resp.count == 0 || resp.count > 4) {
+			st->alloc_stats.response_errors++;
 			UB_MP_LOG(ERR, "bad ALLOC response count %u",
 				  resp.count);
 			return -1;
@@ -708,13 +724,44 @@ ub_mp_poll_resp(struct ub_mp_state *st)
 					resp.u.alloc.blocks[i].chunk_index);
 
 			if (rc != 0) {
+				st->alloc_stats.response_errors++;
 				rte_spinlock_unlock(&st->state_lock);
 				return -1;
 			}
 		}
 		rte_spinlock_unlock(&st->state_lock);
+		st->alloc_stats.responses++;
+		st->alloc_stats.granted_chunks += (uint64_t)resp.count * st->sb;
 		return 1;
 	}
+	return 0;
+}
+
+/* alloc_lock held, state_lock released. Keep the existing 64B wire message
+ * and the single outstanding request contract; refill requests use up to all
+ * four block slots instead of asking only for the packet currently missing. */
+static int
+ub_mp_request_alloc(struct ub_mp_state *st, uint32_t need)
+{
+	struct ub_mp_ctrl_msg req;
+	uint32_t blocks = need / st->sb + (need % st->sb != 0);
+	int rc;
+
+	memset(&req, 0, sizeof(req));
+	req.op = UB_MEM_OP_ALLOC;
+	req.count = blocks > 4 ? 4 : blocks;
+	req.seq = ++st->seq;
+	rc = ub_mp_send_req(st, &req, 1);
+	if (rc != 0) {
+		st->alloc_stats.request_failures++;
+		if (rc == -EAGAIN)
+			st->alloc_stats.request_full++;
+		return rc;
+	}
+	st->alloc_started = rte_get_timer_cycles();
+	st->alloc_stats.requests++;
+	st->outstanding_seq = req.seq;
+	st->alloc_outstanding = 1;
 	return 0;
 }
 
@@ -722,7 +769,7 @@ static int
 ub_mp_dequeue(struct rte_mempool *mp, void **obj_table, unsigned n)
 {
 	struct ub_mp_state *st = mp->pool_data;
-	uint32_t need, blocks, k;
+	uint32_t need;
 	unsigned got;
 	bool trim;
 	int pr;
@@ -772,39 +819,130 @@ ub_mp_dequeue(struct rte_mempool *mp, void **obj_table, unsigned n)
 		return got == n ? 0 : -EIO;
 	}
 	if (st->alloc_outstanding) {
+		st->alloc_stats.wait_misses++;
 		rte_spinlock_unlock(&st->state_lock);
 		rte_spinlock_unlock(&st->alloc_lock);
 		return -ENOENT;
 	}
 	if (st->alloc_cooldown != 0) {
 		st->alloc_cooldown--;
+		st->alloc_stats.cooldown_misses++;
 		rte_spinlock_unlock(&st->state_lock);
 		rte_spinlock_unlock(&st->alloc_lock);
 		return -ENOENT;
 	}
 	need = n - st->local_free;
-	blocks = (need + st->sb - 1) / st->sb;
+	if (st->supply_high > st->local_free &&
+	    st->supply_high - st->local_free > need)
+		need = st->supply_high - st->local_free;
 	rte_spinlock_unlock(&st->state_lock);
-
-	k = blocks > 4 ? 4 : blocks;
-	{
-		struct ub_mp_ctrl_msg req;
-		int rc;
-
-		memset(&req, 0, sizeof(req));
-		req.op = UB_MEM_OP_ALLOC;
-		req.count = (uint16_t)k;
-		req.seq = ++st->seq;
-		rc = ub_mp_send_req(st, &req, 1);
-		if (rc != 0) {
-			rte_spinlock_unlock(&st->alloc_lock);
-			return rc;
-		}
-		st->outstanding_seq = req.seq;
-		st->alloc_outstanding = 1;
-	}
+	int rc = ub_mp_request_alloc(st, need);
 	rte_spinlock_unlock(&st->alloc_lock);
-	return -ENOENT;
+	return rc != 0 ? rc : -ENOENT;
+}
+
+int
+rte_ub_mempool_supply_configure(struct rte_mempool *mp,
+		const struct rte_ub_mempool_supply_cfg *cfg)
+{
+	struct ub_mp_state *st;
+	if (mp == NULL || mp->pool_data == NULL || cfg == NULL ||
+	    (cfg->high != 0 && (cfg->low >= cfg->high || cfg->high > mp->size)) ||
+	    (cfg->high == 0 && cfg->low != 0))
+		return -EINVAL;
+	st = mp->pool_data;
+	rte_spinlock_lock(&st->alloc_lock);
+	if (st->alloc_outstanding) {
+		rte_spinlock_unlock(&st->alloc_lock);
+		return -EBUSY;
+	}
+	st->supply_low = cfg->low;
+	st->supply_high = cfg->high;
+	st->supply_refilling = cfg->high != 0;
+	rte_spinlock_lock(&st->state_lock);
+	if (st->trim_high < cfg->high)
+		st->trim_high = cfg->high;
+	rte_spinlock_unlock(&st->state_lock);
+	rte_spinlock_unlock(&st->alloc_lock);
+	return 0;
+}
+
+int
+rte_ub_mempool_supply_run(struct rte_mempool *mp)
+{
+	struct ub_mp_state *st;
+	uint32_t free_chunks, need;
+	int rc;
+	if (mp == NULL || mp->pool_data == NULL)
+		return -EINVAL;
+	st = mp->pool_data;
+	if (__atomic_load_n(&st->stop, __ATOMIC_RELAXED))
+		return -ESHUTDOWN;
+	rte_spinlock_lock(&st->alloc_lock);
+	if (st->alloc_outstanding) {
+		rc = ub_mp_poll_resp(st);
+		if (rc < 0) {
+			rte_spinlock_unlock(&st->alloc_lock);
+			return -EIO;
+		}
+		if (rc == 2)
+			st->alloc_cooldown = UB_MP_ALLOC_COOLDOWN;
+	}
+	if (st->alloc_outstanding) {
+		rte_spinlock_unlock(&st->alloc_lock);
+		return 1;
+	}
+	rte_spinlock_lock(&st->state_lock);
+	free_chunks = st->local_free;
+	rte_spinlock_unlock(&st->state_lock);
+	if (st->supply_high == 0) {
+		rte_spinlock_unlock(&st->alloc_lock);
+		return 0;
+	}
+	if (free_chunks <= st->supply_low)
+		st->supply_refilling = 1;
+	if (free_chunks >= st->supply_high)
+		st->supply_refilling = 0;
+	if (!st->supply_refilling) {
+		rte_spinlock_unlock(&st->alloc_lock);
+		return 0;
+	}
+	if (st->alloc_cooldown != 0) {
+		st->alloc_cooldown--;
+		rte_spinlock_unlock(&st->alloc_lock);
+		return 1;
+	}
+	need = st->supply_high - free_chunks;
+	rc = ub_mp_request_alloc(st, need);
+	rte_spinlock_unlock(&st->alloc_lock);
+	/* Congestion is measured, not a reason to stop capture. A subsequent
+	 * service call retries; packet gets remain strictly non-blocking. */
+	return rc == -ESHUTDOWN ? rc : rc != 0 ? 0 : 1;
+}
+
+int
+rte_ub_mempool_supply_get_stats(struct rte_mempool *mp,
+		struct rte_ub_mempool_supply_stats *stats)
+{
+	struct ub_mp_state *st;
+	if (mp == NULL || mp->pool_data == NULL || stats == NULL)
+		return -EINVAL;
+	st = mp->pool_data;
+	rte_spinlock_lock(&st->alloc_lock);
+	*stats = st->alloc_stats;
+	stats->low = st->supply_low;
+	stats->high = st->supply_high;
+	stats->cache_size = mp->cache_size;
+	stats->outstanding = st->alloc_outstanding;
+	stats->refilling = st->supply_refilling;
+	stats->timer_hz = rte_get_timer_hz();
+	stats->pending_cycles = st->alloc_outstanding ?
+		rte_get_timer_cycles() - st->alloc_started : 0;
+	rte_spinlock_lock(&st->state_lock);
+	stats->local_free = st->local_free;
+	rte_spinlock_unlock(&st->state_lock);
+	rte_spinlock_unlock(&st->alloc_lock);
+	return 0;
 }
 
 struct ub_mp_free_prep {
@@ -1707,6 +1845,13 @@ ub_mp_validate_topology(struct rte_ub_dsm_handle *h, uint32_t elt_size,
 	return chunks == 0 ? -EINVAL : 0;
 }
 
+static uint32_t
+ub_mp_effective_cache(uint32_t requested)
+{
+	return requested == UB_MEM_CACHE_DISABLED ? 0 :
+		(requested != 0 ? requested : UB_MEM_CACHE_SIZE);
+}
+
 static struct rte_mempool *
 ub_mp_create(struct rte_ub_dsm_handle *h,
 	     const struct rte_ub_mempool_cfg *cfg, uint32_t elt_size)
@@ -1729,7 +1874,7 @@ ub_mp_create(struct rte_ub_dsm_handle *h,
 		rte_errno = EINVAL;
 		return NULL;
 	}
-	cache_size = cfg->cache_size ? cfg->cache_size : UB_MEM_CACHE_SIZE;
+	cache_size = ub_mp_effective_cache(cfg->cache_size);
 	if (cache_size > RTE_MEMPOOL_CACHE_MAX_SIZE ||
 	    (cache_size * 3) / 2 > n) {
 		UB_MP_LOG(ERR, "cache_size %u invalid for n=%u",

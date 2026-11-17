@@ -23,12 +23,13 @@
  *  - only the master process starts a thread that calls
  *    rte_ub_mempool_run(); a pool has at most one ALLOC outstanding, but
  *    FREE is always allowed;
- *  - on shutdown call rte_ub_mempool_stop() before joining worker threads,
- *    so a worker blocked waiting for a master ALLOC response returns
+ *  - on shutdown call rte_ub_mempool_stop() before joining packet and
+ *    supply-control threads; subsequent get/service calls return
  *    -ESHUTDOWN; then call rte_ub_mempool_fini();
  *  - before rte_ub_mempool_fini(), the application must have joined all
- *    worker threads; no thread may be inside rte_mempool_get/put.  The
- *    library does not reconcile an in-flight ALLOC at fini;
+ *    packet/control threads; no thread may be inside get/put or supply APIs.
+ *    Fini polls an in-flight ALLOC for a bounded time; keep the master
+ *    available while non-master endpoints finish;
  *  - rte_ub_mempool_fini() is the only destructor.  Do not call
  *    rte_mempool_free() directly.
  */
@@ -65,6 +66,11 @@ extern "C" {
 #define UB_MEM_RUN_BURST    64U   /* messages per request ring per run() */
 #define UB_MEM_RING_MAX_BURST 256U
 
+/* Keep cfg.cache_size == 0 as the legacy default. Explicitly disable the
+ * DPDK per-lcore object caches with this sentinel instead. */
+#define UB_MEM_CACHE_DISABLED UINT32_MAX
+#define RTE_UB_MEMPOOL_SUPPLY_API 1
+
 /* Control protocol opcodes (64B messages in transport request/response
  * rings). */
 #define UB_MEM_OP_ALLOC      1U
@@ -78,7 +84,7 @@ struct rte_ub_mempool_cfg {
 	const char *name;      /* NULL -> "ub_mp_<endpoint_index>" */
 	int socket_id;         /* mempool/transport socket; -1 -> any */
 	uint32_t numa_id;      /* transport NUMA id */
-	uint32_t cache_size;   /* 0 -> UB_MEM_CACHE_SIZE (63) */
+	uint32_t cache_size;   /* 0 -> default; UB_MEM_CACHE_DISABLED -> no cache */
 	uint32_t retry_max;    /* 0 -> UB_MEM_RETRY_MAX (1000) */
 	uint16_t priv_size;    /* per-mbuf private data, RTE_MBUF_PRIV_ALIGN */
 	uint16_t data_room;    /* per-mbuf data room */
@@ -199,6 +205,36 @@ struct rte_ub_mempool_stats {
  */
 int rte_ub_mempool_get_stats(struct rte_mempool *mp,
 			     struct rte_ub_mempool_stats *stats);
+
+/* Process-local supply policy, independent of the shared control protocol.
+ * Configure before capture starts. low < high <= mp->size, in chunks.
+ * high == 0 disables proactive supply. Existing get/put users stay supported.
+ * One application control thread must call supply_run() regularly on each
+ * enabled endpoint (also on non-masters); only the master still calls run(). */
+struct rte_ub_mempool_supply_cfg {
+	uint32_t low;
+	uint32_t high;
+};
+
+struct rte_ub_mempool_supply_stats {
+	uint32_t local_free, low, high, cache_size;
+	uint32_t outstanding, refilling;
+	uint64_t timer_hz, requests, responses, nomem, request_failures;
+	uint64_t request_full, response_errors, wait_misses, cooldown_misses;
+	uint64_t granted_chunks, rtt_count, rtt_cycles, rtt_max_cycles;
+	uint64_t pending_cycles;
+};
+
+int rte_ub_mempool_supply_configure(struct rte_mempool *mp,
+		const struct rte_ub_mempool_supply_cfg *cfg);
+
+/* Non-blocking. 1 = refill/pending work, 0 = idle/backoff, negative = stopped/error.
+ * Calling this does not allocate packet objects or use a per-lcore cache. */
+int rte_ub_mempool_supply_run(struct rte_mempool *mp);
+
+/* A bounded control-plane snapshot. No per-packet diagnostics atomics. */
+int rte_ub_mempool_supply_get_stats(struct rte_mempool *mp,
+		struct rte_ub_mempool_supply_stats *stats);
 
 /* Optional, process-local master diagnostics. No shared protocol changes. */
 #define RTE_UB_MEMPOOL_BORROW_OBSERVE_API 1
