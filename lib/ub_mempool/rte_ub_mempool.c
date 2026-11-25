@@ -156,6 +156,7 @@ struct ub_mp_state {
 	rte_spinlock_t state_lock;
 	rte_spinlock_t req_lock;
 	rte_spinlock_t alloc_lock;
+	rte_spinlock_t reclaim_lock; /* serialize FREE submission/commit, not gets */
 
 	struct rte_ring *req_to_master;
 	struct rte_ring *resp_from_master;
@@ -169,6 +170,8 @@ struct ub_mp_state {
 	/* alloc_lock owns supply state and diagnostics. The successful get/put
 	 * paths do not update these counters or take another lock. */
 	uint32_t supply_low, supply_high, supply_refilling;
+	uint32_t supply_active, returning_blocks;
+	uint64_t reclaim_submitted, reclaim_failed;
 	uint64_t alloc_started;
 	struct rte_ub_mempool_supply_stats alloc_stats;
 	volatile uint32_t stop;
@@ -832,7 +835,7 @@ ub_mp_dequeue(struct rte_mempool *mp, void **obj_table, unsigned n)
 		return -ENOENT;
 	}
 	need = n - st->local_free;
-	if (st->supply_high > st->local_free &&
+	if (st->supply_active && st->supply_high > st->local_free &&
 	    st->supply_high - st->local_free > need)
 		need = st->supply_high - st->local_free;
 	rte_spinlock_unlock(&st->state_lock);
@@ -859,6 +862,7 @@ rte_ub_mempool_supply_configure(struct rte_mempool *mp,
 	st->supply_low = cfg->low;
 	st->supply_high = cfg->high;
 	st->supply_refilling = cfg->high != 0;
+	st->supply_active = cfg->high != 0;
 	rte_spinlock_lock(&st->state_lock);
 	if (st->trim_high < cfg->high)
 		st->trim_high = cfg->high;
@@ -895,7 +899,7 @@ rte_ub_mempool_supply_run(struct rte_mempool *mp)
 	rte_spinlock_lock(&st->state_lock);
 	free_chunks = st->local_free;
 	rte_spinlock_unlock(&st->state_lock);
-	if (st->supply_high == 0) {
+	if (!st->supply_active || st->supply_high == 0) {
 		rte_spinlock_unlock(&st->alloc_lock);
 		return 0;
 	}
@@ -941,6 +945,29 @@ rte_ub_mempool_supply_get_stats(struct rte_mempool *mp,
 	rte_spinlock_lock(&st->state_lock);
 	stats->local_free = st->local_free;
 	rte_spinlock_unlock(&st->state_lock);
+	rte_spinlock_unlock(&st->alloc_lock);
+	return 0;
+}
+
+int
+rte_ub_mempool_supply_set_active(struct rte_mempool *mp, int active)
+{
+	struct ub_mp_state *st;
+	if (mp == NULL || mp->pool_data == NULL || (active != 0 && active != 1))
+		return -EINVAL;
+	st = mp->pool_data;
+	if (__atomic_load_n(&st->stop, __ATOMIC_RELAXED))
+		return -ESHUTDOWN;
+	rte_spinlock_lock(&st->alloc_lock);
+	if (active && st->supply_high == 0) {
+		rte_spinlock_unlock(&st->alloc_lock);
+		return -EINVAL;
+	}
+	if (st->supply_active != (uint32_t)active) {
+		st->supply_active = active;
+		st->supply_refilling = active;
+	}
+	/* In particular, do not clear outstanding_seq or discard its response. */
 	rte_spinlock_unlock(&st->alloc_lock);
 	return 0;
 }
@@ -1059,19 +1086,25 @@ ub_mp_send_free(struct ub_mp_state *st, uint8_t owner, uint32_t first_chunk)
 	return ub_mp_send_req(st, &msg, 1);
 }
 
-/* Return whole empty blocks to the master while the local free pool is
- * above trim_high.  Called from the allocation path only; the free path
- * never sends control messages. */
-static void
-ub_mp_trim(struct ub_mp_state *st)
+/* Return whole empty blocks while preserving keep free chunks. Called by
+ * legacy allocation-side trimming and the explicit control-plane reclaimer;
+ * the packet free path never sends control messages. */
+static int
+ub_mp_reclaim(struct ub_mp_state *st, uint32_t keep, uint32_t limit)
 {
-	struct ub_mp_free_block blocks[UB_MP_TRIM_BURST];
-	bool sent[UB_MP_TRIM_BURST];
-	unsigned n = 0;
+	struct ub_mp_free_block blocks[RTE_UB_MEMPOOL_RECLAIM_MAX_BLOCKS];
+	bool sent[RTE_UB_MEMPOOL_RECLAIM_MAX_BLOCKS];
+	unsigned n = 0, submitted = 0;
+
+	/* An ALLOC response can reinsert a block after the master handled FREE.
+	 * One reclaimer prevents a second FREE of that new generation racing
+	 * the first reclaimer's local commit (returning alone is not an ABA guard). */
+	if (!rte_spinlock_trylock(&st->reclaim_lock))
+		return 0;
 
 	rte_spinlock_lock(&st->state_lock);
-	while (st->local_free > st->trim_high &&
-	       st->nb_empty_blocks != 0 && n < UB_MP_TRIM_BURST) {
+	while ((uint64_t)st->local_free >= (uint64_t)keep + st->sb &&
+	       st->nb_empty_blocks != 0 && n < limit) {
 		uint32_t block_id = st->empty_ids[--st->nb_empty_blocks];
 		struct ub_mp_desc *d = &st->descs[block_id];
 
@@ -1080,15 +1113,13 @@ ub_mp_trim(struct ub_mp_state *st)
 		d->returning = 1;
 		ub_mp_active_remove(st, block_id);
 		st->local_free -= st->sb;
+		st->returning_blocks++;
 		blocks[n].owner = d->owner;
 		blocks[n].block_id = block_id;
 		blocks[n].first_chunk = d->first_chunk;
 		n++;
 	}
 	rte_spinlock_unlock(&st->state_lock);
-
-	if (n == 0)
-		return;
 
 	for (unsigned i = 0; i < n; i++)
 		sent[i] = (ub_mp_send_free(st, blocks[i].owner,
@@ -1097,6 +1128,13 @@ ub_mp_trim(struct ub_mp_state *st)
 	rte_spinlock_lock(&st->state_lock);
 	for (unsigned i = 0; i < n; i++) {
 		struct ub_mp_desc *d = &st->descs[blocks[i].block_id];
+		st->returning_blocks--;
+		if (sent[i]) {
+			st->reclaim_submitted++;
+			submitted++;
+		} else {
+			st->reclaim_failed++;
+		}
 
 		/* A concurrent ALLOC response may have reinserted the
 		 * block after the master processed our FREE. */
@@ -1113,6 +1151,50 @@ ub_mp_trim(struct ub_mp_state *st)
 		}
 	}
 	rte_spinlock_unlock(&st->state_lock);
+	rte_spinlock_unlock(&st->reclaim_lock);
+	return (int)submitted;
+}
+
+static void
+ub_mp_trim(struct ub_mp_state *st)
+{
+	(void)ub_mp_reclaim(st, st->trim_high, UB_MP_TRIM_BURST);
+}
+
+int
+rte_ub_mempool_reclaim_run(struct rte_mempool *mp,
+		uint32_t keep_chunks, uint32_t max_blocks)
+{
+	if (mp == NULL || mp->pool_data == NULL || max_blocks == 0 ||
+	    max_blocks > RTE_UB_MEMPOOL_RECLAIM_MAX_BLOCKS)
+		return -EINVAL;
+	struct ub_mp_state *st = mp->pool_data;
+	if (__atomic_load_n(&st->stop, __ATOMIC_RELAXED))
+		return -ESHUTDOWN;
+	return ub_mp_reclaim(st, keep_chunks, max_blocks);
+}
+
+int
+rte_ub_mempool_reclaim_get_stats(struct rte_mempool *mp,
+		struct rte_ub_mempool_reclaim_stats *stats)
+{
+	if (mp == NULL || mp->pool_data == NULL || stats == NULL)
+		return -EINVAL;
+	struct ub_mp_state *st = mp->pool_data;
+	rte_spinlock_lock(&st->alloc_lock);
+	rte_spinlock_lock(&st->state_lock);
+	*stats = (struct rte_ub_mempool_reclaim_stats){
+		.supply_active = st->supply_active, .local_free = st->local_free,
+		.active_blocks = st->nb_active, .empty_blocks = st->nb_empty_blocks,
+		.returning_blocks = st->returning_blocks,
+		.outstanding = st->alloc_outstanding, .sb_chunks = st->sb,
+		.unreclaimable_blocks = st->nb_active - st->nb_empty_blocks,
+		.submitted_blocks = st->reclaim_submitted,
+		.failed_blocks = st->reclaim_failed,
+	};
+	rte_spinlock_unlock(&st->state_lock);
+	rte_spinlock_unlock(&st->alloc_lock);
+	return 0;
 }
 
 static int
@@ -1371,6 +1453,7 @@ ub_mp_ops_alloc(struct rte_mempool *mp)
 	rte_spinlock_init(&st->state_lock);
 	rte_spinlock_init(&st->req_lock);
 	rte_spinlock_init(&st->alloc_lock);
+	rte_spinlock_init(&st->reclaim_lock);
 
 	rc = ub_mp_cache_eps(st, init->elt_size);
 	if (rc != 0)

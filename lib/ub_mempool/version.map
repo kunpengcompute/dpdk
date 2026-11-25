@@ -13,6 +13,9 @@ DPDK_25 {
 	rte_ub_mempool_supply_configure;
 	rte_ub_mempool_supply_run;
 	rte_ub_mempool_supply_get_stats;
+	rte_ub_mempool_supply_set_active;
+	rte_ub_mempool_reclaim_run;
+	rte_ub_mempool_reclaim_get_stats;
 	rte_ub_mempool_borrow_observe_enable;
 	rte_ub_mempool_borrow_observe_get_events;
 	rte_ub_mempool_borrow_observe_get_pair;

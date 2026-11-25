@@ -236,6 +236,31 @@ int rte_ub_mempool_supply_run(struct rte_mempool *mp);
 int rte_ub_mempool_supply_get_stats(struct rte_mempool *mp,
 		struct rte_ub_mempool_supply_stats *stats);
 
+/* Process-local runtime policy. Existing supply/stats ABI and the 64B control
+ * protocol are unchanged. One control thread owns set_active/reclaim_run.
+ * Pausing proactive supply still drains an outstanding ALLOC and leaves
+ * nonblocking, demand-driven gets available. No configure() call is needed. */
+#define RTE_UB_MEMPOOL_RUNTIME_SUPPLY_API 1
+#define RTE_UB_MEMPOOL_RECLAIM_MAX_BLOCKS 128U
+int rte_ub_mempool_supply_set_active(struct rte_mempool *mp, int active);
+
+struct rte_ub_mempool_reclaim_stats {
+	uint32_t supply_active, local_free, active_blocks, empty_blocks;
+	uint32_t returning_blocks, outstanding, sb_chunks, unreclaimable_blocks;
+	uint64_t submitted_blocks, failed_blocks;
+};
+
+/* Return at most max_blocks whole empty blocks, preserving keep_chunks free
+ * chunks where possible. Objects in lcore caches are still allocated here:
+ * their owning threads must flush those caches at safe points. FREE has no
+ * acknowledgement: a positive result counts submissions, not master commits.
+ * Returns submitted blocks (0 also means another reclaimer is busy), or error.
+ * Does not wait for packet owners; partially occupied blocks are never moved. */
+int rte_ub_mempool_reclaim_run(struct rte_mempool *mp,
+		uint32_t keep_chunks, uint32_t max_blocks);
+int rte_ub_mempool_reclaim_get_stats(struct rte_mempool *mp,
+		struct rte_ub_mempool_reclaim_stats *stats);
+
 /* Optional, process-local master diagnostics. No shared protocol changes. */
 #define RTE_UB_MEMPOOL_BORROW_OBSERVE_API 1
 #define RTE_UB_MEMPOOL_BORROW_NAME_LEN 64U

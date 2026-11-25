@@ -530,6 +530,35 @@ rte_ub_mempool_ring_send_burst_auto(struct rte_ub_mempool_ring *q,
 					       ub_mpr_auto_copy(q, rte_ring_count(q->ring)));
 }
 
+int
+rte_ub_mempool_ring_get_occupancy(const struct rte_ub_mempool_ring *q,
+		struct rte_ub_mempool_ring_occupancy *occupancy)
+{
+	if (q == NULL || occupancy == NULL)
+		return -EINVAL;
+	occupancy->used = rte_ring_count(q->ring);
+	occupancy->depth = q->depth;
+	return 0;
+}
+
+uint16_t
+rte_ub_mempool_ring_send_burst_pressure(struct rte_ub_mempool_ring *q,
+		struct rte_mbuf **mbufs, uint16_t n, int copy,
+		struct rte_ub_mempool_ring_occupancy *occupancy)
+{
+	struct rte_ub_mempool_ring_occupancy sample;
+	if (rte_ub_mempool_ring_get_occupancy(q, &sample) != 0 ||
+	    copy < -1 || copy > 1) {
+		rte_errno = EINVAL;
+		return 0;
+	}
+	if (occupancy != NULL)
+		*occupancy = sample;
+	if (copy == -1)
+		copy = ub_mpr_auto_copy(q, sample.used);
+	return ub_mpr_send_burst(q, mbufs, n, copy, NULL);
+}
+
 uint16_t
 rte_ub_mempool_ring_send_burst_observed(struct rte_ub_mempool_ring *q,
 		struct rte_mbuf **mbufs, uint16_t n, int copy,

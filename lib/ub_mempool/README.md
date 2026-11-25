@@ -10,8 +10,9 @@
    `rte_ub_mempool_supply_run()` in **one application control thread**, not ingress.
    The master may call it from its existing scheduler loop. Non-masters do not
    call the master-only `rte_ub_mempool_run()`.
-4. Wait for `supply_get_stats().local_free` to reach a bounded startup target
-   before accepting traffic. A failed/absent peer must not cause an infinite wait.
+4. For an always-on reserve, wait for `supply_get_stats().local_free` to reach a
+   bounded startup target. For pressure activation, pause supply immediately
+   after configuration and do not wait for a startup reserve.
 5. Stop the pool, join packet/control threads, then finalize normally. Finalize
    polls an outstanding response for a bounded time; the master should remain
    available until non-master endpoints have returned their blocks.
@@ -34,3 +35,45 @@ caches. Existing users that never configure supply retain reactive allocation.
 
 Current scope: no change to ub_ring dispatch, ring copy/drop/FIFO behavior,
 super-block size, free bitmap ownership, or the one-outstanding wire protocol.
+
+## Runtime activation and idle reclamation
+
+`RTE_UB_MEMPOOL_RUNTIME_SUPPLY_API` adds optional process-local APIs. The existing
+supply configuration/statistics ABI, master selection policy, superblock size
+and 64-byte ALLOC/FREE messages stay unchanged. Rebuild applications to use the
+new symbols; do not enable them by replacing a header alone.
+
+- One control owner calls `rte_ub_mempool_supply_set_active(mp, 0/1)` to pause or
+  resume proactive refill, without changing low/high watermarks. Pausing does
+  not cancel an in-flight request. Keep calling `supply_run()` to consume its
+  response; demand-driven gets remain nonblocking and can still request blocks.
+- With `RTE_UB_MEMPOOL_RING_PRESSURE_API`, `ring_get_occupancy()` returns current
+  queued elements and configured depth. `send_burst_pressure(..., -1, &sample)`
+  uses one occupancy sample for automatic copying and a lightweight pressure
+  hint, avoiding per-packet locality observation. Fixed modes are 0/1. Send,
+  FIFO and rejected-tail ownership rules match the existing API.
+- When pressure stays low, the control owner requests cooperative **owner-thread**
+  flushes of each lcore's default cache at a safe point. Never flush another
+  running lcore's cache from the control thread. Repeat requests for late frees
+  and run them on empty polls too. No SDK call moves application-held objects.
+- `reclaim_run(mp, keep_chunks, max_blocks)` returns at most 128 whole empty
+  bitmap blocks per call, retaining at least `keep_chunks` free chunks when
+  possible. Partly occupied blocks, including objects in caches, cannot be
+  reclaimed. Retry after owner flushes or late frees. The caller must stop
+  subsequent batches promptly when pressure returns and resume supply.
+- Selection/list removal is under the bitmap lock. FREE is submitted outside
+  that lock; failure restores the block. A separate reclaim lock serializes
+  submission/commit with legacy trimming, including immediate regrant races;
+  packet gets do not acquire that new lock unless they already need trimming.
+- `reclaim_get_stats()` distinguishes active/empty/unreclaimable blocks,
+  outstanding ALLOC, returning blocks and cumulative submitted/failed FREEs.
+  There is no FREE acknowledgement. A successful call means locally submitted,
+  not that the master has already processed it. Borrow observer END on the
+  master confirms held capacity reached zero. DSM mappings and provider backing
+  memory remain until normal shutdown; returning capacity does not return RAM
+  to the operating system.
+
+Reclaim has no internal thread and does not collect caches globally. Start the
+master scheduler even for provider-only endpoints, stop/join all owners before
+fini, and report outstanding objects as incomplete rather than asserting all
+memory was reclaimed. The old always-on reserve remains available unchanged.

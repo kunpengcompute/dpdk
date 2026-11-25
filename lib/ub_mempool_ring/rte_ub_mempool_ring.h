@@ -100,6 +100,22 @@ struct rte_ub_mempool_ring_observation {
 
 struct rte_ub_mempool_ring;
 
+#define RTE_UB_MEMPOOL_RING_PRESSURE_API 1
+struct rte_ub_mempool_ring_occupancy {
+	uint32_t used;
+	uint32_t depth; /* same configured depth used by copy hysteresis */
+};
+/* Concurrent-consumer snapshot, also usable by a control thread after sending
+ * stops. No hysteresis or packet ownership is changed by this query. */
+int rte_ub_mempool_ring_get_occupancy(const struct rte_ub_mempool_ring *q,
+		struct rte_ub_mempool_ring_occupancy *occupancy);
+/* Lightweight sending-owner snapshot, reusing the auto policy's pre-burst
+ * sample. copy: -1 auto, 0 raw, 1 copy. Same ownership and drop-tail rules as
+ * send_burst; no packet classification/observation overhead. */
+uint16_t rte_ub_mempool_ring_send_burst_pressure(struct rte_ub_mempool_ring *q,
+		struct rte_mbuf **mbufs, uint16_t n, int copy,
+		struct rte_ub_mempool_ring_occupancy *occupancy);
+
 /**
  * Create a ring bound to a UB mempool and an optional RX raw mempool.
  *
