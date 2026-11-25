@@ -77,3 +77,17 @@ Reclaim has no internal thread and does not collect caches globally. Start the
 master scheduler even for provider-only endpoints, stop/join all owners before
 fini, and report outstanding objects as incomplete rather than asserting all
 memory was reclaimed. The old always-on reserve remains available unchanged.
+
+
+### Consistent occupancy snapshots (pressure API v2)
+
+`RTE_UB_MEMPOOL_RING_PRESSURE_API >= 2` validates control-thread snapshots using
+acquire producer/consumer/producer loads. Accept only a stable producer and an
+unmasked uint32 distance within ring capacity, including normal index wrap.
+An old producer minus a newer consumer must never be masked into a nearly full
+ring. Retry at most eight times; return -EAGAIN with output untouched otherwise.
+Callers must treat unavailable samples as unknown, not empty or safe to release;
+Suricata restarts the low-pressure hold and defers reclaim batches in that case.
+The sending-owner burst path keeps its existing one-sample occupancy read and
+does not call the control-plane retry sampler. No new data-path locks, wire
+fields, shared layout or ownership changes are introduced.

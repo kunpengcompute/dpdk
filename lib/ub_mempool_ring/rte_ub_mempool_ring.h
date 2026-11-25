@@ -100,13 +100,16 @@ struct rte_ub_mempool_ring_observation {
 
 struct rte_ub_mempool_ring;
 
-#define RTE_UB_MEMPOOL_RING_PRESSURE_API 1
+#define RTE_UB_MEMPOOL_RING_PRESSURE_API 2
 struct rte_ub_mempool_ring_occupancy {
 	uint32_t used;
 	uint32_t depth; /* same configured depth used by copy hysteresis */
 };
 /* Concurrent-consumer snapshot, also usable by a control thread after sending
- * stops. No hysteresis or packet ownership is changed by this query. */
+ * stops. No hysteresis or packet ownership is changed by this query.
+ * API v2: bounded consistent tail sampling. Returns -EAGAIN if moving/stale
+ * indices cannot be validated; output is unchanged on error. An unavailable
+ * sample must not be interpreted as zero occupancy / safe to release. */
 int rte_ub_mempool_ring_get_occupancy(const struct rte_ub_mempool_ring *q,
 		struct rte_ub_mempool_ring_occupancy *occupancy);
 /* Lightweight sending-owner snapshot, reusing the auto policy's pre-burst

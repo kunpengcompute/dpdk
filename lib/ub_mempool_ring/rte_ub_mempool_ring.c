@@ -14,6 +14,7 @@
 #include <rte_mempool.h>
 #include <rte_ring.h>
 #include <rte_ring_elem.h>
+#include <rte_stdatomic.h>
 
 #include <rte_ub_mempool.h>
 #include <rte_ub_mempool_ring.h>
@@ -536,9 +537,26 @@ rte_ub_mempool_ring_get_occupancy(const struct rte_ub_mempool_ring *q,
 {
 	if (q == NULL || occupancy == NULL)
 		return -EINVAL;
-	occupancy->used = rte_ring_count(q->ring);
-	occupancy->depth = q->depth;
-	return 0;
+	/* A third-party observer must not subtract an old producer from a
+	 * newer consumer and mask that negative distance into a nearly full
+	 * ring. Bracket the consumer with producer acquire loads; validate
+	 * the unmasked uint32_t distance (including legitimate index wrap).
+	 * Eight attempts bound control-plane work under continuous movement. */
+	for (unsigned i = 0; i < 8; i++) {
+		uint32_t p1 = rte_atomic_load_explicit(&q->ring->prod.tail,
+				rte_memory_order_acquire);
+		uint32_t c = rte_atomic_load_explicit(&q->ring->cons.tail,
+				rte_memory_order_acquire);
+		uint32_t p2 = rte_atomic_load_explicit(&q->ring->prod.tail,
+				rte_memory_order_acquire);
+		uint32_t used = p1 - c;
+		if (p1 == p2 && used <= q->ring->capacity) {
+			*occupancy = (struct rte_ub_mempool_ring_occupancy){
+				.used = used, .depth = q->depth };
+			return 0;
+		}
+	}
+	return -EAGAIN;
 }
 
 uint16_t
@@ -547,11 +565,14 @@ rte_ub_mempool_ring_send_burst_pressure(struct rte_ub_mempool_ring *q,
 		struct rte_ub_mempool_ring_occupancy *occupancy)
 {
 	struct rte_ub_mempool_ring_occupancy sample;
-	if (rte_ub_mempool_ring_get_occupancy(q, &sample) != 0 ||
-	    copy < -1 || copy > 1) {
+	if (q == NULL || copy < -1 || copy > 1) {
 		rte_errno = EINVAL;
 		return 0;
 	}
+	/* The single producer cannot advance its own tail during this call.
+	 * Retain the one-sample hot path, independent of observer retries. */
+	sample.used = rte_ring_count(q->ring);
+	sample.depth = q->depth;
 	if (occupancy != NULL)
 		*occupancy = sample;
 	if (copy == -1)
