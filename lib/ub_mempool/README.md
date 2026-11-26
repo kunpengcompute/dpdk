@@ -91,3 +91,18 @@ Suricata restarts the low-pressure hold and defers reclaim batches in that case.
 The sending-owner burst path keeps its existing one-sample occupancy read and
 does not call the control-plane retry sampler. No new data-path locks, wire
 fields, shared layout or ownership changes are introduced.
+
+## Observation overhead and warning output
+
+The existing allocator, supply and reclaim getters share an internal snapshot
+implementation. Each getter requests only its own fields and retains the old
+lock order and return contract; no public symbol, protocol or shared layout is
+added. Applications should reuse a control snapshot when logging several events
+for one state transition instead of querying it repeatedly.
+
+The ub_mempool_ring send-short and raw-localization warnings now keep independent
+producer/consumer timestamps in each private SPSC ring object. Rings no longer
+race on a function-static rate-limit timestamp or suppress one another's warning.
+Each warning family emits at most one line per ring per second. Filtering out
+Warning for lib.ub_mempool_ring returns before reading the rate-limit timer.
+This does not disable allocation/copy/drop counters or change packet ownership.

@@ -924,29 +924,62 @@ rte_ub_mempool_supply_run(struct rte_mempool *mp)
 	return rc == -ESHUTDOWN ? rc : rc != 0 ? 0 : 1;
 }
 
+/* One internal snapshot path for the existing public getters. The caller
+ * requests only the required sections; ordinary allocator stats still need
+ * only state_lock. No shared layout or exported API is added. */
+static int
+ub_mp_read_stats(struct rte_mempool *mp, struct rte_ub_mempool_stats *base,
+		 struct rte_ub_mempool_supply_stats *supply,
+		 struct rte_ub_mempool_reclaim_stats *reclaim)
+{
+	if (mp == NULL || mp->pool_data == NULL)
+		return -EINVAL;
+	struct ub_mp_state *st = mp->pool_data;
+	bool control = supply != NULL || reclaim != NULL;
+	if (control)
+		rte_spinlock_lock(&st->alloc_lock);
+	rte_spinlock_lock(&st->state_lock);
+	if (base != NULL) {
+		*base = (struct rte_ub_mempool_stats){
+			.local_free = st->local_free, .nb_active = st->nb_active,
+			.nb_free_blocks = st->nb_free_blocks,
+			.nb_empty_blocks = st->nb_empty_blocks, .trim_high = st->trim_high,
+		};
+	}
+	if (supply != NULL) {
+		*supply = st->alloc_stats;
+		supply->low = st->supply_low;
+		supply->high = st->supply_high;
+		supply->cache_size = mp->cache_size;
+		supply->outstanding = st->alloc_outstanding;
+		supply->refilling = st->supply_refilling;
+		supply->timer_hz = rte_get_timer_hz();
+		supply->pending_cycles = st->alloc_outstanding ?
+			rte_get_timer_cycles() - st->alloc_started : 0;
+		supply->local_free = st->local_free;
+	}
+	if (reclaim != NULL) {
+		*reclaim = (struct rte_ub_mempool_reclaim_stats){
+			.supply_active = st->supply_active, .local_free = st->local_free,
+			.active_blocks = st->nb_active, .empty_blocks = st->nb_empty_blocks,
+			.returning_blocks = st->returning_blocks,
+			.outstanding = st->alloc_outstanding, .sb_chunks = st->sb,
+			.unreclaimable_blocks = st->nb_active - st->nb_empty_blocks,
+			.submitted_blocks = st->reclaim_submitted,
+			.failed_blocks = st->reclaim_failed,
+		};
+	}
+	rte_spinlock_unlock(&st->state_lock);
+	if (control)
+		rte_spinlock_unlock(&st->alloc_lock);
+	return 0;
+}
+
 int
 rte_ub_mempool_supply_get_stats(struct rte_mempool *mp,
 		struct rte_ub_mempool_supply_stats *stats)
 {
-	struct ub_mp_state *st;
-	if (mp == NULL || mp->pool_data == NULL || stats == NULL)
-		return -EINVAL;
-	st = mp->pool_data;
-	rte_spinlock_lock(&st->alloc_lock);
-	*stats = st->alloc_stats;
-	stats->low = st->supply_low;
-	stats->high = st->supply_high;
-	stats->cache_size = mp->cache_size;
-	stats->outstanding = st->alloc_outstanding;
-	stats->refilling = st->supply_refilling;
-	stats->timer_hz = rte_get_timer_hz();
-	stats->pending_cycles = st->alloc_outstanding ?
-		rte_get_timer_cycles() - st->alloc_started : 0;
-	rte_spinlock_lock(&st->state_lock);
-	stats->local_free = st->local_free;
-	rte_spinlock_unlock(&st->state_lock);
-	rte_spinlock_unlock(&st->alloc_lock);
-	return 0;
+	return stats == NULL ? -EINVAL : ub_mp_read_stats(mp, NULL, stats, NULL);
 }
 
 int
@@ -1178,23 +1211,7 @@ int
 rte_ub_mempool_reclaim_get_stats(struct rte_mempool *mp,
 		struct rte_ub_mempool_reclaim_stats *stats)
 {
-	if (mp == NULL || mp->pool_data == NULL || stats == NULL)
-		return -EINVAL;
-	struct ub_mp_state *st = mp->pool_data;
-	rte_spinlock_lock(&st->alloc_lock);
-	rte_spinlock_lock(&st->state_lock);
-	*stats = (struct rte_ub_mempool_reclaim_stats){
-		.supply_active = st->supply_active, .local_free = st->local_free,
-		.active_blocks = st->nb_active, .empty_blocks = st->nb_empty_blocks,
-		.returning_blocks = st->returning_blocks,
-		.outstanding = st->alloc_outstanding, .sb_chunks = st->sb,
-		.unreclaimable_blocks = st->nb_active - st->nb_empty_blocks,
-		.submitted_blocks = st->reclaim_submitted,
-		.failed_blocks = st->reclaim_failed,
-	};
-	rte_spinlock_unlock(&st->state_lock);
-	rte_spinlock_unlock(&st->alloc_lock);
-	return 0;
+	return stats == NULL ? -EINVAL : ub_mp_read_stats(mp, NULL, NULL, stats);
 }
 
 static int
@@ -1861,21 +1878,10 @@ int
 rte_ub_mempool_get_stats(struct rte_mempool *mp,
 			 struct rte_ub_mempool_stats *stats)
 {
-	struct ub_mp_state *st;
-
-	if (mp == NULL || mp->pool_data == NULL || stats == NULL) {
+	int rc = stats == NULL ? -EINVAL : ub_mp_read_stats(mp, stats, NULL, NULL);
+	if (rc)
 		rte_errno = EINVAL;
-		return -EINVAL;
-	}
-	st = mp->pool_data;
-	rte_spinlock_lock(&st->state_lock);
-	stats->local_free = st->local_free;
-	stats->nb_active = st->nb_active;
-	stats->nb_free_blocks = st->nb_free_blocks;
-	stats->nb_empty_blocks = st->nb_empty_blocks;
-	stats->trim_high = st->trim_high;
-	rte_spinlock_unlock(&st->state_lock);
-	return 0;
+	return rc;
 }
 
 static uint32_t

@@ -96,6 +96,9 @@ struct rte_ub_mempool_ring {
 	int copy_mode;
 	uint32_t copy_enter_pct;
 	uint32_t copy_exit_pct;
+	/* SPSC owners: producer writes send_log_at, consumer writes recv_log_at. */
+	uint64_t send_log_at;
+	uint64_t recv_log_at;
 };
 
 struct rte_ub_mempool_ring *
@@ -340,14 +343,15 @@ ub_mpr_enqueue(struct rte_ring *ring, const uint64_t *elems, uint16_t n)
 /* Rate-limited: send_burst returns short when conversion stops at the
  * first failed mbuf or when the ring cannot take the converted prefix. */
 static void
-ub_mpr_log_short_send(uint16_t n, uint16_t m, uint16_t cvt_n)
+ub_mpr_log_short_send(struct rte_ub_mempool_ring *q,
+		      uint16_t n, uint16_t m, uint16_t cvt_n)
 {
-	static uint64_t last;
-	uint64_t now = rte_rdtsc();
-
-	if (now - last < rte_get_tsc_hz())
+	if (!rte_log_can_log(ub_mempool_ring_logtype, RTE_LOG_WARNING))
 		return;
-	last = now;
+	uint64_t now = rte_rdtsc();
+	if (q->send_log_at && now - q->send_log_at < rte_get_tsc_hz())
+		return;
+	q->send_log_at = now;
 	if (cvt_n < n) {
 		if (m < cvt_n)
 			UB_MPR_LOG(WARNING, "conversion failed at index %u "
@@ -443,7 +447,7 @@ ub_mpr_send_burst(struct rte_ub_mempool_ring *q,
 			ub_mpr_observe_accepted(q, elems, lengths, m, obs);
 		}
 		if (m != n)
-			ub_mpr_log_short_send(n, m, n);
+			ub_mpr_log_short_send(q, n, m, n);
 		return m;
 	}
 	priv = rte_pktmbuf_priv_size(q->mp);
@@ -488,7 +492,7 @@ ub_mpr_send_burst(struct rte_ub_mempool_ring *q,
 			rte_pktmbuf_free(out[i]);
 	}
 	if (m != n)
-		ub_mpr_log_short_send(n, m, cvt_n);
+		ub_mpr_log_short_send(q, n, m, cvt_n);
 	return m;
 }
 
@@ -743,13 +747,13 @@ fail:
 }
 
 static void
-ub_mpr_log_no_raw(void)
+ub_mpr_log_no_raw(struct rte_ub_mempool_ring *q)
 {
-	static uint64_t last;
+	if (!rte_log_can_log(ub_mempool_ring_logtype, RTE_LOG_WARNING))
+		return;
 	uint64_t now = rte_rdtsc();
-
-	if (now - last >= rte_get_tsc_hz()) {
-		last = now;
+	if (!q->recv_log_at || now - q->recv_log_at >= rte_get_tsc_hz()) {
+		q->recv_log_at = now;
 		UB_MPR_LOG(WARNING,
 			   "raw mempool empty, returning UB chain unchanged");
 	}
@@ -906,7 +910,7 @@ rte_ub_mempool_ring_recv_burst(struct rte_ub_mempool_ring *q,
 		}
 		r = ub_mpr_mix_chain(q->mp, q->raw_mp, m, local);
 		if (r == NULL) {
-			ub_mpr_log_no_raw();
+			ub_mpr_log_no_raw(q);
 			r = m;
 		}
 		mbufs[out++] = r;
