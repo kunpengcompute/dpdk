@@ -5,6 +5,7 @@
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 #include <rte_atomic.h>
@@ -1513,7 +1514,7 @@ ub_mp_ops_free(struct rte_mempool *mp)
 	rte_free(st->descs);
 	rte_free(st->eps);
 	if (st->init != NULL) {
-		rte_free(st->init->name);
+		free(st->init->name);
 		rte_free(st->init);
 	}
 	rte_free(st);
@@ -2001,14 +2002,14 @@ ub_mp_create(struct rte_ub_dsm_handle *h,
 	mp = rte_mempool_create_empty(name, n, elt_size, cache_size,
 		sizeof(struct rte_pktmbuf_pool_private), cfg->socket_id, 0);
 	if (mp == NULL) {
-		rte_free(init->name);
+		free(init->name);
 		rte_free(init);
 		return NULL;
 	}
 	rc = rte_mempool_set_ops_byname(mp, "ub_mempool", init);
 	if (rc != 0) {
 		rte_mempool_free(mp);
-		rte_free(init->name);
+		free(init->name);
 		rte_free(init);
 		rte_errno = -rc;
 		return NULL;
@@ -2022,7 +2023,7 @@ ub_mp_create(struct rte_ub_dsm_handle *h,
 	if (rc != 0) {
 		mp->pool_config = NULL;
 		rte_mempool_free(mp);
-		rte_free(init->name);
+		free(init->name);
 		rte_free(init);
 		rte_errno = -rc;
 		return NULL;
