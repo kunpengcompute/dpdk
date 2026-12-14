@@ -1,0 +1,27 @@
+DPDK_25 {
+	global:
+
+	rte_ub_mempool_create;
+	rte_ub_mempool_is_master;
+	rte_ub_mempool_get_endpoint_index;
+	rte_ub_mempool_get_nb_endpoints;
+	rte_ub_mempool_obj_is_local;
+	rte_ub_mempool_obj_chunk;
+	rte_ub_mempool_chunk_obj;
+	rte_ub_mempool_owner_is_local;
+	rte_ub_mempool_get_stats;
+	rte_ub_mempool_supply_configure;
+	rte_ub_mempool_supply_run;
+	rte_ub_mempool_supply_get_stats;
+	rte_ub_mempool_supply_set_active;
+	rte_ub_mempool_reclaim_run;
+	rte_ub_mempool_reclaim_get_stats;
+	rte_ub_mempool_borrow_observe_enable;
+	rte_ub_mempool_borrow_observe_get_events;
+	rte_ub_mempool_borrow_observe_get_pair;
+	rte_ub_mempool_stop;
+	rte_ub_mempool_run;
+	rte_ub_mempool_fini;
+
+	local: *;
+};
