@@ -10,6 +10,15 @@ DPDK_25 {
 	rte_ub_mempool_chunk_obj;
 	rte_ub_mempool_owner_is_local;
 	rte_ub_mempool_get_stats;
+	rte_ub_mempool_supply_configure;
+	rte_ub_mempool_supply_run;
+	rte_ub_mempool_supply_get_stats;
+	rte_ub_mempool_supply_set_active;
+	rte_ub_mempool_reclaim_run;
+	rte_ub_mempool_reclaim_get_stats;
+	rte_ub_mempool_borrow_observe_enable;
+	rte_ub_mempool_borrow_observe_get_events;
+	rte_ub_mempool_borrow_observe_get_pair;
 	rte_ub_mempool_stop;
 	rte_ub_mempool_run;
 	rte_ub_mempool_fini;

@@ -57,7 +57,67 @@ struct rte_ub_mempool_ring_cfg {
 	uint32_t copy_exit_pct;
 };
 
+/* Optional per-burst observation; does not change send ownership rules. */
+#define RTE_UB_MEMPOOL_RING_OBSERVE_API 1
+
+enum rte_ub_mempool_ring_conversion_failure {
+	RTE_UB_MEMPOOL_RING_CONVERSION_NONE = 0,
+	RTE_UB_MEMPOOL_RING_CONVERSION_INDIRECT_OR_EXTERNAL,
+	RTE_UB_MEMPOOL_RING_CONVERSION_PRIV_SIZE,
+	RTE_UB_MEMPOOL_RING_CONVERSION_DEST_BOUNDS,
+	RTE_UB_MEMPOOL_RING_CONVERSION_SOURCE_BOUNDS,
+	RTE_UB_MEMPOOL_RING_CONVERSION_NO_BUFFER,
+	RTE_UB_MEMPOOL_RING_CONVERSION_OBJECT_MAP,
+	RTE_UB_MEMPOOL_RING_CONVERSION_INVALID_INPUT,
+};
+
+struct rte_ub_mempool_ring_observation {
+	uint16_t requested;       /* original n */
+	uint16_t considered;      /* n after the existing 256-head clamp */
+	uint16_t accepted;
+	uint16_t converted;       /* complete prepared chains, copy mode only */
+	uint16_t conversion_dropped; /* considered - converted, copy mode only */
+	uint16_t ring_dropped;    /* prepared/forwardable prefix - accepted */
+	uint16_t input_dropped;   /* clamped or invalid input, not ring pressure */
+	uint8_t copy_mode;
+	uint8_t copy_changed;     /* auto hysteresis state changed in this call */
+	uint8_t first_remote_owner; /* UINT8_MAX if none was accepted */
+	enum rte_ub_mempool_ring_conversion_failure conversion_failure;
+	uint32_t used_before;     /* concurrent-consumer occupancy snapshots */
+	uint32_t used_after;
+	uint32_t depth;           /* configured size, usable capacity depth-1 */
+	/* Actual accepted packet heads, classified by their ring element.
+	 * These packet-byte counters are not segment ownership counters: a
+	 * multi-segment UB chain can contain several owners. In particular,
+	 * remote_ub_bytes is the whole pkt_len of remote-headed packets. */
+	uint32_t raw_pkts;
+	uint32_t local_ub_pkts;
+	uint32_t remote_ub_pkts;
+	uint64_t raw_bytes;
+	uint64_t local_ub_bytes;
+	uint64_t remote_ub_bytes;
+};
+
 struct rte_ub_mempool_ring;
+
+#define RTE_UB_MEMPOOL_RING_PRESSURE_API 2
+struct rte_ub_mempool_ring_occupancy {
+	uint32_t used;
+	uint32_t depth; /* same configured depth used by copy hysteresis */
+};
+/* Concurrent-consumer snapshot, also usable by a control thread after sending
+ * stops. No hysteresis or packet ownership is changed by this query.
+ * API v2: bounded consistent tail sampling. Returns -EAGAIN if moving/stale
+ * indices cannot be validated; output is unchanged on error. An unavailable
+ * sample must not be interpreted as zero occupancy / safe to release. */
+int rte_ub_mempool_ring_get_occupancy(const struct rte_ub_mempool_ring *q,
+		struct rte_ub_mempool_ring_occupancy *occupancy);
+/* Lightweight sending-owner snapshot, reusing the auto policy's pre-burst
+ * sample. copy: -1 auto, 0 raw, 1 copy. Same ownership and drop-tail rules as
+ * send_burst; no packet classification/observation overhead. */
+uint16_t rte_ub_mempool_ring_send_burst_pressure(struct rte_ub_mempool_ring *q,
+		struct rte_mbuf **mbufs, uint16_t n, int copy,
+		struct rte_ub_mempool_ring_occupancy *occupancy);
 
 /**
  * Create a ring bound to a UB mempool and an optional RX raw mempool.
@@ -133,6 +193,20 @@ uint16_t rte_ub_mempool_ring_send_burst(struct rte_ub_mempool_ring *q,
 uint16_t rte_ub_mempool_ring_send_burst_auto(struct rte_ub_mempool_ring *q,
 					     struct rte_mbuf **mbufs,
 					     uint16_t n);
+
+/**
+ * Send with optional per-burst observation. copy=-1 selects auto, 0/1
+ * selects fixed no-copy/copy. Other values are invalid. An observation is
+ * reset each call. requested = accepted + conversion_dropped +
+ * ring_dropped + input_dropped. The "dropped" fields describe the unsent
+ * caller-owned tail; the library does not free that tail and the caller
+ * may retry it. No failed conversion falls back to raw. Passing obs=NULL
+ * performs no extra packet-length or owner-locality reads.
+ */
+uint16_t rte_ub_mempool_ring_send_burst_observed(
+		struct rte_ub_mempool_ring *q, struct rte_mbuf **mbufs,
+		uint16_t n, int copy,
+		struct rte_ub_mempool_ring_observation *obs);
 
 /**
  * Dequeue up to max mbuf heads.  Ownership is transferred to the caller;
