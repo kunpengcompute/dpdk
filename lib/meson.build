@@ -27,6 +27,8 @@ libraries = [
         'metrics', # bitrate/latency stats depends on this
         'hash',    # efd depends on this
         'timer',   # eventdev depends on this
+        'ub_dsm',  # depends on ring + ubsmem (shm/layout/handshake)
+        'ub_ring', # depends on ub_dsm, ring, mempool, mbuf + ubsmem
         'acl',
         'bbdev',
         'bitratestats',
