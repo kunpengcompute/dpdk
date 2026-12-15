@@ -5,7 +5,6 @@
 #include <getopt.h>
 #include <signal.h>
 #include <stdint.h>
-#include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
 
@@ -16,13 +15,14 @@
 #include <rte_pci.h>
 #include <rte_string_fns.h>
 
+#include <cmdline_parse.h>
 #include <cmdline_socket.h>
-#include "commands.h"  /* auto-generated file from commands.list */
-#include "vdpa_blk_compact.h"
+#include <cmdline_parse_string.h>
+#include <cmdline_parse_num.h>
+#include <cmdline.h>
 
 #define MAX_PATH_LEN 128
 #define MAX_VDPA_SAMPLE_PORTS 1024
-#define MAX_VDPA_STR_LEN sizeof(RTE_STR(MAX_VDPA_SAMPLE_PORTS))
 #define RTE_LOGTYPE_VDPA RTE_LOGTYPE_USER1
 
 struct vdpa_port {
@@ -37,7 +37,7 @@ struct vdpa_port {
 
 static struct vdpa_port vports[MAX_VDPA_SAMPLE_PORTS];
 
-static char iface[MAX_PATH_LEN - MAX_VDPA_STR_LEN];
+static char iface[MAX_PATH_LEN];
 static int devcnt;
 static int interactive;
 static int client_mode;
@@ -75,8 +75,9 @@ parse_args(int argc, char **argv)
 			break;
 		/* long options */
 		case 0:
-			if (!strcmp(long_option[idx].name, "iface")) {
-				rte_strscpy(iface, optarg, sizeof(iface));
+			if (strncmp(long_option[idx].name, "iface",
+						MAX_PATH_LEN) == 0) {
+				rte_strscpy(iface, optarg, MAX_PATH_LEN);
 				printf("iface %s\n", iface);
 			}
 			if (!strcmp(long_option[idx].name, "interactive")) {
@@ -117,7 +118,7 @@ new_device(int vid)
 				"Failed to get generic device for port %d\n", i);
 			continue;
 		}
-		printf("\nnew port %s, device : %s\n", ifname, rte_dev_name(dev));
+		printf("\nnew port %s, device : %s\n", ifname, dev->name);
 		vports[i].vid = vid;
 		break;
 	}
@@ -147,71 +148,24 @@ destroy_device(int vid)
 			continue;
 		}
 
-		printf("\ndestroy port %s, device: %s\n", ifname, rte_dev_name(dev));
+		printf("\ndestroy port %s, device: %s\n", ifname, dev->name);
 		break;
 	}
 }
 
-static const struct rte_vhost_device_ops vdpa_sample_devops = {
+static const struct vhost_device_ops vdpa_sample_devops = {
 	.new_device = new_device,
 	.destroy_device = destroy_device,
 };
 
 static int
-vdpa_blk_device_set_features_and_protocol(const char *path)
-{
-	uint64_t protocol_features = 0;
-	int ret;
-
-	ret = rte_vhost_driver_set_features(path, VHOST_BLK_FEATURES);
-	if (ret != 0) {
-		RTE_LOG(ERR, VDPA,
-			"rte_vhost_driver_set_features for %s failed.\n",
-			path);
-		goto out;
-	}
-
-	ret = rte_vhost_driver_disable_features(path,
-		VHOST_BLK_DISABLED_FEATURES);
-	if (ret != 0) {
-		RTE_LOG(ERR, VDPA,
-			"rte_vhost_driver_disable_features for %s failed.\n",
-			path);
-		goto out;
-	}
-
-	ret = rte_vhost_driver_get_protocol_features(path, &protocol_features);
-	if (ret != 0) {
-		RTE_LOG(ERR, VDPA,
-			"rte_vhost_driver_get_protocol_features for %s failed.\n",
-			path);
-		goto out;
-	}
-
-	protocol_features |= VHOST_BLK_PROTOCOL_FEATURES;
-
-	ret = rte_vhost_driver_set_protocol_features(path, protocol_features);
-	if (ret != 0) {
-		RTE_LOG(ERR, VDPA,
-			"rte_vhost_driver_set_protocol_features for %s failed.\n",
-			path);
-	}
-
-out:
-	return ret;
-}
-
-static int
 start_vdpa(struct vdpa_port *vport)
 {
-	uint32_t device_type = 0;
 	int ret;
 	char *socket_path = vport->ifname;
 
 	if (client_mode)
 		vport->flags |= RTE_VHOST_USER_CLIENT;
-
-	vport->flags |= RTE_VHOST_USER_IOMMU_SUPPORT;
 
 	if (access(socket_path, F_OK) != -1 && !client_mode) {
 		RTE_LOG(ERR, VDPA,
@@ -237,16 +191,6 @@ start_vdpa(struct vdpa_port *vport)
 		rte_exit(EXIT_FAILURE,
 			"attach vdpa device failed: %s\n",
 			socket_path);
-
-	ret = rte_vhost_driver_get_vdpa_dev_type(socket_path, &device_type);
-	if (ret == 0 && device_type == RTE_VHOST_VDPA_DEVICE_TYPE_BLK) {
-		RTE_LOG(NOTICE, VDPA, "%s is a blk device\n", socket_path);
-		ret = vdpa_blk_device_set_features_and_protocol(socket_path);
-		if (ret != 0)
-			rte_exit(EXIT_FAILURE,
-				"set vhost blk driver features and protocol features failed: %s\n",
-				socket_path);
-	}
 
 	if (rte_vhost_driver_start(socket_path) < 0)
 		rte_exit(EXIT_FAILURE,
@@ -298,9 +242,14 @@ signal_handler(int signum)
 	}
 }
 
-/* interactive cmd functions */
+/* interactive cmds */
 
-void cmd_help_parsed(__rte_unused void *parsed_result,
+/* *** Help command with introduction. *** */
+struct cmd_help_result {
+	cmdline_fixed_string_t help;
+};
+
+static void cmd_help_parsed(__rte_unused void *parsed_result,
 		struct cmdline *cl,
 		__rte_unused void *data)
 {
@@ -317,7 +266,25 @@ void cmd_help_parsed(__rte_unused void *parsed_result,
 	);
 }
 
-void cmd_list_parsed(
+cmdline_parse_token_string_t cmd_help_help =
+	TOKEN_STRING_INITIALIZER(struct cmd_help_result, help, "help");
+
+cmdline_parse_inst_t cmd_help = {
+	.f = cmd_help_parsed,
+	.data = NULL,
+	.help_str = "show help",
+	.tokens = {
+		(void *)&cmd_help_help,
+		NULL,
+	},
+};
+
+/* *** List all available vdpa devices *** */
+struct cmd_list_result {
+	cmdline_fixed_string_t action;
+};
+
+static void cmd_list_vdpa_devices_parsed(
 		__rte_unused void *parsed_result,
 		struct cmdline *cl,
 		__rte_unused void *data)
@@ -330,27 +297,47 @@ void cmd_list_parsed(
 
 	cmdline_printf(cl, "device name\tqueue num\tsupported features\n");
 	RTE_DEV_FOREACH(dev, "class=vdpa", &dev_iter) {
-		vdev = rte_vdpa_find_device_by_name(rte_dev_name(dev));
+		vdev = rte_vdpa_find_device_by_name(dev->name);
 		if (!vdev)
 			continue;
 		if (rte_vdpa_get_queue_num(vdev, &queue_num) < 0) {
 			RTE_LOG(ERR, VDPA,
 				"failed to get vdpa queue number "
-				"for device %s.\n", rte_dev_name(dev));
+				"for device %s.\n", dev->name);
 			continue;
 		}
 		if (rte_vdpa_get_features(vdev, &features) < 0) {
 			RTE_LOG(ERR, VDPA,
 				"failed to get vdpa features "
-				"for device %s.\n", rte_dev_name(dev));
+				"for device %s.\n", dev->name);
 			continue;
 		}
 		cmdline_printf(cl, "%s\t\t%" PRIu32 "\t\t0x%" PRIx64 "\n",
-			rte_dev_name(dev), queue_num, features);
+			dev->name, queue_num, features);
 	}
 }
 
-void cmd_create_parsed(void *parsed_result,
+cmdline_parse_token_string_t cmd_action_list =
+	TOKEN_STRING_INITIALIZER(struct cmd_list_result, action, "list");
+
+cmdline_parse_inst_t cmd_list_vdpa_devices = {
+	.f = cmd_list_vdpa_devices_parsed,
+	.data = NULL,
+	.help_str = "list all available vdpa devices",
+	.tokens = {
+		(void *)&cmd_action_list,
+		NULL,
+	},
+};
+
+/* *** Create new vdpa port *** */
+struct cmd_create_result {
+	cmdline_fixed_string_t action;
+	cmdline_fixed_string_t socket_path;
+	cmdline_fixed_string_t bdf;
+};
+
+static void cmd_create_vdpa_port_parsed(void *parsed_result,
 		struct cmdline *cl,
 		__rte_unused void *data)
 {
@@ -371,7 +358,33 @@ void cmd_create_parsed(void *parsed_result,
 		devcnt++;
 }
 
-void cmd_stats_parsed(void *parsed_result, struct cmdline *cl,
+cmdline_parse_token_string_t cmd_action_create =
+	TOKEN_STRING_INITIALIZER(struct cmd_create_result, action, "create");
+cmdline_parse_token_string_t cmd_socket_path =
+	TOKEN_STRING_INITIALIZER(struct cmd_create_result, socket_path, NULL);
+cmdline_parse_token_string_t cmd_bdf =
+	TOKEN_STRING_INITIALIZER(struct cmd_create_result, bdf, NULL);
+
+cmdline_parse_inst_t cmd_create_vdpa_port = {
+	.f = cmd_create_vdpa_port_parsed,
+	.data = NULL,
+	.help_str = "create a new vdpa port",
+	.tokens = {
+		(void *)&cmd_action_create,
+		(void *)&cmd_socket_path,
+		(void *)&cmd_bdf,
+		NULL,
+	},
+};
+
+/* *** STATS *** */
+struct cmd_stats_result {
+	cmdline_fixed_string_t stats;
+	cmdline_fixed_string_t bdf;
+	uint16_t qid;
+};
+
+static void cmd_device_stats_parsed(void *parsed_result, struct cmdline *cl,
 				    __rte_unused void *data)
 {
 	struct cmd_stats_result *res = parsed_result;
@@ -453,13 +466,58 @@ void cmd_stats_parsed(void *parsed_result, struct cmdline *cl,
 	}
 }
 
-void cmd_quit_parsed(__rte_unused void *parsed_result,
+cmdline_parse_token_string_t cmd_device_stats_ =
+	TOKEN_STRING_INITIALIZER(struct cmd_stats_result, stats, "stats");
+cmdline_parse_token_string_t cmd_device_bdf =
+	TOKEN_STRING_INITIALIZER(struct cmd_stats_result, bdf, NULL);
+cmdline_parse_token_num_t cmd_queue_id =
+	TOKEN_NUM_INITIALIZER(struct cmd_stats_result, qid, RTE_UINT32);
+
+cmdline_parse_inst_t cmd_device_stats = {
+	.f = cmd_device_stats_parsed,
+	.data = NULL,
+	.help_str = "stats: show device statistics",
+	.tokens = {
+		(void *)&cmd_device_stats_,
+		(void *)&cmd_device_bdf,
+		(void *)&cmd_queue_id,
+		NULL,
+	},
+};
+
+/* *** QUIT *** */
+struct cmd_quit_result {
+	cmdline_fixed_string_t quit;
+};
+
+static void cmd_quit_parsed(__rte_unused void *parsed_result,
 		struct cmdline *cl,
 		__rte_unused void *data)
 {
 	vdpa_sample_quit();
 	cmdline_quit(cl);
 }
+
+cmdline_parse_token_string_t cmd_quit_quit =
+	TOKEN_STRING_INITIALIZER(struct cmd_quit_result, quit, "quit");
+
+cmdline_parse_inst_t cmd_quit = {
+	.f = cmd_quit_parsed,
+	.data = NULL,
+	.help_str = "quit: exit application",
+	.tokens = {
+		(void *)&cmd_quit_quit,
+		NULL,
+	},
+};
+cmdline_parse_ctx_t main_ctx[] = {
+	(cmdline_parse_inst_t *)&cmd_help,
+	(cmdline_parse_inst_t *)&cmd_list_vdpa_devices,
+	(cmdline_parse_inst_t *)&cmd_create_vdpa_port,
+	(cmdline_parse_inst_t *)&cmd_device_stats,
+	(cmdline_parse_inst_t *)&cmd_quit,
+	NULL,
+};
 
 int
 main(int argc, char *argv[])
@@ -492,10 +550,10 @@ main(int argc, char *argv[])
 		cmdline_stdin_exit(cl);
 	} else {
 		RTE_DEV_FOREACH(dev, "class=vdpa", &dev_iter) {
-			vdev = rte_vdpa_find_device_by_name(rte_dev_name(dev));
+			vdev = rte_vdpa_find_device_by_name(dev->name);
 			if (vdev == NULL) {
 				rte_panic("Failed to find vDPA dev for %s\n",
-						rte_dev_name(dev));
+						dev->name);
 			}
 			vports[devcnt].dev = vdev;
 			snprintf(vports[devcnt].ifname, MAX_PATH_LEN, "%s%d",
@@ -517,9 +575,6 @@ main(int argc, char *argv[])
 		}
 		vdpa_sample_quit();
 	}
-
-	/* clean up the EAL */
-	rte_eal_cleanup();
 
 	return 0;
 }

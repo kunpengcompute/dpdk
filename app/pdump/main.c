@@ -106,7 +106,7 @@ struct pdump_stats {
 	uint64_t freed_pkts;
 };
 
-struct __rte_cache_aligned pdump_tuples {
+struct pdump_tuples {
 	/* cli params */
 	uint16_t port;
 	char *device_id;
@@ -133,7 +133,7 @@ struct __rte_cache_aligned pdump_tuples {
 
 	/* stats */
 	struct pdump_stats stats;
-};
+} __rte_cache_aligned;
 static struct pdump_tuples pdump_t[APP_ARG_TCPDUMP_MAX_TUPLES];
 
 struct parse_val {
@@ -171,9 +171,6 @@ parse_device_id(const char *key __rte_unused, const char *value,
 	struct pdump_tuples *pt = extra_args;
 
 	pt->device_id = strdup(value);
-	if (pt->device_id == NULL)
-		return -1;
-
 	pt->dump_by_type = DEVICE_ID;
 
 	return 0;
@@ -247,7 +244,7 @@ parse_uint_value(const char *key, const char *value, void *extra_args)
 }
 
 static int
-parse_pdump(const char *arg)
+parse_pdump(const char *optarg)
 {
 	struct rte_kvargs *kvlist;
 	int ret = 0, cnt1, cnt2;
@@ -257,9 +254,9 @@ parse_pdump(const char *arg)
 	pt = &pdump_t[num_tuples];
 
 	/* initial check for invalid arguments */
-	kvlist = rte_kvargs_parse(arg, valid_pdump_arguments);
+	kvlist = rte_kvargs_parse(optarg, valid_pdump_arguments);
 	if (kvlist == NULL) {
-		printf("--pdump=\"%s\": invalid argument passed\n", arg);
+		printf("--pdump=\"%s\": invalid argument passed\n", optarg);
 		return -1;
 	}
 
@@ -268,7 +265,7 @@ parse_pdump(const char *arg)
 	cnt2 = rte_kvargs_count(kvlist, PDUMP_PCI_ARG);
 	if (!((cnt1 == 1 && cnt2 == 0) || (cnt1 == 0 && cnt2 == 1))) {
 		printf("--pdump=\"%s\": must have either port or "
-			"device_id argument\n", arg);
+			"device_id argument\n", optarg);
 		ret = -1;
 		goto free_kvlist;
 	} else if (cnt1 == 1) {
@@ -290,7 +287,7 @@ parse_pdump(const char *arg)
 	/* queue parsing and validation */
 	cnt1 = rte_kvargs_count(kvlist, PDUMP_QUEUE_ARG);
 	if (cnt1 != 1) {
-		printf("--pdump=\"%s\": must have queue argument\n", arg);
+		printf("--pdump=\"%s\": must have queue argument\n", optarg);
 		ret = -1;
 		goto free_kvlist;
 	}
@@ -303,7 +300,7 @@ parse_pdump(const char *arg)
 	cnt2 = rte_kvargs_count(kvlist, PDUMP_TX_DEV_ARG);
 	if (cnt1 == 0 && cnt2 == 0) {
 		printf("--pdump=\"%s\": must have either rx-dev or "
-			"tx-dev argument\n", arg);
+			"tx-dev argument\n", optarg);
 		ret = -1;
 		goto free_kvlist;
 	} else if (cnt1 == 1 && cnt2 == 1) {
@@ -480,10 +477,10 @@ pdump_rxtx(struct rte_ring *ring, uint16_t vdev_id, struct pdump_stats *stats)
 		stats->tx_pkts += nb_in_txd;
 
 		if (unlikely(nb_in_txd < nb_in_deq)) {
-			unsigned int drops = nb_in_deq - nb_in_txd;
-
-			rte_pktmbuf_free_bulk(&rxtx_bufs[nb_in_txd], drops);
-			stats->freed_pkts += drops;
+			do {
+				rte_pktmbuf_free(rxtx_bufs[nb_in_txd]);
+				stats->freed_pkts++;
+			} while (++nb_in_txd < nb_in_deq);
 		}
 	}
 }
@@ -505,12 +502,14 @@ cleanup_rings(void)
 	for (i = 0; i < num_tuples; i++) {
 		pt = &pdump_t[i];
 
-		free(pt->device_id);
+		if (pt->device_id)
+			free(pt->device_id);
 
 		/* free the rings */
-		rte_ring_free(pt->rx_ring);
-		rte_ring_free(pt->tx_ring);
-		rte_mempool_free(pt->mp);
+		if (pt->rx_ring)
+			rte_ring_free(pt->rx_ring);
+		if (pt->tx_ring)
+			rte_ring_free(pt->tx_ring);
 	}
 }
 
@@ -571,9 +570,13 @@ disable_primary_monitor(void)
 }
 
 static void
-signal_handler(int sig_num __rte_unused)
+signal_handler(int sig_num)
 {
-	quit_signal = 1;
+	if (sig_num == SIGINT) {
+		printf("\n\nSignal %d received, preparing to exit...\n",
+				sig_num);
+		quit_signal = 1;
+	}
 }
 
 static inline int
@@ -609,7 +612,10 @@ configure_vdev(uint16_t port_id)
 
 	printf("Port %u MAC: %02"PRIx8" %02"PRIx8" %02"PRIx8
 			" %02"PRIx8" %02"PRIx8" %02"PRIx8"\n",
-			port_id, RTE_ETHER_ADDR_BYTES(&addr));
+			port_id,
+			addr.addr_bytes[0], addr.addr_bytes[1],
+			addr.addr_bytes[2], addr.addr_bytes[3],
+			addr.addr_bytes[4], addr.addr_bytes[5]);
 
 	ret = rte_eth_promiscuous_enable(port_id);
 	if (ret != 0) {
@@ -900,24 +906,11 @@ dump_packets_core(void *arg)
 	return 0;
 }
 
-static unsigned int
-get_next_core(unsigned int lcore)
-{
-	lcore = rte_get_next_lcore(lcore, 1, 0);
-	if (lcore == RTE_MAX_LCORE)
-		rte_exit(EXIT_FAILURE,
-				"Max core limit %u reached for packet capture", lcore);
-	return lcore;
-}
-
 static inline void
 dump_packets(void)
 {
 	int i;
-	unsigned int lcore_id = 0;
-
-	if (num_tuples == 0)
-		rte_exit(EXIT_FAILURE, "No device specified for capture\n");
+	uint32_t lcore_id = 0;
 
 	if (!multiple_core_capture) {
 		printf(" core (%u), capture for (%d) tuples\n",
@@ -943,12 +936,12 @@ dump_packets(void)
 		return;
 	}
 
-	lcore_id = get_next_core(lcore_id);
+	lcore_id = rte_get_next_lcore(lcore_id, 1, 0);
 
 	for (i = 0; i < num_tuples; i++) {
 		rte_eal_remote_launch(dump_packets_core,
 				&pdump_t[i], lcore_id);
-		lcore_id = get_next_core(lcore_id);
+		lcore_id = rte_get_next_lcore(lcore_id, 1, 0);
 
 		if (rte_eal_wait_lcore(lcore_id) < 0)
 			rte_exit(EXIT_FAILURE, "failed to wait\n");
@@ -973,34 +966,25 @@ enable_primary_monitor(void)
 int
 main(int argc, char **argv)
 {
-	struct sigaction action = {
-		.sa_flags = SA_RESTART,
-		.sa_handler = signal_handler,
-	};
-	struct sigaction origaction;
 	int diag;
 	int ret;
 	int i;
 
+	char n_flag[] = "-n4";
 	char mp_flag[] = "--proc-type=secondary";
-	char *argp[argc + 1];
+	char *argp[argc + 2];
 
-	/* catch ctrl-c so we can cleanup on exit */
-	sigemptyset(&action.sa_mask);
-	sigaction(SIGTERM, &action, NULL);
-	sigaction(SIGINT, &action, NULL);
-	sigaction(SIGPIPE, &action, NULL);
-	sigaction(SIGHUP, NULL, &origaction);
-	if (origaction.sa_handler == SIG_DFL)
-		sigaction(SIGHUP, &action, NULL);
+	/* catch ctrl-c so we can print on exit */
+	signal(SIGINT, signal_handler);
 
 	argp[0] = argv[0];
-	argp[1] = mp_flag;
+	argp[1] = n_flag;
+	argp[2] = mp_flag;
 
 	for (i = 1; i < argc; i++)
-		argp[i + 1] = argv[i];
+		argp[i + 2] = argv[i];
 
-	argc += 1;
+	argc += 2;
 
 	diag = rte_eal_init(argc, argp);
 	if (diag < 0)
@@ -1010,7 +994,7 @@ main(int argc, char **argv)
 		rte_exit(EXIT_FAILURE, "No Ethernet ports - bye\n");
 
 	argc -= diag;
-	argv += (diag - 1);
+	argv += (diag - 2);
 
 	/* parse app arguments */
 	if (argc > 1) {
@@ -1026,15 +1010,13 @@ main(int argc, char **argv)
 	dump_packets();
 
 	disable_primary_monitor();
-
+	cleanup_pdump_resources();
 	/* dump debug stats */
 	print_pdump_stats();
 
-	/* If primary has exited, do not try and communicate with it */
-	if (!rte_eal_primary_proc_alive(NULL))
-		return 0;
+	ret = rte_eal_cleanup();
+	if (ret)
+		printf("Error from rte_eal_cleanup(), %d\n", ret);
 
-	cleanup_pdump_resources();
-
-	return rte_eal_cleanup() ? EXIT_FAILURE : 0;
+	return 0;
 }

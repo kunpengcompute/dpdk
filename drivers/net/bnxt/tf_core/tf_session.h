@@ -1,5 +1,5 @@
 /* SPDX-License-Identifier: BSD-3-Clause
- * Copyright(c) 2019-2024 Broadcom
+ * Copyright(c) 2019-2020 Broadcom
  * All rights reserved.
  */
 
@@ -8,10 +8,12 @@
 
 #include <stdint.h>
 #include <stdlib.h>
+
 #include "bitalloc.h"
 #include "tf_core.h"
 #include "tf_device.h"
 #include "tf_rm.h"
+#include "tf_tbl.h"
 #include "tf_resources.h"
 #include "stack.h"
 #include "ll.h"
@@ -47,7 +49,8 @@
  *
  * Shared memory containing private TruFlow session information.
  * Through this structure the session can keep track of resource
- * allocations. It also holds info about Session Clients.
+ * allocations and (if so configured) any shadow copy of flow
+ * information. It also holds info about Session Clients.
  *
  * Memory is assigned to the Truflow instance by way of
  * tf_open_session. Memory is allocated and owned by i.e. ULP.
@@ -56,7 +59,7 @@
  * tf_session_info.
  */
 struct tf_session {
-	/** TruFlow Version. Used to control the structure layout
+	/** TrueFlow Version. Used to control the structure layout
 	 * when sharing sessions. No guarantee that a secondary
 	 * process would come from the same version of an executable.
 	 */
@@ -68,26 +71,17 @@ struct tf_session {
 	union tf_session_id session_id;
 
 	/**
-	 * Boolean controlling the use and availability of shared session.
-	 * Shared session will allow the application to share resources
-	 * on the firmware side without having to allocate them on firmware.
-	 * Additional private session core_data will be allocated if this
-	 * boolean is set to 'true', default 'false'.
+	 * Boolean controlling the use and availability of shadow
+	 * copy. Shadow copy will allow the TruFlow Core to keep track
+	 * of resource content on the firmware side without having to
+	 * query firmware. Additional private session core_data will
+	 * be allocated if this boolean is set to 'true', default
+	 * 'false'.
 	 *
+	 * Size of memory depends on the NVM Resource settings for the
+	 * control channel.
 	 */
-	bool shared_session;
-
-	/**
-	 * Boolean controlling the split of hardware resources for hotupgrade.
-	 */
-	bool shared_session_hotup;
-
-	/**
-	 * This flag indicates the shared session on firmware side is created
-	 * by this session. Some privileges may be assigned to this session.
-	 *
-	 */
-	bool shared_session_creator;
+	bool shadow_copy;
 
 	/**
 	 * Session Reference Count. To keep track of functions per
@@ -118,66 +112,6 @@ struct tf_session {
 	 * Linked list of clients registered for this session
 	 */
 	struct ll client_ll;
-
-	/**
-	 * em ext db reference for the session
-	 */
-	void *em_ext_db_handle;
-
-	/**
-	 * tcam db reference for the session
-	 */
-	void *tcam_db_handle;
-
-	/**
-	 * table db reference for the session
-	 */
-	void *tbl_db_handle;
-
-	/**
-	 * identifier db reference for the session
-	 */
-	void *id_db_handle;
-
-	/**
-	 * em db reference for the session
-	 */
-	void *em_db_handle;
-
-	/**
-	 * EM allocator for session
-	 */
-	void *em_pool[TF_DIR_MAX];
-
-	/**
-	 * tcam db reference for the session
-	 */
-	void *tcam_shared_db_handle;
-
-	/**
-	 * SRAM db reference for the session
-	 */
-	void *sram_handle;
-
-	/**
-	 * if table db reference for the session
-	 */
-	void *if_tbl_db_handle;
-
-	/**
-	 * global db reference for the session
-	 */
-	void *global_db_handle;
-
-	/**
-	 * Number of slices per row for WC TCAM
-	 */
-	uint16_t wc_num_slices_per_row;
-
-	/**
-	 * TCAM Manager handle pointing to session based tcam memory
-	 */
-	void *tcam_mgr_handle;
 };
 
 /**
@@ -274,24 +208,6 @@ struct tf_session_close_session_parms {
  * @ref tf_session_get_fw_session_id
  *
  * @ref tf_session_get_session_id
- *
- * @ref tf_session_is_shared_session_creator
- *
- * @ref tf_session_get_db
- *
- * @ref tf_session_set_db
- *
- * @ref tf_session_get_bp
- *
- * @ref tf_session_is_shared_session
- *
- * @ref tf_session_get_tcam_shared_db
- *
- * @ref tf_session_set_tcam_shared_db
- *
- * @ref tf_session_get_sram_db
- *
- * @ref tf_session_set_sram_db
  */
 
 /**
@@ -449,11 +365,11 @@ tf_session_find_session_client_by_fid(struct tf_session *tfs,
 /**
  * Looks up the device information from the TF Session.
  *
- * [in] tfs
- *   Pointer to session handle
+ * [in] tfp
+ *   Pointer to TF handle
  *
  * [out] tfd
- *   Pointer to the device
+ *   Pointer pointer to the device
  *
  * Returns
  *   - (0) if successful.
@@ -461,26 +377,6 @@ tf_session_find_session_client_by_fid(struct tf_session *tfs,
  */
 int tf_session_get_device(struct tf_session *tfs,
 			  struct tf_dev_info **tfd);
-
-/**
- * Returns the session and the device from the tfp.
- *
- * [in] tfp
- *   Pointer to TF handle
- *
- * [out] tfs
- *   Pointer to the session
- *
- * [out] tfd
- *   Pointer to the device
-
- * Returns
- *   - (0) if successful.
- *   - (-EINVAL) on failure.
- */
-int tf_session_get(struct tf *tfp,
-		   struct tf_session **tfs,
-		   struct tf_dev_info **tfd);
 
 /**
  * Looks up the FW Session id the requested TF handle.
@@ -514,260 +410,4 @@ int tf_session_get_fw_session_id(struct tf *tfp,
 int tf_session_get_session_id(struct tf *tfp,
 			      union tf_session_id *session_id);
 
-/**
- * API to get the em_ext_db from tf_session.
- *
- * [in] tfp
- *   Pointer to TF handle
- *
- * [out] em_ext_db_handle, pointer to eem handle
- *
- * Returns:
- *   - (0) if successful.
- *   - (-EINVAL) on failure.
- */
-int
-tf_session_get_em_ext_db(struct tf *tfp,
-			void **em_ext_db_handle);
-
-/**
- * API to set the em_ext_db in tf_session.
- *
- * [in] tfp
- *   Pointer to TF handle
- *
- * [in] em_ext_db_handle, pointer to eem handle
- *
- * Returns:
- *   - (0) if successful.
- *   - (-EINVAL) on failure.
- */
-int
-tf_session_set_em_ext_db(struct tf *tfp,
-			void *em_ext_db_handle);
-
-/**
- * API to get the db from tf_session.
- *
- * [in] tfp
- *   Pointer to TF handle
- *
- * [out] db_handle, pointer to db handle
- *
- * Returns:
- *   - (0) if successful.
- *   - (-EINVAL) on failure.
- */
-int
-tf_session_get_db(struct tf *tfp,
-		   enum tf_module_type type,
-		  void **db_handle);
-
-/**
- * API to set the db in tf_session.
- *
- * [in] tfp
- *   Pointer to TF handle
- *
- * [in] db_handle, pointer to db handle
- *
- * Returns:
- *   - (0) if successful.
- *   - (-EINVAL) on failure.
- */
-int
-tf_session_set_db(struct tf *tfp,
-		   enum tf_module_type type,
-		  void *db_handle);
-
-/**
- * Check if the session is shared session.
- *
- * [in] session, pointer to the session
- *
- * Returns:
- *   - true if it is shared session
- *   - false if it is not shared session
- */
-static inline bool
-tf_session_is_shared_session(struct tf_session *tfs)
-{
-	return tfs->shared_session;
-}
-
-/**
- * Check if the session is shared session for hot upgrade.
- *
- * [in] session, pointer to the session
- *
- * Returns:
- *   - true if it is shared session for hot upgrade
- *   - false if it is not shared session for hot upgrade
- */
-static inline bool
-tf_session_is_shared_hotup_session(struct tf_session *tfs)
-{
-	return tfs->shared_session_hotup;
-}
-
-/**
- * Check if the session is the shared session creator
- *
- * [in] session, pointer to the session
- *
- * Returns:
- *   - true if it is the shared session creator
- *   - false if it is not the shared session creator
- */
-static inline bool
-tf_session_is_shared_session_creator(struct tf_session *tfs)
-{
-	return tfs->shared_session_creator;
-}
-
-/**
- * Get the pointer to the parent bnxt struct
- *
- * [in] session, pointer to the session
- *
- * Returns:
- *   - the pointer to the parent bnxt struct
- */
-static inline struct bnxt*
-tf_session_get_bp(struct tf *tfp)
-{
-	return tfp->bp;
-}
-
-/**
- * Set the pointer to the tcam shared database
- *
- * [in] session, pointer to the session
- *
- * Returns:
- *   - the pointer to the parent bnxt struct
- */
-int
-tf_session_set_tcam_shared_db(struct tf *tfp,
-			      void *tcam_shared_db_handle);
-
-/**
- * Get the pointer to the tcam shared database
- *
- * [in] session, pointer to the session
- *
- * Returns:
- *   - the pointer to the parent bnxt struct
- */
-int
-tf_session_get_tcam_shared_db(struct tf *tfp,
-			      void **tcam_shared_db_handle);
-
-/**
- * Set the pointer to the SRAM database
- *
- * [in] session, pointer to the session
- *
- * Returns:
- *   - the pointer to the parent bnxt struct
- */
-int
-tf_session_set_sram_db(struct tf *tfp,
-		       void *sram_handle);
-
-/**
- * Get the pointer to the SRAM database
- *
- * [in] session, pointer to the session
- *
- * Returns:
- *   - the pointer to the parent bnxt struct
- */
-int
-tf_session_get_sram_db(struct tf *tfp,
-		       void **sram_handle);
-
-/**
- * Set the pointer to the global cfg database
- *
- * [in] session, pointer to the session
- *
- * Returns:
- *   - (0) if successful.
- *   - (-EINVAL) on failure.
- */
-int
-tf_session_set_global_db(struct tf *tfp,
-			 void *global_handle);
-
-/**
- * Get the pointer to the global cfg database
- *
- * [in] session, pointer to the session
- *
- * Returns:
- *   - (0) if successful.
- *   - (-EINVAL) on failure.
- */
-int
-tf_session_get_global_db(struct tf *tfp,
-			 void **global_handle);
-
-/**
- * Set the pointer to the if table cfg database
- *
- * [in] session, pointer to the session
- *
- * Returns:
- *   - (0) if successful.
- *   - (-EINVAL) on failure.
- */
-int
-tf_session_set_if_tbl_db(struct tf *tfp,
-			 void *if_tbl_handle);
-
-/**
- * Get the pointer to the if table cfg database
- *
- * [in] session, pointer to the session
- *
- * Returns:
- *   - (0) if successful.
- *   - (-EINVAL) on failure.
- */
-int
-tf_session_get_if_tbl_db(struct tf *tfp,
-			 void **if_tbl_handle);
-
-/**
- * Set hot upgrade session state.
- *
- * [in] tfp
- *   Pointer to session handle
- *
- * [in] parms
- *   Hot upgrade session state parms
- *
- * Returns:
- *  0 on Success else internal Truflow error
- */
-int
-tf_session_set_hotup_state(struct tf *tfp,
-			   struct tf_set_session_hotup_state_parms *parms);
-
-/**
- * Get hot upgrade session state.
- *
- * [in] tfp
- *   Pointer to session handle
- *
- * [out] parms
- *   Pointer to hot upgrade session state parms
- *
- * Returns:
- *  0 on Success else internal Truflow error
- */
-int
-tf_session_get_hotup_state(struct tf *tfp,
-			   struct tf_get_session_hotup_state_parms *parms);
 #endif /* _TF_SESSION_H_ */

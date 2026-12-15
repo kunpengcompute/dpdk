@@ -28,7 +28,7 @@ struct vmbus_message {
  */
 
 struct vmbus_mon_trig {
-	RTE_ATOMIC(uint32_t)	pending;
+	uint32_t	pending;
 	uint32_t	armed;
 } __rte_packed;
 
@@ -100,11 +100,14 @@ struct vmbus_bufring {
 		uint32_t value;
 	} feature_bits;
 
+	/* Pad it to PAGE_SIZE so that data starts on page boundary */
+	uint8_t	reserved2[4028];
+
 	/*
-	 * This is the end of ring buffer head. The ring buffer data is system
-	 * page aligned and starts at rte_mem_page_size() from the beginning
-	 * of this structure
+	 * Ring data starts here + RingDataStartOffset
+	 * !!! DO NOT place any fields below this !!!
 	 */
+	uint8_t data[0];
 } __rte_packed;
 
 /*
@@ -137,7 +140,7 @@ vmbus_chanpkt_getlen(uint16_t pktlen)
 struct vmbus_gpa_range {
 	uint32_t       len;
 	uint32_t       ofs;
-	uint64_t       page[];
+	uint64_t       page[0];
 } __rte_packed;
 
 /* This is actually vmbus_gpa_range.gpa_page[1] */

@@ -1,5 +1,5 @@
 /* SPDX-License-Identifier: BSD-3-Clause
- * Copyright(c) 2014-2023 Broadcom
+ * Copyright(c) 2014-2018 Broadcom
  * All rights reserved.
  */
 
@@ -17,32 +17,15 @@
  * Interrupts
  */
 
-static inline void bnxt_int_handler_rearm(struct bnxt *bp,
-					  struct bnxt_cp_ring_info *cpr,
-					  uint32_t raw_cons)
-{
-	cpr->cp_raw_cons = raw_cons;
-	if (BNXT_HAS_NQ(bp))
-		bnxt_db_nq_arm(cpr);
-	else
-		B_CP_DB_REARM(cpr, cpr->cp_raw_cons);
-}
-
-/* ARM the default CQ/NQ at intervals of 1/8th of ring size */
-#define BNXT_DB_REARM_FACTOR		8
 void bnxt_int_handler(void *param)
 {
 	struct rte_eth_dev *eth_dev = (struct rte_eth_dev *)param;
 	struct bnxt *bp = eth_dev->data->dev_private;
-	uint32_t cons, raw_cons, cp_ring_size;
-	struct bnxt_cp_ring_info *cpr;
+	struct bnxt_cp_ring_info *cpr = bp->async_cp_ring;
 	struct cmpl_base *cmp;
-	uint16_t cnt = 0;
+	uint32_t raw_cons;
+	uint32_t cons;
 
-
-	if (bp == NULL)
-		return;
-	cpr = bp->async_cp_ring;
 	if (cpr == NULL)
 		return;
 
@@ -59,31 +42,28 @@ void bnxt_int_handler(void *param)
 			return;
 		}
 
-		cp_ring_size = cpr->cp_ring_struct->ring_size;
 		cons = RING_CMP(cpr->cp_ring_struct, raw_cons);
 		cmp = &cpr->cp_desc_ring[cons];
 
-		if (!bnxt_cpr_cmp_valid(cmp, raw_cons, cp_ring_size))
+		if (!CMP_VALID(cmp, raw_cons, cpr->cp_ring_struct))
 			break;
 
 		bnxt_event_hwrm_resp_handler(bp, cmp);
 		raw_cons = NEXT_RAW_CMP(raw_cons);
-		if (++cnt >= cp_ring_size / BNXT_DB_REARM_FACTOR) {
-			bnxt_int_handler_rearm(bp, cpr, raw_cons);
-			cnt = 0;
-		}
 	}
 
-	/* cnt = 0 means no work or we rearmed already */
-	if (cnt > 0)
-		bnxt_int_handler_rearm(bp, cpr, raw_cons);
+	cpr->cp_raw_cons = raw_cons;
+	if (BNXT_HAS_NQ(bp))
+		bnxt_db_nq_arm(cpr);
+	else
+		B_CP_DB_REARM(cpr, cpr->cp_raw_cons);
 
 	pthread_mutex_unlock(&bp->def_cp_lock);
 }
 
 int bnxt_free_int(struct bnxt *bp)
 {
-	struct rte_intr_handle *intr_handle = bp->pdev->intr_handle;
+	struct rte_intr_handle *intr_handle = &bp->pdev->intr_handle;
 	struct bnxt_irq *irq = bp->irq_tbl;
 	int rc = 0;
 
@@ -110,7 +90,7 @@ int bnxt_free_int(struct bnxt *bp)
 		} while (count++ < 10);
 
 		if (rc < 0) {
-			PMD_DRV_LOG_LINE(ERR, "irq cb unregister failed rc: %d",
+			PMD_DRV_LOG(ERR, "irq cb unregister failed rc: %d\n",
 				    rc);
 			return rc;
 		}
@@ -171,13 +151,13 @@ int bnxt_setup_int(struct bnxt *bp)
 				 sizeof(struct bnxt_irq), 0);
 	if (bp->irq_tbl) {
 		for (i = 0; i < total_vecs; i++) {
-			bp->irq_tbl[i].vector_idx = i;
+			bp->irq_tbl[i].vector = i;
 			snprintf(bp->irq_tbl[i].name, len,
 				 "%s-%d", bp->eth_dev->device->name, i);
 			bp->irq_tbl[i].handler = bnxt_int_handler;
 		}
 	} else {
-		PMD_DRV_LOG_LINE(ERR, "bnxt_irq_tbl setup failed");
+		PMD_DRV_LOG(ERR, "bnxt_irq_tbl setup failed\n");
 		return -ENOMEM;
 	}
 
@@ -186,7 +166,7 @@ int bnxt_setup_int(struct bnxt *bp)
 
 int bnxt_request_int(struct bnxt *bp)
 {
-	struct rte_intr_handle *intr_handle = bp->pdev->intr_handle;
+	struct rte_intr_handle *intr_handle = &bp->pdev->intr_handle;
 	struct bnxt_irq *irq = bp->irq_tbl;
 	int rc = 0;
 

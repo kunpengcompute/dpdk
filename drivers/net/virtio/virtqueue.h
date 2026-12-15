@@ -12,11 +12,10 @@
 #include <rte_mempool.h>
 #include <rte_net.h>
 
-#include "virtio.h"
+#include "virtio_pci.h"
 #include "virtio_ring.h"
 #include "virtio_logs.h"
 #include "virtio_rxtx.h"
-#include "virtio_cvq.h"
 
 struct rte_mbuf;
 
@@ -27,7 +26,7 @@ struct rte_mbuf;
 /*
  * Per virtio_ring.h in Linux.
  *     For virtio_pci on SMP, we don't need to order with respect to MMIO
- *     accesses through relaxed memory I/O windows, so thread_fence is
+ *     accesses through relaxed memory I/O windows, so smp_mb() et al are
  *     sufficient.
  *
  *     For using virtio to talk to real devices (eg. vDPA) we do need real
@@ -37,7 +36,7 @@ static inline void
 virtio_mb(uint8_t weak_barriers)
 {
 	if (weak_barriers)
-		rte_atomic_thread_fence(rte_memory_order_seq_cst);
+		rte_smp_mb();
 	else
 		rte_mb();
 }
@@ -46,7 +45,7 @@ static inline void
 virtio_rmb(uint8_t weak_barriers)
 {
 	if (weak_barriers)
-		rte_atomic_thread_fence(rte_memory_order_acquire);
+		rte_smp_rmb();
 	else
 		rte_io_rmb();
 }
@@ -55,7 +54,7 @@ static inline void
 virtio_wmb(uint8_t weak_barriers)
 {
 	if (weak_barriers)
-		rte_atomic_thread_fence(rte_memory_order_release);
+		rte_smp_wmb();
 	else
 		rte_io_wmb();
 }
@@ -67,15 +66,16 @@ virtqueue_fetch_flags_packed(struct vring_packed_desc *dp,
 	uint16_t flags;
 
 	if (weak_barriers) {
-/* x86 prefers to using rte_io_rmb over rte_atomic_load_explicit as it reports
+/* x86 prefers to using rte_smp_rmb over __atomic_load_n as it reports
  * a better perf(~1.5%), which comes from the saved branch by the compiler.
- * The if and else branch are identical  on the platforms except Arm.
+ * The if and else branch are identical with the smp and io barriers both
+ * defined as compiler barriers on x86.
  */
-#ifdef RTE_ARCH_ARM
-		flags = rte_atomic_load_explicit(&dp->flags, rte_memory_order_acquire);
-#else
+#ifdef RTE_ARCH_X86_64
 		flags = dp->flags;
-		rte_io_rmb();
+		rte_smp_rmb();
+#else
+		flags = __atomic_load_n(&dp->flags, __ATOMIC_ACQUIRE);
 #endif
 	} else {
 		flags = dp->flags;
@@ -90,22 +90,22 @@ virtqueue_store_flags_packed(struct vring_packed_desc *dp,
 			      uint16_t flags, uint8_t weak_barriers)
 {
 	if (weak_barriers) {
-/* x86 prefers to using rte_io_wmb over rte_atomic_store_explicit as it reports
+/* x86 prefers to using rte_smp_wmb over __atomic_store_n as it reports
  * a better perf(~1.5%), which comes from the saved branch by the compiler.
- * The if and else branch are identical on the platforms except Arm.
+ * The if and else branch are identical with the smp and io barriers both
+ * defined as compiler barriers on x86.
  */
-#ifdef RTE_ARCH_ARM
-		rte_atomic_store_explicit(&dp->flags, flags, rte_memory_order_release);
-#else
-		rte_io_wmb();
+#ifdef RTE_ARCH_X86_64
+		rte_smp_wmb();
 		dp->flags = flags;
+#else
+		__atomic_store_n(&dp->flags, flags, __ATOMIC_RELEASE);
 #endif
 	} else {
 		rte_io_wmb();
 		dp->flags = flags;
 	}
 }
-
 #ifdef RTE_PMD_PACKET_PREFETCH
 #define rte_packet_prefetch(p)  rte_prefetch1(p)
 #else
@@ -114,26 +114,21 @@ virtqueue_store_flags_packed(struct vring_packed_desc *dp,
 
 #define VIRTQUEUE_MAX_NAME_SZ 32
 
-#ifdef RTE_ARCH_32
-#define VIRTIO_MBUF_ADDR_MASK(vq) ((vq)->mbuf_addr_mask)
-#else
-#define VIRTIO_MBUF_ADDR_MASK(vq) UINT64_MAX
-#endif
-
+#ifdef RTE_VIRTIO_USER
 /**
- * Return the IOVA (or virtual address in case of virtio-user) of mbuf
- * data buffer.
+ * Return the physical address (or virtual address in case of
+ * virtio-user) of mbuf data buffer.
  *
  * The address is firstly casted to the word size (sizeof(uintptr_t))
- * before casting it to uint64_t. It is then masked with the expected
- * address length (64 bits for virtio-pci, word size for virtio-user).
- *
- * This is to make it work with different combination of word size (64
- * bit and 32 bit) and virtio device (virtio-pci and virtio-user).
+ * before casting it to uint64_t. This is to make it work with different
+ * combination of word size (64 bit and 32 bit) and virtio device
+ * (virtio-pci and virtio-user).
  */
 #define VIRTIO_MBUF_ADDR(mb, vq) \
-	((*(uint64_t *)((uintptr_t)(mb) + (vq)->mbuf_addr_offset)) & \
-		VIRTIO_MBUF_ADDR_MASK(vq))
+	((uint64_t)(*(uintptr_t *)((uintptr_t)(mb) + (vq)->offset)))
+#else
+#define VIRTIO_MBUF_ADDR(mb, vq) ((mb)->buf_iova)
+#endif
 
 /**
  * Return the physical address (or virtual address in case of
@@ -155,18 +150,96 @@ enum { VTNET_RQ = 0, VTNET_TQ = 1, VTNET_CQ = 2 };
  */
 #define VQ_RING_DESC_CHAIN_END 32768
 
+/**
+ * Control the RX mode, ie. promiscuous, allmulti, etc...
+ * All commands require an "out" sg entry containing a 1 byte
+ * state value, zero = disable, non-zero = enable.  Commands
+ * 0 and 1 are supported with the VIRTIO_NET_F_CTRL_RX feature.
+ * Commands 2-5 are added with VIRTIO_NET_F_CTRL_RX_EXTRA.
+ */
+#define VIRTIO_NET_CTRL_RX              0
+#define VIRTIO_NET_CTRL_RX_PROMISC      0
+#define VIRTIO_NET_CTRL_RX_ALLMULTI     1
+#define VIRTIO_NET_CTRL_RX_ALLUNI       2
+#define VIRTIO_NET_CTRL_RX_NOMULTI      3
+#define VIRTIO_NET_CTRL_RX_NOUNI        4
+#define VIRTIO_NET_CTRL_RX_NOBCAST      5
+
+/**
+ * Control the MAC
+ *
+ * The MAC filter table is managed by the hypervisor, the guest should
+ * assume the size is infinite.  Filtering should be considered
+ * non-perfect, ie. based on hypervisor resources, the guest may
+ * received packets from sources not specified in the filter list.
+ *
+ * In addition to the class/cmd header, the TABLE_SET command requires
+ * two out scatterlists.  Each contains a 4 byte count of entries followed
+ * by a concatenated byte stream of the ETH_ALEN MAC addresses.  The
+ * first sg list contains unicast addresses, the second is for multicast.
+ * This functionality is present if the VIRTIO_NET_F_CTRL_RX feature
+ * is available.
+ *
+ * The ADDR_SET command requests one out scatterlist, it contains a
+ * 6 bytes MAC address. This functionality is present if the
+ * VIRTIO_NET_F_CTRL_MAC_ADDR feature is available.
+ */
+struct virtio_net_ctrl_mac {
+	uint32_t entries;
+	uint8_t macs[][RTE_ETHER_ADDR_LEN];
+} __rte_packed;
+
+#define VIRTIO_NET_CTRL_MAC    1
+#define VIRTIO_NET_CTRL_MAC_TABLE_SET        0
+#define VIRTIO_NET_CTRL_MAC_ADDR_SET         1
+
+/**
+ * Control VLAN filtering
+ *
+ * The VLAN filter table is controlled via a simple ADD/DEL interface.
+ * VLAN IDs not added may be filtered by the hypervisor.  Del is the
+ * opposite of add.  Both commands expect an out entry containing a 2
+ * byte VLAN ID.  VLAN filtering is available with the
+ * VIRTIO_NET_F_CTRL_VLAN feature bit.
+ */
+#define VIRTIO_NET_CTRL_VLAN     2
+#define VIRTIO_NET_CTRL_VLAN_ADD 0
+#define VIRTIO_NET_CTRL_VLAN_DEL 1
+
+/*
+ * Control link announce acknowledgement
+ *
+ * The command VIRTIO_NET_CTRL_ANNOUNCE_ACK is used to indicate that
+ * driver has recevied the notification; device would clear the
+ * VIRTIO_NET_S_ANNOUNCE bit in the status field after it receives
+ * this command.
+ */
+#define VIRTIO_NET_CTRL_ANNOUNCE     3
+#define VIRTIO_NET_CTRL_ANNOUNCE_ACK 0
+
+struct virtio_net_ctrl_hdr {
+	uint8_t class;
+	uint8_t cmd;
+} __rte_packed;
+
+typedef uint8_t virtio_net_ctrl_ack;
+
 #define VIRTIO_NET_OK     0
 #define VIRTIO_NET_ERR    1
+
+#define VIRTIO_MAX_CTRL_DATA 2048
+
+struct virtio_pmd_ctrl {
+	struct virtio_net_ctrl_hdr hdr;
+	virtio_net_ctrl_ack status;
+	uint8_t data[VIRTIO_MAX_CTRL_DATA];
+};
 
 struct vq_desc_extra {
 	void *cookie;
 	uint16_t ndescs;
 	uint16_t next;
 };
-
-#define virtnet_rxq_to_vq(rxvq) container_of(rxvq, struct virtqueue, rxq)
-#define virtnet_txq_to_vq(txvq) container_of(txvq, struct virtqueue, txq)
-#define virtnet_cq_to_vq(cvq) container_of(cvq, struct virtqueue, cq)
 
 struct virtqueue {
 	struct virtio_hw  *hw; /**< virtio_hw structure pointer. */
@@ -191,6 +264,18 @@ struct virtqueue {
 	uint16_t vq_avail_idx; /**< sync until needed */
 	uint16_t vq_free_thresh; /**< free threshold */
 
+	void *vq_ring_virt_mem;  /**< linear address of vring*/
+	unsigned int vq_ring_size;
+
+	union {
+		struct virtnet_rx rxq;
+		struct virtnet_tx txq;
+		struct virtnet_ctl cq;
+	};
+
+	rte_iova_t vq_ring_mem; /**< physical address of vring,
+	                         * or virtual address for virtio_user. */
+
 	/**
 	 * Head of the free chain in the descriptor table. If
 	 * there are no free descriptors, this will be set to
@@ -199,32 +284,15 @@ struct virtqueue {
 	uint16_t  vq_desc_head_idx;
 	uint16_t  vq_desc_tail_idx;
 	uint16_t  vq_queue_index;   /**< PCI queue index */
-
-	void *vq_ring_virt_mem;  /**< linear address of vring*/
-	unsigned int vq_ring_size;
-	uint16_t mbuf_addr_offset;
-	uint64_t mbuf_addr_mask;
-
-	union {
-		struct virtnet_rx rxq;
-		struct virtnet_tx txq;
-		struct virtnet_ctl cq;
-	};
-
-	const struct rte_memzone *mz; /**< mem zone to populate ring. */
-	rte_iova_t vq_ring_mem; /**< physical address of vring,
-	                         * or virtual address for virtio_user. */
-
+	uint16_t offset; /**< relative offset to obtain addr in mbuf */
 	uint16_t  *notify_addr;
-	struct vq_desc_extra vq_descx[];
+	struct rte_mbuf **sw_ring;  /**< RX software ring. */
+	struct vq_desc_extra vq_descx[0];
 };
 
-/* If multiqueue is provided by host, then we support it. */
+/* If multiqueue is provided by host, then we suppport it. */
 #define VIRTIO_NET_CTRL_MQ   4
-
 #define VIRTIO_NET_CTRL_MQ_VQ_PAIRS_SET        0
-#define VIRTIO_NET_CTRL_MQ_RSS_CONFIG          1
-
 #define VIRTIO_NET_CTRL_MQ_VQ_PAIRS_MIN        1
 #define VIRTIO_NET_CTRL_MQ_VQ_PAIRS_MAX        0x8000
 
@@ -261,11 +329,11 @@ struct virtio_net_hdr_mrg_rxbuf {
 #define VIRTIO_MAX_TX_INDIRECT 8
 struct virtio_tx_region {
 	struct virtio_net_hdr_mrg_rxbuf tx_hdr;
-	union __rte_aligned(16) {
+	union {
 		struct vring_desc tx_indir[VIRTIO_MAX_TX_INDIRECT];
 		struct vring_packed_desc
 			tx_packed_indir[VIRTIO_MAX_TX_INDIRECT];
-	};
+	} __rte_aligned(16);
 };
 
 static inline int
@@ -341,7 +409,7 @@ virtqueue_disable_intr_split(struct virtqueue *vq)
 static inline void
 virtqueue_disable_intr(struct virtqueue *vq)
 {
-	if (virtio_with_packed_queue(vq->hw))
+	if (vtpci_packed_queue(vq->hw))
 		virtqueue_disable_intr_packed(vq);
 	else
 		virtqueue_disable_intr_split(vq);
@@ -375,12 +443,16 @@ virtqueue_enable_intr_split(struct virtqueue *vq)
 static inline void
 virtqueue_enable_intr(struct virtqueue *vq)
 {
-	if (virtio_with_packed_queue(vq->hw))
+	if (vtpci_packed_queue(vq->hw))
 		virtqueue_enable_intr_packed(vq);
 	else
 		virtqueue_enable_intr_split(vq);
 }
 
+/**
+ *  Dump virtqueue internal structures, for debug purpose only.
+ */
+void virtqueue_dump(struct virtqueue *vq);
 /**
  *  Get all mbufs to be freed.
  */
@@ -393,13 +465,6 @@ int virtqueue_rxvq_reset_packed(struct virtqueue *vq);
 
 int virtqueue_txvq_reset_packed(struct virtqueue *vq);
 
-void virtqueue_txq_indirect_headers_init(struct virtqueue *vq);
-
-struct virtqueue *virtqueue_alloc(struct virtio_hw *hw, uint16_t index,
-		uint16_t num, int type, int node, const char *name);
-
-void virtqueue_free(struct virtqueue *vq);
-
 static inline int
 virtqueue_full(const struct virtqueue *vq)
 {
@@ -407,11 +472,11 @@ virtqueue_full(const struct virtqueue *vq)
 }
 
 static inline int
-virtio_get_queue_type(struct virtio_hw *hw, uint16_t vq_idx)
+virtio_get_queue_type(struct virtio_hw *hw, uint16_t vtpci_queue_idx)
 {
-	if (vq_idx == hw->max_queue_pairs * 2)
+	if (vtpci_queue_idx == hw->max_queue_pairs * 2)
 		return VTNET_CQ;
-	else if (vq_idx % 2 == 0)
+	else if (vtpci_queue_idx % 2 == 0)
 		return VTNET_RQ;
 	else
 		return VTNET_TQ;
@@ -425,7 +490,7 @@ virtqueue_nused(const struct virtqueue *vq)
 
 	if (vq->hw->weak_barriers) {
 	/**
-	 * x86 prefers to using rte_smp_rmb over rte_atomic_load_explicit as it
+	 * x86 prefers to using rte_smp_rmb over __atomic_load_n as it
 	 * reports a slightly better perf, which comes from the saved
 	 * branch by the compiler.
 	 * The if and else branches are identical with the smp and io
@@ -435,8 +500,8 @@ virtqueue_nused(const struct virtqueue *vq)
 		idx = vq->vq_split.ring.used->idx;
 		rte_smp_rmb();
 #else
-		idx = rte_atomic_load_explicit(&(vq)->vq_split.ring.used->idx,
-				rte_memory_order_acquire);
+		idx = __atomic_load_n(&(vq)->vq_split.ring.used->idx,
+				__ATOMIC_ACQUIRE);
 #endif
 	} else {
 		idx = vq->vq_split.ring.used->idx;
@@ -454,7 +519,7 @@ static inline void
 vq_update_avail_idx(struct virtqueue *vq)
 {
 	if (vq->hw->weak_barriers) {
-	/* x86 prefers to using rte_smp_wmb over rte_atomic_store_explicit as
+	/* x86 prefers to using rte_smp_wmb over __atomic_store_n as
 	 * it reports a slightly better perf, which comes from the
 	 * saved branch by the compiler.
 	 * The if and else branches are identical with the smp and
@@ -464,8 +529,8 @@ vq_update_avail_idx(struct virtqueue *vq)
 		rte_smp_wmb();
 		vq->vq_split.ring.avail->idx = vq->vq_avail_idx;
 #else
-		rte_atomic_store_explicit(&vq->vq_split.ring.avail->idx,
-				 vq->vq_avail_idx, rte_memory_order_release);
+		__atomic_store_n(&vq->vq_split.ring.avail->idx,
+				 vq->vq_avail_idx, __ATOMIC_RELEASE);
 #endif
 	} else {
 		rte_io_wmb();
@@ -522,16 +587,16 @@ virtqueue_kick_prepare_packed(struct virtqueue *vq)
 static inline void
 virtqueue_notify(struct virtqueue *vq)
 {
-	VIRTIO_OPS(vq->hw)->notify_queue(vq->hw, vq);
+	VTPCI_OPS(vq->hw)->notify_queue(vq->hw, vq);
 }
 
 #ifdef RTE_LIBRTE_VIRTIO_DEBUG_DUMP
 #define VIRTQUEUE_DUMP(vq) do { \
 	uint16_t used_idx, nused; \
-	used_idx = rte_atomic_load_explicit(&(vq)->vq_split.ring.used->idx, \
-				   rte_memory_order_relaxed); \
+	used_idx = __atomic_load_n(&(vq)->vq_split.ring.used->idx, \
+				   __ATOMIC_RELAXED); \
 	nused = (uint16_t)(used_idx - (vq)->vq_used_cons_idx); \
-	if (virtio_with_packed_queue((vq)->hw)) { \
+	if (vtpci_packed_queue((vq)->hw)) { \
 		PMD_INIT_LOG(DEBUG, \
 		"VQ: - size=%d; free=%d; used_cons_idx=%d; avail_idx=%d;" \
 		" cached_flags=0x%x; used_wrap_counter=%d", \
@@ -546,7 +611,7 @@ virtqueue_notify(struct virtqueue *vq)
 	  " avail.flags=0x%x; used.flags=0x%x", \
 	  (vq)->vq_nentries, (vq)->vq_free_cnt, nused, (vq)->vq_desc_head_idx, \
 	  (vq)->vq_split.ring.avail->idx, (vq)->vq_used_cons_idx, \
-	  rte_atomic_load_explicit(&(vq)->vq_split.ring.used->idx, rte_memory_order_relaxed), \
+	  __atomic_load_n(&(vq)->vq_split.ring.used->idx, __ATOMIC_RELAXED), \
 	  (vq)->vq_split.ring.avail->flags, (vq)->vq_split.ring.used->flags); \
 } while (0)
 #else
@@ -572,47 +637,50 @@ virtqueue_notify(struct virtqueue *vq)
 } while (0)
 
 static inline void
-virtqueue_xmit_offload(struct virtio_net_hdr *hdr, struct rte_mbuf *cookie)
+virtqueue_xmit_offload(struct virtio_net_hdr *hdr,
+			struct rte_mbuf *cookie,
+			bool offload)
 {
-	uint64_t csum_l4 = cookie->ol_flags & RTE_MBUF_F_TX_L4_MASK;
-	uint16_t o_l23_len = (cookie->ol_flags & RTE_MBUF_F_TX_TUNNEL_MASK) ?
-			     cookie->outer_l2_len + cookie->outer_l3_len : 0;
+	if (offload) {
+		if (cookie->ol_flags & PKT_TX_TCP_SEG)
+			cookie->ol_flags |= PKT_TX_TCP_CKSUM;
 
-	if (cookie->ol_flags & RTE_MBUF_F_TX_TCP_SEG)
-		csum_l4 |= RTE_MBUF_F_TX_TCP_CKSUM;
+		switch (cookie->ol_flags & PKT_TX_L4_MASK) {
+		case PKT_TX_UDP_CKSUM:
+			hdr->csum_start = cookie->l2_len + cookie->l3_len;
+			hdr->csum_offset = offsetof(struct rte_udp_hdr,
+				dgram_cksum);
+			hdr->flags = VIRTIO_NET_HDR_F_NEEDS_CSUM;
+			break;
 
-	switch (csum_l4) {
-	case RTE_MBUF_F_TX_UDP_CKSUM:
-		hdr->csum_start = o_l23_len + cookie->l2_len + cookie->l3_len;
-		hdr->csum_offset = offsetof(struct rte_udp_hdr, dgram_cksum);
-		hdr->flags = VIRTIO_NET_HDR_F_NEEDS_CSUM;
-		break;
+		case PKT_TX_TCP_CKSUM:
+			hdr->csum_start = cookie->l2_len + cookie->l3_len;
+			hdr->csum_offset = offsetof(struct rte_tcp_hdr, cksum);
+			hdr->flags = VIRTIO_NET_HDR_F_NEEDS_CSUM;
+			break;
 
-	case RTE_MBUF_F_TX_TCP_CKSUM:
-		hdr->csum_start = o_l23_len + cookie->l2_len + cookie->l3_len;
-		hdr->csum_offset = offsetof(struct rte_tcp_hdr, cksum);
-		hdr->flags = VIRTIO_NET_HDR_F_NEEDS_CSUM;
-		break;
+		default:
+			ASSIGN_UNLESS_EQUAL(hdr->csum_start, 0);
+			ASSIGN_UNLESS_EQUAL(hdr->csum_offset, 0);
+			ASSIGN_UNLESS_EQUAL(hdr->flags, 0);
+			break;
+		}
 
-	default:
-		ASSIGN_UNLESS_EQUAL(hdr->csum_start, 0);
-		ASSIGN_UNLESS_EQUAL(hdr->csum_offset, 0);
-		ASSIGN_UNLESS_EQUAL(hdr->flags, 0);
-		break;
-	}
-
-	/* TCP Segmentation Offload */
-	if (cookie->ol_flags & RTE_MBUF_F_TX_TCP_SEG) {
-		hdr->gso_type = (cookie->ol_flags & RTE_MBUF_F_TX_IPV6) ?
-			VIRTIO_NET_HDR_GSO_TCPV6 :
-			VIRTIO_NET_HDR_GSO_TCPV4;
-		hdr->gso_size = cookie->tso_segsz;
-		hdr->hdr_len = o_l23_len + cookie->l2_len + cookie->l3_len +
-			       cookie->l4_len;
-	} else {
-		ASSIGN_UNLESS_EQUAL(hdr->gso_type, 0);
-		ASSIGN_UNLESS_EQUAL(hdr->gso_size, 0);
-		ASSIGN_UNLESS_EQUAL(hdr->hdr_len, 0);
+		/* TCP Segmentation Offload */
+		if (cookie->ol_flags & PKT_TX_TCP_SEG) {
+			hdr->gso_type = (cookie->ol_flags & PKT_TX_IPV6) ?
+				VIRTIO_NET_HDR_GSO_TCPV6 :
+				VIRTIO_NET_HDR_GSO_TCPV4;
+			hdr->gso_size = cookie->tso_segsz;
+			hdr->hdr_len =
+				cookie->l2_len +
+				cookie->l3_len +
+				cookie->l4_len;
+		} else {
+			ASSIGN_UNLESS_EQUAL(hdr->gso_type, 0);
+			ASSIGN_UNLESS_EQUAL(hdr->gso_size, 0);
+			ASSIGN_UNLESS_EQUAL(hdr->hdr_len, 0);
+		}
 	}
 }
 
@@ -621,9 +689,9 @@ virtqueue_enqueue_xmit_packed(struct virtnet_tx *txvq, struct rte_mbuf *cookie,
 			      uint16_t needed, int use_indirect, int can_push,
 			      int in_order)
 {
-	struct virtio_tx_region *txr = txvq->hdr_mz->addr;
+	struct virtio_tx_region *txr = txvq->virtio_net_hdr_mz->addr;
 	struct vq_desc_extra *dxp;
-	struct virtqueue *vq = virtnet_txq_to_vq(txvq);
+	struct virtqueue *vq = txvq->vq;
 	struct vring_packed_desc *start_dp, *head_dp;
 	uint16_t idx, id, head_idx, head_flags;
 	int16_t head_size = vq->hw->vtnet_hdr_size;
@@ -663,11 +731,10 @@ virtqueue_enqueue_xmit_packed(struct virtnet_tx *txvq, struct rte_mbuf *cookie,
 		 * the first slot in indirect ring is already preset
 		 * to point to the header in reserved region
 		 */
-		start_dp[idx].addr = txvq->hdr_mem + RTE_PTR_DIFF(&txr[idx].tx_packed_indir, txr);
-		start_dp[idx].len = (seg_num + 1) * sizeof(struct vring_packed_desc);
-		/* Packed descriptor id needs to be restored when inorder. */
-		if (in_order)
-			start_dp[idx].id = idx;
+		start_dp[idx].addr  = txvq->virtio_net_hdr_mem +
+			RTE_PTR_DIFF(&txr[idx].tx_packed_indir, txr);
+		start_dp[idx].len   = (seg_num + 1) *
+			sizeof(struct vring_packed_desc);
 		/* reset flags for indirect desc */
 		head_flags = VRING_DESC_F_INDIRECT;
 		head_flags |= vq->vq_packed.cached_flags;
@@ -680,9 +747,9 @@ virtqueue_enqueue_xmit_packed(struct virtnet_tx *txvq, struct rte_mbuf *cookie,
 		/* setup first tx ring slot to point to header
 		 * stored in reserved region.
 		 */
-		start_dp[idx].addr = txvq->hdr_mem + RTE_PTR_DIFF(&txr[idx].tx_hdr, txr);
-		start_dp[idx].len = vq->hw->vtnet_hdr_size;
-		head_flags |= VRING_DESC_F_NEXT;
+		start_dp[idx].addr  = txvq->virtio_net_hdr_mem +
+			RTE_PTR_DIFF(&txr[idx].tx_hdr, txr);
+		start_dp[idx].len   = vq->hw->vtnet_hdr_size;
 		hdr = (struct virtio_net_hdr *)&txr[idx].tx_hdr;
 		idx++;
 		if (idx >= vq->vq_nentries) {
@@ -692,8 +759,7 @@ virtqueue_enqueue_xmit_packed(struct virtnet_tx *txvq, struct rte_mbuf *cookie,
 		}
 	}
 
-	if (vq->hw->has_tx_offload)
-		virtqueue_xmit_offload(hdr, cookie);
+	virtqueue_xmit_offload(hdr, cookie, vq->hw->has_tx_offload);
 
 	do {
 		uint16_t flags;
@@ -762,26 +828,25 @@ vq_ring_free_id_packed(struct virtqueue *vq, uint16_t id)
 }
 
 static void
-virtio_xmit_cleanup_inorder_packed(struct virtqueue *vq, uint16_t num)
+virtio_xmit_cleanup_inorder_packed(struct virtqueue *vq, int num)
 {
 	uint16_t used_idx, id, curr_id, free_cnt = 0;
 	uint16_t size = vq->vq_nentries;
 	struct vring_packed_desc *desc = vq->vq_packed.ring.desc;
 	struct vq_desc_extra *dxp;
-	int nb = num;
 
 	used_idx = vq->vq_used_cons_idx;
 	/* desc_is_used has a load-acquire or rte_io_rmb inside
 	 * and wait for used desc in virtqueue.
 	 */
-	while (nb > 0 && desc_is_used(&desc[used_idx], vq)) {
+	while (num > 0 && desc_is_used(&desc[used_idx], vq)) {
 		id = desc[used_idx].id;
 		do {
 			curr_id = used_idx;
 			dxp = &vq->vq_descx[used_idx];
 			used_idx += dxp->ndescs;
 			free_cnt += dxp->ndescs;
-			nb -= dxp->ndescs;
+			num -= dxp->ndescs;
 			if (used_idx >= size) {
 				used_idx -= size;
 				vq->vq_packed.used_wrap_counter ^= 1;
@@ -797,7 +862,7 @@ virtio_xmit_cleanup_inorder_packed(struct virtqueue *vq, uint16_t num)
 }
 
 static void
-virtio_xmit_cleanup_normal_packed(struct virtqueue *vq, uint16_t num)
+virtio_xmit_cleanup_normal_packed(struct virtqueue *vq, int num)
 {
 	uint16_t used_idx, id;
 	uint16_t size = vq->vq_nentries;
@@ -827,7 +892,7 @@ virtio_xmit_cleanup_normal_packed(struct virtqueue *vq, uint16_t num)
 
 /* Cleanup from completed transmits. */
 static inline void
-virtio_xmit_cleanup_packed(struct virtqueue *vq, uint16_t num, int in_order)
+virtio_xmit_cleanup_packed(struct virtqueue *vq, int num, int in_order)
 {
 	if (in_order)
 		virtio_xmit_cleanup_inorder_packed(vq, num);

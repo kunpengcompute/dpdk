@@ -163,7 +163,7 @@ printf '%s|%s|%s\n' "${UB_RING_MESON_OPTS[0]}" "${UB_RING_MESON_OPTS[1]}" "$UB_R
 
 
 def main():
-    source = (ROOT / 'lib/ub_ring/rte_ub_ring.c').read_text(encoding='utf8')
+    source = (ROOT / 'lib/librte_ub_ring/rte_ub_ring.c').read_text(encoding='utf8')
     start = source.index('#ifdef UB_RING_ANALYSIS\n/* Elephant-flow')
     end = source.index('#endif /* UB_RING_ANALYSIS */', start) + len('#endif /* UB_RING_ANALYSIS */')
     definitions = source[start:end]
@@ -173,7 +173,7 @@ def main():
     start = source.index('#ifdef UB_RING_ANALYSIS\n/* Check time')
     end = source.index('\nvoid *\nrte_ub_ring_alloc_buf_ex', start)
     functions = source[start:end]
-    memory = (ROOT / 'lib/ub_ring/ub_ring_memory.h').read_text(encoding='utf8')
+    memory = (ROOT / 'lib/librte_ub_ring/ub_ring_memory.h').read_text(encoding='utf8')
     demo_log = (ROOT / 'examples/ub_demo_log.h').read_text(encoding='utf8')
     check_scripts()
     events = []

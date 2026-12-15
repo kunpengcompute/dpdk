@@ -11,10 +11,10 @@ application through rawdev API.
     :maxdepth: 2
     :numbered:
 
-    cnxk_bphy
-    cnxk_gpio
-    cnxk_rvu_lf
     dpaa2_cmdif
-    gdtc
+    dpaa2_qdma
     ifpga
+    ioat
     ntb
+    octeontx2_dma
+    octeontx2_ep

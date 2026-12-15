@@ -13,11 +13,6 @@ It is compile-tested under FreeBSD OS.
 More information can be found at `QLogic Corporation's Website
 <http://www.qlogic.com>`_.
 
-Supported QLogic Adapters
--------------------------
-
-- QLogic FastLinQ QL4xxxx 10G/25G/40G/50G/100G Intelligent Ethernet Adapters (IEA) and Converged Network Adapters (CNA)
-
 Supported Features
 ------------------
 
@@ -76,6 +71,11 @@ Co-existence considerations
   Binding of PFs simultaneously to DPDK and Linux drivers on a given
   adapter is not supported.
 
+Supported QLogic Adapters
+-------------------------
+
+- QLogic FastLinQ QL4xxxx 10G/25G/40G/50G/100G Intelligent Ethernet Adapters (IEA) and Converged Network Adapters (CNA)
+
 Prerequisites
 -------------
 
@@ -103,8 +103,8 @@ Performance note
 
 - For better performance, it is recommended to use 4K or higher RX/TX rings.
 
-Compilation Options
-~~~~~~~~~~~~~~~~~~~
+Config Options
+~~~~~~~~~~~~~~
 
 The following option can be modified in the ``config/rte_config.h`` file.
 
@@ -272,7 +272,7 @@ This section provides instructions to configure SR-IOV with Linux OS.
 
    .. code-block:: console
 
-      dpdk-testpmd -l 0,4-11 -n 4 -- -i --nb-cores=8 --portmask=0xf --rxd=4096 \
+      testpmd -l 0,4-11 -n 4 -- -i --nb-cores=8 --portmask=0xf --rxd=4096 \
       --txd=4096 --txfreet=4068 --enable-rx-cksum --rxq=4 --txq=4 \
       --rss-ip --rss-udp
 

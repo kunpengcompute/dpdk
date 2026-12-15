@@ -1,14 +1,16 @@
 ..  SPDX-License-Identifier: BSD-3-Clause
     Copyright(c) 2015-2018 Intel Corporation.
 
-AES-NI Multi Buffer Crypto Poll Mode Driver
-===========================================
+AESN-NI Multi Buffer Crypto Poll Mode Driver
+============================================
 
 
 The AESNI MB PMD (**librte_crypto_aesni_mb**) provides poll mode crypto driver
 support for utilizing Intel multi buffer library, see the white paper
 `Fast Multi-buffer IPsec Implementations on Intel® Architecture Processors
 <https://www.intel.com/content/dam/www/public/us/en/documents/white-papers/fast-multi-buffer-ipsec-implementations-ia-processors-paper.pdf>`_.
+
+The AES-NI MB PMD has current only been tested on Fedora 21 64-bit with gcc.
 
 The AES-NI MB PMD supports synchronous mode of operation with
 ``rte_cryptodev_sym_cpu_crypto_process`` function call.
@@ -36,9 +38,6 @@ Cipher algorithms:
 * RTE_CRYPTO_CIPHER_ZUC_EEA3
 * RTE_CRYPTO_CIPHER_SNOW3G_UEA2
 * RTE_CRYPTO_CIPHER_KASUMI_F8
-* RTE_CRYPTO_CIPHER_SM4_CBC
-* RTE_CRYPTO_CIPHER_SM4_ECB
-* RTE_CRYPTO_CIPHER_SM4_CTR
 
 Hash algorithms:
 
@@ -59,8 +58,6 @@ Hash algorithms:
 * RTE_CRYPTO_AUTH_ZUC_EIA3
 * RTE_CRYPTO_AUTH_SNOW3G_UIA2
 * RTE_CRYPTO_AUTH_KASUMI_F9
-* RTE_CRYPTO_AUTH_SM3
-* RTE_CRYPTO_AUTH_SM3 HMAC
 
 AEAD algorithms:
 
@@ -75,28 +72,12 @@ Protocol offloads:
 Limitations
 -----------
 
+* Chained mbufs are not supported.
 * Out-of-place is not supported for combined Crypto-CRC DOCSIS security
   protocol.
 * RTE_CRYPTO_CIPHER_DES_DOCSISBPI is not supported for combined Crypto-CRC
   DOCSIS security protocol.
 
-AESNI MB PMD selection over SNOW3G/ZUC/KASUMI PMDs
---------------------------------------------------
-
-This PMD supports wireless cipher suite (SNOW3G, ZUC and KASUMI).
-On Intel processors, it is recommended to use this PMD
-instead of SNOW3G, ZUC and KASUMI PMDs, as it enables algorithm mixing
-(e.g. cipher algorithm SNOW3G-UEA2 with authentication algorithm AES-CMAC-128)
-and performance over IMIX (packet size mix) traffic is significantly higher.
-
-AESNI MB PMD selection over CHACHA20-POLY1305 PMD
--------------------------------------------------
-
-This PMD supports Chacha20-Poly1305 algorithm.
-On Intel processors, it is recommended to use this PMD instead of CHACHA20-POLY1305 PMD,
-as it delivers better performance on single segment buffers.
-For multi-segment buffers, it is still recommended to use CHACHA20-POLY1305 PMD,
-until the new SGL API is introduced in the AESNI MB PMD.
 
 Installation
 ------------
@@ -104,8 +85,8 @@ Installation
 To build DPDK with the AESNI_MB_PMD the user is required to download the multi-buffer
 library from `here <https://github.com/01org/intel-ipsec-mb>`_
 and compile it on their user system before building DPDK.
-The latest version of the library supported by this PMD is v1.5, which
-can be downloaded from `<https://github.com/01org/intel-ipsec-mb/archive/v1.5.zip>`_.
+The latest version of the library supported by this PMD is v0.55, which
+can be downloaded from `<https://github.com/01org/intel-ipsec-mb/archive/v0.55.zip>`_.
 
 .. code-block:: console
 
@@ -126,6 +107,12 @@ Once it is downloaded, extract it and follow these steps:
     make
     make install
 
+.. note::
+
+   Compilation of the Multi-Buffer library is broken when GCC < 5.0, if library <= v0.53.
+   If a lower GCC version than 5.0, the workaround proposed by the following link
+   should be used: `<https://github.com/intel/intel-ipsec-mb/issues/40>`_.
+
 As a reference, the following table shows a mapping between the past DPDK versions
 and the Multi-Buffer library version supported by them:
 
@@ -136,10 +123,16 @@ and the Multi-Buffer library version supported by them:
    ==============  ============================
    DPDK version    Multi-buffer library version
    ==============  ============================
-   20.11 - 21.08   0.53 - 1.3
-   21.11 - 24.07   1.0  - 1.5
-   24.11+          1.4  - 1.5
+   2.2 - 16.11     0.43 - 0.44
+   17.02           0.44
+   17.05 - 17.08   0.45 - 0.48
+   17.11           0.47 - 0.48
+   18.02           0.48
+   18.05 - 19.02   0.49 - 0.52
+   19.05 - 19.08   0.52
+   19.11+          0.52 - 0.55
    ==============  ============================
+
 
 Initialization
 --------------

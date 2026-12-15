@@ -3,7 +3,6 @@
  * Copyright 2017 Mellanox Technologies, Ltd
  */
 
-#include <bus_driver.h>
 #include <rte_string_fns.h>
 #include <rte_malloc.h>
 
@@ -16,7 +15,7 @@ fs_ethdev_portid_get(const char *name, uint16_t *port_id)
 	size_t len;
 
 	if (name == NULL) {
-		DEBUG("Null pointer is specified");
+		DEBUG("Null pointer is specified\n");
 		return -EINVAL;
 	}
 	len = strlen(name);
@@ -80,7 +79,7 @@ fs_bus_init(struct rte_eth_dev *dev)
 					rte_eth_devices[pid].device->devargs;
 
 			/* Take control of probed device. */
-			rte_devargs_reset(da);
+			free(da->args);
 			memset(da, 0, sizeof(*da));
 			if (probed_da != NULL)
 				snprintf(devstr, sizeof(devstr), "%s,%s",

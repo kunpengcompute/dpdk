@@ -5,7 +5,6 @@
 #include <assert.h>
 #include <stdio.h>
 #include <stdbool.h>
-#include <stdlib.h>
 #include <errno.h>
 #include <stdint.h>
 #include <inttypes.h>
@@ -14,7 +13,7 @@
 #include <rte_byteorder.h>
 #include <rte_common.h>
 #include <rte_debug.h>
-#include <dev_driver.h>
+#include <rte_dev.h>
 #include <rte_eal.h>
 #include <rte_kvargs.h>
 #include <rte_log.h>
@@ -22,7 +21,7 @@
 #include <rte_memory.h>
 #include <rte_memcpy.h>
 #include <rte_lcore.h>
-#include <bus_vdev_driver.h>
+#include <rte_bus_vdev.h>
 
 #include <rte_rawdev.h>
 #include <rte_rawdev_pmd.h>
@@ -77,8 +76,7 @@ static int skeleton_rawdev_configure(const struct rte_rawdev *dev,
 
 	SKELETON_PMD_FUNC_TRACE();
 
-	if (dev == NULL)
-		return -EINVAL;
+	RTE_FUNC_PTR_OR_ERR_RET(dev, -EINVAL);
 
 	if (config == NULL || config_size != sizeof(*skeldev_conf)) {
 		SKELETON_PMD_ERR("Invalid configuration");
@@ -108,8 +106,7 @@ static int skeleton_rawdev_start(struct rte_rawdev *dev)
 
 	SKELETON_PMD_FUNC_TRACE();
 
-	if (dev == NULL)
-		return -EINVAL;
+	RTE_FUNC_PTR_OR_ERR_RET(dev, -EINVAL);
 
 	skeldev = skeleton_rawdev_get_priv(dev);
 
@@ -172,8 +169,7 @@ static int skeleton_rawdev_close(struct rte_rawdev *dev)
 
 	SKELETON_PMD_FUNC_TRACE();
 
-	if (dev == NULL)
-		return -EINVAL;
+	RTE_FUNC_PTR_OR_ERR_RET(dev, -EINVAL);
 
 	skeldev = skeleton_rawdev_get_priv(dev);
 
@@ -216,8 +212,7 @@ static int skeleton_rawdev_reset(struct rte_rawdev *dev)
 
 	SKELETON_PMD_FUNC_TRACE();
 
-	if (dev == NULL)
-		return -EINVAL;
+	RTE_FUNC_PTR_OR_ERR_RET(dev, -EINVAL);
 
 	skeldev = skeleton_rawdev_get_priv(dev);
 
@@ -300,8 +295,7 @@ static int skeleton_rawdev_queue_release(struct rte_rawdev *dev,
 
 	SKELETON_PMD_FUNC_TRACE();
 
-	if (dev == NULL)
-		return -EINVAL;
+	RTE_FUNC_PTR_OR_ERR_RET(dev, -EINVAL);
 
 	skeldev = skeleton_rawdev_get_priv(dev);
 
@@ -323,8 +317,7 @@ static uint16_t skeleton_rawdev_queue_count(struct rte_rawdev *dev)
 
 	SKELETON_PMD_FUNC_TRACE();
 
-	if (dev == NULL)
-		return -EINVAL;
+	RTE_FUNC_PTR_OR_ERR_RET(dev, -EINVAL);
 
 	skeldev = skeleton_rawdev_get_priv(dev);
 	return skeldev->num_queues;
@@ -428,7 +421,7 @@ static int skeleton_rawdev_enqueue_bufs(struct rte_rawdev *dev,
 	 * help in complex implementation which require more information than
 	 * just an integer - for example, a queue-pair.
 	 */
-	q_id = *((uint16_t *)context);
+	q_id = *((int *)context);
 
 	for (i = 0; i < count; i++)
 		queue_buf[q_id].bufs[i] = buffers[i]->buf_addr;
@@ -450,7 +443,7 @@ static int skeleton_rawdev_dequeue_bufs(struct rte_rawdev *dev,
 	 * help in complex implementation which require more information than
 	 * just an integer - for example, a queue-pair.
 	 */
-	q_id = *((uint16_t *)context);
+	q_id = *((int *)context);
 
 	for (i = 0; i < count; i++)
 		buffers[i]->buf_addr = queue_buf[q_id].bufs[i];
@@ -474,6 +467,8 @@ static int skeleton_rawdev_firmware_status_get(struct rte_rawdev *dev,
 	SKELETON_PMD_FUNC_TRACE();
 
 	skeldev = skeleton_rawdev_get_priv(dev);
+
+	RTE_FUNC_PTR_OR_ERR_RET(dev, -EINVAL);
 
 	if (status_info)
 		memcpy(status_info, &skeldev->fw.firmware_state,
@@ -664,8 +659,6 @@ skeldev_get_selftest(const char *key __rte_unused,
 		     void *opaque)
 {
 	int *flag = opaque;
-	if (value == NULL || opaque == NULL)
-		return -EINVAL;
 	*flag = atoi(value);
 	return 0;
 }
@@ -775,4 +768,4 @@ static struct rte_vdev_driver skeleton_pmd_drv = {
 };
 
 RTE_PMD_REGISTER_VDEV(SKELETON_PMD_RAWDEV_NAME, skeleton_pmd_drv);
-RTE_LOG_REGISTER_DEFAULT(skeleton_pmd_logtype, INFO);
+RTE_LOG_REGISTER(skeleton_pmd_logtype, rawdev.skeleton, INFO);

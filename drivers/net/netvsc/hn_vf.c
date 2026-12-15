@@ -16,15 +16,14 @@
 
 #include <rte_ether.h>
 #include <rte_ethdev.h>
-#include <ethdev_driver.h>
+#include <rte_ethdev_driver.h>
 #include <rte_lcore.h>
 #include <rte_memory.h>
-#include <bus_vmbus_driver.h>
+#include <rte_bus_vmbus.h>
 #include <rte_pci.h>
-#include <bus_pci_driver.h>
+#include <rte_bus_pci.h>
 #include <rte_log.h>
 #include <rte_string_fns.h>
-#include <rte_alarm.h>
 
 #include "hn_logs.h"
 #include "hn_var.h"
@@ -53,317 +52,72 @@ static int hn_vf_match(const struct rte_eth_dev *dev)
 /*
  * Attach new PCI VF device and return the port_id
  */
-static int hn_vf_attach(struct rte_eth_dev *dev, struct hn_data *hv)
+static int hn_vf_attach(struct hn_data *hv, uint16_t port_id)
 {
 	struct rte_eth_dev_owner owner = { .id = RTE_ETH_DEV_NO_OWNER };
-	int port, ret;
+	int ret;
 
-	if (hv->vf_ctx.vf_attached) {
-		PMD_DRV_LOG(NOTICE, "VF already attached");
+	if (hn_vf_attached(hv)) {
+		PMD_DRV_LOG(ERR, "VF already attached");
 		return -EEXIST;
 	}
 
-	port = hn_vf_match(dev);
-	if (port < 0) {
-		PMD_DRV_LOG(NOTICE, "Couldn't find port for VF");
-		return port;
-	}
-
-	PMD_DRV_LOG(NOTICE, "found matching VF port %d", port);
-	ret = rte_eth_dev_owner_get(port, &owner);
+	ret = rte_eth_dev_owner_get(port_id, &owner);
 	if (ret < 0) {
-		PMD_DRV_LOG(ERR, "Can not find owner for port %d", port);
+		PMD_DRV_LOG(ERR, "Can not find owner for port %d", port_id);
 		return ret;
 	}
 
 	if (owner.id != RTE_ETH_DEV_NO_OWNER) {
 		PMD_DRV_LOG(ERR, "Port %u already owned by other device %s",
-			    port, owner.name);
+			    port_id, owner.name);
 		return -EBUSY;
 	}
 
-	ret = rte_eth_dev_owner_set(port, &hv->owner);
+	ret = rte_eth_dev_owner_set(port_id, &hv->owner);
 	if (ret < 0) {
-		PMD_DRV_LOG(ERR, "Can set owner for port %d", port);
+		PMD_DRV_LOG(ERR, "Can set owner for port %d", port_id);
 		return ret;
 	}
 
-	PMD_DRV_LOG(DEBUG, "Attach VF device %u", port);
-	hv->vf_ctx.vf_attached = true;
-	hv->vf_ctx.vf_port = port;
-
-	ret = rte_eth_dev_callback_register(hv->vf_ctx.vf_port,
-					    RTE_ETH_EVENT_INTR_RMV,
-					    hn_eth_rmv_event_callback,
-					    hv);
-	if (ret) {
-		/* Rollback state changes on callback registration failure */
-		hv->vf_ctx.vf_attached = false;
-		hv->vf_ctx.vf_port = 0;
-
-		/* Release port ownership */
-		if (rte_eth_dev_owner_unset(port, hv->owner.id) < 0)
-			PMD_DRV_LOG(ERR, "Failed to unset owner for port %d", port);
-
-		PMD_DRV_LOG(ERR,
-			    "Registering callback failed for vf port %d ret %d",
-			    port, ret);
-		return ret;
-	}
-
+	PMD_DRV_LOG(DEBUG, "Attach VF device %u", port_id);
+	hv->vf_port = port_id;
 	return 0;
 }
 
-static void hn_vf_remove_unlocked(struct hn_data *hv);
-
-static void hn_remove_delayed(void *args)
-{
-	struct hn_data *hv = args;
-	uint16_t port_id = hv->vf_ctx.vf_port;
-	struct rte_device *dev = rte_eth_devices[port_id].device;
-	int ret;
-	bool all_eth_removed;
-
-	PMD_DRV_LOG(NOTICE, "Start to remove port %d", port_id);
-	rte_rwlock_write_lock(&hv->vf_lock);
-
-	/* Tell VSP to switch data path to synthetic */
-	hn_vf_remove_unlocked(hv);
-
-	/* Give back ownership */
-	ret = rte_eth_dev_owner_unset(port_id, hv->owner.id);
-	if (ret)
-		PMD_DRV_LOG(ERR, "rte_eth_dev_owner_unset failed ret=%d",
-			    ret);
-	hv->vf_ctx.vf_attached = false;
-
-	ret = rte_eth_dev_callback_unregister(port_id, RTE_ETH_EVENT_INTR_RMV,
-					      hn_eth_rmv_event_callback, hv);
-	if (ret)
-		PMD_DRV_LOG(ERR,
-			    "rte_eth_dev_callback_unregister failed ret=%d",
-			    ret);
-
-	/* Detach and release port_id from system */
-	ret = rte_eth_dev_stop(port_id);
-	if (ret)
-		PMD_DRV_LOG(ERR, "rte_eth_dev_stop failed port_id=%u ret=%d",
-			    port_id, ret);
-
-	/* Record the device parameters for possible hotplug events */
-	if (dev->devargs && dev->devargs->args)
-		hv->vf_devargs = strdup(dev->devargs->args);
-
-	ret = rte_eth_dev_close(port_id);
-	if (ret)
-		PMD_DRV_LOG(ERR, "rte_eth_dev_close failed port_id=%u ret=%d",
-			    port_id, ret);
-
-	ret = netvsc_mp_req_vf(hv, NETVSC_MP_REQ_VF_REMOVE, port_id);
-	if (ret)
-		PMD_DRV_LOG(ERR, "failed to request secondary VF remove");
-
-	/* Remove the rte device when all its eth devices are removed */
-	all_eth_removed = true;
-	RTE_ETH_FOREACH_DEV_OF(port_id, dev) {
-		if (rte_eth_devices[port_id].state != RTE_ETH_DEV_UNUSED) {
-			all_eth_removed = false;
-			break;
-		}
-	}
-	if (all_eth_removed)
-		ret = rte_dev_remove(dev);
-
-	hv->vf_ctx.vf_state = vf_removed;
-
-	rte_rwlock_write_unlock(&hv->vf_lock);
-}
-
-int hn_eth_rmv_event_callback(uint16_t port_id,
-			      enum rte_eth_event_type event __rte_unused,
-			      void *cb_arg, void *out __rte_unused)
-{
-	struct hn_data *hv = cb_arg;
-
-	PMD_DRV_LOG(NOTICE, "Removing VF portid %d", port_id);
-	rte_eal_alarm_set(1, hn_remove_delayed, hv);
-
-	return 0;
-}
-
-static int hn_setup_vf_queues(int port, struct rte_eth_dev *dev)
-{
-	struct hn_rx_queue *rx_queue;
-	struct rte_eth_txq_info txinfo;
-	struct rte_eth_rxq_info rxinfo;
-	int i, ret = 0;
-
-	for (i = 0; i < dev->data->nb_tx_queues; i++) {
-		ret = rte_eth_tx_queue_info_get(dev->data->port_id, i, &txinfo);
-		if (ret) {
-			PMD_DRV_LOG(ERR,
-				    "rte_eth_tx_queue_info_get failed ret=%d",
-				    ret);
-			return ret;
-		}
-
-		ret = rte_eth_tx_queue_setup(port, i, txinfo.nb_desc, 0,
-					     &txinfo.conf);
-		if (ret) {
-			PMD_DRV_LOG(ERR,
-				    "rte_eth_tx_queue_setup failed ret=%d",
-				    ret);
-			return ret;
-		}
-	}
-
-	for (i = 0; i < dev->data->nb_rx_queues; i++) {
-		ret = rte_eth_rx_queue_info_get(dev->data->port_id, i, &rxinfo);
-		if (ret) {
-			PMD_DRV_LOG(ERR,
-				    "rte_eth_rx_queue_info_get failed ret=%d",
-				    ret);
-			return ret;
-		}
-
-		rx_queue = dev->data->rx_queues[i];
-
-		ret = rte_eth_rx_queue_setup(port, i, rxinfo.nb_desc, 0,
-					     &rxinfo.conf, rx_queue->mb_pool);
-		if (ret) {
-			PMD_DRV_LOG(ERR,
-				    "rte_eth_rx_queue_setup failed ret=%d",
-				    ret);
-			return ret;
-		}
-	}
-
-	return ret;
-}
-
-int hn_vf_configure(struct rte_eth_dev *dev,
-		    const struct rte_eth_conf *dev_conf);
-
-/* Undo hn_vf_attach() on configure/start failure */
-static void hn_vf_detach(struct hn_data *hv)
-{
-	uint16_t port = hv->vf_ctx.vf_port;
-
-	rte_eth_dev_callback_unregister(port, RTE_ETH_EVENT_INTR_RMV,
-					hn_eth_rmv_event_callback, hv);
-
-	if (rte_eth_dev_owner_unset(port, hv->owner.id) < 0)
-		PMD_DRV_LOG(ERR, "Failed to unset owner for port %d", port);
-
-	hv->vf_ctx.vf_attached = false;
-	hv->vf_ctx.vf_port = 0;
-}
-
-/* Add new VF device to synthetic device, unlocked version */
-int hn_vf_add_unlocked(struct rte_eth_dev *dev, struct hn_data *hv)
-{
-	int ret = 0, port;
-	bool fresh_attach;
-
-	if (!hv->vf_ctx.vf_vsp_reported || hv->vf_ctx.vf_vsc_switched)
-		goto exit;
-
-	ret = hn_vf_attach(dev, hv);
-	if (ret && ret != -EEXIST)
-		goto exit;
-
-	fresh_attach = (ret == 0);
-
-	port = hv->vf_ctx.vf_port;
-
-	/* If the primary device has started, this is a VF hot add.
-	 * Configure and start VF device.
-	 */
-	if (dev->data->dev_started) {
-		if (rte_eth_devices[port].data->dev_started) {
-			PMD_DRV_LOG(ERR, "VF already started on hot add");
-			goto switch_data_path;
-		}
-
-		PMD_DRV_LOG(NOTICE, "configuring VF port %d", port);
-		ret = hn_vf_configure(dev, &dev->data->dev_conf);
-		if (ret) {
-			PMD_DRV_LOG(ERR, "Failed to configure VF port %d",
-				    port);
-			goto detach;
-		}
-
-		ret = hn_setup_vf_queues(port, dev);
-		if (ret) {
-			PMD_DRV_LOG(ERR,
-				    "Failed to configure VF queues port %d",
-				    port);
-			goto detach;
-		}
-
-		ret = rte_eth_dev_set_mtu(port, dev->data->mtu);
-		if (ret) {
-			PMD_DRV_LOG(ERR, "Failed to set VF MTU");
-			goto detach;
-		}
-
-		PMD_DRV_LOG(NOTICE, "Starting VF port %d", port);
-		ret = rte_eth_dev_start(port);
-		if (ret) {
-			PMD_DRV_LOG(ERR, "rte_eth_dev_start failed ret=%d",
-				    ret);
-			goto detach;
-		}
-		hv->vf_ctx.vf_state = vf_started;
-	}
-
-switch_data_path:
-	/* Only switch data path to VF if the device is started.
-	 * Otherwise defer to hn_vf_start() to avoid routing traffic
-	 * to the VF before queues are set up.
-	 */
-	if (dev->data->dev_started) {
-		ret = hn_nvs_set_datapath(hv, NVS_DATAPATH_VF);
-		if (ret)
-			PMD_DRV_LOG(ERR, "Failed to switch to VF: %d", ret);
-		else
-			hv->vf_ctx.vf_vsc_switched = true;
-	}
-
-exit:
-	return ret;
-
-detach:
-	if (fresh_attach)
-		hn_vf_detach(hv);
-	return ret;
-}
-
-/* Add new VF device to synthetic device, locked version */
+/* Add new VF device to synthetic device */
 int hn_vf_add(struct rte_eth_dev *dev, struct hn_data *hv)
 {
-	int ret;
+	int port, err;
 
-	rte_rwlock_write_lock(&hv->vf_lock);
-	ret = hn_vf_add_unlocked(dev, hv);
-	rte_rwlock_write_unlock(&hv->vf_lock);
+	port = hn_vf_match(dev);
+	if (port < 0) {
+		PMD_DRV_LOG(NOTICE, "No matching MAC found");
+		return port;
+	}
 
-	return ret;
+	err = hn_vf_attach(hv, port);
+	if (err == 0)
+		hn_nvs_set_datapath(hv, NVS_DATAPATH_VF);
+
+	return err;
 }
 
-/* Switch data path to synthetic, unlocked version */
-static void hn_vf_remove_unlocked(struct hn_data *hv)
+/* Remove new VF device */
+static void hn_vf_remove(struct hn_data *hv)
 {
-	int ret;
 
-	if (!hv->vf_ctx.vf_vsc_switched) {
+	if (!hn_vf_attached(hv)) {
 		PMD_DRV_LOG(ERR, "VF path not active");
 	} else {
 		/* Stop incoming packets from arriving on VF */
-		ret = hn_nvs_set_datapath(hv, NVS_DATAPATH_SYNTHETIC);
-		if (ret == 0)
-			/* Clear switched flag regardless — VF is being removed */
-			hv->vf_ctx.vf_vsc_switched = false;
+		hn_nvs_set_datapath(hv, NVS_DATAPATH_SYNTHETIC);
+
+		/* Give back ownership */
+		rte_eth_dev_owner_unset(hv->vf_port, hv->owner.id);
+
+		/* Stop transmission over VF */
+		hv->vf_port = HN_INVALID_PORT;
 	}
 }
 
@@ -387,15 +141,14 @@ hn_nvs_handle_vfassoc(struct rte_eth_dev *dev,
 		    dev->data->port_id);
 
 	rte_rwlock_write_lock(&hv->vf_lock);
+	hv->vf_present = vf_assoc->allocated;
 
-	hv->vf_ctx.vf_vsp_reported = vf_assoc->allocated;
 	if (dev->state == RTE_ETH_DEV_ATTACHED) {
 		if (vf_assoc->allocated)
-			hn_vf_add_unlocked(dev, hv);
+			hn_vf_add(dev, hv);
 		else
-			hn_vf_remove_unlocked(hv);
+			hn_vf_remove(hv);
 	}
-
 	rte_rwlock_write_unlock(&hv->vf_lock);
 }
 
@@ -463,6 +216,10 @@ int hn_vf_info_get(struct hn_data *hv, struct rte_eth_dev_info *info)
 	return ret;
 }
 
+/*
+ * Configure VF if present.
+ * Force VF to have same number of queues as synthetic device
+ */
 int hn_vf_configure(struct rte_eth_dev *dev,
 		    const struct rte_eth_conf *dev_conf)
 {
@@ -473,43 +230,21 @@ int hn_vf_configure(struct rte_eth_dev *dev,
 	/* link state interrupt does not matter here. */
 	vf_conf.intr_conf.lsc = 0;
 
-	/* need to monitor removal event */
-	vf_conf.intr_conf.rmv = 1;
-
-	if (hv->vf_ctx.vf_attached) {
-		ret = rte_eth_dev_configure(hv->vf_ctx.vf_port,
+	rte_rwlock_read_lock(&hv->vf_lock);
+	if (hv->vf_port != HN_INVALID_PORT) {
+		ret = rte_eth_dev_configure(hv->vf_port,
 					    dev->data->nb_rx_queues,
 					    dev->data->nb_tx_queues,
 					    &vf_conf);
-		if (ret) {
-			PMD_DRV_LOG(ERR, "VF configuration failed: %d", ret);
-			return ret;
-		}
-
-		hv->vf_ctx.vf_state = vf_configured;
+		if (ret != 0)
+			PMD_DRV_LOG(ERR,
+				    "VF configuration failed: %d", ret);
 	}
-
+	rte_rwlock_read_unlock(&hv->vf_lock);
 	return ret;
 }
 
-/* Configure VF if present.
- * VF device will have the same number of queues as the synthetic device
- */
-int hn_vf_configure_locked(struct rte_eth_dev *dev,
-			   const struct rte_eth_conf *dev_conf)
-{
-	struct hn_data *hv = dev->data->dev_private;
-	int ret = 0;
-
-	rte_rwlock_write_lock(&hv->vf_lock);
-	ret = hn_vf_configure(dev, dev_conf);
-	rte_rwlock_write_unlock(&hv->vf_lock);
-
-	return ret;
-}
-
-const uint32_t *hn_vf_supported_ptypes(struct rte_eth_dev *dev,
-				       size_t *no_of_elements)
+const uint32_t *hn_vf_supported_ptypes(struct rte_eth_dev *dev)
 {
 	struct hn_data *hv = dev->data->dev_private;
 	struct rte_eth_dev *vf_dev;
@@ -518,8 +253,7 @@ const uint32_t *hn_vf_supported_ptypes(struct rte_eth_dev *dev,
 	rte_rwlock_read_lock(&hv->vf_lock);
 	vf_dev = hn_get_vf_dev(hv);
 	if (vf_dev && vf_dev->dev_ops->dev_supported_ptypes_get)
-		ptypes = (*vf_dev->dev_ops->dev_supported_ptypes_get)(vf_dev,
-							      no_of_elements);
+		ptypes = (*vf_dev->dev_ops->dev_supported_ptypes_get)(vf_dev);
 	rte_rwlock_read_unlock(&hv->vf_lock);
 
 	return ptypes;
@@ -531,31 +265,11 @@ int hn_vf_start(struct rte_eth_dev *dev)
 	struct rte_eth_dev *vf_dev;
 	int ret = 0;
 
-	rte_rwlock_write_lock(&hv->vf_lock);
+	rte_rwlock_read_lock(&hv->vf_lock);
 	vf_dev = hn_get_vf_dev(hv);
-	if (vf_dev) {
+	if (vf_dev)
 		ret = rte_eth_dev_start(vf_dev->data->port_id);
-		if (ret == 0) {
-			/* Re-switch data path to VF if VSP has reported
-			 * VF is present and we haven't switched yet
-			 * (e.g. after a stop/start cycle).
-			 */
-			if (hv->vf_ctx.vf_vsp_reported &&
-			    !hv->vf_ctx.vf_vsc_switched) {
-				ret = hn_nvs_set_datapath(hv,
-							  NVS_DATAPATH_VF);
-				if (ret) {
-					PMD_DRV_LOG(ERR,
-						    "Failed to switch to VF: %d",
-						    ret);
-					rte_eth_dev_stop(vf_dev->data->port_id);
-				} else {
-					hv->vf_ctx.vf_vsc_switched = true;
-				}
-			}
-		}
-	}
-	rte_rwlock_write_unlock(&hv->vf_lock);
+	rte_rwlock_read_unlock(&hv->vf_lock);
 	return ret;
 }
 
@@ -564,33 +278,16 @@ int hn_vf_stop(struct rte_eth_dev *dev)
 	struct hn_data *hv = dev->data->dev_private;
 	struct rte_eth_dev *vf_dev;
 	int ret = 0;
-	int err;
 
-	rte_rwlock_write_lock(&hv->vf_lock);
+	rte_rwlock_read_lock(&hv->vf_lock);
 	vf_dev = hn_get_vf_dev(hv);
 	if (vf_dev) {
-		/* Switch data path back to synthetic before stopping VF,
-		 * so the host stops routing traffic to the VF device.
-		 */
-		if (hv->vf_ctx.vf_vsc_switched) {
-			ret = hn_nvs_set_datapath(hv, NVS_DATAPATH_SYNTHETIC);
-			if (ret) {
-				PMD_DRV_LOG(ERR,
-					    "Failed to switch to synthetic: %d",
-					    ret);
-			} else {
-				hv->vf_ctx.vf_vsc_switched = false;
-			}
-		}
-
-		err = rte_eth_dev_stop(vf_dev->data->port_id);
-		if (err != 0)
+		ret = rte_eth_dev_stop(vf_dev->data->port_id);
+		if (ret != 0)
 			PMD_DRV_LOG(ERR, "Failed to stop device on port %u",
 				    vf_dev->data->port_id);
-		if (ret == 0)
-			ret = err;
 	}
-	rte_rwlock_write_unlock(&hv->vf_lock);
+	rte_rwlock_read_unlock(&hv->vf_lock);
 
 	return ret;
 }
@@ -621,22 +318,24 @@ int hn_vf_stop(struct rte_eth_dev *dev)
 		return ret;					\
 	}
 
+void hn_vf_reset(struct rte_eth_dev *dev)
+{
+	VF_ETHDEV_FUNC(dev, rte_eth_dev_reset);
+}
+
 int hn_vf_close(struct rte_eth_dev *dev)
 {
-	int ret = 0;
 	struct hn_data *hv = dev->data->dev_private;
+	uint16_t vf_port;
+	int ret = 0;
 
-	rte_rwlock_write_lock(&hv->vf_lock);
-	if (hv->vf_ctx.vf_attached) {
-		rte_eth_dev_callback_unregister(hv->vf_ctx.vf_port,
-						RTE_ETH_EVENT_INTR_RMV,
-						hn_eth_rmv_event_callback,
-						hv);
-		rte_eal_alarm_cancel(hn_remove_delayed, hv);
-		ret = rte_eth_dev_close(hv->vf_ctx.vf_port);
-		hv->vf_ctx.vf_attached = false;
-	}
-	rte_rwlock_write_unlock(&hv->vf_lock);
+	rte_rwlock_read_lock(&hv->vf_lock);
+	vf_port = hv->vf_port;
+	if (vf_port != HN_INVALID_PORT)
+		ret = rte_eth_dev_close(vf_port);
+
+	hv->vf_port = HN_INVALID_PORT;
+	rte_rwlock_read_unlock(&hv->vf_lock);
 
 	return ret;
 }
@@ -708,8 +407,11 @@ void hn_vf_tx_queue_release(struct hn_data *hv, uint16_t queue_id)
 
 	rte_rwlock_read_lock(&hv->vf_lock);
 	vf_dev = hn_get_vf_dev(hv);
-	if (vf_dev && vf_dev->dev_ops->tx_queue_release)
-		(*vf_dev->dev_ops->tx_queue_release)(vf_dev, queue_id);
+	if (vf_dev && vf_dev->dev_ops->tx_queue_release) {
+		void *subq = vf_dev->data->tx_queues[queue_id];
+
+		(*vf_dev->dev_ops->tx_queue_release)(subq);
+	}
 
 	rte_rwlock_read_unlock(&hv->vf_lock);
 }
@@ -740,8 +442,11 @@ void hn_vf_rx_queue_release(struct hn_data *hv, uint16_t queue_id)
 
 	rte_rwlock_read_lock(&hv->vf_lock);
 	vf_dev = hn_get_vf_dev(hv);
-	if (vf_dev && vf_dev->dev_ops->rx_queue_release)
-		(*vf_dev->dev_ops->rx_queue_release)(vf_dev, queue_id);
+	if (vf_dev && vf_dev->dev_ops->rx_queue_release) {
+		void *subq = vf_dev->data->rx_queues[queue_id];
+
+		(*vf_dev->dev_ops->rx_queue_release)(subq);
+	}
 	rte_rwlock_read_unlock(&hv->vf_lock);
 }
 
@@ -859,21 +564,6 @@ int hn_vf_reta_hash_update(struct rte_eth_dev *dev,
 	if (vf_dev && vf_dev->dev_ops->reta_update)
 		ret = vf_dev->dev_ops->reta_update(vf_dev,
 						   reta_conf, reta_size);
-	rte_rwlock_read_unlock(&hv->vf_lock);
-
-	return ret;
-}
-
-int hn_vf_mtu_set(struct rte_eth_dev *dev, uint16_t mtu)
-{
-	struct hn_data *hv = dev->data->dev_private;
-	struct rte_eth_dev *vf_dev;
-	int ret = 0;
-
-	rte_rwlock_read_lock(&hv->vf_lock);
-	vf_dev = hn_get_vf_dev(hv);
-	if (hv->vf_ctx.vf_vsc_switched && vf_dev)
-		ret = rte_eth_dev_set_mtu(vf_dev->data->port_id, mtu);
 	rte_rwlock_read_unlock(&hv->vf_lock);
 
 	return ret;

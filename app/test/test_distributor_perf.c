@@ -10,17 +10,6 @@
 #include <rte_cycles.h>
 #include <rte_common.h>
 #include <rte_mbuf.h>
-
-#ifdef RTE_EXEC_ENV_WINDOWS
-static int
-test_distributor_perf(void)
-{
-	printf("distributor perf not supported on Windows, skipping test\n");
-	return TEST_SKIPPED;
-}
-
-#else
-
 #include <rte_distributor.h>
 #include <rte_pause.h>
 
@@ -31,11 +20,11 @@ test_distributor_perf(void)
 
 /* static vars - zero initialized by default */
 static volatile int quit;
-static volatile RTE_ATOMIC(unsigned int) worker_idx;
+static volatile unsigned worker_idx;
 
-struct __rte_cache_aligned worker_stats {
+struct worker_stats {
 	volatile unsigned handled_packets;
-};
+} __rte_cache_aligned;
 static struct worker_stats worker_stats[RTE_MAX_LCORE];
 
 /*
@@ -119,10 +108,11 @@ static int
 handle_work(void *arg)
 {
 	struct rte_distributor *d = arg;
+	unsigned int count = 0;
 	unsigned int num = 0;
 	int i;
-	unsigned int id = rte_atomic_fetch_add_explicit(&worker_idx, 1, rte_memory_order_relaxed);
-	alignas(RTE_CACHE_LINE_SIZE) struct rte_mbuf *buf[8];
+	unsigned int id = __atomic_fetch_add(&worker_idx, 1, __ATOMIC_RELAXED);
+	struct rte_mbuf *buf[8] __rte_cache_aligned;
 
 	for (i = 0; i < 8; i++)
 		buf[i] = NULL;
@@ -130,9 +120,11 @@ handle_work(void *arg)
 	num = rte_distributor_get_pkt(d, id, buf, buf, num);
 	while (!quit) {
 		worker_stats[id].handled_packets += num;
+		count += num;
 		num = rte_distributor_get_pkt(d, id, buf, buf, num);
 	}
 	worker_stats[id].handled_packets += num;
+	count += num;
 	rte_distributor_return_pkt(d, id, buf, num);
 	return 0;
 }
@@ -196,15 +188,13 @@ quit_workers(struct rte_distributor *d, struct rte_mempool *p)
 	rte_mempool_get_bulk(p, (void *)bufs, num_workers);
 
 	quit = 1;
-	for (i = 0; i < num_workers; i++) {
+	for (i = 0; i < num_workers; i++)
 		bufs[i]->hash.usr = i << 1;
-		rte_distributor_process(d, &bufs[i], 1);
-	}
+	rte_distributor_process(d, bufs, num_workers);
 
 	rte_mempool_put_bulk(p, (void *)bufs, num_workers);
 
 	rte_distributor_process(d, NULL, 0);
-	rte_distributor_flush(d);
 	rte_eal_mp_wait_lcore();
 	quit = 0;
 	worker_idx = 0;
@@ -275,6 +265,4 @@ test_distributor_perf(void)
 	return 0;
 }
 
-#endif /* !RTE_EXEC_ENV_WINDOWS */
-
-REGISTER_PERF_TEST(distributor_perf_autotest, test_distributor_perf);
+REGISTER_TEST_COMMAND(distributor_perf_autotest, test_distributor_perf);

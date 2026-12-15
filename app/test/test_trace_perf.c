@@ -14,17 +14,17 @@
 
 struct test_data;
 
-struct __rte_cache_aligned lcore_data {
+struct lcore_data {
 	volatile bool done;
 	volatile bool started;
 	uint64_t total_cycles;
 	uint64_t total_calls;
-};
+} __rte_cache_aligned;
 
-struct __rte_cache_aligned test_data {
+struct test_data {
 	unsigned int nb_workers;
 	struct lcore_data ldata[];
-};
+} __rte_cache_aligned;
 
 #define STEP 100
 #define CENT_OPS(OP) do {     \
@@ -79,6 +79,7 @@ signal_workers_to_finish(struct test_data *data)
 
 	for (workers = 0; workers < data->nb_workers; workers++) {
 		data->ldata[workers].done = 1;
+		rte_smp_wmb();
 	}
 }
 
@@ -101,6 +102,7 @@ worker_fn_##func(void *arg) \
 { \
 	struct lcore_data *ldata = arg; \
 	ldata->started = 1; \
+	rte_smp_wmb(); \
 	__worker_##func(ldata); \
 	return 0; \
 }
@@ -135,12 +137,11 @@ run_test(const char *str, lcore_function_t f, struct test_data *data, size_t sz)
 
 	wait_till_workers_are_ready(data);
 	rte_delay_ms(100); /* Wait for some time to accumulate the stats */
+	measure_perf(str, data);
 	signal_workers_to_finish(data);
 
 	RTE_LCORE_FOREACH_WORKER(id)
 		rte_eal_wait_lcore(id);
-
-	measure_perf(str, data);
 }
 
 static int
@@ -179,4 +180,4 @@ test_trace_perf(void)
 	return TEST_SUCCESS;
 }
 
-REGISTER_PERF_TEST(trace_perf_autotest, test_trace_perf);
+REGISTER_TEST_COMMAND(trace_perf_autotest, test_trace_perf);

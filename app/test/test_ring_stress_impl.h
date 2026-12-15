@@ -2,8 +2,6 @@
  * Copyright(c) 2020 Intel Corporation
  */
 
-#include <stdalign.h>
-
 #include "test_ring_stress.h"
 
 /**
@@ -24,7 +22,7 @@ enum {
 	WRK_CMD_RUN,
 };
 
-static alignas(RTE_CACHE_LINE_SIZE) RTE_ATOMIC(uint32_t) wrk_cmd = WRK_CMD_STOP;
+static volatile uint32_t wrk_cmd __rte_cache_aligned;
 
 /* test run-time in seconds */
 static const uint32_t run_time = 60;
@@ -41,14 +39,14 @@ struct lcore_stat {
 	} op;
 };
 
-struct __rte_cache_aligned lcore_arg {
+struct lcore_arg {
 	struct rte_ring *rng;
 	struct lcore_stat stats;
-};
+} __rte_cache_aligned;
 
-struct __rte_cache_aligned ring_elem {
+struct ring_elem {
 	uint32_t cnt[RTE_CACHE_LINE_SIZE / sizeof(uint32_t)];
-};
+} __rte_cache_aligned;
 
 /*
  * redefinable functions
@@ -199,12 +197,10 @@ test_worker(void *arg, const char *fname, int32_t prcs)
 	fill_ring_elm(&def_elm, UINT32_MAX);
 	fill_ring_elm(&loc_elm, lc);
 
-	/* Acquire ordering is not required as the main is not
-	 * really releasing any data through 'wrk_cmd' to
-	 * the worker.
-	 */
-	while (rte_atomic_load_explicit(&wrk_cmd, rte_memory_order_relaxed) != WRK_CMD_RUN)
+	while (wrk_cmd != WRK_CMD_RUN) {
+		rte_smp_rmb();
 		rte_pause();
+	}
 
 	cl = rte_rdtsc_precise();
 
@@ -246,7 +242,7 @@ test_worker(void *arg, const char *fname, int32_t prcs)
 
 		lcore_stat_update(&la->stats, 1, num, tm0 + tm1, prcs);
 
-	} while (rte_atomic_load_explicit(&wrk_cmd, rte_memory_order_relaxed) == WRK_CMD_RUN);
+	} while (wrk_cmd == WRK_CMD_RUN);
 
 	cl = rte_rdtsc_precise() - cl;
 	if (prcs == 0)
@@ -287,7 +283,7 @@ mt1_init(struct rte_ring **rng, void **data, uint32_t num)
 	*data = NULL;
 
 	sz = num * sizeof(*elm);
-	elm = rte_zmalloc(NULL, sz, alignof(typeof(*elm)));
+	elm = rte_zmalloc(NULL, sz, __alignof__(*elm));
 	if (elm == NULL) {
 		printf("%s: alloc(%zu) for %u elems data failed",
 			__func__, sz, num);
@@ -297,9 +293,9 @@ mt1_init(struct rte_ring **rng, void **data, uint32_t num)
 	*data = elm;
 
 	/* alloc ring */
-	nr = rte_align32pow2(2 * num);
+	nr = 2 * num;
 	sz = rte_ring_get_memsize(nr);
-	r = rte_zmalloc(NULL, sz, alignof(typeof(*r)));
+	r = rte_zmalloc(NULL, sz, __alignof__(*r));
 	if (r == NULL) {
 		printf("%s: alloc(%zu) for FIFO with %u elems failed",
 			__func__, sz, nr);
@@ -360,12 +356,14 @@ test_mt1(int (*test)(void *))
 	}
 
 	/* signal worker to start test */
-	rte_atomic_store_explicit(&wrk_cmd, WRK_CMD_RUN, rte_memory_order_release);
+	wrk_cmd = WRK_CMD_RUN;
+	rte_smp_wmb();
 
-	rte_delay_us(run_time * US_PER_S);
+	usleep(run_time * US_PER_S);
 
 	/* signal worker to start test */
-	rte_atomic_store_explicit(&wrk_cmd, WRK_CMD_STOP, rte_memory_order_release);
+	wrk_cmd = WRK_CMD_STOP;
+	rte_smp_wmb();
 
 	/* wait for workers and collect stats. */
 	mc = rte_lcore_id();

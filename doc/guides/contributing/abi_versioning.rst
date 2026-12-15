@@ -58,12 +58,12 @@ persists over multiple releases.
 
 .. code-block:: none
 
- $ head ./lib/acl/version.map
+ $ head ./lib/librte_acl/version.map
  DPDK_21 {
         global:
  ...
 
- $ head ./lib/eal/version.map
+ $ head ./lib/librte_eal/version.map
  DPDK_21 {
         global:
  ...
@@ -77,7 +77,7 @@ that library.
 
 .. code-block:: none
 
- $ head ./lib/acl/version.map
+ $ head ./lib/librte_acl/version.map
  DPDK_21 {
         global:
  ...
@@ -88,24 +88,24 @@ that library.
  } DPDK_21;
  ...
 
- $ head ./lib/eal/version.map
+ $ head ./lib/librte_eal/version.map
  DPDK_21 {
         global:
  ...
 
 However when a new ABI version is declared, for example DPDK ``22``, old
-deprecated functions may be safely removed at this point and the entire old
+depreciated functions may be safely removed at this point and the entire old
 major ABI version removed, see the section :ref:`deprecating_entire_abi` on
 how this may be done.
 
 .. code-block:: none
 
- $ head ./lib/acl/version.map
+ $ head ./lib/librte_acl/version.map
  DPDK_22 {
         global:
  ...
 
- $ head ./lib/eal/version.map
+ $ head ./lib/librte_eal/version.map
  DPDK_22 {
         global:
  ...
@@ -417,7 +417,8 @@ versioning, in the ``meson.build`` file we add the following
    use_function_versioning = true
 
 at the start of the head of the file. This will indicate to the tool-chain to
-enable the function version macros when building.
+enable the function version macros when building. There is no corresponding
+directive required for the ``make`` build system.
 
 
 .. _aliasing_experimental_symbols:

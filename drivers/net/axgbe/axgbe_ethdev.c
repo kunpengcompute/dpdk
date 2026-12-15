@@ -10,24 +10,12 @@
 #include "axgbe_regs.h"
 #include "rte_time.h"
 
-#include "eal_filesystem.h"
-
-#include <rte_thread.h>
-#include <rte_vect.h>
-
-#ifdef RTE_ARCH_X86
-#include <cpuid.h>
-#else
-#define __cpuid(n, a, b, c, d)
-#endif
-
 static int eth_axgbe_dev_init(struct rte_eth_dev *eth_dev);
 static int  axgbe_dev_configure(struct rte_eth_dev *dev);
 static int  axgbe_dev_start(struct rte_eth_dev *dev);
 static int  axgbe_dev_stop(struct rte_eth_dev *dev);
 static void axgbe_dev_interrupt_handler(void *param);
 static int axgbe_dev_close(struct rte_eth_dev *dev);
-static int axgbe_dev_reset(struct rte_eth_dev *dev);
 static int axgbe_dev_promiscuous_enable(struct rte_eth_dev *dev);
 static int axgbe_dev_promiscuous_disable(struct rte_eth_dev *dev);
 static int axgbe_dev_allmulticast_enable(struct rte_eth_dev *dev);
@@ -68,8 +56,8 @@ axgbe_dev_xstats_get_by_id(struct rte_eth_dev *dev,
 			   unsigned int n);
 static int
 axgbe_dev_xstats_get_names_by_id(struct rte_eth_dev *dev,
-				 const uint64_t *ids,
 				 struct rte_eth_xstat_name *xstats_names,
+				 const uint64_t *ids,
 				 unsigned int size);
 static int axgbe_dev_xstats_reset(struct rte_eth_dev *dev);
 static int axgbe_dev_rss_reta_update(struct rte_eth_dev *dev,
@@ -94,8 +82,7 @@ static void axgbe_rxq_info_get(struct rte_eth_dev *dev, uint16_t queue_id,
 	struct rte_eth_rxq_info *qinfo);
 static void axgbe_txq_info_get(struct rte_eth_dev *dev, uint16_t queue_id,
 	struct rte_eth_txq_info *qinfo);
-const uint32_t *axgbe_dev_supported_ptypes_get(struct rte_eth_dev *dev,
-					       size_t *no_of_elements);
+const uint32_t *axgbe_dev_supported_ptypes_get(struct rte_eth_dev *dev);
 static int axgb_mtu_set(struct rte_eth_dev *dev, uint16_t mtu);
 
 static int
@@ -122,11 +109,6 @@ axgbe_set_tstamp_time(struct axgbe_port *pdata, unsigned int sec,
 static void
 axgbe_update_tstamp_addend(struct axgbe_port *pdata,
 			unsigned int addend);
-static int
-	axgbe_vlan_filter_set(struct rte_eth_dev *dev, uint16_t vid, int on);
-static int axgbe_vlan_tpid_set(struct rte_eth_dev *dev,
-				enum rte_vlan_type vlan_type, uint16_t tpid);
-static int axgbe_vlan_offload_set(struct rte_eth_dev *dev, int mask);
 
 struct axgbe_xstats {
 	char name[RTE_ETH_XSTATS_NAME_SIZE];
@@ -182,14 +164,7 @@ static const struct axgbe_xstats axgbe_xstats_strings[] = {
 
 /* The set of PCI devices this driver supports */
 #define AMD_PCI_VENDOR_ID       0x1022
-
-#define	Fam17h	0x17
-#define	Fam19h	0x19
-
-#define	CPUID_VENDOR_AuthenticAMD_ebx	0x68747541
-#define	CPUID_VENDOR_AuthenticAMD_ecx	0x444d4163
-#define	CPUID_VENDOR_AuthenticAMD_edx	0x69746e65
-
+#define AMD_PCI_RV_ROOT_COMPLEX_ID	0x15d0
 #define AMD_PCI_AXGBE_DEVICE_V2A 0x1458
 #define AMD_PCI_AXGBE_DEVICE_V2B 0x1459
 
@@ -209,7 +184,6 @@ static struct axgbe_version_data axgbe_v2a = {
 	.ecc_support			= 1,
 	.i2c_support			= 1,
 	.an_cdr_workaround		= 1,
-	.enable_rrc			= 1,
 };
 
 static struct axgbe_version_data axgbe_v2b = {
@@ -222,7 +196,6 @@ static struct axgbe_version_data axgbe_v2b = {
 	.ecc_support			= 1,
 	.i2c_support			= 1,
 	.an_cdr_workaround		= 1,
-	.enable_rrc			= 1,
 };
 
 static const struct rte_eth_desc_lim rx_desc_lim = {
@@ -242,7 +215,6 @@ static const struct eth_dev_ops axgbe_eth_dev_ops = {
 	.dev_start            = axgbe_dev_start,
 	.dev_stop             = axgbe_dev_stop,
 	.dev_close            = axgbe_dev_close,
-	.dev_reset            = axgbe_dev_reset,
 	.promiscuous_enable   = axgbe_dev_promiscuous_enable,
 	.promiscuous_disable  = axgbe_dev_promiscuous_disable,
 	.allmulticast_enable  = axgbe_dev_allmulticast_enable,
@@ -278,9 +250,6 @@ static const struct eth_dev_ops axgbe_eth_dev_ops = {
 	.txq_info_get                 = axgbe_txq_info_get,
 	.dev_supported_ptypes_get     = axgbe_dev_supported_ptypes_get,
 	.mtu_set		= axgb_mtu_set,
-	.vlan_filter_set      = axgbe_vlan_filter_set,
-	.vlan_tpid_set        = axgbe_vlan_tpid_set,
-	.vlan_offload_set     = axgbe_vlan_offload_set,
 	.timesync_enable              = axgbe_timesync_enable,
 	.timesync_disable             = axgbe_timesync_disable,
 	.timesync_read_rx_timestamp   = axgbe_timesync_read_rx_timestamp,
@@ -288,7 +257,6 @@ static const struct eth_dev_ops axgbe_eth_dev_ops = {
 	.timesync_adjust_time         = axgbe_timesync_adjust_time,
 	.timesync_read_time           = axgbe_timesync_read_time,
 	.timesync_write_time          = axgbe_timesync_write_time,
-	.fw_version_get			= axgbe_dev_fw_version_get,
 };
 
 static int axgbe_phy_reset(struct axgbe_port *pdata)
@@ -305,7 +273,7 @@ static int axgbe_phy_reset(struct axgbe_port *pdata)
  * @param handle
  *  Pointer to interrupt handle.
  * @param param
- *  The address of parameter (struct rte_eth_dev *) registered before.
+ *  The address of parameter (struct rte_eth_dev *) regsitered before.
  *
  * @return
  *  void
@@ -320,21 +288,21 @@ axgbe_dev_interrupt_handler(void *param)
 	pdata->phy_if.an_isr(pdata);
 	/*DMA related interrupts*/
 	dma_isr = AXGMAC_IOREAD(pdata, DMA_ISR);
-	PMD_DRV_LOG_LINE(DEBUG, "DMA_ISR=%#010x", dma_isr);
+	PMD_DRV_LOG(DEBUG, "DMA_ISR=%#010x\n", dma_isr);
 	if (dma_isr) {
 		if (dma_isr & 1) {
 			dma_ch_isr =
 				AXGMAC_DMA_IOREAD((struct axgbe_rx_queue *)
 						  pdata->rx_queues[0],
 						  DMA_CH_SR);
-			PMD_DRV_LOG_LINE(DEBUG, "DMA_CH0_ISR=%#010x", dma_ch_isr);
+			PMD_DRV_LOG(DEBUG, "DMA_CH0_ISR=%#010x\n", dma_ch_isr);
 			AXGMAC_DMA_IOWRITE((struct axgbe_rx_queue *)
 					   pdata->rx_queues[0],
 					   DMA_CH_SR, dma_ch_isr);
 		}
 	}
 	/* Unmask interrupts since disabled after generation */
-	rte_intr_ack(pdata->pci_dev->intr_handle);
+	rte_intr_ack(&pdata->pci_dev->intr_handle);
 }
 
 /*
@@ -347,7 +315,7 @@ axgbe_dev_configure(struct rte_eth_dev *dev)
 	struct axgbe_port *pdata =  dev->data->dev_private;
 	/* Checksum offload to hardware */
 	pdata->rx_csum_enable = dev->data->dev_conf.rxmode.offloads &
-				RTE_ETH_RX_OFFLOAD_CHECKSUM;
+				DEV_RX_OFFLOAD_CHECKSUM;
 	return 0;
 }
 
@@ -356,9 +324,9 @@ axgbe_dev_rx_mq_config(struct rte_eth_dev *dev)
 {
 	struct axgbe_port *pdata = dev->data->dev_private;
 
-	if (dev->data->dev_conf.rxmode.mq_mode == RTE_ETH_MQ_RX_RSS)
+	if (dev->data->dev_conf.rxmode.mq_mode == ETH_MQ_RX_RSS)
 		pdata->rss_enable = 1;
-	else if (dev->data->dev_conf.rxmode.mq_mode == RTE_ETH_MQ_RX_NONE)
+	else if (dev->data->dev_conf.rxmode.mq_mode == ETH_MQ_RX_NONE)
 		pdata->rss_enable = 0;
 	else
 		return  -1;
@@ -369,8 +337,9 @@ static int
 axgbe_dev_start(struct rte_eth_dev *dev)
 {
 	struct axgbe_port *pdata = dev->data->dev_private;
-	uint16_t i;
 	int ret;
+	struct rte_eth_dev_data *dev_data = dev->data;
+	uint16_t max_pkt_len = dev_data->dev_conf.rxmode.max_rx_pkt_len;
 
 	dev->dev_ops = &axgbe_eth_dev_ops;
 
@@ -379,22 +348,22 @@ axgbe_dev_start(struct rte_eth_dev *dev)
 	/* Multiqueue RSS */
 	ret = axgbe_dev_rx_mq_config(dev);
 	if (ret) {
-		PMD_DRV_LOG_LINE(ERR, "Unable to config RX MQ");
+		PMD_DRV_LOG(ERR, "Unable to config RX MQ\n");
 		return ret;
 	}
 	ret = axgbe_phy_reset(pdata);
 	if (ret) {
-		PMD_DRV_LOG_LINE(ERR, "phy reset failed");
+		PMD_DRV_LOG(ERR, "phy reset failed\n");
 		return ret;
 	}
 	ret = pdata->hw_if.init(pdata);
 	if (ret) {
-		PMD_DRV_LOG_LINE(ERR, "dev_init failed");
+		PMD_DRV_LOG(ERR, "dev_init failed\n");
 		return ret;
 	}
 
 	/* enable uio/vfio intr/eventfd mapping */
-	rte_intr_enable(pdata->pci_dev->intr_handle);
+	rte_intr_enable(&pdata->pci_dev->intr_handle);
 
 	/* phy start*/
 	pdata->phy_if.phy_start(pdata);
@@ -403,14 +372,15 @@ axgbe_dev_start(struct rte_eth_dev *dev)
 
 	rte_bit_relaxed_clear32(AXGBE_STOPPED, &pdata->dev_state);
 	rte_bit_relaxed_clear32(AXGBE_DOWN, &pdata->dev_state);
+	if ((dev_data->dev_conf.rxmode.offloads & DEV_RX_OFFLOAD_SCATTER) ||
+				max_pkt_len > pdata->rx_buf_size)
+		dev_data->scattered_rx = 1;
 
-	axgbe_set_rx_function(dev);
-	axgbe_set_tx_function(dev);
-
-	for (i = 0; i < dev->data->nb_rx_queues; i++)
-		dev->data->rx_queue_state[i] = RTE_ETH_QUEUE_STATE_STARTED;
-	for (i = 0; i < dev->data->nb_tx_queues; i++)
-		dev->data->tx_queue_state[i] = RTE_ETH_QUEUE_STATE_STARTED;
+	/*  Scatter Rx handling */
+	if (dev_data->scattered_rx)
+		dev->rx_pkt_burst = &eth_axgbe_recv_scattered_pkts;
+	else
+		dev->rx_pkt_burst = &axgbe_recv_pkts;
 
 	return 0;
 }
@@ -423,7 +393,7 @@ axgbe_dev_stop(struct rte_eth_dev *dev)
 
 	PMD_INIT_FUNC_TRACE();
 
-	rte_intr_disable(pdata->pci_dev->intr_handle);
+	rte_intr_disable(&pdata->pci_dev->intr_handle);
 
 	if (rte_bit_relaxed_get32(AXGBE_STOPPED, &pdata->dev_state))
 		return 0;
@@ -511,7 +481,7 @@ axgbe_dev_mac_addr_add(struct rte_eth_dev *dev, struct rte_ether_addr *mac_addr,
 	struct axgbe_hw_features *hw_feat = &pdata->hw_feat;
 
 	if (index > hw_feat->addn_mac) {
-		PMD_DRV_LOG_LINE(ERR, "Invalid Index %d", index);
+		PMD_DRV_LOG(ERR, "Invalid Index %d\n", index);
 		return -EINVAL;
 	}
 	axgbe_set_mac_addn_addr(pdata, (u8 *)mac_addr, index);
@@ -528,18 +498,18 @@ axgbe_dev_rss_reta_update(struct rte_eth_dev *dev,
 	int ret;
 
 	if (!pdata->rss_enable) {
-		PMD_DRV_LOG_LINE(ERR, "RSS not enabled");
+		PMD_DRV_LOG(ERR, "RSS not enabled\n");
 		return -ENOTSUP;
 	}
 
 	if (reta_size == 0 || reta_size > AXGBE_RSS_MAX_TABLE_SIZE) {
-		PMD_DRV_LOG_LINE(ERR, "reta_size %d is not supported", reta_size);
+		PMD_DRV_LOG(ERR, "reta_size %d is not supported\n", reta_size);
 		return -EINVAL;
 	}
 
 	for (i = 0; i < reta_size; i++) {
-		idx = i / RTE_ETH_RETA_GROUP_SIZE;
-		shift = i % RTE_ETH_RETA_GROUP_SIZE;
+		idx = i / RTE_RETA_GROUP_SIZE;
+		shift = i % RTE_RETA_GROUP_SIZE;
 		if ((reta_conf[idx].mask & (1ULL << shift)) == 0)
 			continue;
 		pdata->rss_table[i] = reta_conf[idx].reta[shift];
@@ -559,18 +529,18 @@ axgbe_dev_rss_reta_query(struct rte_eth_dev *dev,
 	unsigned int i, idx, shift;
 
 	if (!pdata->rss_enable) {
-		PMD_DRV_LOG_LINE(ERR, "RSS not enabled");
+		PMD_DRV_LOG(ERR, "RSS not enabled\n");
 		return -ENOTSUP;
 	}
 
 	if (reta_size == 0 || reta_size > AXGBE_RSS_MAX_TABLE_SIZE) {
-		PMD_DRV_LOG_LINE(ERR, "reta_size %d is not supported", reta_size);
+		PMD_DRV_LOG(ERR, "reta_size %d is not supported\n", reta_size);
 		return -EINVAL;
 	}
 
 	for (i = 0; i < reta_size; i++) {
-		idx = i / RTE_ETH_RETA_GROUP_SIZE;
-		shift = i % RTE_ETH_RETA_GROUP_SIZE;
+		idx = i / RTE_RETA_GROUP_SIZE;
+		shift = i % RTE_RETA_GROUP_SIZE;
 		if ((reta_conf[idx].mask & (1ULL << shift)) == 0)
 			continue;
 		reta_conf[idx].reta[shift] = pdata->rss_table[i];
@@ -586,12 +556,12 @@ axgbe_dev_rss_hash_update(struct rte_eth_dev *dev,
 	int ret;
 
 	if (!pdata->rss_enable) {
-		PMD_DRV_LOG_LINE(ERR, "RSS not enabled");
+		PMD_DRV_LOG(ERR, "RSS not enabled\n");
 		return -ENOTSUP;
 	}
 
 	if (rss_conf == NULL) {
-		PMD_DRV_LOG_LINE(ERR, "rss_conf value isn't valid");
+		PMD_DRV_LOG(ERR, "rss_conf value isn't valid\n");
 		return -EINVAL;
 	}
 
@@ -607,13 +577,13 @@ axgbe_dev_rss_hash_update(struct rte_eth_dev *dev,
 
 	pdata->rss_hf = rss_conf->rss_hf & AXGBE_RSS_OFFLOAD;
 
-	if (pdata->rss_hf & (RTE_ETH_RSS_IPV4 | RTE_ETH_RSS_IPV6))
+	if (pdata->rss_hf & (ETH_RSS_IPV4 | ETH_RSS_IPV6))
 		AXGMAC_SET_BITS(pdata->rss_options, MAC_RSSCR, IP2TE, 1);
 	if (pdata->rss_hf &
-	    (RTE_ETH_RSS_NONFRAG_IPV4_TCP | RTE_ETH_RSS_NONFRAG_IPV6_TCP))
+	    (ETH_RSS_NONFRAG_IPV4_TCP | ETH_RSS_NONFRAG_IPV6_TCP))
 		AXGMAC_SET_BITS(pdata->rss_options, MAC_RSSCR, TCP4TE, 1);
 	if (pdata->rss_hf &
-	    (RTE_ETH_RSS_NONFRAG_IPV4_UDP | RTE_ETH_RSS_NONFRAG_IPV6_UDP))
+	    (ETH_RSS_NONFRAG_IPV4_UDP | ETH_RSS_NONFRAG_IPV6_UDP))
 		AXGMAC_SET_BITS(pdata->rss_options, MAC_RSSCR, UDP4TE, 1);
 
 	/* Set the RSS options */
@@ -629,12 +599,12 @@ axgbe_dev_rss_hash_conf_get(struct rte_eth_dev *dev,
 	struct axgbe_port *pdata = dev->data->dev_private;
 
 	if (!pdata->rss_enable) {
-		PMD_DRV_LOG_LINE(ERR, "RSS not enabled");
+		PMD_DRV_LOG(ERR, "RSS not enabled\n");
 		return -ENOTSUP;
 	}
 
 	if (rss_conf == NULL) {
-		PMD_DRV_LOG_LINE(ERR, "rss_conf value isn't valid");
+		PMD_DRV_LOG(ERR, "rss_conf value isn't valid\n");
 		return -EINVAL;
 	}
 
@@ -648,20 +618,6 @@ axgbe_dev_rss_hash_conf_get(struct rte_eth_dev *dev,
 	return 0;
 }
 
-static int
-axgbe_dev_reset(struct rte_eth_dev *dev)
-{
-	int ret = 0;
-
-	ret = axgbe_dev_close(dev);
-	if (ret)
-		return ret;
-
-	ret = eth_axgbe_dev_init(dev);
-
-	return ret;
-}
-
 static void
 axgbe_dev_mac_addr_remove(struct rte_eth_dev *dev, uint32_t index)
 {
@@ -669,7 +625,7 @@ axgbe_dev_mac_addr_remove(struct rte_eth_dev *dev, uint32_t index)
 	struct axgbe_hw_features *hw_feat = &pdata->hw_feat;
 
 	if (index > hw_feat->addn_mac) {
-		PMD_DRV_LOG_LINE(ERR, "Invalid Index %d", index);
+		PMD_DRV_LOG(ERR, "Invalid Index %d\n", index);
 		return;
 	}
 	axgbe_set_mac_addn_addr(pdata, NULL, index);
@@ -686,7 +642,7 @@ axgbe_dev_set_mc_addr_list(struct rte_eth_dev *dev,
 	uint32_t i;
 
 	if (nb_mc_addr > hw_feat->addn_mac) {
-		PMD_DRV_LOG_LINE(ERR, "Invalid Index %d", nb_mc_addr);
+		PMD_DRV_LOG(ERR, "Invalid Index %d\n", nb_mc_addr);
 		return -EINVAL;
 	}
 
@@ -712,7 +668,7 @@ axgbe_dev_uc_hash_table_set(struct rte_eth_dev *dev,
 	struct axgbe_hw_features *hw_feat = &pdata->hw_feat;
 
 	if (!hw_feat->hash_table_size) {
-		PMD_DRV_LOG_LINE(ERR, "MAC Hash Table not supported");
+		PMD_DRV_LOG(ERR, "MAC Hash Table not supported\n");
 		return -ENOTSUP;
 	}
 
@@ -736,7 +692,7 @@ axgbe_dev_uc_all_hash_table_set(struct rte_eth_dev *dev, uint8_t add)
 	uint32_t index;
 
 	if (!hw_feat->hash_table_size) {
-		PMD_DRV_LOG_LINE(ERR, "MAC Hash Table not supported");
+		PMD_DRV_LOG(ERR, "MAC Hash Table not supported\n");
 		return -ENOTSUP;
 	}
 
@@ -746,7 +702,7 @@ axgbe_dev_uc_all_hash_table_set(struct rte_eth_dev *dev, uint8_t add)
 		else
 			pdata->uc_hash_table[index] = 0;
 
-		PMD_DRV_LOG_LINE(DEBUG, "%s MAC hash table at Index %#x",
+		PMD_DRV_LOG(DEBUG, "%s MAC hash table at Index %#x\n",
 			    add ? "set" : "clear", index);
 
 		AXGMAC_IOWRITE(pdata, MAC_HTR(index),
@@ -782,10 +738,10 @@ axgbe_dev_link_update(struct rte_eth_dev *dev,
 	link.link_status = pdata->phy_link;
 	link.link_speed = pdata->phy_speed;
 	link.link_autoneg = !(dev->data->dev_conf.link_speeds &
-			      RTE_ETH_LINK_SPEED_FIXED);
+			      ETH_LINK_SPEED_FIXED);
 	ret = rte_eth_linkstatus_set(dev, &link);
-	if (ret == 0)
-		PMD_DRV_LOG_LINE(ERR, "Link status changed");
+	if (ret == -1)
+		PMD_DRV_LOG(ERR, "No change in link status\n");
 
 	return ret;
 }
@@ -1026,18 +982,18 @@ axgbe_dev_xstats_get(struct rte_eth_dev *dev, struct rte_eth_xstat *stats,
 	struct axgbe_port *pdata = dev->data->dev_private;
 	unsigned int i;
 
-	if (n < AXGBE_XSTATS_COUNT)
-		return AXGBE_XSTATS_COUNT;
+	if (!stats)
+		return 0;
 
 	axgbe_read_mmc_stats(pdata);
 
-	for (i = 0; i < AXGBE_XSTATS_COUNT; i++) {
+	for (i = 0; i < n && i < AXGBE_XSTATS_COUNT; i++) {
 		stats[i].id = i;
 		stats[i].value = *(u64 *)((uint8_t *)&pdata->mmc_stats +
 				axgbe_xstats_strings[i].offset);
 	}
 
-	return AXGBE_XSTATS_COUNT;
+	return i;
 }
 
 static int
@@ -1085,7 +1041,7 @@ axgbe_dev_xstats_get_by_id(struct rte_eth_dev *dev, const uint64_t *ids,
 
 	for (i = 0; i < n; i++) {
 		if (ids[i] >= AXGBE_XSTATS_COUNT) {
-			PMD_DRV_LOG_LINE(ERR, "id value isn't valid");
+			PMD_DRV_LOG(ERR, "id value isn't valid\n");
 			return -1;
 		}
 		values[i] = values_copy[ids[i]];
@@ -1095,8 +1051,8 @@ axgbe_dev_xstats_get_by_id(struct rte_eth_dev *dev, const uint64_t *ids,
 
 static int
 axgbe_dev_xstats_get_names_by_id(struct rte_eth_dev *dev,
-				 const uint64_t *ids,
 				 struct rte_eth_xstat_name *xstats_names,
+				 const uint64_t *ids,
 				 unsigned int size)
 {
 	struct rte_eth_xstat_name xstats_names_copy[AXGBE_XSTATS_COUNT];
@@ -1109,7 +1065,7 @@ axgbe_dev_xstats_get_names_by_id(struct rte_eth_dev *dev,
 
 	for (i = 0; i < size; i++) {
 		if (ids[i] >= AXGBE_XSTATS_COUNT) {
-			PMD_DRV_LOG_LINE(ERR, "id value isn't valid");
+			PMD_DRV_LOG(ERR, "id value isn't valid\n");
 			return -1;
 		}
 		strcpy(xstats_names[i].name, xstats_names_copy[ids[i]].name);
@@ -1148,33 +1104,22 @@ axgbe_dev_stats_get(struct rte_eth_dev *dev,
 
 	for (i = 0; i < dev->data->nb_rx_queues; i++) {
 		rxq = dev->data->rx_queues[i];
-		if (rxq) {
-			stats->q_ipackets[i] = rxq->pkts;
-			stats->ipackets += rxq->pkts;
-			stats->q_ibytes[i] = rxq->bytes;
-			stats->ibytes += rxq->bytes;
-			stats->rx_nombuf += rxq->rx_mbuf_alloc_failed;
-			stats->q_errors[i] = rxq->errors
-				+ rxq->rx_mbuf_alloc_failed;
-			stats->ierrors += rxq->errors;
-		} else {
-			PMD_DRV_LOG_LINE(DEBUG, "Rx queue not setup for port %d",
-					dev->data->port_id);
-		}
+		stats->q_ipackets[i] = rxq->pkts;
+		stats->ipackets += rxq->pkts;
+		stats->q_ibytes[i] = rxq->bytes;
+		stats->ibytes += rxq->bytes;
+		stats->rx_nombuf += rxq->rx_mbuf_alloc_failed;
+		stats->q_errors[i] = rxq->errors + rxq->rx_mbuf_alloc_failed;
+		stats->ierrors += rxq->errors;
 	}
 
 	for (i = 0; i < dev->data->nb_tx_queues; i++) {
 		txq = dev->data->tx_queues[i];
-		if (txq) {
-			stats->q_opackets[i] = txq->pkts;
-			stats->opackets += txq->pkts;
-			stats->q_obytes[i] = txq->bytes;
-			stats->obytes += txq->bytes;
-			stats->oerrors += txq->errors;
-		} else {
-			PMD_DRV_LOG_LINE(DEBUG, "Tx queue not setup for port %d",
-					dev->data->port_id);
-		}
+		stats->q_opackets[i] = txq->pkts;
+		stats->opackets += txq->pkts;
+		stats->q_obytes[i] = txq->bytes;
+		stats->obytes += txq->bytes;
+		stats->oerrors += txq->errors;
 	}
 
 	return 0;
@@ -1189,26 +1134,16 @@ axgbe_dev_stats_reset(struct rte_eth_dev *dev)
 
 	for (i = 0; i < dev->data->nb_rx_queues; i++) {
 		rxq = dev->data->rx_queues[i];
-		if (rxq) {
-			rxq->pkts = 0;
-			rxq->bytes = 0;
-			rxq->errors = 0;
-			rxq->rx_mbuf_alloc_failed = 0;
-		} else {
-			PMD_DRV_LOG_LINE(DEBUG, "Rx queue not setup for port %d",
-					dev->data->port_id);
-		}
+		rxq->pkts = 0;
+		rxq->bytes = 0;
+		rxq->errors = 0;
+		rxq->rx_mbuf_alloc_failed = 0;
 	}
 	for (i = 0; i < dev->data->nb_tx_queues; i++) {
 		txq = dev->data->tx_queues[i];
-		if (txq) {
-			txq->pkts = 0;
-			txq->bytes = 0;
-			txq->errors = 0;
-		} else {
-			PMD_DRV_LOG_LINE(DEBUG, "Tx queue not setup for port %d",
-					dev->data->port_id);
-		}
+		txq->pkts = 0;
+		txq->bytes = 0;
+		txq->errors = 0;
 	}
 
 	return 0;
@@ -1225,25 +1160,20 @@ axgbe_dev_info_get(struct rte_eth_dev *dev, struct rte_eth_dev_info *dev_info)
 	dev_info->max_rx_pktlen = AXGBE_RX_MAX_BUF_SIZE;
 	dev_info->max_mac_addrs = pdata->hw_feat.addn_mac + 1;
 	dev_info->max_hash_mac_addrs = pdata->hw_feat.hash_table_size;
-	dev_info->speed_capa = RTE_ETH_LINK_SPEED_10G;
+	dev_info->speed_capa =  ETH_LINK_SPEED_10G;
 
 	dev_info->rx_offload_capa =
-		RTE_ETH_RX_OFFLOAD_VLAN_STRIP |
-		RTE_ETH_RX_OFFLOAD_VLAN_FILTER |
-		RTE_ETH_RX_OFFLOAD_VLAN_EXTEND |
-		RTE_ETH_RX_OFFLOAD_IPV4_CKSUM |
-		RTE_ETH_RX_OFFLOAD_UDP_CKSUM  |
-		RTE_ETH_RX_OFFLOAD_TCP_CKSUM  |
-		RTE_ETH_RX_OFFLOAD_SCATTER	  |
-		RTE_ETH_RX_OFFLOAD_KEEP_CRC;
+		DEV_RX_OFFLOAD_IPV4_CKSUM |
+		DEV_RX_OFFLOAD_UDP_CKSUM  |
+		DEV_RX_OFFLOAD_TCP_CKSUM  |
+		DEV_RX_OFFLOAD_JUMBO_FRAME	|
+		DEV_RX_OFFLOAD_SCATTER	  |
+		DEV_RX_OFFLOAD_KEEP_CRC;
 
 	dev_info->tx_offload_capa =
-		RTE_ETH_TX_OFFLOAD_VLAN_INSERT |
-		RTE_ETH_TX_OFFLOAD_QINQ_INSERT |
-		RTE_ETH_TX_OFFLOAD_IPV4_CKSUM  |
-		RTE_ETH_TX_OFFLOAD_MULTI_SEGS  |
-		RTE_ETH_TX_OFFLOAD_UDP_CKSUM   |
-		RTE_ETH_TX_OFFLOAD_TCP_CKSUM;
+		DEV_TX_OFFLOAD_IPV4_CKSUM  |
+		DEV_TX_OFFLOAD_UDP_CKSUM   |
+		DEV_TX_OFFLOAD_TCP_CKSUM;
 
 	if (pdata->hw_feat.rss) {
 		dev_info->flow_type_rss_offloads = AXGBE_RSS_OFFLOAD;
@@ -1280,13 +1210,13 @@ axgbe_flow_ctrl_get(struct rte_eth_dev *dev, struct rte_eth_fc_conf *fc_conf)
 	fc.autoneg = pdata->pause_autoneg;
 
 	if (pdata->rx_pause && pdata->tx_pause)
-		fc.mode = RTE_ETH_FC_FULL;
+		fc.mode = RTE_FC_FULL;
 	else if (pdata->rx_pause)
-		fc.mode = RTE_ETH_FC_RX_PAUSE;
+		fc.mode = RTE_FC_RX_PAUSE;
 	else if (pdata->tx_pause)
-		fc.mode = RTE_ETH_FC_TX_PAUSE;
+		fc.mode = RTE_FC_TX_PAUSE;
 	else
-		fc.mode = RTE_ETH_FC_NONE;
+		fc.mode = RTE_FC_NONE;
 
 	fc_conf->high_water =  (1024 + (fc.low_water[0] << 9)) / 1024;
 	fc_conf->low_water =  (1024 + (fc.high_water[0] << 9)) / 1024;
@@ -1316,13 +1246,13 @@ axgbe_flow_ctrl_set(struct rte_eth_dev *dev, struct rte_eth_fc_conf *fc_conf)
 	AXGMAC_IOWRITE(pdata, reg, reg_val);
 	fc.mode = fc_conf->mode;
 
-	if (fc.mode == RTE_ETH_FC_FULL) {
+	if (fc.mode == RTE_FC_FULL) {
 		pdata->tx_pause = 1;
 		pdata->rx_pause = 1;
-	} else if (fc.mode == RTE_ETH_FC_RX_PAUSE) {
+	} else if (fc.mode == RTE_FC_RX_PAUSE) {
 		pdata->tx_pause = 0;
 		pdata->rx_pause = 1;
-	} else if (fc.mode == RTE_ETH_FC_TX_PAUSE) {
+	} else if (fc.mode == RTE_FC_TX_PAUSE) {
 		pdata->tx_pause = 1;
 		pdata->rx_pause = 0;
 	} else {
@@ -1354,7 +1284,7 @@ axgbe_priority_flow_ctrl_set(struct rte_eth_dev *dev,
 	tc_num = pdata->pfc_map[pfc_conf->priority];
 
 	if (pfc_conf->priority >= pdata->hw_feat.tc_cnt) {
-		PMD_INIT_LOG(ERR, "Max supported  traffic class: %d",
+		PMD_INIT_LOG(ERR, "Max supported  traffic class: %d\n",
 				pdata->hw_feat.tc_cnt);
 	return -EINVAL;
 	}
@@ -1404,15 +1334,15 @@ axgbe_priority_flow_ctrl_set(struct rte_eth_dev *dev,
 
 	fc.mode = pfc_conf->fc.mode;
 
-	if (fc.mode == RTE_ETH_FC_FULL) {
+	if (fc.mode == RTE_FC_FULL) {
 		pdata->tx_pause = 1;
 		pdata->rx_pause = 1;
 		AXGMAC_IOWRITE_BITS(pdata, MAC_RFCR, PFCE, 1);
-	} else if (fc.mode == RTE_ETH_FC_RX_PAUSE) {
+	} else if (fc.mode == RTE_FC_RX_PAUSE) {
 		pdata->tx_pause = 0;
 		pdata->rx_pause = 1;
 		AXGMAC_IOWRITE_BITS(pdata, MAC_RFCR, PFCE, 1);
-	} else if (fc.mode == RTE_ETH_FC_TX_PAUSE) {
+	} else if (fc.mode == RTE_FC_TX_PAUSE) {
 		pdata->tx_pause = 1;
 		pdata->rx_pause = 0;
 		AXGMAC_IOWRITE_BITS(pdata, MAC_RFCR, PFCE, 0);
@@ -1458,7 +1388,7 @@ axgbe_txq_info_get(struct rte_eth_dev *dev, uint16_t queue_id,
 	qinfo->conf.tx_free_thresh = txq->free_thresh;
 }
 const uint32_t *
-axgbe_dev_supported_ptypes_get(struct rte_eth_dev *dev, size_t *no_of_elements)
+axgbe_dev_supported_ptypes_get(struct rte_eth_dev *dev)
 {
 	static const uint32_t ptypes[] = {
 		RTE_PTYPE_L2_ETHER,
@@ -1485,29 +1415,41 @@ axgbe_dev_supported_ptypes_get(struct rte_eth_dev *dev, size_t *no_of_elements)
 		RTE_PTYPE_INNER_L4_SCTP,
 		RTE_PTYPE_INNER_L4_TCP,
 		RTE_PTYPE_INNER_L4_UDP,
+		RTE_PTYPE_UNKNOWN
 	};
 
-	if (dev->rx_pkt_burst == axgbe_recv_pkts) {
-		*no_of_elements = RTE_DIM(ptypes);
+	if (dev->rx_pkt_burst == axgbe_recv_pkts)
 		return ptypes;
-	}
 	return NULL;
 }
 
 static int axgb_mtu_set(struct rte_eth_dev *dev, uint16_t mtu)
 {
+	struct rte_eth_dev_info dev_info;
 	struct axgbe_port *pdata = dev->data->dev_private;
-	unsigned int val;
-
+	uint32_t frame_size = mtu + RTE_ETHER_HDR_LEN + RTE_ETHER_CRC_LEN;
+	unsigned int val = 0;
+	axgbe_dev_info_get(dev, &dev_info);
+	/* check that mtu is within the allowed range */
+	if (mtu < RTE_ETHER_MIN_MTU || frame_size > dev_info.max_rx_pktlen)
+		return -EINVAL;
 	/* mtu setting is forbidden if port is start */
 	if (dev->data->dev_started) {
-		PMD_DRV_LOG_LINE(ERR, "port %d must be stopped before configuration",
+		PMD_DRV_LOG(ERR, "port %d must be stopped before configuration",
 				dev->data->port_id);
 		return -EBUSY;
 	}
-	val = mtu > RTE_ETHER_MTU ? 1 : 0;
+	if (frame_size > RTE_ETHER_MAX_LEN) {
+		dev->data->dev_conf.rxmode.offloads |=
+			DEV_RX_OFFLOAD_JUMBO_FRAME;
+		val = 1;
+	} else {
+		dev->data->dev_conf.rxmode.offloads &=
+			~DEV_RX_OFFLOAD_JUMBO_FRAME;
+		val = 0;
+	}
 	AXGMAC_IOWRITE_BITS(pdata, MAC_RCR, JE, val);
-
+	dev->data->dev_conf.rxmode.max_rx_pkt_len = frame_size;
 	return 0;
 }
 
@@ -1625,7 +1567,7 @@ axgbe_timesync_write_time(struct rte_eth_dev *dev,
 	while (--count && AXGMAC_IOREAD_BITS(pdata, MAC_TSCR, TSUPDT))
 		rte_delay_ms(1);
 	if (!count)
-		PMD_DRV_LOG_LINE(ERR, "Timed out update timestamp");
+		PMD_DRV_LOG(ERR, "Timed out update timestamp\n");
 	return 0;
 }
 
@@ -1642,7 +1584,7 @@ axgbe_update_tstamp_addend(struct axgbe_port *pdata,
 	while (--count && AXGMAC_IOREAD_BITS(pdata, MAC_TSCR, TSADDREG))
 		rte_delay_ms(1);
 	if (!count)
-		PMD_DRV_LOG_LINE(ERR, "Timed out updating timestamp addend register");
+		PMD_DRV_LOG(ERR, "Timed out updating timestamp addend register\n");
 }
 
 static void
@@ -1662,7 +1604,7 @@ axgbe_set_tstamp_time(struct axgbe_port *pdata, unsigned int sec,
 	while (--count && AXGMAC_IOREAD_BITS(pdata, MAC_TSCR, TSINIT))
 		rte_delay_ms(1);
 	if (!count)
-		PMD_DRV_LOG_LINE(ERR, "Timed out initializing timestamp");
+		PMD_DRV_LOG(ERR, "Timed out initializing timestamp\n");
 }
 
 static int
@@ -1697,7 +1639,7 @@ axgbe_timesync_enable(struct rte_eth_dev *dev)
 
 	/* Exit if timestamping is not enabled */
 	if (!AXGMAC_GET_BITS(mac_tscr, MAC_TSCR, TSENA)) {
-		PMD_DRV_LOG_LINE(ERR, "Exiting as timestamp is not enabled");
+		PMD_DRV_LOG(ERR, "Exiting as timestamp is not enabled\n");
 		return 0;
 	}
 
@@ -1721,7 +1663,7 @@ axgbe_timesync_enable(struct rte_eth_dev *dev)
 	pdata->systime_tc.cc_shift = 0;
 	pdata->systime_tc.nsec_mask = 0;
 
-	PMD_DRV_LOG_LINE(DEBUG, "Initializing system time counter with realtime");
+	PMD_DRV_LOG(DEBUG, "Initializing system time counter with realtime\n");
 
 	/* Updating the counter once with clock real time */
 	clock_gettime(CLOCK_REALTIME, &timestamp);
@@ -1736,7 +1678,6 @@ axgbe_timesync_disable(struct rte_eth_dev *dev)
 {
 	struct axgbe_port *pdata = dev->data->dev_private;
 	unsigned int mac_tscr = 0;
-	unsigned int value = 0;
 
 	/*disable timestamp for all pkts*/
 	AXGMAC_SET_BITS(mac_tscr, MAC_TSCR, TSENALL, 0);
@@ -1746,11 +1687,6 @@ axgbe_timesync_disable(struct rte_eth_dev *dev)
 	AXGMAC_SET_BITS(mac_tscr, MAC_TSCR, TSCFUPDT, 0);
 	/*disable time stamp*/
 	AXGMAC_SET_BITS(mac_tscr, MAC_TSCR, TSENA, 0);
-
-	value = AXGMAC_IOREAD(pdata, MAC_TSCR);
-	value |= mac_tscr;
-	AXGMAC_IOWRITE(pdata, MAC_TSCR, value);
-
 	return 0;
 }
 
@@ -1780,8 +1716,8 @@ axgbe_timesync_read_rx_timestamp(struct rte_eth_dev *dev,
 			if (nsec != 0xffffffffffffffffULL) {
 				if (pmt == 0x01)
 					*timestamp = rte_ns_to_timespec(nsec);
-				PMD_DRV_LOG_LINE(DEBUG,
-					"flags = 0x%x nsec = %"PRIu64,
+				PMD_DRV_LOG(DEBUG,
+					"flags = 0x%x nsec = %"PRIu64"\n",
 					flags, nsec);
 			}
 		}
@@ -1808,175 +1744,26 @@ axgbe_timesync_read_tx_timestamp(struct rte_eth_dev *dev,
 		tx_snr = AXGMAC_IOREAD(pdata, MAC_TXSNR);
 	}
 	if (AXGMAC_GET_BITS(tx_snr, MAC_TXSNR, TXTSSTSMIS)) {
-		PMD_DRV_LOG_LINE(DEBUG, "Waiting for TXTSSTSMIS");
+		PMD_DRV_LOG(DEBUG, "Waiting for TXTSSTSMIS\n");
 		return 0;
 	}
 	nsec = tx_ssr;
 	nsec *= NSEC_PER_SEC;
 	nsec += tx_snr;
-	PMD_DRV_LOG_LINE(DEBUG, "nsec = %"PRIu64" tx_ssr = %d tx_snr = %d",
+	PMD_DRV_LOG(DEBUG, "nsec = %"PRIu64" tx_ssr = %d tx_snr = %d\n",
 			nsec, tx_ssr, tx_snr);
 	*timestamp = rte_ns_to_timespec(nsec);
 	return 0;
 }
 
-static int
-axgbe_vlan_filter_set(struct rte_eth_dev *dev, uint16_t vid, int on)
-{
-	struct axgbe_port *pdata = dev->data->dev_private;
-	unsigned long vid_bit, vid_idx;
-
-	vid_bit = VLAN_TABLE_BIT(vid);
-	vid_idx = VLAN_TABLE_IDX(vid);
-
-	if (on) {
-		PMD_DRV_LOG_LINE(DEBUG, "Set VLAN vid=%d for device = %s",
-			    vid, pdata->eth_dev->device->name);
-		pdata->active_vlans[vid_idx] |= vid_bit;
-	} else {
-		PMD_DRV_LOG_LINE(DEBUG, "Reset VLAN vid=%d for device = %s",
-			    vid, pdata->eth_dev->device->name);
-		pdata->active_vlans[vid_idx] &= ~vid_bit;
-	}
-	pdata->hw_if.update_vlan_hash_table(pdata);
-	return 0;
-}
-
-static int
-axgbe_vlan_tpid_set(struct rte_eth_dev *dev,
-		    enum rte_vlan_type vlan_type,
-		    uint16_t tpid)
-{
-	struct axgbe_port *pdata = dev->data->dev_private;
-	uint32_t reg = 0;
-	uint32_t qinq = 0;
-
-	qinq = AXGMAC_IOREAD_BITS(pdata, MAC_VLANTR, EDVLP);
-	PMD_DRV_LOG_LINE(DEBUG, "EDVLP: qinq = 0x%x", qinq);
-
-	switch (vlan_type) {
-	case RTE_ETH_VLAN_TYPE_INNER:
-		PMD_DRV_LOG_LINE(DEBUG, "RTE_ETH_VLAN_TYPE_INNER");
-		if (qinq) {
-			if (tpid != 0x8100 && tpid != 0x88a8)
-				PMD_DRV_LOG_LINE(ERR,
-					    "tag supported 0x8100/0x88A8");
-			PMD_DRV_LOG_LINE(DEBUG, "qinq with inner tag");
-
-			/*Enable Inner VLAN Tag */
-			AXGMAC_IOWRITE_BITS(pdata, MAC_VLANTR, ERIVLT, 1);
-			reg = AXGMAC_IOREAD_BITS(pdata, MAC_VLANTR, ERIVLT);
-			PMD_DRV_LOG_LINE(DEBUG, "bit ERIVLT = 0x%x", reg);
-
-		} else {
-			PMD_DRV_LOG_LINE(ERR,
-				    "Inner type not supported in single tag");
-		}
-		break;
-	case RTE_ETH_VLAN_TYPE_OUTER:
-		PMD_DRV_LOG_LINE(DEBUG, "RTE_ETH_VLAN_TYPE_OUTER");
-		if (qinq) {
-			PMD_DRV_LOG_LINE(DEBUG, "double tagging is enabled");
-			/*Enable outer VLAN tag*/
-			AXGMAC_IOWRITE_BITS(pdata, MAC_VLANTR, ERIVLT, 0);
-			reg = AXGMAC_IOREAD_BITS(pdata, MAC_VLANTR, ERIVLT);
-			PMD_DRV_LOG_LINE(DEBUG, "bit ERIVLT = 0x%x", reg);
-
-			AXGMAC_IOWRITE_BITS(pdata, MAC_VLANIR, CSVL, 1);
-			reg = AXGMAC_IOREAD_BITS(pdata, MAC_VLANIR, CSVL);
-			PMD_DRV_LOG_LINE(DEBUG, "bit CSVL = 0x%x", reg);
-		} else {
-			if (tpid != 0x8100 && tpid != 0x88a8)
-				PMD_DRV_LOG_LINE(ERR,
-					    "tag supported 0x8100/0x88A8");
-		}
-		break;
-	case RTE_ETH_VLAN_TYPE_MAX:
-		PMD_DRV_LOG_LINE(ERR, "RTE_ETH_VLAN_TYPE_MAX");
-		break;
-	case RTE_ETH_VLAN_TYPE_UNKNOWN:
-		PMD_DRV_LOG_LINE(ERR, "RTE_ETH_VLAN_TYPE_UNKNOWN");
-		break;
-	}
-	return 0;
-}
-
-static void axgbe_vlan_extend_enable(struct axgbe_port *pdata)
-{
-	int qinq = 0;
-
-	AXGMAC_IOWRITE_BITS(pdata, MAC_VLANTR, EDVLP, 1);
-	qinq = AXGMAC_IOREAD_BITS(pdata, MAC_VLANTR, EDVLP);
-	PMD_DRV_LOG_LINE(DEBUG, "vlan double tag enabled EDVLP:qinq=0x%x", qinq);
-}
-
-static void axgbe_vlan_extend_disable(struct axgbe_port *pdata)
-{
-	int qinq = 0;
-
-	AXGMAC_IOWRITE_BITS(pdata, MAC_VLANTR, EDVLP, 0);
-	qinq = AXGMAC_IOREAD_BITS(pdata, MAC_VLANTR, EDVLP);
-	PMD_DRV_LOG_LINE(DEBUG, "vlan double tag disable EDVLP:qinq=0x%x", qinq);
-}
-
-static int
-axgbe_vlan_offload_set(struct rte_eth_dev *dev, int mask)
-{
-	struct rte_eth_rxmode *rxmode = &dev->data->dev_conf.rxmode;
-	struct axgbe_port *pdata = dev->data->dev_private;
-
-	/* Indicate that VLAN Tx CTAGs come from context descriptors */
-	AXGMAC_IOWRITE_BITS(pdata, MAC_VLANIR, CSVL, 0);
-	AXGMAC_IOWRITE_BITS(pdata, MAC_VLANIR, VLTI, 1);
-
-	if (mask & RTE_ETH_VLAN_STRIP_MASK) {
-		if (rxmode->offloads & RTE_ETH_RX_OFFLOAD_VLAN_STRIP) {
-			PMD_DRV_LOG_LINE(DEBUG, "Strip ON for device = %s",
-				    pdata->eth_dev->device->name);
-			pdata->hw_if.enable_rx_vlan_stripping(pdata);
-		} else {
-			PMD_DRV_LOG_LINE(DEBUG, "Strip OFF for device = %s",
-				    pdata->eth_dev->device->name);
-			pdata->hw_if.disable_rx_vlan_stripping(pdata);
-		}
-	}
-	if (mask & RTE_ETH_VLAN_FILTER_MASK) {
-		if (rxmode->offloads & RTE_ETH_RX_OFFLOAD_VLAN_FILTER) {
-			PMD_DRV_LOG_LINE(DEBUG, "Filter ON for device = %s",
-				    pdata->eth_dev->device->name);
-			pdata->hw_if.enable_rx_vlan_filtering(pdata);
-		} else {
-			PMD_DRV_LOG_LINE(DEBUG, "Filter OFF for device = %s",
-				    pdata->eth_dev->device->name);
-			pdata->hw_if.disable_rx_vlan_filtering(pdata);
-		}
-	}
-	if (mask & RTE_ETH_VLAN_EXTEND_MASK) {
-		if (rxmode->offloads & RTE_ETH_RX_OFFLOAD_VLAN_EXTEND) {
-			PMD_DRV_LOG_LINE(DEBUG, "enabling vlan extended mode");
-			axgbe_vlan_extend_enable(pdata);
-			/* Set global registers with default ethertype*/
-			axgbe_vlan_tpid_set(dev, RTE_ETH_VLAN_TYPE_OUTER,
-					    RTE_ETHER_TYPE_VLAN);
-			axgbe_vlan_tpid_set(dev, RTE_ETH_VLAN_TYPE_INNER,
-					    RTE_ETHER_TYPE_VLAN);
-		} else {
-			PMD_DRV_LOG_LINE(DEBUG, "disabling vlan extended mode");
-			axgbe_vlan_extend_disable(pdata);
-		}
-	}
-	return 0;
-}
-
 static void axgbe_get_all_hw_features(struct axgbe_port *pdata)
 {
-	unsigned int mac_hfr0, mac_hfr1, mac_hfr2, mac_hfr3;
+	unsigned int mac_hfr0, mac_hfr1, mac_hfr2;
 	struct axgbe_hw_features *hw_feat = &pdata->hw_feat;
 
 	mac_hfr0 = AXGMAC_IOREAD(pdata, MAC_HWF0R);
 	mac_hfr1 = AXGMAC_IOREAD(pdata, MAC_HWF1R);
 	mac_hfr2 = AXGMAC_IOREAD(pdata, MAC_HWF2R);
-	mac_hfr3 = AXGMAC_IOREAD(pdata, MAC_HWF3R);
 
 	memset(hw_feat, 0, sizeof(*hw_feat));
 
@@ -2026,12 +1813,6 @@ static void axgbe_get_all_hw_features(struct axgbe_port *pdata)
 	hw_feat->pps_out_num  = AXGMAC_GET_BITS(mac_hfr2, MAC_HWF2R, PPSOUTNUM);
 	hw_feat->aux_snap_num = AXGMAC_GET_BITS(mac_hfr2, MAC_HWF2R,
 						AUXSNAPNUM);
-
-	/* Hardware feature register 3 */
-	hw_feat->tx_q_vlan_tag_ins  = AXGMAC_GET_BITS(mac_hfr3,
-						      MAC_HWF3R, CBTISEL);
-	hw_feat->no_of_vlan_extn    = AXGMAC_GET_BITS(mac_hfr3,
-						      MAC_HWF3R, NRVF);
 
 	/* Translate the Hash Table size into actual number */
 	switch (hw_feat->hash_table_size) {
@@ -2142,43 +1923,28 @@ static void axgbe_default_config(struct axgbe_port *pdata)
 	pdata->power_down = 0;
 }
 
-/* Used in dev_start by primary process and then
- * in dev_init by secondary process when attaching to an existing ethdev.
- */
-void
-axgbe_set_tx_function(struct rte_eth_dev *dev)
+static int
+pci_device_cmp(const struct rte_device *dev, const void *_pci_id)
 {
-	struct axgbe_port *pdata = dev->data->dev_private;
+	const struct rte_pci_device *pdev = RTE_DEV_TO_PCI_CONST(dev);
+	const struct rte_pci_id *pcid = _pci_id;
 
-	dev->tx_pkt_burst = &axgbe_xmit_pkts;
-
-	if (pdata->multi_segs_tx)
-		dev->tx_pkt_burst = &axgbe_xmit_pkts_seg;
-#ifdef RTE_ARCH_X86
-	struct axgbe_tx_queue *txq = dev->data->tx_queues[0];
-	if (!txq->vector_disable &&
-			rte_vect_get_max_simd_bitwidth() >= RTE_VECT_SIMD_128)
-		dev->tx_pkt_burst = &axgbe_xmit_pkts_vec;
-#endif
+	if (pdev->id.vendor_id == AMD_PCI_VENDOR_ID &&
+			pdev->id.device_id == pcid->device_id)
+		return 0;
+	return 1;
 }
 
-void
-axgbe_set_rx_function(struct rte_eth_dev *dev)
+static bool
+pci_search_device(int device_id)
 {
-	struct rte_eth_dev_data *dev_data = dev->data;
-	uint16_t max_pkt_len;
-	struct axgbe_port *pdata;
+	struct rte_bus *pci_bus;
+	struct rte_pci_id dev_id;
 
-	pdata = dev->data->dev_private;
-	max_pkt_len = dev_data->mtu + RTE_ETHER_HDR_LEN + RTE_ETHER_CRC_LEN;
-	if ((dev_data->dev_conf.rxmode.offloads & RTE_ETH_RX_OFFLOAD_SCATTER) ||
-			max_pkt_len > pdata->rx_buf_size)
-		dev_data->scattered_rx = 1;
-	/*  Scatter Rx handling */
-	if (dev_data->scattered_rx)
-		dev->rx_pkt_burst = &eth_axgbe_recv_scattered_pkts;
-	else
-		dev->rx_pkt_burst = &axgbe_recv_pkts;
+	dev_id.device_id = device_id;
+	pci_bus = rte_bus_find_by_name("pci");
+	return (pci_bus != NULL) &&
+		(pci_bus->find_device(NULL, pci_device_cmp, &dev_id) != NULL);
 }
 
 /*
@@ -2194,26 +1960,17 @@ eth_axgbe_dev_init(struct rte_eth_dev *eth_dev)
 	uint32_t len;
 	int ret;
 
-	unsigned int eax = 0, ebx = 0, ecx = 0, edx = 0;
-	unsigned char cpu_family = 0, cpu_model = 0;
-
 	eth_dev->dev_ops = &axgbe_eth_dev_ops;
 
 	eth_dev->rx_descriptor_status = axgbe_dev_rx_descriptor_status;
 	eth_dev->tx_descriptor_status = axgbe_dev_tx_descriptor_status;
 
-	eth_dev->tx_pkt_burst = &axgbe_xmit_pkts;
-	eth_dev->rx_pkt_burst = &axgbe_recv_pkts;
-
 	/*
 	 * For secondary processes, we don't initialise any further as primary
 	 * has already done this work.
 	 */
-	if (rte_eal_process_type() != RTE_PROC_PRIMARY) {
-		axgbe_set_tx_function(eth_dev);
-		axgbe_set_rx_function(eth_dev);
+	if (rte_eal_process_type() != RTE_PROC_PRIMARY)
 		return 0;
-	}
 
 	eth_dev->data->dev_flags |= RTE_ETH_DEV_AUTOFILL_QUEUE_XSTATS;
 
@@ -2225,6 +1982,17 @@ eth_axgbe_dev_init(struct rte_eth_dev *eth_dev)
 
 	pci_dev = RTE_DEV_TO_PCI(eth_dev->device);
 	pdata->pci_dev = pci_dev;
+
+	/*
+	 * Use root complex device ID to differentiate RV AXGBE vs SNOWY AXGBE
+	 */
+	if (pci_search_device(AMD_PCI_RV_ROOT_COMPLEX_ID)) {
+		pdata->xpcs_window_def_reg = PCS_V2_RV_WINDOW_DEF;
+		pdata->xpcs_window_sel_reg = PCS_V2_RV_WINDOW_SELECT;
+	} else {
+		pdata->xpcs_window_def_reg = PCS_V2_WINDOW_DEF;
+		pdata->xpcs_window_sel_reg = PCS_V2_WINDOW_SELECT;
+	}
 
 	pdata->xgmac_regs =
 		(void *)pci_dev->mem_resource[AXGBE_AXGMAC_BAR].addr;
@@ -2239,61 +2007,6 @@ eth_axgbe_dev_init(struct rte_eth_dev *eth_dev)
 		pdata->vdata = &axgbe_v2a;
 	else
 		pdata->vdata = &axgbe_v2b;
-
-	/*
-	 * Use CPUID to get Family and model ID to identify the CPU
-	 */
-	__cpuid(0x0, eax, ebx, ecx, edx);
-
-	if (ebx == CPUID_VENDOR_AuthenticAMD_ebx &&
-		edx == CPUID_VENDOR_AuthenticAMD_edx &&
-		ecx == CPUID_VENDOR_AuthenticAMD_ecx) {
-		int unknown_cpu = 0;
-		eax = 0; ebx = 0; ecx = 0; edx = 0;
-
-		__cpuid(0x1, eax, ebx, ecx, edx);
-
-		cpu_family = ((GET_BITS(eax, 8, 4)) + (GET_BITS(eax, 20, 8)));
-		cpu_model = ((GET_BITS(eax, 4, 4)) | (((GET_BITS(eax, 16, 4)) << 4) & 0xF0));
-
-		switch (cpu_family) {
-		case Fam17h:
-		/* V1000/R1000 */
-		if (cpu_model >= 0x10 && cpu_model <= 0x1F) {
-			pdata->xpcs_window_def_reg = PCS_V2_RV_WINDOW_DEF;
-			pdata->xpcs_window_sel_reg = PCS_V2_RV_WINDOW_SELECT;
-		/* EPYC 3000 */
-		} else if (cpu_model >= 0x01 && cpu_model <= 0x0F) {
-			pdata->xpcs_window_def_reg = PCS_V2_WINDOW_DEF;
-			pdata->xpcs_window_sel_reg = PCS_V2_WINDOW_SELECT;
-		} else {
-			unknown_cpu = 1;
-		}
-		break;
-		case Fam19h:
-		/* V3000 (Yellow Carp) */
-		if (cpu_model >= 0x44 && cpu_model <= 0x47) {
-			pdata->xpcs_window_def_reg = PCS_V2_YC_WINDOW_DEF;
-			pdata->xpcs_window_sel_reg = PCS_V2_YC_WINDOW_SELECT;
-
-			/* Yellow Carp devices do not need cdr workaround */
-			pdata->vdata->an_cdr_workaround = 0;
-
-			/* Yellow Carp devices do not need rrc */
-			pdata->vdata->enable_rrc = 0;
-		} else {
-			unknown_cpu = 1;
-		}
-		break;
-		default:
-			unknown_cpu = 1;
-			break;
-		}
-		if (unknown_cpu) {
-			PMD_DRV_LOG_LINE(ERR, "Unknown CPU family, no supported axgbe device found");
-			return -ENODEV;
-		}
-	}
 
 	/* Configure the PCS indirect addressing support */
 	reg = XPCS32_IOREAD(pdata, pdata->xpcs_window_def_reg);
@@ -2356,35 +2069,30 @@ eth_axgbe_dev_init(struct rte_eth_dev *eth_dev)
 	pdata->arcache = AXGBE_DMA_OS_ARCACHE;
 	pdata->awcache = AXGBE_DMA_OS_AWCACHE;
 
-	/* Read the port property registers */
-	pdata->pp0 = XP_IOREAD(pdata, XP_PROP_0);
-	pdata->pp1 = XP_IOREAD(pdata, XP_PROP_1);
-	pdata->pp2 = XP_IOREAD(pdata, XP_PROP_2);
-	pdata->pp3 = XP_IOREAD(pdata, XP_PROP_3);
-	pdata->pp4 = XP_IOREAD(pdata, XP_PROP_4);
-
 	/* Set the maximum channels and queues */
-	pdata->tx_max_channel_count = XP_GET_BITS(pdata->pp1, XP_PROP_1, MAX_TX_DMA);
-	pdata->rx_max_channel_count = XP_GET_BITS(pdata->pp1, XP_PROP_1, MAX_RX_DMA);
-	pdata->tx_max_q_count = XP_GET_BITS(pdata->pp1, XP_PROP_1, MAX_TX_QUEUES);
-	pdata->rx_max_q_count = XP_GET_BITS(pdata->pp1, XP_PROP_1, MAX_RX_QUEUES);
+	reg = XP_IOREAD(pdata, XP_PROP_1);
+	pdata->tx_max_channel_count = XP_GET_BITS(reg, XP_PROP_1, MAX_TX_DMA);
+	pdata->rx_max_channel_count = XP_GET_BITS(reg, XP_PROP_1, MAX_RX_DMA);
+	pdata->tx_max_q_count = XP_GET_BITS(reg, XP_PROP_1, MAX_TX_QUEUES);
+	pdata->rx_max_q_count = XP_GET_BITS(reg, XP_PROP_1, MAX_RX_QUEUES);
 
 	/* Set the hardware channel and queue counts */
 	axgbe_set_counts(pdata);
 
 	/* Set the maximum fifo amounts */
-	pdata->tx_max_fifo_size = XP_GET_BITS(pdata->pp2, XP_PROP_2, TX_FIFO_SIZE);
+	reg = XP_IOREAD(pdata, XP_PROP_2);
+	pdata->tx_max_fifo_size = XP_GET_BITS(reg, XP_PROP_2, TX_FIFO_SIZE);
 	pdata->tx_max_fifo_size *= 16384;
 	pdata->tx_max_fifo_size = RTE_MIN(pdata->tx_max_fifo_size,
 					  pdata->vdata->tx_max_fifo_size);
-	pdata->rx_max_fifo_size = XP_GET_BITS(pdata->pp2, XP_PROP_2, RX_FIFO_SIZE);
+	pdata->rx_max_fifo_size = XP_GET_BITS(reg, XP_PROP_2, RX_FIFO_SIZE);
 	pdata->rx_max_fifo_size *= 16384;
 	pdata->rx_max_fifo_size = RTE_MIN(pdata->rx_max_fifo_size,
 					  pdata->vdata->rx_max_fifo_size);
 	/* Issue software reset to DMA */
 	ret = pdata->hw_if.exit(pdata);
 	if (ret)
-		PMD_DRV_LOG_LINE(ERR, "hw_if->exit EBUSY error");
+		PMD_DRV_LOG(ERR, "hw_if->exit EBUSY error\n");
 
 	/* Set default configuration data */
 	axgbe_default_config(pdata);
@@ -2397,10 +2105,10 @@ eth_axgbe_dev_init(struct rte_eth_dev *eth_dev)
 
 	pdata->tx_desc_count = AXGBE_MAX_RING_DESC;
 	pdata->rx_desc_count = AXGBE_MAX_RING_DESC;
-	rte_thread_mutex_init_shared(&pdata->xpcs_mutex);
-	rte_thread_mutex_init_shared(&pdata->i2c_mutex);
-	rte_thread_mutex_init_shared(&pdata->an_mutex);
-	rte_thread_mutex_init_shared(&pdata->phy_mutex);
+	pthread_mutex_init(&pdata->xpcs_mutex, NULL);
+	pthread_mutex_init(&pdata->i2c_mutex, NULL);
+	pthread_mutex_init(&pdata->an_mutex, NULL);
+	pthread_mutex_init(&pdata->phy_mutex, NULL);
 
 	ret = pdata->phy_if.phy_init(pdata);
 	if (ret) {
@@ -2409,7 +2117,7 @@ eth_axgbe_dev_init(struct rte_eth_dev *eth_dev)
 		return ret;
 	}
 
-	rte_intr_callback_register(pci_dev->intr_handle,
+	rte_intr_callback_register(&pci_dev->intr_handle,
 				   axgbe_dev_interrupt_handler,
 				   (void *)eth_dev);
 	PMD_INIT_LOG(DEBUG, "port %d vendorID=0x%x deviceID=0x%x",
@@ -2423,25 +2131,20 @@ static int
 axgbe_dev_close(struct rte_eth_dev *eth_dev)
 {
 	struct rte_pci_device *pci_dev;
-	struct axgbe_port *pdata;
 
 	PMD_INIT_FUNC_TRACE();
 
 	if (rte_eal_process_type() != RTE_PROC_PRIMARY)
 		return 0;
 
-	pdata = eth_dev->data->dev_private;
 	pci_dev = RTE_DEV_TO_PCI(eth_dev->device);
 	axgbe_dev_clear_queues(eth_dev);
 
 	/* disable uio intr before callback unregister */
-	rte_intr_disable(pci_dev->intr_handle);
-	rte_intr_callback_unregister(pci_dev->intr_handle,
+	rte_intr_disable(&pci_dev->intr_handle);
+	rte_intr_callback_unregister(&pci_dev->intr_handle,
 				     axgbe_dev_interrupt_handler,
 				     (void *)eth_dev);
-
-	/* Disable all interrupts in the hardware */
-	XP_IOWRITE(pdata, XP_INT_EN, 0x0);
 
 	return 0;
 }
@@ -2468,5 +2171,5 @@ static struct rte_pci_driver rte_axgbe_pmd = {
 RTE_PMD_REGISTER_PCI(net_axgbe, rte_axgbe_pmd);
 RTE_PMD_REGISTER_PCI_TABLE(net_axgbe, pci_id_axgbe_map);
 RTE_PMD_REGISTER_KMOD_DEP(net_axgbe, "* igb_uio | uio_pci_generic | vfio-pci");
-RTE_LOG_REGISTER_SUFFIX(axgbe_logtype_init, init, NOTICE);
-RTE_LOG_REGISTER_SUFFIX(axgbe_logtype_driver, driver, NOTICE);
+RTE_LOG_REGISTER(axgbe_logtype_init, pmd.net.axgbe.init, NOTICE);
+RTE_LOG_REGISTER(axgbe_logtype_driver, pmd.net.axgbe.driver, NOTICE);

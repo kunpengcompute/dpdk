@@ -12,18 +12,16 @@
 
 #include <rte_cycles.h>
 #include <rte_ethdev.h>
-#include <rte_ether.h>
+#include <rte_eventdev.h>
 #include <rte_event_eth_rx_adapter.h>
 #include <rte_event_eth_tx_adapter.h>
-#include <rte_eventdev.h>
 #include <rte_lcore.h>
 #include <rte_malloc.h>
 #include <rte_mempool.h>
 #include <rte_prefetch.h>
+#include <rte_spinlock.h>
 #include <rte_service.h>
 #include <rte_service_component.h>
-#include <rte_spinlock.h>
-#include <rte_udp.h>
 
 #include "evt_common.h"
 #include "evt_options.h"
@@ -31,14 +29,14 @@
 
 struct test_pipeline;
 
-struct __rte_cache_aligned worker_data {
+struct worker_data {
 	uint64_t processed_pkts;
 	uint8_t dev_id;
 	uint8_t port_id;
 	struct test_pipeline *t;
-};
+} __rte_cache_aligned;
 
-struct __rte_cache_aligned test_pipeline {
+struct test_pipeline {
 	/* Don't change the offset of "done". Signal handler use this memory
 	 * to terminate all lcores work.
 	 */
@@ -49,11 +47,11 @@ struct __rte_cache_aligned test_pipeline {
 	enum evt_test_result result;
 	uint32_t nb_flows;
 	uint64_t outstand_pkts;
-	struct rte_mempool *pool[RTE_MAX_ETHPORTS];
+	struct rte_mempool *pool;
 	struct worker_data worker[EVT_MAX_PORTS];
 	struct evt_options *opt;
-	alignas(RTE_CACHE_LINE_SIZE) uint8_t sched_type_list[EVT_MAX_STAGES];
-};
+	uint8_t sched_type_list[EVT_MAX_STAGES] __rte_cache_aligned;
+} __rte_cache_aligned;
 
 #define BURST_SIZE 16
 
@@ -62,7 +60,7 @@ struct __rte_cache_aligned test_pipeline {
 	struct test_pipeline *t = w->t;   \
 	const uint8_t dev = w->dev_id;    \
 	const uint8_t port = w->port_id;  \
-	alignas(RTE_CACHE_LINE_SIZE) struct rte_event ev
+	struct rte_event ev __rte_cache_aligned
 
 #define PIPELINE_WORKER_SINGLE_STAGE_BURST_INIT \
 	int i;                                  \
@@ -70,7 +68,7 @@ struct __rte_cache_aligned test_pipeline {
 	struct test_pipeline *t = w->t;         \
 	const uint8_t dev = w->dev_id;          \
 	const uint8_t port = w->port_id;        \
-	alignas(RTE_CACHE_LINE_SIZE) struct rte_event ev[BURST_SIZE + 1]
+	struct rte_event ev[BURST_SIZE + 1] __rte_cache_aligned
 
 #define PIPELINE_WORKER_MULTI_STAGE_INIT                         \
 	struct worker_data *w  = arg;                            \
@@ -81,7 +79,7 @@ struct __rte_cache_aligned test_pipeline {
 	const uint8_t last_queue = t->opt->nb_stages - 1;        \
 	uint8_t *const sched_type_list = &t->sched_type_list[0]; \
 	const uint8_t nb_stages = t->opt->nb_stages + 1;	 \
-	alignas(RTE_CACHE_LINE_SIZE) struct rte_event ev
+	struct rte_event ev __rte_cache_aligned
 
 #define PIPELINE_WORKER_MULTI_STAGE_BURST_INIT                   \
 	int i;                                                   \
@@ -93,7 +91,7 @@ struct __rte_cache_aligned test_pipeline {
 	const uint8_t last_queue = t->opt->nb_stages - 1;        \
 	uint8_t *const sched_type_list = &t->sched_type_list[0]; \
 	const uint8_t nb_stages = t->opt->nb_stages + 1;	 \
-	alignas(RTE_CACHE_LINE_SIZE) struct rte_event ev[BURST_SIZE + 1]
+	struct rte_event ev[BURST_SIZE + 1] __rte_cache_aligned
 
 static __rte_always_inline void
 pipeline_fwd_event(struct rte_event *ev, uint8_t sched)
@@ -104,86 +102,47 @@ pipeline_fwd_event(struct rte_event *ev, uint8_t sched)
 }
 
 static __rte_always_inline void
-pipeline_fwd_event_vector(struct rte_event *ev, uint8_t sched)
-{
-	ev->event_type = RTE_EVENT_TYPE_CPU_VECTOR;
-	ev->op = RTE_EVENT_OP_FORWARD;
-	ev->sched_type = sched;
-}
-
-static __rte_always_inline uint8_t
 pipeline_event_tx(const uint8_t dev, const uint8_t port,
-		  struct rte_event *const ev, struct test_pipeline *t)
+		struct rte_event * const ev)
 {
-	uint8_t enq;
-
 	rte_event_eth_tx_adapter_txq_set(ev->mbuf, 0);
-	do {
-		enq = rte_event_eth_tx_adapter_enqueue(dev, port, ev, 1, 0);
-	} while (!enq && !t->done);
-
-	return enq;
+	while (!rte_event_eth_tx_adapter_enqueue(dev, port, ev, 1, 0))
+		rte_pause();
 }
 
-static __rte_always_inline uint8_t
-pipeline_event_tx_vector(const uint8_t dev, const uint8_t port,
-			 struct rte_event *const ev, struct test_pipeline *t)
-{
-	uint8_t enq;
-
-	ev->vec->queue = 0;
-	do {
-		enq = rte_event_eth_tx_adapter_enqueue(dev, port, ev, 1, 0);
-	} while (!enq && !t->done);
-
-	return enq;
-}
-
-static __rte_always_inline uint16_t
+static __rte_always_inline void
 pipeline_event_tx_burst(const uint8_t dev, const uint8_t port,
-			struct rte_event *ev, const uint16_t nb_rx,
-			struct test_pipeline *t)
+		struct rte_event *ev, const uint16_t nb_rx)
 {
 	uint16_t enq;
 
 	enq = rte_event_eth_tx_adapter_enqueue(dev, port, ev, nb_rx, 0);
-	while (enq < nb_rx && !t->done) {
+	while (enq < nb_rx) {
 		enq += rte_event_eth_tx_adapter_enqueue(dev, port,
 				ev + enq, nb_rx - enq, 0);
 	}
-
-	return enq;
 }
 
-static __rte_always_inline uint8_t
+static __rte_always_inline void
 pipeline_event_enqueue(const uint8_t dev, const uint8_t port,
-		       struct rte_event *ev, struct test_pipeline *t)
+		struct rte_event *ev)
 {
-	uint8_t enq;
-
-	do {
-		enq = rte_event_enqueue_burst(dev, port, ev, 1);
-	} while (!enq && !t->done);
-
-	return enq;
+	while (rte_event_enqueue_burst(dev, port, ev, 1) != 1)
+		rte_pause();
 }
 
-static __rte_always_inline uint16_t
+static __rte_always_inline void
 pipeline_event_enqueue_burst(const uint8_t dev, const uint8_t port,
-			     struct rte_event *ev, const uint16_t nb_rx,
-			     struct test_pipeline *t)
+		struct rte_event *ev, const uint16_t nb_rx)
 {
 	uint16_t enq;
 
 	enq = rte_event_enqueue_burst(dev, port, ev, nb_rx);
-	while (enq < nb_rx && !t->done) {
+	while (enq < nb_rx) {
 		enq += rte_event_enqueue_burst(dev, port,
 						ev + enq, nb_rx - enq);
 	}
-
-	return enq;
 }
-
 
 static inline int
 pipeline_nb_event_ports(struct evt_options *opt)
@@ -209,9 +168,6 @@ void pipeline_opt_dump(struct evt_options *opt, uint8_t nb_queues);
 void pipeline_test_destroy(struct evt_test *test, struct evt_options *opt);
 void pipeline_eventdev_destroy(struct evt_test *test, struct evt_options *opt);
 void pipeline_ethdev_destroy(struct evt_test *test, struct evt_options *opt);
-void pipeline_ethdev_rx_stop(struct evt_test *test, struct evt_options *opt);
 void pipeline_mempool_destroy(struct evt_test *test, struct evt_options *opt);
-void pipeline_worker_cleanup(uint8_t dev, uint8_t port, struct rte_event ev[],
-			     uint16_t enq, uint16_t deq);
 
 #endif /* _TEST_PIPELINE_COMMON_ */

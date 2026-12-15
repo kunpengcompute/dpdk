@@ -3,29 +3,26 @@
  */
 
 #include <inttypes.h>
-#include <stdlib.h>
 
 #include <rte_common.h>
-#include <cryptodev_pmd.h>
 #include <rte_debug.h>
-#include <dev_driver.h>
+#include <rte_dev.h>
 #include <rte_eal.h>
-#include <ethdev_driver.h>
+#include <rte_ethdev_driver.h>
 #include <rte_event_eth_rx_adapter.h>
 #include <rte_kvargs.h>
 #include <rte_lcore.h>
 #include <rte_log.h>
 #include <rte_malloc.h>
 #include <rte_memory.h>
-#include <bus_vdev_driver.h>
+#include <rte_bus_vdev.h>
 
 #include "ssovf_evdev.h"
 #include "timvf_evdev.h"
-#include "otx_cryptodev_hw_access.h"
 
 static uint8_t timvf_enable_stats;
 
-RTE_LOG_REGISTER_DEFAULT(otx_logtype_ssovf, NOTICE);
+RTE_LOG_REGISTER(otx_logtype_ssovf, pmd.event.octeontx, NOTICE);
 
 /* SSOPF Mailbox messages */
 
@@ -151,17 +148,13 @@ ssovf_info_get(struct rte_eventdev *dev, struct rte_event_dev_info *dev_info)
 	dev_info->max_event_port_enqueue_depth = 1;
 	dev_info->max_num_events =  edev->max_num_events;
 	dev_info->event_dev_cap = RTE_EVENT_DEV_CAP_QUEUE_QOS |
-					RTE_EVENT_DEV_CAP_ATOMIC |
-					RTE_EVENT_DEV_CAP_ORDERED |
-					RTE_EVENT_DEV_CAP_PARALLEL |
 					RTE_EVENT_DEV_CAP_DISTRIBUTED_SCHED |
 					RTE_EVENT_DEV_CAP_QUEUE_ALL_TYPES|
 					RTE_EVENT_DEV_CAP_RUNTIME_PORT_LINK |
 					RTE_EVENT_DEV_CAP_MULTIPLE_QUEUE_PORT |
 					RTE_EVENT_DEV_CAP_NONSEQ_MODE |
-					RTE_EVENT_DEV_CAP_CARRY_FLOW_ID |
-					RTE_EVENT_DEV_CAP_MAINTENANCE_FREE;
-	dev_info->max_profiles_per_port = 1;
+					RTE_EVENT_DEV_CAP_CARRY_FLOW_ID;
+
 }
 
 static int
@@ -717,95 +710,23 @@ ssovf_close(struct rte_eventdev *dev)
 }
 
 static int
-ssovf_parsekv(const char *key, const char *value, void *opaque)
+ssovf_parsekv(const char *key __rte_unused, const char *value, void *opaque)
 {
-	uint8_t *flag = opaque;
-	uint64_t v;
-	char *end;
-
-	errno = 0;
-	v = strtoul(value, &end, 0);
-	if ((errno != 0) || (value == end) || *end != '\0' || v > 1) {
-		ssovf_log_err("invalid %s value %s", key, value);
-		return -EINVAL;
-	}
-
-	*flag = !!v;
+	int *flag = opaque;
+	*flag = !!atoi(value);
 	return 0;
 }
 
 static int
 ssovf_timvf_caps_get(const struct rte_eventdev *dev, uint64_t flags,
-		     uint32_t *caps, const struct event_timer_adapter_ops **ops)
+		uint32_t *caps, const struct rte_event_timer_adapter_ops **ops)
 {
 	return timvf_timer_adapter_caps_get(dev, flags, caps, ops,
 			timvf_enable_stats);
 }
 
-static int
-ssovf_crypto_adapter_caps_get(const struct rte_eventdev *dev,
-			      const struct rte_cryptodev *cdev, uint32_t *caps)
-{
-	RTE_SET_USED(dev);
-	RTE_SET_USED(cdev);
-
-	*caps = RTE_EVENT_CRYPTO_ADAPTER_CAP_INTERNAL_PORT_OP_FWD |
-		RTE_EVENT_CRYPTO_ADAPTER_CAP_SESSION_PRIVATE_DATA;
-
-	return 0;
-}
-
-static int
-ssovf_crypto_adapter_qp_add(const struct rte_eventdev *dev,
-			    const struct rte_cryptodev *cdev,
-			    int32_t queue_pair_id,
-			    const struct rte_event_crypto_adapter_queue_conf *conf)
-{
-	struct cpt_instance *qp;
-	uint8_t qp_id;
-
-	RTE_SET_USED(conf);
-
-	if (queue_pair_id == -1) {
-		for (qp_id = 0; qp_id < cdev->data->nb_queue_pairs; qp_id++) {
-			qp = cdev->data->queue_pairs[qp_id];
-			qp->ca_enabled = 1;
-		}
-	} else {
-		qp = cdev->data->queue_pairs[queue_pair_id];
-		qp->ca_enabled = 1;
-	}
-
-	ssovf_fastpath_fns_set((struct rte_eventdev *)(uintptr_t)dev);
-
-	return 0;
-}
-
-static int
-ssovf_crypto_adapter_qp_del(const struct rte_eventdev *dev,
-			    const struct rte_cryptodev *cdev,
-			    int32_t queue_pair_id)
-{
-	struct cpt_instance *qp;
-	uint8_t qp_id;
-
-	RTE_SET_USED(dev);
-
-	if (queue_pair_id == -1) {
-		for (qp_id = 0; qp_id < cdev->data->nb_queue_pairs; qp_id++) {
-			qp = cdev->data->queue_pairs[qp_id];
-			qp->ca_enabled = 0;
-		}
-	} else {
-		qp = cdev->data->queue_pairs[queue_pair_id];
-		qp->ca_enabled = 0;
-	}
-
-	return 0;
-}
-
 /* Initialize and register event driver with DPDK Application */
-static struct eventdev_ops ssovf_ops = {
+static struct rte_eventdev_ops ssovf_ops = {
 	.dev_infos_get    = ssovf_info_get,
 	.dev_configure    = ssovf_configure,
 	.queue_def_conf   = ssovf_queue_def_conf,
@@ -833,10 +754,6 @@ static struct eventdev_ops ssovf_ops = {
 	.eth_tx_adapter_stop = ssovf_eth_tx_adapter_stop,
 
 	.timer_adapter_caps_get = ssovf_timvf_caps_get,
-
-	.crypto_adapter_caps_get = ssovf_crypto_adapter_caps_get,
-	.crypto_adapter_queue_pair_add = ssovf_crypto_adapter_qp_add,
-	.crypto_adapter_queue_pair_del = ssovf_crypto_adapter_qp_del,
 
 	.dev_selftest = test_eventdev_octeontx,
 
@@ -893,7 +810,7 @@ ssovf_vdev_probe(struct rte_vdev_device *vdev)
 	}
 
 	eventdev = rte_event_pmd_vdev_init(name, sizeof(struct ssovf_evdev),
-				rte_socket_id(), vdev);
+				rte_socket_id());
 	if (eventdev == NULL) {
 		ssovf_log_err("Failed to create eventdev vdev %s", name);
 		return -ENOMEM;
@@ -948,7 +865,6 @@ ssovf_vdev_probe(struct rte_vdev_device *vdev)
 			edev->max_event_ports);
 
 	ssovf_init_once = 1;
-	event_dev_probing_finish(eventdev);
 	return 0;
 
 error:

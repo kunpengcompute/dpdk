@@ -18,7 +18,7 @@ struct app_mbuf_array {
 #define APP_MAX_PORTS 4
 #endif
 
-struct __rte_cache_aligned app_params {
+struct app_params {
 	/* CPU cores */
 	uint32_t core_rx;
 	uint32_t core_worker;
@@ -56,11 +56,9 @@ struct __rte_cache_aligned app_params {
 
 	/* App behavior */
 	uint32_t pipeline_type;
-};
+} __rte_cache_aligned;
 
 extern struct app_params app;
-
-extern bool force_quit;
 
 int app_parse_args(int argc, char **argv);
 void app_print_usage(void);

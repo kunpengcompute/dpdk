@@ -102,6 +102,7 @@
 #include <rte_eal.h>
 #include <rte_per_lcore.h>
 #include <rte_lcore.h>
+#include <rte_atomic.h>
 #include <rte_timer.h>
 #include <rte_random.h>
 #include <rte_malloc.h>
@@ -202,7 +203,7 @@ timer_stress_main_loop(__rte_unused void *arg)
 
 /* Need to synchronize worker lcores through multiple steps. */
 enum { WORKER_WAITING = 1, WORKER_RUN_SIGNAL, WORKER_RUNNING, WORKER_FINISHED };
-static RTE_ATOMIC(uint16_t) lcore_state[RTE_MAX_LCORE];
+static rte_atomic16_t lcore_state[RTE_MAX_LCORE];
 
 static void
 main_init_workers(void)
@@ -210,8 +211,7 @@ main_init_workers(void)
 	unsigned i;
 
 	RTE_LCORE_FOREACH_WORKER(i) {
-		rte_atomic_store_explicit(&lcore_state[i], WORKER_WAITING,
-				rte_memory_order_relaxed);
+		rte_atomic16_set(&lcore_state[i], WORKER_WAITING);
 	}
 }
 
@@ -221,12 +221,11 @@ main_start_workers(void)
 	unsigned i;
 
 	RTE_LCORE_FOREACH_WORKER(i) {
-		rte_atomic_store_explicit(&lcore_state[i], WORKER_RUN_SIGNAL,
-				rte_memory_order_release);
+		rte_atomic16_set(&lcore_state[i], WORKER_RUN_SIGNAL);
 	}
 	RTE_LCORE_FOREACH_WORKER(i) {
-		rte_wait_until_equal_16((uint16_t *)(uintptr_t)&lcore_state[i], WORKER_RUNNING,
-				rte_memory_order_acquire);
+		while (rte_atomic16_read(&lcore_state[i]) != WORKER_RUNNING)
+			rte_pause();
 	}
 }
 
@@ -236,8 +235,8 @@ main_wait_for_workers(void)
 	unsigned i;
 
 	RTE_LCORE_FOREACH_WORKER(i) {
-		rte_wait_until_equal_16((uint16_t *)(uintptr_t)&lcore_state[i], WORKER_FINISHED,
-				rte_memory_order_acquire);
+		while (rte_atomic16_read(&lcore_state[i]) != WORKER_FINISHED)
+			rte_pause();
 	}
 }
 
@@ -246,10 +245,9 @@ worker_wait_to_start(void)
 {
 	unsigned lcore_id = rte_lcore_id();
 
-	rte_wait_until_equal_16((uint16_t *)(uintptr_t)&lcore_state[lcore_id], WORKER_RUN_SIGNAL,
-			rte_memory_order_acquire);
-	rte_atomic_store_explicit(&lcore_state[lcore_id], WORKER_RUNNING,
-			rte_memory_order_release);
+	while (rte_atomic16_read(&lcore_state[lcore_id]) != WORKER_RUN_SIGNAL)
+		rte_pause();
+	rte_atomic16_set(&lcore_state[lcore_id], WORKER_RUNNING);
 }
 
 static void
@@ -257,8 +255,7 @@ worker_finish(void)
 {
 	unsigned lcore_id = rte_lcore_id();
 
-	rte_atomic_store_explicit(&lcore_state[lcore_id], WORKER_FINISHED,
-			rte_memory_order_release);
+	rte_atomic16_set(&lcore_state[lcore_id], WORKER_FINISHED);
 }
 
 
@@ -284,12 +281,13 @@ timer_stress2_main_loop(__rte_unused void *arg)
 	unsigned int lcore_id = rte_lcore_id();
 	unsigned int main_lcore = rte_get_main_lcore();
 	int32_t my_collisions = 0;
-	static RTE_ATOMIC(uint32_t) collisions;
+	static rte_atomic32_t collisions;
 
 	if (lcore_id == main_lcore) {
 		cb_count = 0;
 		test_failed = 0;
-		rte_atomic_store_explicit(&collisions, 0, rte_memory_order_relaxed);
+		rte_atomic32_set(&collisions, 0);
+		main_init_workers();
 		timers = rte_malloc(NULL, sizeof(*timers) * NB_STRESS2_TIMERS, 0);
 		if (timers == NULL) {
 			printf("Test Failed\n");
@@ -317,7 +315,7 @@ timer_stress2_main_loop(__rte_unused void *arg)
 			my_collisions++;
 	}
 	if (my_collisions != 0)
-		rte_atomic_fetch_add_explicit(&collisions, my_collisions, rte_memory_order_relaxed);
+		rte_atomic32_add(&collisions, my_collisions);
 
 	/* wait long enough for timers to expire */
 	rte_delay_ms(100);
@@ -331,7 +329,7 @@ timer_stress2_main_loop(__rte_unused void *arg)
 
 	/* now check that we get the right number of callbacks */
 	if (lcore_id == main_lcore) {
-		my_collisions = rte_atomic_load_explicit(&collisions, rte_memory_order_relaxed);
+		my_collisions = rte_atomic32_read(&collisions);
 		if (my_collisions != 0)
 			printf("- %d timer reset collisions (OK)\n", my_collisions);
 		rte_timer_manage();
@@ -434,7 +432,7 @@ timer_basic_cb(struct rte_timer *tim, void *arg)
 		return;
 	}
 
-	/* Explicitly stop timer 0. Once stop() called, we can even
+	/* Explicitelly stop timer 0. Once stop() called, we can even
 	 * erase the content of the structure: it is not referenced
 	 * anymore by any code (in case of dynamic structure, it can
 	 * be freed) */
@@ -575,7 +573,6 @@ test_timer(void)
 	/* run a second, slightly different set of stress tests */
 	printf("\nStart timer stress tests 2\n");
 	test_failed = 0;
-	main_init_workers();
 	rte_eal_mp_remote_launch(timer_stress2_main_loop, NULL, CALL_MAIN);
 	rte_eal_mp_wait_lcore();
 	if (test_failed)
@@ -601,4 +598,4 @@ test_timer(void)
 	return TEST_SUCCESS;
 }
 
-REGISTER_FAST_TEST(timer_autotest, false, true, test_timer);
+REGISTER_TEST_COMMAND(timer_autotest, test_timer);

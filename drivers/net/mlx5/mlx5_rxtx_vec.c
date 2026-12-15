@@ -19,7 +19,6 @@
 #include "mlx5.h"
 #include "mlx5_utils.h"
 #include "mlx5_rxtx.h"
-#include "mlx5_rx.h"
 #include "mlx5_rxtx_vec.h"
 #include "mlx5_autoconf.h"
 
@@ -51,7 +50,6 @@ rxq_handle_pending_error(struct mlx5_rxq_data *rxq, struct rte_mbuf **pkts,
 			 uint16_t pkts_n)
 {
 	uint16_t n = 0;
-	uint16_t skip_cnt;
 	unsigned int i;
 #ifdef MLX5_PMD_SOFT_COUNTERS
 	uint32_t err_bytes = 0;
@@ -75,7 +73,7 @@ rxq_handle_pending_error(struct mlx5_rxq_data *rxq, struct rte_mbuf **pkts,
 	rxq->stats.ipackets -= (pkts_n - n);
 	rxq->stats.ibytes -= err_bytes;
 #endif
-	mlx5_rx_err_handle(rxq, 1, pkts_n, &skip_cnt);
+	mlx5_rx_err_handle(rxq, 1);
 	return n;
 }
 
@@ -107,27 +105,22 @@ mlx5_rx_replenish_bulk_mbuf(struct mlx5_rxq_data *rxq)
 			rxq->stats.rx_nombuf += n;
 			return;
 		}
-		if (unlikely(mlx5_mr_btree_len(&rxq->mr_ctrl.cache_bh) > 1)) {
-			for (i = 0; i < n; ++i) {
-				/*
-				 * In order to support the mbufs with external attached
-				 * data buffer we should use the buf_addr pointer
-				 * instead of rte_mbuf_buf_addr(). It touches the mbuf
-				 * itself and may impact the performance.
-				 */
-				void *buf_addr = elts[i]->buf_addr;
+		for (i = 0; i < n; ++i) {
+			void *buf_addr;
 
-				wq[i].addr = rte_cpu_to_be_64((uintptr_t)buf_addr +
-							      RTE_PKTMBUF_HEADROOM);
+			/*
+			 * In order to support the mbufs with external attached
+			 * data buffer we should use the buf_addr pointer
+			 * instead of rte_mbuf_buf_addr(). It touches the mbuf
+			 * itself and may impact the performance.
+			 */
+			buf_addr = elts[i]->buf_addr;
+			wq[i].addr = rte_cpu_to_be_64((uintptr_t)buf_addr +
+						      RTE_PKTMBUF_HEADROOM);
+			/* If there's a single MR, no need to replace LKey. */
+			if (unlikely(mlx5_mr_btree_len(&rxq->mr_ctrl.cache_bh)
+				     > 1))
 				wq[i].lkey = mlx5_rx_mb2mr(rxq, elts[i]);
-			}
-		} else {
-			for (i = 0; i < n; ++i) {
-				void *buf_addr = elts[i]->buf_addr;
-
-				wq[i].addr = rte_cpu_to_be_64((uintptr_t)buf_addr +
-							      RTE_PKTMBUF_HEADROOM);
-			}
 		}
 		rxq->rq_ci += n;
 		/* Prevent overflowing into consumed mbufs. */
@@ -149,7 +142,7 @@ static inline void
 mlx5_rx_mprq_replenish_bulk_mbuf(struct mlx5_rxq_data *rxq)
 {
 	const uint16_t wqe_n = 1 << rxq->elts_n;
-	const uint32_t strd_n = RTE_BIT32(rxq->log_strd_num);
+	const uint32_t strd_n = 1 << rxq->strd_num_n;
 	const uint32_t elts_n = wqe_n * strd_n;
 	const uint32_t wqe_mask = elts_n - 1;
 	uint32_t n = elts_n - (rxq->elts_ci - rxq->rq_pi);
@@ -158,8 +151,7 @@ mlx5_rx_mprq_replenish_bulk_mbuf(struct mlx5_rxq_data *rxq)
 	unsigned int i;
 
 	if (n >= rxq->rq_repl_thresh &&
-	    rxq->elts_ci - rxq->rq_pi <=
-	    rxq->rq_repl_thresh + MLX5_VPMD_RX_MAX_BURST) {
+	    rxq->elts_ci - rxq->rq_pi <= rxq->rq_repl_thresh) {
 		MLX5_ASSERT(n >= MLX5_VPMD_RXQ_RPLNSH_THRESH(elts_n));
 		MLX5_ASSERT(MLX5_VPMD_RXQ_RPLNSH_THRESH(elts_n) >
 			     MLX5_VPMD_DESCS_PER_LOOP);
@@ -198,8 +190,8 @@ rxq_copy_mprq_mbuf_v(struct mlx5_rxq_data *rxq,
 {
 	const uint16_t wqe_n = 1 << rxq->elts_n;
 	const uint16_t wqe_mask = wqe_n - 1;
-	const uint16_t strd_sz = RTE_BIT32(rxq->log_strd_sz);
-	const uint32_t strd_n = RTE_BIT32(rxq->log_strd_num);
+	const uint16_t strd_sz = 1 << rxq->strd_sz_n;
+	const uint32_t strd_n = 1 << rxq->strd_num_n;
 	const uint32_t elts_n = wqe_n * strd_n;
 	const uint32_t elts_mask = elts_n - 1;
 	uint32_t elts_idx = rxq->rq_pi & elts_mask;
@@ -254,6 +246,8 @@ rxq_copy_mprq_mbuf_v(struct mlx5_rxq_data *rxq,
 	}
 	rxq->rq_pi += i;
 	rxq->cq_ci += i;
+	rte_io_wmb();
+	*rxq->cq_db = rte_cpu_to_be_32(rxq->cq_ci);
 	if (rq_ci != rxq->rq_ci) {
 		rxq->rq_ci = rq_ci;
 		rte_io_wmb();
@@ -290,14 +284,13 @@ rxq_burst_v(struct mlx5_rxq_data *rxq, struct rte_mbuf **pkts,
 	const uint16_t q_mask = q_n - 1;
 	const uint16_t e_n = 1 << rxq->elts_n;
 	const uint16_t e_mask = e_n - 1;
-	volatile struct mlx5_cqe *cq, *next;
+	volatile struct mlx5_cqe *cq;
 	struct rte_mbuf **elts;
 	uint64_t comp_idx = MLX5_VPMD_DESCS_PER_LOOP;
 	uint16_t nocmp_n = 0;
 	uint16_t rcvd_pkt = 0;
 	unsigned int cq_idx = rxq->cq_ci & q_mask;
 	unsigned int elts_idx;
-	int ret;
 
 	MLX5_ASSERT(rxq->sges_n == 0);
 	MLX5_ASSERT(rxq->cqe_n == rxq->elts_n);
@@ -325,24 +318,12 @@ rxq_burst_v(struct mlx5_rxq_data *rxq, struct rte_mbuf **pkts,
 	/* Not to cross queue end. */
 	pkts_n = RTE_MIN(pkts_n, q_n - elts_idx);
 	pkts_n = RTE_MIN(pkts_n, q_n - cq_idx);
-	/* Not to move past the allocated mbufs. */
-	pkts_n = RTE_MIN(pkts_n, RTE_ALIGN_FLOOR(rxq->rq_ci - rxq->rq_pi,
-						MLX5_VPMD_DESCS_PER_LOOP));
 	if (!pkts_n) {
 		*no_cq = !rcvd_pkt;
 		return rcvd_pkt;
 	}
 	/* At this point, there shouldn't be any remaining packets. */
 	MLX5_ASSERT(rxq->decompressed == 0);
-	/* Go directly to unzipping in case the first CQE is compressed. */
-	if (rxq->cqe_comp_layout) {
-		ret = check_cqe_iteration(cq, rxq->cqe_n, rxq->cq_ci);
-		if (ret == MLX5_CQE_STATUS_SW_OWN &&
-		    (MLX5_CQE_FORMAT(cq->op_own) == MLX5_COMPRESSED)) {
-			comp_idx = 0;
-			goto decompress;
-		}
-	}
 	/* Process all the CQEs */
 	nocmp_n = rxq_cq_process_v(rxq, cq, elts, pkts, pkts_n, err, &comp_idx);
 	/* If no new CQE seen, return without updating cq_db. */
@@ -355,25 +336,11 @@ rxq_burst_v(struct mlx5_rxq_data *rxq, struct rte_mbuf **pkts,
 	rxq->cq_ci += nocmp_n;
 	rxq->rq_pi += nocmp_n;
 	rcvd_pkt += nocmp_n;
-	/* Copy title packet for future compressed sessions. */
-	if (rxq->cqe_comp_layout) {
-		ret = check_cqe_iteration(cq, rxq->cqe_n, rxq->cq_ci);
-		if (ret == MLX5_CQE_STATUS_SW_OWN &&
-		    (MLX5_CQE_FORMAT(cq->op_own) != MLX5_COMPRESSED)) {
-			next = &(*rxq->cqes)[rxq->cq_ci & q_mask];
-			ret = check_cqe_iteration(next,	rxq->cqe_n, rxq->cq_ci);
-			if (MLX5_CQE_FORMAT(next->op_own) == MLX5_COMPRESSED ||
-			    ret != MLX5_CQE_STATUS_SW_OWN)
-				rte_memcpy(&rxq->title_pkt, elts[nocmp_n - 1],
-					   sizeof(struct rte_mbuf));
-		}
-	}
-decompress:
 	/* Decompress the last CQE if compressed. */
 	if (comp_idx < MLX5_VPMD_DESCS_PER_LOOP) {
 		MLX5_ASSERT(comp_idx == (nocmp_n % MLX5_VPMD_DESCS_PER_LOOP));
 		rxq->decompressed = rxq_cq_decompress_v(rxq, &cq[nocmp_n],
-							&elts[nocmp_n], true);
+							&elts[nocmp_n]);
 		rxq->cq_ci += rxq->decompressed;
 		/* Return more packets if needed. */
 		if (nocmp_n < pkts_n) {
@@ -387,6 +354,8 @@ decompress:
 			rxq->decompressed -= n;
 		}
 	}
+	rte_io_wmb();
+	*rxq->cq_db = rte_cpu_to_be_32(rxq->cq_ci);
 	*no_cq = !rcvd_pkt;
 	return rcvd_pkt;
 }
@@ -414,7 +383,6 @@ mlx5_rx_burst_vec(void *dpdk_rxq, struct rte_mbuf **pkts, uint16_t pkts_n)
 	bool no_cq = false;
 
 	do {
-		err = 0;
 		nb_rx = rxq_burst_v(rxq, pkts + tn, pkts_n - tn,
 				    &err, &no_cq);
 		if (unlikely(err | rxq->err_state))
@@ -422,8 +390,6 @@ mlx5_rx_burst_vec(void *dpdk_rxq, struct rte_mbuf **pkts, uint16_t pkts_n)
 		tn += nb_rx;
 		if (unlikely(no_cq))
 			break;
-		rte_io_wmb();
-		*rxq->cq_db = rte_cpu_to_be_32(rxq->cq_ci);
 	} while (tn != pkts_n);
 	return tn;
 }
@@ -455,10 +421,10 @@ rxq_burst_mprq_v(struct mlx5_rxq_data *rxq, struct rte_mbuf **pkts,
 	const uint16_t q_n = 1 << rxq->cqe_n;
 	const uint16_t q_mask = q_n - 1;
 	const uint16_t wqe_n = 1 << rxq->elts_n;
-	const uint32_t strd_n = RTE_BIT32(rxq->log_strd_num);
+	const uint32_t strd_n = 1 << rxq->strd_num_n;
 	const uint32_t elts_n = wqe_n * strd_n;
 	const uint32_t elts_mask = elts_n - 1;
-	volatile struct mlx5_cqe *cq, *next;
+	volatile struct mlx5_cqe *cq;
 	struct rte_mbuf **elts;
 	uint64_t comp_idx = MLX5_VPMD_DESCS_PER_LOOP;
 	uint16_t nocmp_n = 0;
@@ -466,7 +432,6 @@ rxq_burst_mprq_v(struct mlx5_rxq_data *rxq, struct rte_mbuf **pkts,
 	uint16_t cp_pkt = 0;
 	unsigned int cq_idx = rxq->cq_ci & q_mask;
 	unsigned int elts_idx;
-	int ret;
 
 	MLX5_ASSERT(rxq->sges_n == 0);
 	cq = &(*rxq->cqes)[cq_idx];
@@ -476,8 +441,6 @@ rxq_burst_mprq_v(struct mlx5_rxq_data *rxq, struct rte_mbuf **pkts,
 	rte_prefetch0(cq + 3);
 	pkts_n = RTE_MIN(pkts_n, MLX5_VPMD_RX_MAX_BURST);
 	mlx5_rx_mprq_replenish_bulk_mbuf(rxq);
-	/* Not to move past the allocated mbufs. */
-	pkts_n = RTE_MIN(pkts_n, rxq->elts_ci - rxq->rq_pi);
 	/* See if there're unreturned mbufs from compressed CQE. */
 	rcvd_pkt = rxq->decompressed;
 	if (rcvd_pkt > 0) {
@@ -493,21 +456,14 @@ rxq_burst_mprq_v(struct mlx5_rxq_data *rxq, struct rte_mbuf **pkts,
 	/* Not to cross queue end. */
 	pkts_n = RTE_MIN(pkts_n, elts_n - elts_idx);
 	pkts_n = RTE_MIN(pkts_n, q_n - cq_idx);
+	/* Not to move past the allocated mbufs. */
+	pkts_n = RTE_MIN(pkts_n, rxq->elts_ci - rxq->rq_pi);
 	if (!pkts_n) {
 		*no_cq = !cp_pkt;
 		return cp_pkt;
 	}
 	/* At this point, there shouldn't be any remaining packets. */
 	MLX5_ASSERT(rxq->decompressed == 0);
-	/* Go directly to unzipping in case the first CQE is compressed. */
-	if (rxq->cqe_comp_layout) {
-		ret = check_cqe_iteration(cq, rxq->cqe_n, rxq->cq_ci);
-		if (ret == MLX5_CQE_STATUS_SW_OWN &&
-		    (MLX5_CQE_FORMAT(cq->op_own) == MLX5_COMPRESSED)) {
-			comp_idx = 0;
-			goto decompress;
-		}
-	}
 	/* Process all the CQEs */
 	nocmp_n = rxq_cq_process_v(rxq, cq, elts, pkts, pkts_n, err, &comp_idx);
 	/* If no new CQE seen, return without updating cq_db. */
@@ -519,25 +475,11 @@ rxq_burst_mprq_v(struct mlx5_rxq_data *rxq, struct rte_mbuf **pkts,
 	MLX5_ASSERT(nocmp_n <= pkts_n);
 	cp_pkt = rxq_copy_mprq_mbuf_v(rxq, pkts, nocmp_n);
 	rcvd_pkt += cp_pkt;
-	/* Copy title packet for future compressed sessions. */
-	if (rxq->cqe_comp_layout) {
-		ret = check_cqe_iteration(cq, rxq->cqe_n, rxq->cq_ci);
-		if (ret == MLX5_CQE_STATUS_SW_OWN &&
-		    (MLX5_CQE_FORMAT(cq->op_own) != MLX5_COMPRESSED)) {
-			next = &(*rxq->cqes)[rxq->cq_ci & q_mask];
-			ret = check_cqe_iteration(next,	rxq->cqe_n, rxq->cq_ci);
-			if (MLX5_CQE_FORMAT(next->op_own) == MLX5_COMPRESSED ||
-			    ret != MLX5_CQE_STATUS_SW_OWN)
-				rte_memcpy(&rxq->title_pkt, elts[nocmp_n - 1],
-					   sizeof(struct rte_mbuf));
-		}
-	}
-decompress:
 	/* Decompress the last CQE if compressed. */
 	if (comp_idx < MLX5_VPMD_DESCS_PER_LOOP) {
 		MLX5_ASSERT(comp_idx == (nocmp_n % MLX5_VPMD_DESCS_PER_LOOP));
 		rxq->decompressed = rxq_cq_decompress_v(rxq, &cq[nocmp_n],
-							&elts[nocmp_n], false);
+							&elts[nocmp_n]);
 		/* Return more packets if needed. */
 		if (nocmp_n < pkts_n) {
 			uint16_t n = rxq->decompressed;
@@ -575,7 +517,6 @@ mlx5_rx_burst_mprq_vec(void *dpdk_rxq, struct rte_mbuf **pkts, uint16_t pkts_n)
 	bool no_cq = false;
 
 	do {
-		err = 0;
 		nb_rx = rxq_burst_mprq_v(rxq, pkts + tn, pkts_n - tn,
 					 &err, &no_cq);
 		if (unlikely(err | rxq->err_state))
@@ -583,8 +524,6 @@ mlx5_rx_burst_mprq_vec(void *dpdk_rxq, struct rte_mbuf **pkts, uint16_t pkts_n)
 		tn += nb_rx;
 		if (unlikely(no_cq))
 			break;
-		rte_io_wmb();
-		*rxq->cq_db = rte_cpu_to_be_32(rxq->cq_ci);
 	} while (tn != pkts_n);
 	return tn;
 }
@@ -604,9 +543,7 @@ mlx5_rxq_check_vec_support(struct mlx5_rxq_data *rxq)
 	struct mlx5_rxq_ctrl *ctrl =
 		container_of(rxq, struct mlx5_rxq_ctrl, rxq);
 
-	if (!RXQ_PORT(ctrl)->config.rx_vec_en || rxq->sges_n != 0)
-		return -ENOTSUP;
-	if (mlx5_shared_rq_enabled(RXQ_DEV(ctrl)))
+	if (!ctrl->priv->config.rx_vec_en || rxq->sges_n != 0)
 		return -ENOTSUP;
 	if (rxq->lro)
 		return -ENOTSUP;
@@ -634,11 +571,11 @@ mlx5_check_vec_rx_support(struct rte_eth_dev *dev)
 		return -ENOTSUP;
 	/* All the configured queues should support. */
 	for (i = 0; i < priv->rxqs_n; ++i) {
-		struct mlx5_rxq_data *rxq_data = mlx5_rxq_data_get(dev, i);
+		struct mlx5_rxq_data *rxq = (*priv->rxqs)[i];
 
-		if (!rxq_data)
+		if (!rxq)
 			continue;
-		if (mlx5_rxq_check_vec_support(rxq_data) < 0)
+		if (mlx5_rxq_check_vec_support(rxq) < 0)
 			break;
 	}
 	if (i != priv->rxqs_n)

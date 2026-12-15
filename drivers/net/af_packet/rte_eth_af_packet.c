@@ -6,18 +6,15 @@
  * All rights reserved.
  */
 
-#include <rte_common.h>
 #include <rte_string_fns.h>
 #include <rte_mbuf.h>
-#include <ethdev_driver.h>
-#include <ethdev_vdev.h>
+#include <rte_ethdev_driver.h>
+#include <rte_ethdev_vdev.h>
 #include <rte_malloc.h>
 #include <rte_kvargs.h>
-#include <bus_vdev_driver.h>
+#include <rte_bus_vdev.h>
 
-#include <ctype.h>
 #include <errno.h>
-#include <limits.h>
 #include <linux/if_ether.h>
 #include <linux/if_packet.h>
 #include <arpa/inet.h>
@@ -26,7 +23,6 @@
 #include <sys/types.h>
 #include <sys/socket.h>
 #include <sys/ioctl.h>
-#include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
 #include <unistd.h>
@@ -42,10 +38,7 @@
 #define DFLT_FRAME_SIZE		(1 << 11)
 #define DFLT_FRAME_COUNT	(1 << 9)
 
-static uint64_t timestamp_dynflag;
-static int timestamp_dynfield_offset = -1;
-
-struct __rte_cache_aligned pkt_rx_queue {
+struct pkt_rx_queue {
 	int sockfd;
 
 	struct iovec *rd;
@@ -55,14 +48,12 @@ struct __rte_cache_aligned pkt_rx_queue {
 
 	struct rte_mempool *mb_pool;
 	uint16_t in_port;
-	uint8_t vlan_strip;
-	uint8_t timestamp_offloading;
 
 	volatile unsigned long rx_pkts;
 	volatile unsigned long rx_bytes;
 };
 
-struct __rte_cache_aligned pkt_tx_queue {
+struct pkt_tx_queue {
 	int sockfd;
 	unsigned int frame_data_size;
 
@@ -77,7 +68,7 @@ struct __rte_cache_aligned pkt_tx_queue {
 };
 
 struct pmd_internals {
-	unsigned int nb_queues;
+	unsigned nb_queues;
 
 	int if_index;
 	char *if_name;
@@ -87,8 +78,6 @@ struct pmd_internals {
 
 	struct pkt_rx_queue *rx_queue;
 	struct pkt_tx_queue *tx_queue;
-	uint8_t vlan_strip;
-	uint8_t timestamp_offloading;
 };
 
 static const char *valid_arguments[] = {
@@ -102,21 +91,21 @@ static const char *valid_arguments[] = {
 };
 
 static struct rte_eth_link pmd_link = {
-	.link_speed = RTE_ETH_SPEED_NUM_10G,
-	.link_duplex = RTE_ETH_LINK_FULL_DUPLEX,
-	.link_status = RTE_ETH_LINK_DOWN,
-	.link_autoneg = RTE_ETH_LINK_FIXED,
+	.link_speed = ETH_SPEED_NUM_10G,
+	.link_duplex = ETH_LINK_FULL_DUPLEX,
+	.link_status = ETH_LINK_DOWN,
+	.link_autoneg = ETH_LINK_FIXED,
 };
 
-RTE_LOG_REGISTER_DEFAULT(af_packet_logtype, NOTICE);
-#define RTE_LOGTYPE_AFPACKET af_packet_logtype
+RTE_LOG_REGISTER(af_packet_logtype, pmd.net.packet, NOTICE);
 
-#define PMD_LOG(level, ...) \
-	RTE_LOG_LINE_PREFIX(level, AFPACKET, "%s(): ", __func__, __VA_ARGS__)
+#define PMD_LOG(level, fmt, args...) \
+	rte_log(RTE_LOG_ ## level, af_packet_logtype, \
+		"%s(): " fmt "\n", __func__, ##args)
 
-#define PMD_LOG_ERRNO(level, fmt, ...) \
-	RTE_LOG_LINE(level, AFPACKET, "%s(): " fmt ":%s", __func__, \
-		## __VA_ARGS__, strerror(errno))
+#define PMD_LOG_ERRNO(level, fmt, args...) \
+	rte_log(RTE_LOG_ ## level, af_packet_logtype, \
+		"%s(): " fmt ":%s\n", __func__, ##args, strerror(errno))
 
 static uint16_t
 eth_af_packet_rx(void *queue, struct rte_mbuf **bufs, uint16_t nb_pkts)
@@ -158,20 +147,7 @@ eth_af_packet_rx(void *queue, struct rte_mbuf **bufs, uint16_t nb_pkts)
 		/* check for vlan info */
 		if (ppd->tp_status & TP_STATUS_VLAN_VALID) {
 			mbuf->vlan_tci = ppd->tp_vlan_tci;
-			mbuf->ol_flags |= (RTE_MBUF_F_RX_VLAN | RTE_MBUF_F_RX_VLAN_STRIPPED);
-
-			if (!pkt_q->vlan_strip && rte_vlan_insert(&mbuf))
-				PMD_LOG(ERR, "Failed to reinsert VLAN tag");
-		}
-
-		/* add kernel provided timestamp when offloading is enabled */
-		if (pkt_q->timestamp_offloading) {
-			/* since TPACKET_V2 timestamps are provided in nanoseconds resolution */
-			*RTE_MBUF_DYNFIELD(mbuf, timestamp_dynfield_offset,
-				rte_mbuf_timestamp_t *) =
-					(uint64_t)ppd->tp_sec * 1000000000 + ppd->tp_nsec;
-
-			mbuf->ol_flags |= timestamp_dynflag;
+			mbuf->ol_flags |= (PKT_RX_VLAN | PKT_RX_VLAN_STRIPPED);
 		}
 
 		/* release incoming frame and advance ring buffer */
@@ -189,26 +165,6 @@ eth_af_packet_rx(void *queue, struct rte_mbuf **bufs, uint16_t nb_pkts)
 	pkt_q->rx_pkts += num_rx;
 	pkt_q->rx_bytes += num_rx_bytes;
 	return num_rx;
-}
-
-/*
- * Check if there is an available frame in the ring
- */
-static inline bool
-tx_ring_status_available(uint32_t tp_status)
-{
-	/*
-	 * We eliminate the timestamp status from the packet status.
-	 * This should only matter if timestamping is enabled on the socket,
-	 * but there is a bug in the kernel which is fixed in newer releases.
-	 *
-	 * See the following kernel commit for reference:
-	 *     commit 171c3b151118a2fe0fc1e2a9d1b5a1570cfe82d2
-	 *     net: packetmmap: fix only tx timestamp on request
-	 */
-	tp_status &= ~(TP_STATUS_TS_SOFTWARE | TP_STATUS_TS_RAW_HARDWARE);
-
-	return tp_status == TP_STATUS_AVAILABLE;
 }
 
 /*
@@ -248,7 +204,7 @@ eth_af_packet_tx(void *queue, struct rte_mbuf **bufs, uint16_t nb_pkts)
 		}
 
 		/* insert vlan info if necessary */
-		if (mbuf->ol_flags & RTE_MBUF_F_TX_VLAN) {
+		if (mbuf->ol_flags & PKT_TX_VLAN_PKT) {
 			if (rte_vlan_insert(&mbuf)) {
 				rte_pktmbuf_free(mbuf);
 				continue;
@@ -256,30 +212,8 @@ eth_af_packet_tx(void *queue, struct rte_mbuf **bufs, uint16_t nb_pkts)
 		}
 
 		/* point at the next incoming frame */
-		if (!tx_ring_status_available(ppd->tp_status)) {
-			if (poll(&pfd, 1, -1) < 0)
-				break;
-
-			/* poll() can return POLLERR if the interface is down */
-			if (pfd.revents & POLLERR)
-				break;
-		}
-
-		/*
-		 * poll() will almost always return POLLOUT, even if there
-		 * are no extra buffers available
-		 *
-		 * This happens, because packet_poll() calls datagram_poll()
-		 * which checks the space left in the socket buffer and,
-		 * in the case of packet_mmap, the default socket buffer length
-		 * doesn't match the requested size for the tx_ring.
-		 * As such, there is almost always space left in socket buffer,
-		 * which doesn't seem to be correlated to the requested size
-		 * for the tx_ring in packet_mmap.
-		 *
-		 * This results in poll() returning POLLOUT.
-		 */
-		if (!tx_ring_status_available(ppd->tp_status))
+		if ((ppd->tp_status != TP_STATUS_AVAILABLE) &&
+		    (poll(&pfd, 1, -1) < 0))
 			break;
 
 		/* copy the tx frame data */
@@ -331,24 +265,7 @@ eth_af_packet_tx(void *queue, struct rte_mbuf **bufs, uint16_t nb_pkts)
 static int
 eth_dev_start(struct rte_eth_dev *dev)
 {
-	struct pmd_internals *internals = dev->data->dev_private;
-	uint16_t i;
-
-	if (internals->timestamp_offloading) {
-		/* Register mbuf field and flag for Rx timestamp */
-		int rc = rte_mbuf_dyn_rx_timestamp_register(&timestamp_dynfield_offset,
-				&timestamp_dynflag);
-		if (rc) {
-			PMD_LOG(ERR, "Cannot register mbuf field/flag for timestamp");
-			return rc;
-		}
-	}
-
-	dev->data->dev_link.link_status = RTE_ETH_LINK_UP;
-	for (i = 0; i < internals->nb_queues; i++) {
-		dev->data->rx_queue_state[i] = RTE_ETH_QUEUE_STATE_STARTED;
-		dev->data->tx_queue_state[i] = RTE_ETH_QUEUE_STATE_STARTED;
-	}
+	dev->data->dev_link.link_status = ETH_LINK_UP;
 	return 0;
 }
 
@@ -359,25 +276,32 @@ static int
 eth_dev_stop(struct rte_eth_dev *dev)
 {
 	unsigned i;
+	int sockfd;
 	struct pmd_internals *internals = dev->data->dev_private;
 
 	for (i = 0; i < internals->nb_queues; i++) {
-		dev->data->rx_queue_state[i] = RTE_ETH_QUEUE_STATE_STOPPED;
-		dev->data->tx_queue_state[i] = RTE_ETH_QUEUE_STATE_STOPPED;
+		sockfd = internals->rx_queue[i].sockfd;
+		if (sockfd != -1)
+			close(sockfd);
+
+		/* Prevent use after free in case tx fd == rx fd */
+		if (sockfd != internals->tx_queue[i].sockfd) {
+			sockfd = internals->tx_queue[i].sockfd;
+			if (sockfd != -1)
+				close(sockfd);
+		}
+
+		internals->rx_queue[i].sockfd = -1;
+		internals->tx_queue[i].sockfd = -1;
 	}
-	dev->data->dev_link.link_status = RTE_ETH_LINK_DOWN;
+
+	dev->data->dev_link.link_status = ETH_LINK_DOWN;
 	return 0;
 }
 
 static int
 eth_dev_configure(struct rte_eth_dev *dev __rte_unused)
 {
-	struct rte_eth_conf *dev_conf = &dev->data->dev_conf;
-	const struct rte_eth_rxmode *rxmode = &dev_conf->rxmode;
-	struct pmd_internals *internals = dev->data->dev_private;
-
-	internals->vlan_strip = !!(rxmode->offloads & RTE_ETH_RX_OFFLOAD_VLAN_STRIP);
-	internals->timestamp_offloading = !!(rxmode->offloads & RTE_ETH_RX_OFFLOAD_TIMESTAMP);
 	return 0;
 }
 
@@ -388,14 +312,12 @@ eth_dev_info(struct rte_eth_dev *dev, struct rte_eth_dev_info *dev_info)
 
 	dev_info->if_index = internals->if_index;
 	dev_info->max_mac_addrs = 1;
-	dev_info->max_rx_pktlen = RTE_ETHER_MAX_LEN;
+	dev_info->max_rx_pktlen = (uint32_t)ETH_FRAME_LEN;
 	dev_info->max_rx_queues = (uint16_t)internals->nb_queues;
 	dev_info->max_tx_queues = (uint16_t)internals->nb_queues;
 	dev_info->min_rx_bufsize = 0;
-	dev_info->tx_offload_capa = RTE_ETH_TX_OFFLOAD_MULTI_SEGS |
-		RTE_ETH_TX_OFFLOAD_VLAN_INSERT;
-	dev_info->rx_offload_capa = RTE_ETH_RX_OFFLOAD_VLAN_STRIP |
-		RTE_ETH_RX_OFFLOAD_TIMESTAMP;
+	dev_info->tx_offload_capa = DEV_TX_OFFLOAD_MULTI_SEGS |
+		DEV_TX_OFFLOAD_VLAN_INSERT;
 
 	return 0;
 }
@@ -461,7 +383,6 @@ eth_dev_close(struct rte_eth_dev *dev)
 	struct pmd_internals *internals;
 	struct tpacket_req *req;
 	unsigned int q;
-	int sockfd;
 
 	if (rte_eal_process_type() != RTE_PROC_PRIMARY)
 		return 0;
@@ -472,26 +393,12 @@ eth_dev_close(struct rte_eth_dev *dev)
 	internals = dev->data->dev_private;
 	req = &internals->req;
 	for (q = 0; q < internals->nb_queues; q++) {
-		sockfd = internals->rx_queue[q].sockfd;
-		if (sockfd != -1)
-			close(sockfd);
-
-		/* Prevent use after free in case tx fd == rx fd */
-		if (sockfd != internals->tx_queue[q].sockfd) {
-			sockfd = internals->tx_queue[q].sockfd;
-			if (sockfd != -1)
-				close(sockfd);
-		}
-
-		internals->rx_queue[q].sockfd = -1;
-		internals->tx_queue[q].sockfd = -1;
-
 		munmap(internals->rx_queue[q].map,
 			2 * req->tp_block_size * req->tp_block_nr);
 		rte_free(internals->rx_queue[q].rd);
 		rte_free(internals->tx_queue[q].rd);
 	}
-	rte_free(internals->if_name);
+	free(internals->if_name);
 	rte_free(internals->rx_queue);
 	rte_free(internals->tx_queue);
 
@@ -500,33 +407,25 @@ eth_dev_close(struct rte_eth_dev *dev)
 	return 0;
 }
 
-static int
-eth_link_update(struct rte_eth_dev *dev,
-		int wait_to_complete __rte_unused)
+static void
+eth_queue_release(void *q __rte_unused)
 {
-	const struct pmd_internals *internals = dev->data->dev_private;
-	struct rte_eth_link *dev_link = &dev->data->dev_link;
-	int sockfd = internals->rx_queue[0].sockfd;
-	struct ifreq ifr = { };
+}
 
-	if (sockfd == -1)
-		return 0;
-
-	strlcpy(ifr.ifr_name, internals->if_name, IFNAMSIZ);
-	if (ioctl(sockfd, SIOCGIFFLAGS, &ifr) < 0)
-		return -errno;
-	dev_link->link_status = (ifr.ifr_flags & IFF_RUNNING) ?
-		RTE_ETH_LINK_UP : RTE_ETH_LINK_DOWN;
+static int
+eth_link_update(struct rte_eth_dev *dev __rte_unused,
+                int wait_to_complete __rte_unused)
+{
 	return 0;
 }
 
 static int
 eth_rx_queue_setup(struct rte_eth_dev *dev,
-		   uint16_t rx_queue_id,
-		   uint16_t nb_rx_desc __rte_unused,
-		   unsigned int socket_id __rte_unused,
-		   const struct rte_eth_rxconf *rx_conf __rte_unused,
-		   struct rte_mempool *mb_pool)
+                   uint16_t rx_queue_id,
+                   uint16_t nb_rx_desc __rte_unused,
+                   unsigned int socket_id __rte_unused,
+                   const struct rte_eth_rxconf *rx_conf __rte_unused,
+                   struct rte_mempool *mb_pool)
 {
 	struct pmd_internals *internals = dev->data->dev_private;
 	struct pkt_rx_queue *pkt_q = &internals->rx_queue[rx_queue_id];
@@ -549,18 +448,16 @@ eth_rx_queue_setup(struct rte_eth_dev *dev,
 
 	dev->data->rx_queues[rx_queue_id] = pkt_q;
 	pkt_q->in_port = dev->data->port_id;
-	pkt_q->vlan_strip = internals->vlan_strip;
-	pkt_q->timestamp_offloading = internals->timestamp_offloading;
 
 	return 0;
 }
 
 static int
 eth_tx_queue_setup(struct rte_eth_dev *dev,
-		   uint16_t tx_queue_id,
-		   uint16_t nb_tx_desc __rte_unused,
-		   unsigned int socket_id __rte_unused,
-		   const struct rte_eth_txconf *tx_conf __rte_unused)
+                   uint16_t tx_queue_id,
+                   uint16_t nb_tx_desc __rte_unused,
+                   unsigned int socket_id __rte_unused,
+                   const struct rte_eth_txconf *tx_conf __rte_unused)
 {
 
 	struct pmd_internals *internals = dev->data->dev_private;
@@ -577,7 +474,7 @@ eth_dev_mtu_set(struct rte_eth_dev *dev, uint16_t mtu)
 	int ret;
 	int s;
 	unsigned int data_size = internals->req.tp_frame_size -
-				 TPACKET2_HDRLEN + sizeof(struct sockaddr_ll);
+				 TPACKET2_HDRLEN;
 
 	if (mtu > data_size)
 		return -EINVAL;
@@ -677,6 +574,8 @@ static const struct eth_dev_ops ops = {
 	.promiscuous_disable = eth_dev_promiscuous_disable,
 	.rx_queue_setup = eth_rx_queue_setup,
 	.tx_queue_setup = eth_tx_queue_setup,
+	.rx_queue_release = eth_queue_release,
+	.tx_queue_release = eth_queue_release,
 	.link_update = eth_link_update,
 	.stats_get = eth_stats_get,
 	.stats_reset = eth_stats_reset,
@@ -687,13 +586,13 @@ static const struct eth_dev_ops ops = {
  */
 static int
 open_packet_iface(const char *key __rte_unused,
-		  const char *value __rte_unused,
-		  void *extra_args)
+                  const char *value __rte_unused,
+                  void *extra_args)
 {
 	int *sockfd = extra_args;
 
 	/* Open an AF_PACKET socket... */
-	*sockfd = socket(AF_PACKET, SOCK_RAW, 0);
+	*sockfd = socket(AF_PACKET, SOCK_RAW, htons(ETH_P_ALL));
 	if (*sockfd == -1) {
 		PMD_LOG(ERR, "Could not open AF_PACKET socket");
 		return -1;
@@ -704,16 +603,16 @@ open_packet_iface(const char *key __rte_unused,
 
 static int
 rte_pmd_init_internals(struct rte_vdev_device *dev,
-		       const int sockfd,
-		       const unsigned int nb_queues,
-		       unsigned int blocksize,
-		       unsigned int blockcnt,
-		       unsigned int framesize,
-		       unsigned int framecnt,
+                       const int sockfd,
+                       const unsigned nb_queues,
+                       unsigned int blocksize,
+                       unsigned int blockcnt,
+                       unsigned int framesize,
+                       unsigned int framecnt,
 		       unsigned int qdisc_bypass,
-		       struct pmd_internals **internals,
-		       struct rte_eth_dev **eth_dev,
-		       struct rte_kvargs *kvlist)
+                       struct pmd_internals **internals,
+                       struct rte_eth_dev **eth_dev,
+                       struct rte_kvargs *kvlist)
 {
 	const char *name = rte_vdev_device_name(dev);
 	const unsigned int numa_node = dev->device.numa_node;
@@ -741,7 +640,7 @@ rte_pmd_init_internals(struct rte_vdev_device *dev,
 	if (pair == NULL) {
 		PMD_LOG(ERR,
 			"%s: no interface specified for AF_PACKET ethdev",
-			name);
+		        name);
 		return -1;
 	}
 
@@ -750,7 +649,7 @@ rte_pmd_init_internals(struct rte_vdev_device *dev,
 		name, numa_node);
 
 	*internals = rte_zmalloc_socket(name, sizeof(**internals),
-					0, numa_node);
+	                                0, numa_node);
 	if (*internals == NULL)
 		return -1;
 
@@ -795,10 +694,9 @@ rte_pmd_init_internals(struct rte_vdev_device *dev,
 		PMD_LOG_ERRNO(ERR, "%s: ioctl failed (SIOCGIFINDEX)", name);
 		goto free_internals;
 	}
-	(*internals)->if_name = rte_malloc_socket(name, ifnamelen + 1, 0, numa_node);
+	(*internals)->if_name = strdup(pair->value);
 	if ((*internals)->if_name == NULL)
 		goto free_internals;
-	strlcpy((*internals)->if_name, pair->value, ifnamelen + 1);
 	(*internals)->if_index = ifr.ifr_ifindex;
 
 	if (ioctl(sockfd, SIOCGIFHWADDR, &ifr) == -1) {
@@ -822,7 +720,7 @@ rte_pmd_init_internals(struct rte_vdev_device *dev,
 
 	for (q = 0; q < nb_queues; q++) {
 		/* Open an AF_PACKET socket for this queue... */
-		qsockfd = socket(AF_PACKET, SOCK_RAW, 0);
+		qsockfd = socket(AF_PACKET, SOCK_RAW, htons(ETH_P_ALL));
 		if (qsockfd == -1) {
 			PMD_LOG_ERRNO(ERR,
 				"%s: could not open AF_PACKET socket",
@@ -850,18 +748,18 @@ rte_pmd_init_internals(struct rte_vdev_device *dev,
 			goto error;
 		}
 
-		if (qdisc_bypass) {
 #if defined(PACKET_QDISC_BYPASS)
-			rc = setsockopt(qsockfd, SOL_PACKET, PACKET_QDISC_BYPASS,
-					&qdisc_bypass, sizeof(qdisc_bypass));
-			if (rc == -1) {
-				PMD_LOG_ERRNO(ERR,
-					"%s: could not set PACKET_QDISC_BYPASS on AF_PACKET socket for %s",
-					name, pair->value);
-				goto error;
-			}
-#endif
+		rc = setsockopt(qsockfd, SOL_PACKET, PACKET_QDISC_BYPASS,
+				&qdisc_bypass, sizeof(qdisc_bypass));
+		if (rc == -1) {
+			PMD_LOG_ERRNO(ERR,
+				"%s: could not set PACKET_QDISC_BYPASS on AF_PACKET socket for %s",
+				name, pair->value);
+			goto error;
 		}
+#else
+		RTE_SET_USED(qdisc_bypass);
+#endif
 
 		rc = setsockopt(qsockfd, SOL_PACKET, PACKET_RX_RING, req, sizeof(*req));
 		if (rc == -1) {
@@ -985,51 +883,15 @@ error:
 free_internals:
 	rte_free((*internals)->rx_queue);
 	rte_free((*internals)->tx_queue);
-	rte_free((*internals)->if_name);
+	free((*internals)->if_name);
 	rte_free(*internals);
 	return -1;
 }
 
-/* Parse an unsigned integer device argument. */
-static int
-parse_uint(const char *key, const char *value,
-	   unsigned int *out, unsigned long limit)
-{
-	unsigned long val;
-	char *endptr;
-
-	if (value == NULL) {
-		PMD_LOG(ERR, "no value for argument \"%s\"", key);
-		return -1;
-	}
-
-	/* Skip leading whitespace so a leading sign can be detected. */
-	while (isspace((unsigned char)*value))
-		value++;
-
-	/* strtoul() silently accepts and negates a leading '-'. */
-	if (*value == '\0' || *value == '-') {
-		PMD_LOG(ERR, "invalid value \"%s\" for argument \"%s\"",
-			value, key);
-		return -1;
-	}
-
-	errno = 0;
-	val = strtoul(value, &endptr, 10);
-	if (errno != 0 || *endptr != '\0' || val > limit) {
-		PMD_LOG(ERR, "invalid value \"%s\" for argument \"%s\"",
-			value, key);
-		return -1;
-	}
-
-	*out = (unsigned int)val;
-	return 0;
-}
-
 static int
 rte_eth_from_packet(struct rte_vdev_device *dev,
-		    int const *sockfd,
-		    struct rte_kvargs *kvlist)
+                    int const *sockfd,
+                    struct rte_kvargs *kvlist)
 {
 	const char *name = rte_vdev_device_name(dev);
 	struct pmd_internals *internals = NULL;
@@ -1055,53 +917,53 @@ rte_eth_from_packet(struct rte_vdev_device *dev,
 	for (k_idx = 0; k_idx < kvlist->count; k_idx++) {
 		pair = &kvlist->pairs[k_idx];
 		if (strstr(pair->key, ETH_AF_PACKET_NUM_Q_ARG) != NULL) {
-			if (parse_uint(pair->key, pair->value,
-				       &qpairs, RTE_MAX_QUEUES_PER_PORT) < 0)
-				return -1;
+			qpairs = atoi(pair->value);
 			if (qpairs < 1) {
 				PMD_LOG(ERR,
 					"%s: invalid qpairs value",
-					name);
+				        name);
 				return -1;
 			}
 			continue;
 		}
 		if (strstr(pair->key, ETH_AF_PACKET_BLOCKSIZE_ARG) != NULL) {
-			if (parse_uint(pair->key, pair->value, &blocksize, UINT_MAX) < 0)
-				return -1;
+			blocksize = atoi(pair->value);
 			if (!blocksize) {
 				PMD_LOG(ERR,
 					"%s: invalid blocksize value",
-					name);
+				        name);
 				return -1;
 			}
 			continue;
 		}
 		if (strstr(pair->key, ETH_AF_PACKET_FRAMESIZE_ARG) != NULL) {
-			if (parse_uint(pair->key, pair->value, &framesize, UINT_MAX) < 0)
-				return -1;
+			framesize = atoi(pair->value);
 			if (!framesize) {
 				PMD_LOG(ERR,
 					"%s: invalid framesize value",
-					name);
+				        name);
 				return -1;
 			}
 			continue;
 		}
 		if (strstr(pair->key, ETH_AF_PACKET_FRAMECOUNT_ARG) != NULL) {
-			if (parse_uint(pair->key, pair->value, &framecount, UINT_MAX) < 0)
-				return -1;
+			framecount = atoi(pair->value);
 			if (!framecount) {
 				PMD_LOG(ERR,
 					"%s: invalid framecount value",
-					name);
+				        name);
 				return -1;
 			}
 			continue;
 		}
 		if (strstr(pair->key, ETH_AF_PACKET_QDISC_BYPASS_ARG) != NULL) {
-			if (parse_uint(pair->key, pair->value, &qdisc_bypass, 1) < 0)
+			qdisc_bypass = atoi(pair->value);
+			if (qdisc_bypass > 1) {
+				PMD_LOG(ERR,
+					"%s: invalid bypass value",
+					name);
 				return -1;
+			}
 			continue;
 		}
 	}
@@ -1109,7 +971,7 @@ rte_eth_from_packet(struct rte_vdev_device *dev,
 	if (framesize > blocksize) {
 		PMD_LOG(ERR,
 			"%s: AF_PACKET MMAP frame size exceeds block size!",
-			name);
+		        name);
 		return -1;
 	}
 
@@ -1178,7 +1040,7 @@ rte_pmd_af_packet_probe(struct rte_vdev_device *dev)
 	if (rte_kvargs_count(kvlist, ETH_AF_PACKET_IFACE_ARG) == 1) {
 
 		ret = rte_kvargs_process(kvlist, ETH_AF_PACKET_IFACE_ARG,
-					 &open_packet_iface, &sockfd);
+		                         &open_packet_iface, &sockfd);
 		if (ret < 0)
 			goto exit;
 	}

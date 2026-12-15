@@ -12,10 +12,11 @@
 #include "rte_time.h"
 
 #define IRQ				0xff
+#define VLAN_HLEN			4
 
 #define AXGBE_TX_MAX_BUF_SIZE		(0x3fff & ~(64 - 1))
 #define AXGBE_RX_MAX_BUF_SIZE		(0x3fff & ~(64 - 1))
-#define AXGBE_RX_MIN_BUF_SIZE		(RTE_ETHER_MAX_LEN + RTE_VLAN_HLEN)
+#define AXGBE_RX_MIN_BUF_SIZE		(RTE_ETHER_MAX_LEN + VLAN_HLEN)
 #define AXGBE_MAX_MAC_ADDRS		32
 #define AXGBE_MAX_HASH_MAC_ADDRS	256
 
@@ -96,12 +97,12 @@
 
 /* Receive Side Scaling */
 #define AXGBE_RSS_OFFLOAD  ( \
-	RTE_ETH_RSS_IPV4 | \
-	RTE_ETH_RSS_NONFRAG_IPV4_TCP | \
-	RTE_ETH_RSS_NONFRAG_IPV4_UDP | \
-	RTE_ETH_RSS_IPV6 | \
-	RTE_ETH_RSS_NONFRAG_IPV6_TCP | \
-	RTE_ETH_RSS_NONFRAG_IPV6_UDP)
+	ETH_RSS_IPV4 | \
+	ETH_RSS_NONFRAG_IPV4_TCP | \
+	ETH_RSS_NONFRAG_IPV4_UDP | \
+	ETH_RSS_IPV6 | \
+	ETH_RSS_NONFRAG_IPV6_TCP | \
+	ETH_RSS_NONFRAG_IPV6_UDP)
 
 #define AXGBE_RSS_HASH_KEY_SIZE		40
 #define AXGBE_RSS_MAX_TABLE_SIZE	256
@@ -111,26 +112,18 @@
 /* Auto-negotiation */
 #define AXGBE_AN_MS_TIMEOUT		500
 #define AXGBE_LINK_TIMEOUT		5
-#define AXGBE_KR_TRAINING_WAIT_ITER	50
 
-#define AXGBE_SGMII_AN_LINK_STATUS	BIT(4)
+#define AXGBE_SGMII_AN_LINK_STATUS	BIT(1)
 #define AXGBE_SGMII_AN_LINK_SPEED	(BIT(2) | BIT(3))
-#define AXGBE_SGMII_AN_LINK_SPEED_10	0x00
 #define AXGBE_SGMII_AN_LINK_SPEED_100	0x04
 #define AXGBE_SGMII_AN_LINK_SPEED_1000	0x08
-#define AXGBE_SGMII_AN_LINK_DUPLEX	BIT(1)
+#define AXGBE_SGMII_AN_LINK_DUPLEX	BIT(4)
 
 /* ECC correctable error notification window (seconds) */
 #define AXGBE_ECC_LIMIT			60
 
 /* MDIO port types */
 #define AXGMAC_MAX_C22_PORT		3
-
-/* The max frame size with default MTU */
-#define AXGBE_ETH_MAX_LEN ( \
-	RTE_ETHER_MTU + \
-	RTE_ETHER_HDR_LEN + \
-	RTE_ETHER_CRC_LEN)
 
 /* Helper macro for descriptor handling
  *  Always use AXGBE_GET_DESC_DATA to access the descriptor data
@@ -215,7 +208,6 @@ enum axgbe_mode {
 	AXGBE_MODE_KX_2500,
 	AXGBE_MODE_KR,
 	AXGBE_MODE_X,
-	AXGBE_MODE_SGMII_10,
 	AXGBE_MODE_SGMII_100,
 	AXGBE_MODE_SGMII_1000,
 	AXGBE_MODE_SFI,
@@ -231,32 +223,6 @@ enum axgbe_mdio_mode {
 	AXGBE_MDIO_MODE_NONE = 0,
 	AXGBE_MDIO_MODE_CL22,
 	AXGBE_MDIO_MODE_CL45,
-};
-
-enum axgbe_mb_cmd {
-	AXGBE_MB_CMD_POWER_OFF = 0,
-	AXGBE_MB_CMD_SET_1G,
-	AXGBE_MB_CMD_SET_2_5G,
-	AXGBE_MB_CMD_SET_10G_SFI,
-	AXGBE_MB_CMD_SET_10G_KR,
-	AXGBE_MB_CMD_RRC
-};
-
-enum axgbe_mb_subcmd {
-	AXGBE_MB_SUBCMD_NONE = 0,
-	AXGBE_MB_SUBCMD_RX_ADAP,
-
-	/* 10GbE SFP subcommands */
-	AXGBE_MB_SUBCMD_ACTIVE = 0,
-	AXGBE_MB_SUBCMD_PASSIVE_1M,
-	AXGBE_MB_SUBCMD_PASSIVE_3M,
-	AXGBE_MB_SUBCMD_PASSIVE_OTHER,
-
-	/* 1GbE Mode subcommands */
-	AXGBE_MB_SUBCMD_10MBITS = 0,
-	AXGBE_MB_SUBCMD_100MBITS,
-	AXGBE_MB_SUBCMD_1G_SGMII,
-	AXGBE_MB_SUBCMD_1G_KX
 };
 
 struct axgbe_phy {
@@ -326,22 +292,12 @@ struct axgbe_hw_if {
 
 	int (*set_ext_mii_mode)(struct axgbe_port *, unsigned int,
 				enum axgbe_mdio_mode);
-	int (*read_ext_mii_regs_c22)(struct axgbe_port *pdata, int addr, int reg);
-	int (*write_ext_mii_regs_c22)(struct axgbe_port *pdata, int addr, int reg, uint16_t val);
-	int (*read_ext_mii_regs_c45)(struct axgbe_port *pdata, int addr, int devad, int reg);
-	int (*write_ext_mii_regs_c45)(struct axgbe_port *pdata, int addr, int devad,
-									int reg, uint16_t val);
+	int (*read_ext_mii_regs)(struct axgbe_port *, int, int);
+	int (*write_ext_mii_regs)(struct axgbe_port *, int, int, uint16_t);
 
 	/* For FLOW ctrl */
 	int (*config_tx_flow_control)(struct axgbe_port *);
 	int (*config_rx_flow_control)(struct axgbe_port *);
-
-	/* vlan */
-	int (*enable_rx_vlan_stripping)(struct axgbe_port *);
-	int (*disable_rx_vlan_stripping)(struct axgbe_port *);
-	int (*enable_rx_vlan_filtering)(struct axgbe_port *);
-	int (*disable_rx_vlan_filtering)(struct axgbe_port *);
-	int (*update_vlan_hash_table)(struct axgbe_port *);
 
 	int (*exit)(struct axgbe_port *);
 };
@@ -477,12 +433,6 @@ struct axgbe_hw_features {
 	unsigned int tx_ch_cnt;		/* Number of DMA Transmit Channels */
 	unsigned int pps_out_num;	/* Number of PPS outputs */
 	unsigned int aux_snap_num;	/* Number of Aux snapshot inputs */
-
-	/* HW Feature Register3 */
-	unsigned int tx_q_vlan_tag_ins; /* Queue/Channel based VLAN tag */
-					/* insertion on Tx Enable */
-	unsigned int no_of_vlan_extn;   /* Number of Extended VLAN Tag */
-					/* Filters Enabled */
 };
 
 struct axgbe_version_data {
@@ -495,7 +445,6 @@ struct axgbe_version_data {
 	unsigned int ecc_support;
 	unsigned int i2c_support;
 	unsigned int an_cdr_workaround;
-	unsigned int enable_rrc;
 };
 
 struct axgbe_mmc_stats {
@@ -572,13 +521,6 @@ struct axgbe_port {
 	void *xprop_regs;	/* AXGBE property registers */
 	void *xi2c_regs;	/* AXGBE I2C CSRs */
 
-	/* Port property registers */
-	unsigned int pp0;
-	unsigned int pp1;
-	unsigned int pp2;
-	unsigned int pp3;
-	unsigned int pp4;
-
 	bool cdr_track_early;
 	/* XPCS indirect addressing lock */
 	unsigned int xpcs_window_def_reg;
@@ -622,7 +564,6 @@ struct axgbe_port {
 	unsigned int tx_pbl;
 	unsigned int tx_osp_mode;
 	unsigned int tx_max_fifo_size;
-	unsigned int multi_segs_tx;
 
 	/* Rx settings */
 	unsigned int rx_sf_mode;
@@ -682,19 +623,17 @@ struct axgbe_port {
 
 	unsigned int kr_redrv;
 
-	/* Auto-negotiation state machine support */
+	/* Auto-negotiation atate machine support */
 	unsigned int an_int;
 	unsigned int an_status;
 	enum axgbe_an an_result;
 	enum axgbe_an an_state;
 	enum axgbe_rx kr_state;
 	enum axgbe_rx kx_state;
-	unsigned int an_again;
 	unsigned int an_supported;
 	unsigned int parallel_detect;
 	unsigned int fec_ability;
 	unsigned long an_start;
-	unsigned long kr_start_time;
 	enum axgbe_an_mode an_mode;
 
 	/* I2C support */
@@ -715,18 +654,11 @@ struct axgbe_port {
 	unsigned int uc_hash_mac_addr;
 	unsigned int uc_hash_table[AXGBE_MAC_HASH_TABLE_SIZE];
 
-	/* Filtering support */
-	unsigned long active_vlans[VLAN_TABLE_SIZE];
-
 	/* For IEEE1588 PTP */
 	struct rte_timecounter systime_tc;
 	struct rte_timecounter tx_tstamp;
 	unsigned int tstamp_addend;
 
-	bool en_rx_adap;
-	int rx_adapt_retries;
-	bool rx_adapt_done;
-	bool mode_set;
 };
 
 void axgbe_init_function_ptrs_dev(struct axgbe_hw_if *hw_if);

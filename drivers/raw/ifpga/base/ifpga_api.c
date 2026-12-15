@@ -5,7 +5,6 @@
 #include "ifpga_api.h"
 #include "ifpga_enumerate.h"
 #include "ifpga_feature_dev.h"
-#include "ifpga_sec_mgr.h"
 
 #include "opae_hw_api.h"
 
@@ -13,22 +12,15 @@
 static int ifpga_acc_get_uuid(struct opae_accelerator *acc,
 			      struct uuid *uuid)
 {
-	struct ifpga_afu_info *afu_info = acc->data;
-	struct opae_reg_region *region;
-	u64 val = 0;
+	struct opae_bridge *br = acc->br;
+	struct ifpga_port_hw *port;
 
-	if (!afu_info)
-		return -ENODEV;
+	if (!br || !br->data)
+		return -EINVAL;
 
-	region = &afu_info->region[0];
-	if (uuid) {
-		val = readq(region->addr + sizeof(struct feature_header));
-		opae_memcpy(uuid->b, &val, sizeof(u64));
-		val = readq(region->addr + sizeof(struct feature_header) + 8);
-		opae_memcpy(uuid->b + 8, &val, sizeof(u64));
-	}
+	port = br->data;
 
-	return 0;
+	return fpga_get_afu_uuid(port, uuid);
 }
 
 static int ifpga_acc_set_irq(struct opae_accelerator *acc,
@@ -38,9 +30,6 @@ static int ifpga_acc_set_irq(struct opae_accelerator *acc,
 	struct opae_bridge *br = acc->br;
 	struct ifpga_port_hw *port;
 	struct fpga_uafu_irq_set irq_set;
-
-	if (!afu_info)
-		return -ENODEV;
 
 	if (!br || !br->data)
 		return -EINVAL;
@@ -78,7 +67,7 @@ static int ifpga_acc_get_region_info(struct opae_accelerator *acc,
 	struct ifpga_afu_info *afu_info = acc->data;
 
 	if (!afu_info)
-		return -ENODEV;
+		return -EINVAL;
 
 	if (info->index >= afu_info->num_regions)
 		return -EINVAL;
@@ -99,7 +88,7 @@ static int ifpga_acc_read(struct opae_accelerator *acc, unsigned int region_idx,
 	struct opae_reg_region *region;
 
 	if (!afu_info)
-		return -ENODEV;
+		return -EINVAL;
 
 	if (offset + byte <= offset)
 		return -EINVAL;
@@ -139,7 +128,7 @@ static int ifpga_acc_write(struct opae_accelerator *acc,
 	struct opae_reg_region *region;
 
 	if (!afu_info)
-		return -ENODEV;
+		return -EINVAL;
 
 	if (offset + byte <= offset)
 		return -EINVAL;
@@ -239,53 +228,11 @@ static int ifpga_mgr_get_board_info(struct opae_manager *mgr,
 	return 0;
 }
 
-static int ifpga_mgr_get_uuid(struct opae_manager *mgr, struct uuid *uuid)
-{
-	struct ifpga_fme_hw *fme = mgr->data;
-
-	return fpga_get_pr_uuid(fme, uuid);
-}
-
-static int ifpga_mgr_update_flash(struct opae_manager *mgr, const char *image,
-	u64 *status)
-{
-	struct ifpga_fme_hw *fme = mgr->data;
-
-	return fpga_update_flash(fme, image, status);
-}
-
-static int ifpga_mgr_stop_flash_update(struct opae_manager *mgr, int force)
-{
-	struct ifpga_fme_hw *fme = mgr->data;
-
-	return fpga_stop_flash_update(fme, force);
-}
-
-static int ifpga_mgr_reload(struct opae_manager *mgr, int type, int page)
-{
-	struct ifpga_fme_hw *fme = mgr->data;
-
-	return fpga_reload(fme, type, page);
-}
-
-static int ifpga_mgr_read_flash(struct opae_manager *mgr, u32 address,
-		u32 size, void *buf)
-{
-	struct ifpga_fme_hw *fme = mgr->data;
-
-	return fme_mgr_read_flash(fme, address, size, buf);
-}
-
 struct opae_manager_ops ifpga_mgr_ops = {
 	.flash = ifpga_mgr_flash,
 	.get_eth_group_region_info = ifpga_mgr_get_eth_group_region_info,
 	.get_sensor_value = ifpga_mgr_get_sensor_value,
 	.get_board_info = ifpga_mgr_get_board_info,
-	.get_uuid = ifpga_mgr_get_uuid,
-	.update_flash = ifpga_mgr_update_flash,
-	.stop_flash_update = ifpga_mgr_stop_flash_update,
-	.reload = ifpga_mgr_reload,
-	.read_flash = ifpga_mgr_read_flash
 };
 
 static int ifpga_mgr_read_mac_rom(struct opae_manager *mgr, int offset,

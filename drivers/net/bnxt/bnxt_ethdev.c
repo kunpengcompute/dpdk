@@ -1,15 +1,14 @@
 /* SPDX-License-Identifier: BSD-3-Clause
- * Copyright(c) 2014-2023 Broadcom
+ * Copyright(c) 2014-2018 Broadcom
  * All rights reserved.
  */
 
 #include <inttypes.h>
-#include <stdalign.h>
 #include <stdbool.h>
 
-#include <dev_driver.h>
-#include <ethdev_driver.h>
-#include <ethdev_pci.h>
+#include <rte_dev.h>
+#include <rte_ethdev_driver.h>
+#include <rte_ethdev_pci.h>
 #include <rte_malloc.h>
 #include <rte_cycles.h>
 #include <rte_alarm.h>
@@ -33,7 +32,6 @@
 #include "bnxt_tf_common.h"
 #include "ulp_flow_db.h"
 #include "rte_pmd_bnxt.h"
-#include "bnxt_ulp_utils.h"
 
 #define DRV_MODULE_NAME		"bnxt"
 static const char bnxt_version[] =
@@ -49,13 +47,27 @@ static const struct rte_pci_id bnxt_pci_id_map[] = {
 			 BROADCOM_DEV_ID_STRATUS_NIC_VF2) },
 	{ RTE_PCI_DEVICE(PCI_VENDOR_ID_BROADCOM, BROADCOM_DEV_ID_STRATUS_NIC) },
 	{ RTE_PCI_DEVICE(PCI_VENDOR_ID_BROADCOM, BROADCOM_DEV_ID_57414_VF) },
+	{ RTE_PCI_DEVICE(PCI_VENDOR_ID_BROADCOM, BROADCOM_DEV_ID_57301) },
+	{ RTE_PCI_DEVICE(PCI_VENDOR_ID_BROADCOM, BROADCOM_DEV_ID_57302) },
+	{ RTE_PCI_DEVICE(PCI_VENDOR_ID_BROADCOM, BROADCOM_DEV_ID_57304_PF) },
 	{ RTE_PCI_DEVICE(PCI_VENDOR_ID_BROADCOM, BROADCOM_DEV_ID_57304_VF) },
 	{ RTE_PCI_DEVICE(PCI_VENDOR_ID_BROADCOM, BROADCOM_DEV_ID_NS2) },
+	{ RTE_PCI_DEVICE(PCI_VENDOR_ID_BROADCOM, BROADCOM_DEV_ID_57402) },
+	{ RTE_PCI_DEVICE(PCI_VENDOR_ID_BROADCOM, BROADCOM_DEV_ID_57404) },
+	{ RTE_PCI_DEVICE(PCI_VENDOR_ID_BROADCOM, BROADCOM_DEV_ID_57406_PF) },
 	{ RTE_PCI_DEVICE(PCI_VENDOR_ID_BROADCOM, BROADCOM_DEV_ID_57406_VF) },
+	{ RTE_PCI_DEVICE(PCI_VENDOR_ID_BROADCOM, BROADCOM_DEV_ID_57402_MF) },
+	{ RTE_PCI_DEVICE(PCI_VENDOR_ID_BROADCOM, BROADCOM_DEV_ID_57407_RJ45) },
+	{ RTE_PCI_DEVICE(PCI_VENDOR_ID_BROADCOM, BROADCOM_DEV_ID_57404_MF) },
+	{ RTE_PCI_DEVICE(PCI_VENDOR_ID_BROADCOM, BROADCOM_DEV_ID_57406_MF) },
+	{ RTE_PCI_DEVICE(PCI_VENDOR_ID_BROADCOM, BROADCOM_DEV_ID_57407_SFP) },
 	{ RTE_PCI_DEVICE(PCI_VENDOR_ID_BROADCOM, BROADCOM_DEV_ID_57407_MF) },
 	{ RTE_PCI_DEVICE(PCI_VENDOR_ID_BROADCOM, BROADCOM_DEV_ID_5741X_VF) },
 	{ RTE_PCI_DEVICE(PCI_VENDOR_ID_BROADCOM, BROADCOM_DEV_ID_5731X_VF) },
+	{ RTE_PCI_DEVICE(PCI_VENDOR_ID_BROADCOM, BROADCOM_DEV_ID_57314) },
 	{ RTE_PCI_DEVICE(PCI_VENDOR_ID_BROADCOM, BROADCOM_DEV_ID_57417_MF) },
+	{ RTE_PCI_DEVICE(PCI_VENDOR_ID_BROADCOM, BROADCOM_DEV_ID_57311) },
+	{ RTE_PCI_DEVICE(PCI_VENDOR_ID_BROADCOM, BROADCOM_DEV_ID_57312) },
 	{ RTE_PCI_DEVICE(PCI_VENDOR_ID_BROADCOM, BROADCOM_DEV_ID_57412) },
 	{ RTE_PCI_DEVICE(PCI_VENDOR_ID_BROADCOM, BROADCOM_DEV_ID_57414) },
 	{ RTE_PCI_DEVICE(PCI_VENDOR_ID_BROADCOM, BROADCOM_DEV_ID_57416_RJ45) },
@@ -82,18 +94,10 @@ static const struct rte_pci_id bnxt_pci_id_map[] = {
 	{ RTE_PCI_DEVICE(PCI_VENDOR_ID_BROADCOM, BROADCOM_DEV_ID_57508_MF2) },
 	{ RTE_PCI_DEVICE(PCI_VENDOR_ID_BROADCOM, BROADCOM_DEV_ID_57504_MF2) },
 	{ RTE_PCI_DEVICE(PCI_VENDOR_ID_BROADCOM, BROADCOM_DEV_ID_57502_MF2) },
-	{ RTE_PCI_DEVICE(PCI_VENDOR_ID_BROADCOM, BROADCOM_DEV_ID_58812) },
-	{ RTE_PCI_DEVICE(PCI_VENDOR_ID_BROADCOM, BROADCOM_DEV_ID_58814) },
-	{ RTE_PCI_DEVICE(PCI_VENDOR_ID_BROADCOM, BROADCOM_DEV_ID_58818) },
-	{ RTE_PCI_DEVICE(PCI_VENDOR_ID_BROADCOM, BROADCOM_DEV_ID_58818_VF) },
-	{ RTE_PCI_DEVICE(PCI_VENDOR_ID_BROADCOM, BROADCOM_DEV_ID_57608) },
-	{ RTE_PCI_DEVICE(PCI_VENDOR_ID_BROADCOM, BROADCOM_DEV_ID_57604) },
-	{ RTE_PCI_DEVICE(PCI_VENDOR_ID_BROADCOM, BROADCOM_DEV_ID_57602) },
-	{ RTE_PCI_DEVICE(PCI_VENDOR_ID_BROADCOM, BROADCOM_DEV_ID_57601) },
-	{ RTE_PCI_DEVICE(PCI_VENDOR_ID_BROADCOM, BROADCOM_DEV_ID_5760X_VF) },
 	{ .vendor_id = 0, /* sentinel */ },
 };
 
+#define BNXT_DEVARG_TRUFLOW	"host-based-truflow"
 #define BNXT_DEVARG_FLOW_XSTAT	"flow-xstat"
 #define BNXT_DEVARG_MAX_NUM_KFLOWS  "max-num-kflows"
 #define BNXT_DEVARG_REPRESENTOR	"representor"
@@ -103,13 +107,10 @@ static const struct rte_pci_id bnxt_pci_id_map[] = {
 #define BNXT_DEVARG_REP_Q_F2R  "rep-q-f2r"
 #define BNXT_DEVARG_REP_FC_R2F  "rep-fc-r2f"
 #define BNXT_DEVARG_REP_FC_F2R  "rep-fc-f2r"
-#define BNXT_DEVARG_APP_ID	"app-id"
-#define BNXT_DEVARG_IEEE_1588	"ieee-1588"
-#define BNXT_DEVARG_CQE_MODE	"cqe-mode"
-#define BNXT_DEVARG_MPC		"mpc"
 
 static const char *const bnxt_dev_args[] = {
 	BNXT_DEVARG_REPRESENTOR,
+	BNXT_DEVARG_TRUFLOW,
 	BNXT_DEVARG_FLOW_XSTAT,
 	BNXT_DEVARG_MAX_NUM_KFLOWS,
 	BNXT_DEVARG_REP_BASED_PF,
@@ -118,50 +119,14 @@ static const char *const bnxt_dev_args[] = {
 	BNXT_DEVARG_REP_Q_F2R,
 	BNXT_DEVARG_REP_FC_R2F,
 	BNXT_DEVARG_REP_FC_F2R,
-	BNXT_DEVARG_APP_ID,
-	BNXT_DEVARG_IEEE_1588,
-	BNXT_DEVARG_CQE_MODE,
-	BNXT_DEVARG_MPC,
 	NULL
 };
 
-#define BNXT_SPEEDS_SUPP_SPEED_LANES (RTE_ETH_LINK_SPEED_10G | \
-				      RTE_ETH_LINK_SPEED_25G | \
-				      RTE_ETH_LINK_SPEED_40G | \
-				      RTE_ETH_LINK_SPEED_50G | \
-				      RTE_ETH_LINK_SPEED_100G | \
-				      RTE_ETH_LINK_SPEED_200G | \
-				      RTE_ETH_LINK_SPEED_400G)
-
-static const struct rte_eth_speed_lanes_capa speed_lanes_capa_tbl[] = {
-	{ RTE_ETH_SPEED_NUM_10G, RTE_BIT32(1) },
-	{ RTE_ETH_SPEED_NUM_25G, RTE_BIT32(1) },
-	{ RTE_ETH_SPEED_NUM_40G, RTE_BIT32(4) },
-	{ RTE_ETH_SPEED_NUM_50G, RTE_BIT32(1) | RTE_BIT32(2) },
-	{ RTE_ETH_SPEED_NUM_100G, RTE_BIT32(1) | RTE_BIT32(2) | RTE_BIT32(4) },
-	{ RTE_ETH_SPEED_NUM_200G, RTE_BIT32(2) | RTE_BIT32(4) },
-	{ RTE_ETH_SPEED_NUM_400G, RTE_BIT32(4) | RTE_BIT32(8) },
-};
-
 /*
- * cqe-mode = an non-negative 8-bit number
+ * truflow == false to disable the feature
+ * truflow == true to enable the feature
  */
-#define BNXT_DEVARG_CQE_MODE_INVALID(val)		((val) > 1)
-
-/*
- * mpc = an non-negative 8-bit number
- */
-#define BNXT_DEVARG_MPC_INVALID(val)			((val) > 1)
-
-/*
- * app-id = an non-negative 8-bit number
- */
-#define BNXT_DEVARG_APP_ID_INVALID(val)			((val) > 255)
-
-/*
- * ieee-1588 = an non-negative 8-bit number
- */
-#define BNXT_DEVARG_IEEE_1588_INVALID(val)			((val) > 255)
+#define	BNXT_DEVARG_TRUFLOW_INVALID(truflow)	((truflow) > 1)
 
 /*
  * flow_xstat == false to disable the feature
@@ -200,7 +165,6 @@ static const struct rte_eth_speed_lanes_capa speed_lanes_capa_tbl[] = {
 #define BNXT_DEVARG_REP_FC_F2R_INVALID(rep_fc_f2r)	((rep_fc_f2r) > 1)
 
 int bnxt_cfa_code_dynfield_offset = -1;
-unsigned long mpc;
 
 /*
  * max_num_kflows must be >= 32
@@ -224,8 +188,6 @@ static int bnxt_restore_vlan_filters(struct bnxt *bp);
 static void bnxt_dev_recover(void *arg);
 static void bnxt_free_error_recovery_info(struct bnxt *bp);
 static void bnxt_free_rep_info(struct bnxt *bp);
-static int bnxt_check_fw_ready(struct bnxt *bp);
-static bool bnxt_enable_ulp(struct bnxt *bp);
 
 int is_bnxt_in_error(struct bnxt *bp)
 {
@@ -243,43 +205,37 @@ int is_bnxt_in_error(struct bnxt *bp)
  * High level utility functions
  */
 
-uint16_t bnxt_rss_ctxts(const struct bnxt *bp)
+static uint16_t bnxt_rss_ctxts(const struct bnxt *bp)
 {
-	unsigned int num_rss_rings = RTE_MIN(bp->rx_nr_rings,
-					     BNXT_RSS_TBL_SIZE_P5);
-
-	if (!BNXT_CHIP_P5_P7(bp))
+	if (!BNXT_CHIP_THOR(bp))
 		return 1;
 
-	return RTE_ALIGN_MUL_CEIL(num_rss_rings,
-				  BNXT_RSS_ENTRIES_PER_CTX_P5) /
-				  BNXT_RSS_ENTRIES_PER_CTX_P5;
+	return RTE_ALIGN_MUL_CEIL(bp->rx_nr_rings,
+				  BNXT_RSS_ENTRIES_PER_CTX_THOR) /
+				    BNXT_RSS_ENTRIES_PER_CTX_THOR;
 }
 
 uint16_t bnxt_rss_hash_tbl_size(const struct bnxt *bp)
 {
-	if (!BNXT_CHIP_P5_P7(bp))
+	if (!BNXT_CHIP_THOR(bp))
 		return HW_HASH_INDEX_SIZE;
 
-	return bnxt_rss_ctxts(bp) * BNXT_RSS_ENTRIES_PER_CTX_P5;
+	return bnxt_rss_ctxts(bp) * BNXT_RSS_ENTRIES_PER_CTX_THOR;
 }
 
 static void bnxt_free_parent_info(struct bnxt *bp)
 {
 	rte_free(bp->parent);
-	bp->parent = NULL;
 }
 
 static void bnxt_free_pf_info(struct bnxt *bp)
 {
 	rte_free(bp->pf);
-	bp->pf = NULL;
 }
 
 static void bnxt_free_link_info(struct bnxt *bp)
 {
 	rte_free(bp->link_info);
-	bp->link_info = NULL;
 }
 
 static void bnxt_free_leds_info(struct bnxt *bp)
@@ -300,9 +256,7 @@ static void bnxt_free_flow_stats_info(struct bnxt *bp)
 static void bnxt_free_cos_queues(struct bnxt *bp)
 {
 	rte_free(bp->rx_cos_queue);
-	bp->rx_cos_queue = NULL;
 	rte_free(bp->tx_cos_queue);
-	bp->tx_cos_queue = NULL;
 }
 
 static void bnxt_free_mem(struct bnxt *bp, bool reconfig)
@@ -417,7 +371,7 @@ static int bnxt_alloc_mem(struct bnxt *bp, bool reconfig)
 	if (rc)
 		goto alloc_mem_err;
 
-	rc = bnxt_alloc_vnic_attributes(bp, reconfig);
+	rc = bnxt_alloc_vnic_attributes(bp);
 	if (rc)
 		goto alloc_mem_err;
 
@@ -459,29 +413,16 @@ static int bnxt_setup_one_vnic(struct bnxt *bp, uint16_t vnic_id)
 	if (rc)
 		goto err_out;
 
-	PMD_DRV_LOG_LINE(DEBUG, "vnic[%d] = %p vnic->fw_grp_ids = %p",
+	PMD_DRV_LOG(DEBUG, "vnic[%d] = %p vnic->fw_grp_ids = %p\n",
 		    vnic_id, vnic, vnic->fw_grp_ids);
-
-	/* populate the fw group table */
-	bnxt_vnic_ring_grp_populate(bp, vnic);
-	bnxt_vnic_rules_init(vnic);
 
 	rc = bnxt_hwrm_vnic_alloc(bp, vnic);
 	if (rc)
 		goto err_out;
 
 	/* Alloc RSS context only if RSS mode is enabled */
-	if (dev_conf->rxmode.mq_mode & RTE_ETH_MQ_RX_RSS) {
+	if (dev_conf->rxmode.mq_mode & ETH_MQ_RX_RSS) {
 		int j, nr_ctxs = bnxt_rss_ctxts(bp);
-
-		/* RSS table size in P5 is 512.
-		 * Cap max Rx rings to same value
-		 */
-		if (bp->rx_nr_rings > BNXT_RSS_TBL_SIZE_P5) {
-			PMD_DRV_LOG_LINE(ERR, "RxQ cnt %d > reta_size %d",
-				    bp->rx_nr_rings, BNXT_RSS_TBL_SIZE_P5);
-			goto err_out;
-		}
 
 		rc = 0;
 		for (j = 0; j < nr_ctxs; j++) {
@@ -490,8 +431,8 @@ static int bnxt_setup_one_vnic(struct bnxt *bp, uint16_t vnic_id)
 				break;
 		}
 		if (rc) {
-			PMD_DRV_LOG_LINE(ERR,
-				    "HWRM vnic %d ctx %d alloc failure rc: %x",
+			PMD_DRV_LOG(ERR,
+				    "HWRM vnic %d ctx %d alloc failure rc: %x\n",
 				    vnic_id, j, rc);
 			goto err_out;
 		}
@@ -503,7 +444,7 @@ static int bnxt_setup_one_vnic(struct bnxt *bp, uint16_t vnic_id)
 	 * setting is not available at this time, it will not be
 	 * configured correctly in the CFA.
 	 */
-	if (rx_offloads & RTE_ETH_RX_OFFLOAD_VLAN_STRIP)
+	if (rx_offloads & DEV_RX_OFFLOAD_VLAN_STRIP)
 		vnic->vlan_strip = true;
 	else
 		vnic->vlan_strip = false;
@@ -519,15 +460,17 @@ static int bnxt_setup_one_vnic(struct bnxt *bp, uint16_t vnic_id)
 	for (j = 0; j < bp->rx_num_qs_per_vnic; j++) {
 		rxq = bp->eth_dev->data->rx_queues[j];
 
-		PMD_DRV_LOG_LINE(DEBUG,
-			    "rxq[%d]->vnic=%p vnic->fw_grp_ids=%p",
+		PMD_DRV_LOG(DEBUG,
+			    "rxq[%d]->vnic=%p vnic->fw_grp_ids=%p\n",
 			    j, rxq->vnic, rxq->vnic->fw_grp_ids);
 
 		if (BNXT_HAS_RING_GRPS(bp) && rxq->rx_deferred_start)
-			vnic->fw_grp_ids[j] = INVALID_HW_RING_ID;
+			rxq->vnic->fw_grp_ids[j] = INVALID_HW_RING_ID;
+		else
+			vnic->rx_queue_cnt++;
 	}
 
-	PMD_DRV_LOG_LINE(DEBUG, "vnic->rx_queue_cnt = %d", vnic->rx_queue_cnt);
+	PMD_DRV_LOG(DEBUG, "vnic->rx_queue_cnt = %d\n", vnic->rx_queue_cnt);
 
 	rc = bnxt_vnic_rss_configure(bp, vnic);
 	if (rc)
@@ -535,15 +478,14 @@ static int bnxt_setup_one_vnic(struct bnxt *bp, uint16_t vnic_id)
 
 	bnxt_hwrm_vnic_plcmode_cfg(bp, vnic);
 
-	rc = bnxt_hwrm_vnic_tpa_cfg(bp, vnic,
-				    (rx_offloads & RTE_ETH_RX_OFFLOAD_TCP_LRO) ?
-				    true : false);
-	if (rc)
-		goto err_out;
+	if (rx_offloads & DEV_RX_OFFLOAD_TCP_LRO)
+		bnxt_hwrm_vnic_tpa_cfg(bp, vnic, 1);
+	else
+		bnxt_hwrm_vnic_tpa_cfg(bp, vnic, 0);
 
 	return 0;
 err_out:
-	PMD_DRV_LOG_LINE(ERR, "HWRM vnic %d cfg failure rc: %x",
+	PMD_DRV_LOG(ERR, "HWRM vnic %d cfg failure rc: %x\n",
 		    vnic_id, rc);
 	return rc;
 }
@@ -557,9 +499,9 @@ static int bnxt_register_fc_ctx_mem(struct bnxt *bp)
 	if (rc)
 		return rc;
 
-	PMD_DRV_LOG_LINE(DEBUG,
+	PMD_DRV_LOG(DEBUG,
 		    "rx_fc_in_tbl.va = %p rx_fc_in_tbl.dma = %p"
-		    " rx_fc_in_tbl.ctx_id = %d",
+		    " rx_fc_in_tbl.ctx_id = %d\n",
 		    bp->flow_stat->rx_fc_in_tbl.va,
 		    (void *)((uintptr_t)bp->flow_stat->rx_fc_in_tbl.dma),
 		    bp->flow_stat->rx_fc_in_tbl.ctx_id);
@@ -569,9 +511,9 @@ static int bnxt_register_fc_ctx_mem(struct bnxt *bp)
 	if (rc)
 		return rc;
 
-	PMD_DRV_LOG_LINE(DEBUG,
+	PMD_DRV_LOG(DEBUG,
 		    "rx_fc_out_tbl.va = %p rx_fc_out_tbl.dma = %p"
-		    " rx_fc_out_tbl.ctx_id = %d",
+		    " rx_fc_out_tbl.ctx_id = %d\n",
 		    bp->flow_stat->rx_fc_out_tbl.va,
 		    (void *)((uintptr_t)bp->flow_stat->rx_fc_out_tbl.dma),
 		    bp->flow_stat->rx_fc_out_tbl.ctx_id);
@@ -581,9 +523,9 @@ static int bnxt_register_fc_ctx_mem(struct bnxt *bp)
 	if (rc)
 		return rc;
 
-	PMD_DRV_LOG_LINE(DEBUG,
+	PMD_DRV_LOG(DEBUG,
 		    "tx_fc_in_tbl.va = %p tx_fc_in_tbl.dma = %p"
-		    " tx_fc_in_tbl.ctx_id = %d",
+		    " tx_fc_in_tbl.ctx_id = %d\n",
 		    bp->flow_stat->tx_fc_in_tbl.va,
 		    (void *)((uintptr_t)bp->flow_stat->tx_fc_in_tbl.dma),
 		    bp->flow_stat->tx_fc_in_tbl.ctx_id);
@@ -593,9 +535,9 @@ static int bnxt_register_fc_ctx_mem(struct bnxt *bp)
 	if (rc)
 		return rc;
 
-	PMD_DRV_LOG_LINE(DEBUG,
+	PMD_DRV_LOG(DEBUG,
 		    "tx_fc_out_tbl.va = %p tx_fc_out_tbl.dma = %p"
-		    " tx_fc_out_tbl.ctx_id = %d",
+		    " tx_fc_out_tbl.ctx_id = %d\n",
 		    bp->flow_stat->tx_fc_out_tbl.va,
 		    (void *)((uintptr_t)bp->flow_stat->tx_fc_out_tbl.dma),
 		    bp->flow_stat->tx_fc_out_tbl.ctx_id);
@@ -623,14 +565,13 @@ static int bnxt_register_fc_ctx_mem(struct bnxt *bp)
 	return rc;
 }
 
-static int bnxt_alloc_ctx_mem_buf(struct bnxt *bp, char *type, size_t size,
+static int bnxt_alloc_ctx_mem_buf(char *type, size_t size,
 				  struct bnxt_ctx_mem_buf_info *ctx)
 {
 	if (!ctx)
 		return -EINVAL;
 
-	ctx->va = rte_zmalloc_socket(type, size, 0,
-				     bp->eth_dev->device->numa_node);
+	ctx->va = rte_zmalloc(type, size, 0);
 	if (ctx->va == NULL)
 		return -ENOMEM;
 	rte_mem_lock_page(ctx->va);
@@ -654,7 +595,7 @@ static int bnxt_init_fc_ctx_mem(struct bnxt *bp)
 	sprintf(type, "bnxt_rx_fc_in_" PCI_PRI_FMT, pdev->addr.domain,
 		pdev->addr.bus, pdev->addr.devid, pdev->addr.function);
 	/* 4 bytes for each counter-id */
-	rc = bnxt_alloc_ctx_mem_buf(bp, type,
+	rc = bnxt_alloc_ctx_mem_buf(type,
 				    max_fc * 4,
 				    &bp->flow_stat->rx_fc_in_tbl);
 	if (rc)
@@ -663,7 +604,7 @@ static int bnxt_init_fc_ctx_mem(struct bnxt *bp)
 	sprintf(type, "bnxt_rx_fc_out_" PCI_PRI_FMT, pdev->addr.domain,
 		pdev->addr.bus, pdev->addr.devid, pdev->addr.function);
 	/* 16 bytes for each counter - 8 bytes pkt_count, 8 bytes byte_count */
-	rc = bnxt_alloc_ctx_mem_buf(bp, type,
+	rc = bnxt_alloc_ctx_mem_buf(type,
 				    max_fc * 16,
 				    &bp->flow_stat->rx_fc_out_tbl);
 	if (rc)
@@ -672,7 +613,7 @@ static int bnxt_init_fc_ctx_mem(struct bnxt *bp)
 	sprintf(type, "bnxt_tx_fc_in_" PCI_PRI_FMT, pdev->addr.domain,
 		pdev->addr.bus, pdev->addr.devid, pdev->addr.function);
 	/* 4 bytes for each counter-id */
-	rc = bnxt_alloc_ctx_mem_buf(bp, type,
+	rc = bnxt_alloc_ctx_mem_buf(type,
 				    max_fc * 4,
 				    &bp->flow_stat->tx_fc_in_tbl);
 	if (rc)
@@ -681,7 +622,7 @@ static int bnxt_init_fc_ctx_mem(struct bnxt *bp)
 	sprintf(type, "bnxt_tx_fc_out_" PCI_PRI_FMT, pdev->addr.domain,
 		pdev->addr.bus, pdev->addr.devid, pdev->addr.function);
 	/* 16 bytes for each counter - 8 bytes pkt_count, 8 bytes byte_count */
-	rc = bnxt_alloc_ctx_mem_buf(bp, type,
+	rc = bnxt_alloc_ctx_mem_buf(type,
 				    max_fc * 16,
 				    &bp->flow_stat->tx_fc_out_tbl);
 	if (rc)
@@ -710,74 +651,26 @@ static int bnxt_init_ctx_mem(struct bnxt *bp)
 	return rc;
 }
 
-static inline bool bnxt_force_link_config(struct bnxt *bp)
-{
-	uint16_t subsystem_device_id = bp->pdev->id.subsystem_device_id;
-
-	switch (subsystem_device_id) {
-	case BROADCOM_DEV_957508_N2100:
-	case BROADCOM_DEV_957414_N225:
-		return true;
-	default:
-		return false;
-	}
-}
-
-static int bnxt_validate_speed_lanes_change(struct bnxt *bp)
-{
-	struct rte_eth_conf *dev_conf = &bp->eth_dev->data->dev_conf;
-	struct rte_eth_link *link = &bp->eth_dev->data->dev_link;
-	uint32_t curr_speed_bit;
-	int rc;
-
-	/* Check if speed x lanes combo is supported */
-	if (dev_conf->link_speeds)  {
-		rc = bnxt_parse_eth_link_speed_v2(bp);
-		if (rc == 0)
-			return -EINVAL;
-	}
-
-	/* convert to speedbit flag */
-	curr_speed_bit = rte_eth_speed_bitflag((uint32_t)link->link_speed, 1);
-
-	/* check if speed and lanes have changed */
-	if (dev_conf->link_speeds != curr_speed_bit ||
-	    bp->link_info->active_lanes != bp->link_info->pmd_speed_lanes)
-		return 1;
-
-	return 0;
-}
-
 static int bnxt_update_phy_setting(struct bnxt *bp)
 {
 	struct rte_eth_link new;
-	int rc, rc1 = 0;
+	int rc;
 
 	rc = bnxt_get_hwrm_link_config(bp, &new);
 	if (rc) {
-		PMD_DRV_LOG_LINE(ERR, "Failed to get link settings");
+		PMD_DRV_LOG(ERR, "Failed to get link settings\n");
 		return rc;
 	}
 
-	/* Validate speeds2 requirements */
-	if (BNXT_LINK_SPEEDS_V2(bp)) {
-		rc1 = bnxt_validate_speed_lanes_change(bp);
-		if (rc1 == -EINVAL) {
-			PMD_DRV_LOG_LINE(ERR, "Failed to set correct lanes");
-			return rc1;
-		}
-	}
-
 	/*
-	 * Device is not obliged link down in certain scenarios, even
-	 * when forced. When FW does not allow any user other than BMC
-	 * to shutdown the port, bnxt_get_hwrm_link_config() call always
-	 * returns link up. Force phy update always in that case.
+	 * On BCM957508-N2100 adapters, FW will not allow any user other
+	 * than BMC to shutdown the port. bnxt_get_hwrm_link_config() call
+	 * always returns link up. Force phy update always in that case.
 	 */
-	if (!new.link_status || bnxt_force_link_config(bp) || rc1 == 1) {
+	if (!new.link_status || IS_BNXT_DEV_957508_N2100(bp)) {
 		rc = bnxt_set_hwrm_link_config(bp, true);
 		if (rc) {
-			PMD_DRV_LOG_LINE(ERR, "Failed to update PHY settings");
+			PMD_DRV_LOG(ERR, "Failed to update PHY settings\n");
 			return rc;
 		}
 	}
@@ -785,116 +678,47 @@ static int bnxt_update_phy_setting(struct bnxt *bp)
 	return rc;
 }
 
-static void bnxt_free_prev_ring_stats_ext(struct bnxt *bp)
-{
-	/* tpa v2 devices use ext variant local struct */
-	if (BNXT_TPA_V2_P7(bp)) {
-		rte_free(bp->prev_rx_ring_stats_ext);
-		rte_free(bp->prev_tx_ring_stats_ext);
-		bp->prev_rx_ring_stats_ext = NULL;
-		bp->prev_tx_ring_stats_ext = NULL;
-		return;
-	}
-}
-
-static void bnxt_free_prev_ring_stats(struct bnxt *bp)
-{
-	rte_free(bp->prev_rx_ring_stats);
-	rte_free(bp->prev_tx_ring_stats);
-	bp->prev_rx_ring_stats = NULL;
-	bp->prev_tx_ring_stats = NULL;
-}
-
-static int bnxt_alloc_prev_ring_ext_stats(struct bnxt *bp)
-{
-	if (bp->prev_rx_ring_stats_ext == NULL)
-		bp->prev_rx_ring_stats_ext = rte_zmalloc("bnxt_prev_rx_ring_stats_ext",
-							 sizeof(struct bnxt_ring_stats_ext) *
-							 bp->rx_cp_nr_rings,
-							 0);
-	if (bp->prev_rx_ring_stats_ext == NULL)
-		return -ENOMEM;
-
-	if (bp->prev_tx_ring_stats_ext == NULL)
-		bp->prev_tx_ring_stats_ext = rte_zmalloc("bnxt_prev_tx_ring_stats_ext",
-							 sizeof(struct bnxt_ring_stats_ext) *
-							 bp->tx_cp_nr_rings,
-							 0);
-
-	if (bp->tx_cp_nr_rings > 0 && bp->prev_tx_ring_stats_ext == NULL)
-		goto error;
-
-	return 0;
-
-error:
-	bnxt_free_prev_ring_stats(bp);
-	return -ENOMEM;
-}
-
-static int bnxt_alloc_prev_ring_stats(struct bnxt *bp)
-{
-	if (BNXT_TPA_V2_P7(bp))
-		return bnxt_alloc_prev_ring_ext_stats(bp);
-
-	if (bp->prev_rx_ring_stats == NULL)
-		bp->prev_rx_ring_stats =  rte_zmalloc("bnxt_prev_rx_ring_stats",
-						      sizeof(struct bnxt_ring_stats) *
-						      bp->rx_cp_nr_rings,
-						      0);
-	if (bp->prev_rx_ring_stats == NULL)
-		return -ENOMEM;
-
-	if (bp->prev_tx_ring_stats == NULL)
-		bp->prev_tx_ring_stats = rte_zmalloc("bnxt_prev_tx_ring_stats",
-						     sizeof(struct bnxt_ring_stats) *
-						     bp->tx_cp_nr_rings,
-						     0);
-	if (bp->tx_cp_nr_rings > 0 && bp->prev_tx_ring_stats == NULL)
-		goto error;
-
-	return 0;
-
-error:
-	bnxt_free_prev_ring_stats_ext(bp);
-	return -ENOMEM;
-}
-
-static int bnxt_start_nic(struct bnxt *bp)
+static int bnxt_init_chip(struct bnxt *bp)
 {
 	struct rte_pci_device *pci_dev = RTE_ETH_DEV_TO_PCI(bp->eth_dev);
-	struct rte_intr_handle *intr_handle = pci_dev->intr_handle;
+	struct rte_intr_handle *intr_handle = &pci_dev->intr_handle;
 	uint32_t intr_vector = 0;
 	uint32_t queue_id, base = BNXT_MISC_VEC_ID;
 	uint32_t vec = BNXT_MISC_VEC_ID;
 	unsigned int i, j;
 	int rc;
 
-	if (bp->eth_dev->data->mtu > RTE_ETHER_MTU)
+	if (bp->eth_dev->data->mtu > RTE_ETHER_MTU) {
+		bp->eth_dev->data->dev_conf.rxmode.offloads |=
+			DEV_RX_OFFLOAD_JUMBO_FRAME;
 		bp->flags |= BNXT_FLAG_JUMBO;
-	else
+	} else {
+		bp->eth_dev->data->dev_conf.rxmode.offloads &=
+			~DEV_RX_OFFLOAD_JUMBO_FRAME;
 		bp->flags &= ~BNXT_FLAG_JUMBO;
+	}
 
-	/* P5 does not support ring groups.
+	/* THOR does not support ring groups.
 	 * But we will use the array to save RSS context IDs.
 	 */
-	if (BNXT_CHIP_P5_P7(bp))
-		bp->max_ring_grps = BNXT_MAX_RSS_CTXTS_P5;
+	if (BNXT_CHIP_THOR(bp))
+		bp->max_ring_grps = BNXT_MAX_RSS_CTXTS_THOR;
 
-	rc = bnxt_vnic_queue_db_init(bp);
+	rc = bnxt_alloc_all_hwrm_stat_ctxs(bp);
 	if (rc) {
-		PMD_DRV_LOG_LINE(ERR, "could not allocate vnic db");
+		PMD_DRV_LOG(ERR, "HWRM stat ctx alloc failure rc: %x\n", rc);
 		goto err_out;
 	}
 
 	rc = bnxt_alloc_hwrm_rings(bp);
 	if (rc) {
-		PMD_DRV_LOG_LINE(ERR, "HWRM ring alloc failure rc: %x", rc);
+		PMD_DRV_LOG(ERR, "HWRM ring alloc failure rc: %x\n", rc);
 		goto err_out;
 	}
 
 	rc = bnxt_alloc_all_hwrm_ring_grps(bp);
 	if (rc) {
-		PMD_DRV_LOG_LINE(ERR, "HWRM ring grp alloc failure: %x", rc);
+		PMD_DRV_LOG(ERR, "HWRM ring grp alloc failure: %x\n", rc);
 		goto err_out;
 	}
 
@@ -906,8 +730,8 @@ static int bnxt_start_nic(struct bnxt *bp)
 			struct bnxt_vnic_info *vnic = &bp->vnic_info[j++];
 
 			if (!vnic) {
-				PMD_DRV_LOG_LINE(ERR,
-					    "Num pools more than FW profile");
+				PMD_DRV_LOG(ERR,
+					    "Num pools more than FW profile\n");
 				rc = -EINVAL;
 				goto err_out;
 			}
@@ -919,23 +743,9 @@ static int bnxt_start_nic(struct bnxt *bp)
 skip_cosq_cfg:
 	rc = bnxt_mq_rx_configure(bp);
 	if (rc) {
-		PMD_DRV_LOG_LINE(ERR, "MQ mode configure failure rc: %x", rc);
+		PMD_DRV_LOG(ERR, "MQ mode configure failure rc: %x\n", rc);
 		goto err_out;
 	}
-
-	for (j = 0; j < bp->rx_nr_rings; j++) {
-		struct bnxt_rx_queue *rxq = bp->rx_queues[j];
-
-		if (!rxq->rx_deferred_start) {
-			__rte_assume(j < RTE_MAX_QUEUES_PER_PORT);
-			bp->eth_dev->data->rx_queue_state[j] =
-				RTE_ETH_QUEUE_STATE_STARTED;
-			rxq->rx_started = true;
-		}
-	}
-
-	/* setup the default vnic details*/
-	bnxt_vnic_queue_db_update_dlft_vnic(bp);
 
 	/* VNIC configuration */
 	for (i = 0; i < bp->nr_vnics; i++) {
@@ -944,21 +754,10 @@ skip_cosq_cfg:
 			goto err_out;
 	}
 
-	for (j = 0; j < bp->tx_nr_rings; j++) {
-		struct bnxt_tx_queue *txq = bp->tx_queues[j];
-
-		if (!txq->tx_deferred_start) {
-			__rte_assume(j < RTE_MAX_QUEUES_PER_PORT);
-			bp->eth_dev->data->tx_queue_state[j] =
-				RTE_ETH_QUEUE_STATE_STARTED;
-			txq->tx_started = true;
-		}
-	}
-
 	rc = bnxt_hwrm_cfa_l2_set_rx_mask(bp, &bp->vnic_info[0], 0, NULL);
 	if (rc) {
-		PMD_DRV_LOG_LINE(ERR,
-			"HWRM cfa l2 rx mask failure rc: %x", rc);
+		PMD_DRV_LOG(ERR,
+			"HWRM cfa l2 rx mask failure rc: %x\n", rc);
 		goto err_out;
 	}
 
@@ -967,9 +766,9 @@ skip_cosq_cfg:
 	     !RTE_ETH_DEV_SRIOV(bp->eth_dev).active) &&
 	    bp->eth_dev->data->dev_conf.intr_conf.rxq != 0) {
 		intr_vector = bp->eth_dev->data->nb_rx_queues;
-		PMD_DRV_LOG_LINE(DEBUG, "intr_vector = %d", intr_vector);
+		PMD_DRV_LOG(DEBUG, "intr_vector = %d\n", intr_vector);
 		if (intr_vector > bp->rx_cp_nr_rings) {
-			PMD_DRV_LOG_LINE(ERR, "At most %d intr queues supported",
+			PMD_DRV_LOG(ERR, "At most %d intr queues supported",
 					bp->rx_cp_nr_rings);
 			return -ENOTSUP;
 		}
@@ -978,24 +777,26 @@ skip_cosq_cfg:
 			return rc;
 	}
 
-	if (rte_intr_dp_is_en(intr_handle)) {
-		if (rte_intr_vec_list_alloc(intr_handle, "intr_vec",
-					bp->eth_dev->data->nb_rx_queues)) {
-			PMD_DRV_LOG_LINE(ERR, "Failed to allocate %d rx_queues"
+	if (rte_intr_dp_is_en(intr_handle) && !intr_handle->intr_vec) {
+		intr_handle->intr_vec =
+			rte_zmalloc("intr_vec",
+				    bp->eth_dev->data->nb_rx_queues *
+				    sizeof(int), 0);
+		if (intr_handle->intr_vec == NULL) {
+			PMD_DRV_LOG(ERR, "Failed to allocate %d rx_queues"
 				" intr_vec", bp->eth_dev->data->nb_rx_queues);
 			rc = -ENOMEM;
-			goto err_out;
+			goto err_disable;
 		}
-		PMD_DRV_LOG_LINE(DEBUG, "intr_handle->nb_efd = %d "
-			    "intr_handle->max_intr = %d",
-			    rte_intr_nb_efd_get(intr_handle),
-			    rte_intr_max_intr_get(intr_handle));
+		PMD_DRV_LOG(DEBUG, "intr_handle->intr_vec = %p "
+			"intr_handle->nb_efd = %d intr_handle->max_intr = %d\n",
+			 intr_handle->intr_vec, intr_handle->nb_efd,
+			intr_handle->max_intr);
 		for (queue_id = 0; queue_id < bp->eth_dev->data->nb_rx_queues;
 		     queue_id++) {
-			rte_intr_vec_list_index_set(intr_handle,
-					queue_id, vec + BNXT_RX_VEC_START);
-			if (vec < base + rte_intr_nb_efd_get(intr_handle)
-			    - 1)
+			intr_handle->intr_vec[queue_id] =
+							vec + BNXT_RX_VEC_START;
+			if (vec < base + intr_handle->nb_efd - 1)
 				vec++;
 		}
 	}
@@ -1005,19 +806,23 @@ skip_cosq_cfg:
 #ifndef RTE_EXEC_ENV_FREEBSD
 	/* In FreeBSD OS, nic_uio driver does not support interrupts */
 	if (rc)
-		goto err_out;
+		goto err_free;
 #endif
 
 	rc = bnxt_update_phy_setting(bp);
 	if (rc)
-		goto err_out;
+		goto err_free;
 
 	bp->mark_table = rte_zmalloc("bnxt_mark_table", BNXT_MARK_TABLE_SZ, 0);
 	if (!bp->mark_table)
-		PMD_DRV_LOG_LINE(ERR, "Allocation of mark table failed");
+		PMD_DRV_LOG(ERR, "Allocation of mark table failed\n");
 
 	return 0;
 
+err_free:
+	rte_free(intr_handle->intr_vec);
+err_disable:
+	rte_intr_efd_disable(intr_handle);
 err_out:
 	/* Some of the error status returned by FW may not be from errno.h */
 	if (rc > 0)
@@ -1031,7 +836,6 @@ static int bnxt_shutdown_nic(struct bnxt *bp)
 	bnxt_free_all_hwrm_resources(bp);
 	bnxt_free_all_filters(bp);
 	bnxt_free_all_vnics(bp);
-	bnxt_vnic_queue_db_deinit(bp);
 	return 0;
 }
 
@@ -1039,126 +843,49 @@ static int bnxt_shutdown_nic(struct bnxt *bp)
  * Device configuration and status function
  */
 
-static uint32_t bnxt_get_speed_capabilities_v2(struct bnxt *bp)
-{
-	uint32_t link_speed = 0;
-	uint32_t speed_capa = 0;
-
-	if (bp->link_info == NULL)
-		return 0;
-
-	link_speed = bp->link_info->support_speeds2;
-
-	if (link_speed & HWRM_PORT_PHY_QCFG_OUTPUT_SUPPORT_SPEEDS2_1GB)
-		speed_capa |= RTE_ETH_LINK_SPEED_1G;
-	if (link_speed & HWRM_PORT_PHY_QCFG_OUTPUT_SUPPORT_SPEEDS2_10GB)
-		speed_capa |= RTE_ETH_LINK_SPEED_10G;
-	if (link_speed & HWRM_PORT_PHY_QCFG_OUTPUT_SUPPORT_SPEEDS2_25GB)
-		speed_capa |= RTE_ETH_LINK_SPEED_25G;
-	if (link_speed & HWRM_PORT_PHY_QCFG_OUTPUT_SUPPORT_SPEEDS2_40GB)
-		speed_capa |= RTE_ETH_LINK_SPEED_40G;
-	if (link_speed & HWRM_PORT_PHY_QCFG_OUTPUT_SUPPORT_SPEEDS2_50GB)
-		speed_capa |= RTE_ETH_LINK_SPEED_50G;
-	if (link_speed & HWRM_PORT_PHY_QCFG_OUTPUT_SUPPORT_SPEEDS2_100GB)
-		speed_capa |= RTE_ETH_LINK_SPEED_100G;
-	if (link_speed & HWRM_PORT_PHY_QCFG_OUTPUT_SUPPORT_SPEEDS2_50GB_PAM4_56)
-		speed_capa |= RTE_ETH_LINK_SPEED_50G;
-	if (link_speed & HWRM_PORT_PHY_QCFG_OUTPUT_SUPPORT_SPEEDS2_100GB_PAM4_56)
-		speed_capa |= RTE_ETH_LINK_SPEED_100G;
-	if (link_speed & HWRM_PORT_PHY_QCFG_OUTPUT_SUPPORT_SPEEDS2_200GB_PAM4_56)
-		speed_capa |= RTE_ETH_LINK_SPEED_200G;
-	if (link_speed & HWRM_PORT_PHY_QCFG_OUTPUT_SUPPORT_SPEEDS2_400GB_PAM4_56)
-		speed_capa |= RTE_ETH_LINK_SPEED_400G;
-	if (link_speed & HWRM_PORT_PHY_QCFG_OUTPUT_SUPPORT_SPEEDS2_100GB_PAM4_112)
-		speed_capa |= RTE_ETH_LINK_SPEED_100G;
-	if (link_speed & HWRM_PORT_PHY_QCFG_OUTPUT_SUPPORT_SPEEDS2_200GB_PAM4_112)
-		speed_capa |= RTE_ETH_LINK_SPEED_200G;
-	if (link_speed & HWRM_PORT_PHY_QCFG_OUTPUT_SUPPORT_SPEEDS2_400GB_PAM4_112)
-		speed_capa |= RTE_ETH_LINK_SPEED_400G;
-
-	if (bp->link_info->auto_mode ==
-	    HWRM_PORT_PHY_QCFG_OUTPUT_AUTO_MODE_NONE)
-		speed_capa |= RTE_ETH_LINK_SPEED_FIXED;
-
-	return speed_capa;
-}
-
 uint32_t bnxt_get_speed_capabilities(struct bnxt *bp)
 {
-	uint32_t pam4_link_speed = 0;
-	uint32_t link_speed = 0;
+	uint32_t link_speed = bp->link_info->support_speeds;
 	uint32_t speed_capa = 0;
 
-	if (bp->link_info == NULL)
-		return 0;
-
-	/* P7 uses speeds_v2 */
-	if (BNXT_LINK_SPEEDS_V2(bp))
-		return bnxt_get_speed_capabilities_v2(bp);
-
-	link_speed = bp->link_info->support_speeds;
-
 	/* If PAM4 is configured, use PAM4 supported speed */
-	if (bp->link_info->support_pam4_speeds > 0)
-		pam4_link_speed = bp->link_info->support_pam4_speeds;
+	if (link_speed == 0 && bp->link_info->support_pam4_speeds > 0)
+		link_speed = bp->link_info->support_pam4_speeds;
 
 	if (link_speed & HWRM_PORT_PHY_QCFG_OUTPUT_LINK_SPEED_100MB)
-		speed_capa |= RTE_ETH_LINK_SPEED_100M;
+		speed_capa |= ETH_LINK_SPEED_100M;
 	if (link_speed & HWRM_PORT_PHY_QCFG_OUTPUT_SUPPORT_SPEEDS_100MBHD)
-		speed_capa |= RTE_ETH_LINK_SPEED_100M_HD;
+		speed_capa |= ETH_LINK_SPEED_100M_HD;
 	if (link_speed & HWRM_PORT_PHY_QCFG_OUTPUT_SUPPORT_SPEEDS_1GB)
-		speed_capa |= RTE_ETH_LINK_SPEED_1G;
+		speed_capa |= ETH_LINK_SPEED_1G;
 	if (link_speed & HWRM_PORT_PHY_QCFG_OUTPUT_SUPPORT_SPEEDS_2_5GB)
-		speed_capa |= RTE_ETH_LINK_SPEED_2_5G;
+		speed_capa |= ETH_LINK_SPEED_2_5G;
 	if (link_speed & HWRM_PORT_PHY_QCFG_OUTPUT_SUPPORT_SPEEDS_10GB)
-		speed_capa |= RTE_ETH_LINK_SPEED_10G;
+		speed_capa |= ETH_LINK_SPEED_10G;
 	if (link_speed & HWRM_PORT_PHY_QCFG_OUTPUT_SUPPORT_SPEEDS_20GB)
-		speed_capa |= RTE_ETH_LINK_SPEED_20G;
+		speed_capa |= ETH_LINK_SPEED_20G;
 	if (link_speed & HWRM_PORT_PHY_QCFG_OUTPUT_SUPPORT_SPEEDS_25GB)
-		speed_capa |= RTE_ETH_LINK_SPEED_25G;
+		speed_capa |= ETH_LINK_SPEED_25G;
 	if (link_speed & HWRM_PORT_PHY_QCFG_OUTPUT_SUPPORT_SPEEDS_40GB)
-		speed_capa |= RTE_ETH_LINK_SPEED_40G;
+		speed_capa |= ETH_LINK_SPEED_40G;
 	if (link_speed & HWRM_PORT_PHY_QCFG_OUTPUT_SUPPORT_SPEEDS_50GB)
-		speed_capa |= RTE_ETH_LINK_SPEED_50G;
+		speed_capa |= ETH_LINK_SPEED_50G;
 	if (link_speed & HWRM_PORT_PHY_QCFG_OUTPUT_SUPPORT_SPEEDS_100GB)
-		speed_capa |= RTE_ETH_LINK_SPEED_100G;
-	if (pam4_link_speed & HWRM_PORT_PHY_QCFG_OUTPUT_SUPPORT_PAM4_SPEEDS_50G)
-		speed_capa |= RTE_ETH_LINK_SPEED_50G;
-	if (pam4_link_speed & HWRM_PORT_PHY_QCFG_OUTPUT_SUPPORT_PAM4_SPEEDS_100G)
-		speed_capa |= RTE_ETH_LINK_SPEED_100G;
-	if (pam4_link_speed & HWRM_PORT_PHY_QCFG_OUTPUT_SUPPORT_PAM4_SPEEDS_200G)
-		speed_capa |= RTE_ETH_LINK_SPEED_200G;
+		speed_capa |= ETH_LINK_SPEED_100G;
+	if (link_speed & HWRM_PORT_PHY_QCFG_OUTPUT_SUPPORT_PAM4_SPEEDS_50G)
+		speed_capa |= ETH_LINK_SPEED_50G;
+	if (link_speed & HWRM_PORT_PHY_QCFG_OUTPUT_SUPPORT_PAM4_SPEEDS_100G)
+		speed_capa |= ETH_LINK_SPEED_100G;
+	if (link_speed & HWRM_PORT_PHY_QCFG_OUTPUT_SUPPORT_PAM4_SPEEDS_200G)
+		speed_capa |= ETH_LINK_SPEED_200G;
 
 	if (bp->link_info->auto_mode ==
 	    HWRM_PORT_PHY_QCFG_OUTPUT_AUTO_MODE_NONE)
-		speed_capa |= RTE_ETH_LINK_SPEED_FIXED;
+		speed_capa |= ETH_LINK_SPEED_FIXED;
+	else
+		speed_capa |= ETH_LINK_SPEED_AUTONEG;
 
 	return speed_capa;
-}
-
-uint64_t bnxt_eth_rss_support(struct bnxt *bp)
-{
-	uint64_t support;
-
-	support = RTE_ETH_RSS_IPV4 |
-		  RTE_ETH_RSS_NONFRAG_IPV4_TCP |
-		  RTE_ETH_RSS_NONFRAG_IPV4_UDP |
-		  RTE_ETH_RSS_IPV6 |
-		  RTE_ETH_RSS_NONFRAG_IPV6_TCP |
-		  RTE_ETH_RSS_NONFRAG_IPV6_UDP |
-		  RTE_ETH_RSS_LEVEL_MASK;
-
-	if (bp->vnic_cap_flags & BNXT_VNIC_CAP_CHKSM_MODE)
-		support |= RTE_ETH_RSS_IPV4_CHKSUM |
-			   RTE_ETH_RSS_L4_CHKSUM;
-	if (bp->vnic_cap_flags & BNXT_VNIC_CAP_IPV6_FLOW_LABEL_MODE)
-		support |= RTE_ETH_RSS_IPV6_FLOW_LABEL;
-	if (bp->vnic_cap_flags & BNXT_VNIC_CAP_AH_SPI_CAP)
-		support |= RTE_ETH_RSS_AH;
-	if (bp->vnic_cap_flags & BNXT_VNIC_CAP_ESP_SPI_CAP)
-		support |= RTE_ETH_RSS_ESP;
-
-	return support;
 }
 
 static int bnxt_dev_info_get_op(struct rte_eth_dev *eth_dev,
@@ -1175,19 +902,19 @@ static int bnxt_dev_info_get_op(struct rte_eth_dev *eth_dev,
 		return rc;
 
 	/* MAC Specifics */
-	dev_info->max_mac_addrs = RTE_MIN(bp->max_l2_ctx, RTE_ETH_NUM_RECEIVE_MAC_ADDR);
+	dev_info->max_mac_addrs = bp->max_l2_ctx;
 	dev_info->max_hash_mac_addrs = 0;
 
 	/* PF/VF specifics */
 	if (BNXT_PF(bp))
 		dev_info->max_vfs = pdev->max_vfs;
 
-	max_rx_rings = bnxt_max_rings(bp);
+	max_rx_rings = BNXT_MAX_RINGS(bp);
 	/* For the sake of symmetry, max_rx_queues = max_tx_queues */
 	dev_info->max_rx_queues = max_rx_rings;
 	dev_info->max_tx_queues = max_rx_rings;
 	dev_info->reta_size = bnxt_rss_hash_tbl_size(bp);
-	dev_info->hash_key_size = HW_HASH_KEY_SIZE;
+	dev_info->hash_key_size = 40;
 	max_vnics = bp->max_vnics;
 
 	/* MTU specifics */
@@ -1198,22 +925,17 @@ static int bnxt_dev_info_get_op(struct rte_eth_dev *eth_dev,
 	dev_info->min_rx_bufsize = 1;
 	dev_info->max_rx_pktlen = BNXT_MAX_PKT_LEN;
 
-	dev_info->rx_offload_capa = bnxt_get_rx_port_offloads(bp);
-	dev_info->tx_queue_offload_capa = RTE_ETH_TX_OFFLOAD_MBUF_FAST_FREE;
-	dev_info->tx_offload_capa = bnxt_get_tx_port_offloads(bp) |
+	dev_info->rx_offload_capa = BNXT_DEV_RX_OFFLOAD_SUPPORT;
+	if (bp->flags & BNXT_FLAG_PTP_SUPPORTED)
+		dev_info->rx_offload_capa |= DEV_RX_OFFLOAD_TIMESTAMP;
+	dev_info->tx_queue_offload_capa = DEV_TX_OFFLOAD_MBUF_FAST_FREE;
+	dev_info->tx_offload_capa = BNXT_DEV_TX_OFFLOAD_SUPPORT |
 				    dev_info->tx_queue_offload_capa;
-	dev_info->flow_type_rss_offloads = bnxt_eth_rss_support(bp);
-	dev_info->rss_algo_capa = RTE_ETH_HASH_ALGO_CAPA_MASK(DEFAULT) |
-				  RTE_ETH_HASH_ALGO_CAPA_MASK(TOEPLITZ);
-
-	if (BNXT_CHIP_P7(bp))
-		dev_info->rss_algo_capa |= RTE_ETH_HASH_ALGO_CAPA_MASK(SIMPLE_XOR);
+	dev_info->flow_type_rss_offloads = BNXT_ETH_RSS_SUPPORT;
 
 	dev_info->speed_capa = bnxt_get_speed_capabilities(bp);
-	dev_info->dev_capa = RTE_ETH_DEV_CAPA_RUNTIME_RX_QUEUE_SETUP |
-			     RTE_ETH_DEV_CAPA_RUNTIME_TX_QUEUE_SETUP;
-	dev_info->dev_capa &= ~RTE_ETH_DEV_CAPA_FLOW_RULE_KEEP;
 
+	/* *INDENT-OFF* */
 	dev_info->default_rxconf = (struct rte_eth_rxconf) {
 		.rx_thresh = {
 			.pthresh = 8,
@@ -1233,7 +955,9 @@ static int bnxt_dev_info_get_op(struct rte_eth_dev *eth_dev,
 		.tx_free_thresh = 32,
 		.tx_rs_thresh = 32,
 	};
+	eth_dev->data->dev_conf.intr_conf.lsc = 1;
 
+	eth_dev->data->dev_conf.intr_conf.rxq = 1;
 	dev_info->rx_desc_lim.nb_min = BNXT_MIN_RING_DESC;
 	dev_info->rx_desc_lim.nb_max = BNXT_MAX_RX_RING_DESC;
 	dev_info->tx_desc_lim.nb_min = BNXT_MIN_RING_DESC;
@@ -1247,14 +971,16 @@ static int bnxt_dev_info_get_op(struct rte_eth_dev *eth_dev,
 				    BNXT_SWITCH_PORT_ID_TRUSTED_VF;
 	}
 
+	/* *INDENT-ON* */
+
 	/*
 	 * TODO: default_rxconf, default_txconf, rx_desc_lim, and tx_desc_lim
 	 *       need further investigation.
 	 */
 
 	/* VMDq resources */
-	vpool = 64; /* RTE_ETH_64_POOLS */
-	vrxq = 128; /* RTE_ETH_VMDQ_DCB_NUM_QUEUES */
+	vpool = 64; /* ETH_64_POOLS */
+	vrxq = 128; /* ETH_VMDQ_DCB_NUM_QUEUES */
 	for (i = 0; i < 4; vpool >>= 1, i++) {
 		if (max_vnics > vpool) {
 			for (j = 0; j < 5; vrxq >>= 1, j++) {
@@ -1278,13 +1004,6 @@ found:
 	dev_info->vmdq_pool_base = 0;
 	dev_info->vmdq_queue_base = 0;
 
-	dev_info->rx_seg_capa.max_nseg = BNXT_MAX_BUFFER_SPLIT_SEGS;
-	dev_info->rx_seg_capa.multi_pools = BNXT_MULTI_POOL_BUF_SPLIT_CAP;
-	dev_info->rx_seg_capa.offset_allowed = BNXT_BUF_SPLIT_OFFSET_CAP;
-	dev_info->rx_seg_capa.offset_align_log2 = BNXT_BUF_SPLIT_ALIGN_CAP;
-
-	dev_info->err_handle_mode = RTE_ETH_ERROR_HANDLE_MODE_PROACTIVE;
-
 	return 0;
 }
 
@@ -1293,7 +1012,6 @@ static int bnxt_dev_configure_op(struct rte_eth_dev *eth_dev)
 {
 	struct bnxt *bp = eth_dev->data->dev_private;
 	uint64_t rx_offloads = eth_dev->data->dev_conf.rxmode.offloads;
-	struct rte_eth_rss_conf *rss_conf = &eth_dev->data->dev_conf.rx_adv_conf.rss_conf;
 	int rc;
 
 	bp->rx_queues = (void *)eth_dev->data->rx_queues;
@@ -1308,7 +1026,7 @@ static int bnxt_dev_configure_op(struct rte_eth_dev *eth_dev)
 	if (BNXT_VF(bp) && (bp->flags & BNXT_FLAG_NEW_RM)) {
 		rc = bnxt_hwrm_check_vf_rings(bp);
 		if (rc) {
-			PMD_DRV_LOG_LINE(ERR, "HWRM insufficient resources");
+			PMD_DRV_LOG(ERR, "HWRM insufficient resources\n");
 			return -ENOSPC;
 		}
 
@@ -1327,7 +1045,7 @@ static int bnxt_dev_configure_op(struct rte_eth_dev *eth_dev)
 
 		rc = bnxt_hwrm_func_reserve_vf_resc(bp, false);
 		if (rc) {
-			PMD_DRV_LOG_LINE(ERR, "HWRM resource alloc fail:%x", rc);
+			PMD_DRV_LOG(ERR, "HWRM resource alloc fail:%x\n", rc);
 			pthread_mutex_unlock(&bp->def_cp_lock);
 			return -ENOSPC;
 		}
@@ -1342,6 +1060,13 @@ static int bnxt_dev_configure_op(struct rte_eth_dev *eth_dev)
 		}
 
 		pthread_mutex_unlock(&bp->def_cp_lock);
+	} else {
+		/* legacy driver needs to get updated values */
+		rc = bnxt_hwrm_func_qcaps(bp);
+		if (rc) {
+			PMD_DRV_LOG(ERR, "hwrm func qcaps fail:%d\n", rc);
+			return rc;
+		}
 	}
 
 	/* Inherit new configurations */
@@ -1357,41 +1082,35 @@ static int bnxt_dev_configure_op(struct rte_eth_dev *eth_dev)
 	    (uint32_t)(eth_dev->data->nb_rx_queues) > bp->max_ring_grps)
 		goto resource_error;
 
-	if (!(eth_dev->data->dev_conf.rxmode.mq_mode & RTE_ETH_MQ_RX_RSS) &&
+	if (!(eth_dev->data->dev_conf.rxmode.mq_mode & ETH_MQ_RX_RSS) &&
 	    bp->max_vnics < eth_dev->data->nb_rx_queues)
 		goto resource_error;
 
 	bp->rx_cp_nr_rings = bp->rx_nr_rings;
 	bp->tx_cp_nr_rings = bp->tx_nr_rings;
 
-	if (eth_dev->data->dev_conf.rxmode.mq_mode & RTE_ETH_MQ_RX_RSS_FLAG)
-		rx_offloads |= RTE_ETH_RX_OFFLOAD_RSS_HASH;
+	if (eth_dev->data->dev_conf.rxmode.mq_mode & ETH_MQ_RX_RSS_FLAG)
+		rx_offloads |= DEV_RX_OFFLOAD_RSS_HASH;
 	eth_dev->data->dev_conf.rxmode.offloads = rx_offloads;
 
-	/* application provides the hash key to program */
-	if (rss_conf->rss_key != NULL) {
-		if (rss_conf->rss_key_len != HW_HASH_KEY_SIZE)
-			PMD_DRV_LOG_LINE(WARNING, "port %u RSS key len must be %d bytes long",
-				    eth_dev->data->port_id, HW_HASH_KEY_SIZE);
-		else
-			memcpy(bp->rss_conf.rss_key, rss_conf->rss_key, HW_HASH_KEY_SIZE);
+	if (rx_offloads & DEV_RX_OFFLOAD_JUMBO_FRAME) {
+		eth_dev->data->mtu =
+			eth_dev->data->dev_conf.rxmode.max_rx_pkt_len -
+			RTE_ETHER_HDR_LEN - RTE_ETHER_CRC_LEN - VLAN_TAG_SIZE *
+			BNXT_NUM_VLANS;
+		bnxt_mtu_set_op(eth_dev, eth_dev->data->mtu);
 	}
-	bp->rss_conf.rss_key_len = HW_HASH_KEY_SIZE;
-	bp->rss_conf.rss_hf = rss_conf->rss_hf;
-
-	bnxt_mtu_set_op(eth_dev, eth_dev->data->mtu);
-
 	return 0;
 
 resource_error:
-	PMD_DRV_LOG_LINE(ERR,
-		    "Insufficient resources to support requested config");
-	PMD_DRV_LOG_LINE(ERR,
-		    "Num Queues Requested: Tx %d, Rx %d",
+	PMD_DRV_LOG(ERR,
+		    "Insufficient resources to support requested config\n");
+	PMD_DRV_LOG(ERR,
+		    "Num Queues Requested: Tx %d, Rx %d\n",
 		    eth_dev->data->nb_tx_queues,
 		    eth_dev->data->nb_rx_queues);
-	PMD_DRV_LOG_LINE(ERR,
-		    "MAX: TxQ %d, RxQ %d, CQ %d Stat %d, Grp %d, Vnic %d",
+	PMD_DRV_LOG(ERR,
+		    "MAX: TxQ %d, RxQ %d, CQ %d Stat %d, Grp %d, Vnic %d\n",
 		    bp->max_tx_rings, bp->max_rx_rings, bp->max_cp_rings,
 		    bp->max_stat_ctx, bp->max_ring_grps, bp->max_vnics);
 	return -ENOSPC;
@@ -1400,17 +1119,16 @@ resource_error:
 void bnxt_print_link_info(struct rte_eth_dev *eth_dev)
 {
 	struct rte_eth_link *link = &eth_dev->data->dev_link;
-	struct bnxt *bp = eth_dev->data->dev_private;
 
 	if (link->link_status)
-		PMD_DRV_LOG_LINE(DEBUG, "Port %d Link Up - speed %u Mbps - %s Lanes - %d",
+		PMD_DRV_LOG(INFO, "Port %d Link Up - speed %u Mbps - %s\n",
 			eth_dev->data->port_id,
 			(uint32_t)link->link_speed,
-			(link->link_duplex == RTE_ETH_LINK_FULL_DUPLEX) ?
-			("full-duplex") : ("half-duplex"),
-			(uint16_t)bp->link_info->active_lanes);
+			(link->link_duplex == ETH_LINK_FULL_DUPLEX) ?
+			("full-duplex") : ("half-duplex\n"));
 	else
-		PMD_DRV_LOG_LINE(INFO, "Port %d Link Down", eth_dev->data->port_id);
+		PMD_DRV_LOG(INFO, "Port %d Link Down\n",
+			eth_dev->data->port_id);
 }
 
 /*
@@ -1419,25 +1137,18 @@ void bnxt_print_link_info(struct rte_eth_dev *eth_dev)
  */
 static int bnxt_scattered_rx(struct rte_eth_dev *eth_dev)
 {
-	uint32_t overhead = BNXT_MAX_PKT_LEN - BNXT_MAX_MTU;
 	uint16_t buf_size;
 	int i;
 
-	if (eth_dev->data->dev_conf.rxmode.offloads & RTE_ETH_RX_OFFLOAD_SCATTER)
-		return 1;
-
-	if (eth_dev->data->dev_conf.rxmode.offloads & RTE_ETH_RX_OFFLOAD_TCP_LRO)
+	if (eth_dev->data->dev_conf.rxmode.offloads & DEV_RX_OFFLOAD_SCATTER)
 		return 1;
 
 	for (i = 0; i < eth_dev->data->nb_rx_queues; i++) {
 		struct bnxt_rx_queue *rxq = eth_dev->data->rx_queues[i];
 
-		if (rxq == NULL)
-			continue;
-
 		buf_size = (uint16_t)(rte_pktmbuf_data_room_size(rxq->mb_pool) -
 				      RTE_PKTMBUF_HEADROOM);
-		if (eth_dev->data->mtu + overhead > buf_size)
+		if (eth_dev->data->dev_conf.rxmode.max_rx_pkt_len > buf_size)
 			return 1;
 	}
 	return 0;
@@ -1449,73 +1160,38 @@ bnxt_receive_function(struct rte_eth_dev *eth_dev)
 	struct bnxt *bp = eth_dev->data->dev_private;
 
 #if defined(RTE_ARCH_X86) || defined(RTE_ARCH_ARM64)
-	/* Vector mode receive cannot be enabled if scattered rx is in use. */
-	if (eth_dev->data->scattered_rx)
-		goto use_scalar_rx;
-
+#ifndef RTE_LIBRTE_IEEE1588
 	/*
-	 * Vector mode receive cannot be enabled if Truflow is enabled or if
-	 * asynchronous completions and receive completions can be placed in
-	 * the same completion ring.
+	 * Vector mode receive can be enabled only if scatter rx is not
+	 * in use and rx offloads are limited to VLAN stripping and
+	 * CRC stripping.
 	 */
-	if ((BNXT_TRUFLOW_EN(bp) && !BNXT_CHIP_P7(bp)) ||
-	    !BNXT_NUM_ASYNC_CPR(bp))
-		goto use_scalar_rx;
-
-	/*
-	 * Vector mode receive cannot be enabled if any receive offloads outside
-	 * a limited subset have been enabled.
-	 */
-	if (eth_dev->data->dev_conf.rxmode.offloads &
-		~(RTE_ETH_RX_OFFLOAD_VLAN_STRIP |
-		  RTE_ETH_RX_OFFLOAD_KEEP_CRC |
-		  RTE_ETH_RX_OFFLOAD_IPV4_CKSUM |
-		  RTE_ETH_RX_OFFLOAD_UDP_CKSUM |
-		  RTE_ETH_RX_OFFLOAD_TCP_CKSUM |
-		  RTE_ETH_RX_OFFLOAD_OUTER_IPV4_CKSUM |
-		  RTE_ETH_RX_OFFLOAD_OUTER_UDP_CKSUM |
-		  RTE_ETH_RX_OFFLOAD_RSS_HASH |
-		  RTE_ETH_RX_OFFLOAD_VLAN_FILTER))
-		goto use_scalar_rx;
-
-	if (bp->ieee_1588)
-		goto use_scalar_rx;
-
-#if defined(RTE_ARCH_X86)
-	if (rte_vect_get_max_simd_bitwidth() >= RTE_VECT_SIMD_256 &&
-	    rte_cpu_get_flag_enabled(RTE_CPUFLAG_AVX2) == 1) {
-		PMD_DRV_LOG_LINE(INFO,
-			    "Using AVX2 vector mode receive for port %d",
+	if (!eth_dev->data->scattered_rx &&
+	    !(eth_dev->data->dev_conf.rxmode.offloads &
+	      ~(DEV_RX_OFFLOAD_VLAN_STRIP |
+		DEV_RX_OFFLOAD_KEEP_CRC |
+		DEV_RX_OFFLOAD_JUMBO_FRAME |
+		DEV_RX_OFFLOAD_IPV4_CKSUM |
+		DEV_RX_OFFLOAD_UDP_CKSUM |
+		DEV_RX_OFFLOAD_TCP_CKSUM |
+		DEV_RX_OFFLOAD_OUTER_IPV4_CKSUM |
+		DEV_RX_OFFLOAD_RSS_HASH |
+		DEV_RX_OFFLOAD_VLAN_FILTER)) &&
+	    !BNXT_TRUFLOW_EN(bp) && BNXT_NUM_ASYNC_CPR(bp) &&
+	    rte_vect_get_max_simd_bitwidth() >= RTE_VECT_SIMD_128) {
+		PMD_DRV_LOG(INFO, "Using vector mode receive for port %d\n",
 			    eth_dev->data->port_id);
 		bp->flags |= BNXT_FLAG_RX_VECTOR_PKT_MODE;
-		if (bnxt_compressed_rx_cqe_mode_enabled(bp))
-			return bnxt_crx_pkts_vec_avx2;
-		return bnxt_recv_pkts_vec_avx2;
-	}
-#endif
-	if (rte_vect_get_max_simd_bitwidth() >= RTE_VECT_SIMD_128) {
-		PMD_DRV_LOG_LINE(INFO,
-			    "Using SSE vector mode receive for port %d",
-			    eth_dev->data->port_id);
-		bp->flags |= BNXT_FLAG_RX_VECTOR_PKT_MODE;
-		if (bnxt_compressed_rx_cqe_mode_enabled(bp)) {
-#if defined(RTE_ARCH_ARM64)
-			goto use_scalar_rx;
-#else
-			return bnxt_crx_pkts_vec;
-#endif
-		}
 		return bnxt_recv_pkts_vec;
 	}
-
-use_scalar_rx:
-	PMD_DRV_LOG_LINE(INFO, "Vector mode receive disabled for port %d",
+	PMD_DRV_LOG(INFO, "Vector mode receive disabled for port %d\n",
 		    eth_dev->data->port_id);
-	PMD_DRV_LOG_LINE(INFO,
-		    "Port %d scatter: %d rx offload: %" PRIX64,
+	PMD_DRV_LOG(INFO,
+		    "Port %d scatter: %d rx offload: %" PRIX64 "\n",
 		    eth_dev->data->port_id,
 		    eth_dev->data->scattered_rx,
 		    eth_dev->data->dev_conf.rxmode.offloads);
+#endif
 #endif
 	bp->flags &= ~BNXT_FLAG_RX_VECTOR_PKT_MODE;
 	return bnxt_recv_pkts;
@@ -1525,6 +1201,7 @@ static eth_tx_burst_t
 bnxt_transmit_function(__rte_unused struct rte_eth_dev *eth_dev)
 {
 #if defined(RTE_ARCH_X86) || defined(RTE_ARCH_ARM64)
+#ifndef RTE_LIBRTE_IEEE1588
 	uint64_t offloads = eth_dev->data->dev_conf.txmode.offloads;
 	struct bnxt *bp = eth_dev->data->dev_private;
 
@@ -1532,36 +1209,22 @@ bnxt_transmit_function(__rte_unused struct rte_eth_dev *eth_dev)
 	 * Vector mode transmit can be enabled only if not using scatter rx
 	 * or tx offloads.
 	 */
-	if (eth_dev->data->scattered_rx ||
-	    (offloads & ~RTE_ETH_TX_OFFLOAD_MBUF_FAST_FREE) ||
-	    (BNXT_TRUFLOW_EN(bp) && !BNXT_CHIP_P7(bp)) ||
-	    bp->ieee_1588)
-		goto use_scalar_tx;
-
-#if defined(RTE_ARCH_X86)
-	if (rte_vect_get_max_simd_bitwidth() >= RTE_VECT_SIMD_256 &&
-	    rte_cpu_get_flag_enabled(RTE_CPUFLAG_AVX2) == 1) {
-		PMD_DRV_LOG_LINE(INFO,
-			    "Using AVX2 vector mode transmit for port %d",
-			    eth_dev->data->port_id);
-		return bnxt_xmit_pkts_vec_avx2;
-	}
-#endif
-	if (rte_vect_get_max_simd_bitwidth() >= RTE_VECT_SIMD_128) {
-		PMD_DRV_LOG_LINE(INFO,
-			    "Using SSE vector mode transmit for port %d",
+	if (!eth_dev->data->scattered_rx &&
+	    !(offloads & ~DEV_TX_OFFLOAD_MBUF_FAST_FREE) &&
+	    !BNXT_TRUFLOW_EN(bp) &&
+	    rte_vect_get_max_simd_bitwidth() >= RTE_VECT_SIMD_128) {
+		PMD_DRV_LOG(INFO, "Using vector mode transmit for port %d\n",
 			    eth_dev->data->port_id);
 		return bnxt_xmit_pkts_vec;
 	}
-
-use_scalar_tx:
-	PMD_DRV_LOG_LINE(INFO, "Vector mode transmit disabled for port %d",
+	PMD_DRV_LOG(INFO, "Vector mode transmit disabled for port %d\n",
 		    eth_dev->data->port_id);
-	PMD_DRV_LOG_LINE(INFO,
-		    "Port %d scatter: %d tx offload: %" PRIX64,
+	PMD_DRV_LOG(INFO,
+		    "Port %d scatter: %d tx offload: %" PRIX64 "\n",
 		    eth_dev->data->port_id,
 		    eth_dev->data->scattered_rx,
 		    offloads);
+#endif
 #endif
 	return bnxt_xmit_pkts;
 }
@@ -1578,11 +1241,6 @@ static int bnxt_handle_if_change_status(struct bnxt *bp)
 
 	/* clear fatal flag so that re-init happens */
 	bp->flags &= ~BNXT_FLAG_FATAL_ERROR;
-
-	rc = bnxt_check_fw_ready(bp);
-	if (rc)
-		return rc;
-
 	rc = bnxt_init_resources(bp, true);
 
 	bp->flags &= ~BNXT_FLAG_IF_CHANGE_HOT_FW_RESET_DONE;
@@ -1590,230 +1248,23 @@ static int bnxt_handle_if_change_status(struct bnxt *bp)
 	return rc;
 }
 
-static int bnxt_dev_set_link_up_op(struct rte_eth_dev *eth_dev)
-{
-	struct bnxt *bp = eth_dev->data->dev_private;
-	int rc = 0;
-
-	if (!BNXT_SINGLE_PF(bp))
-		return -ENOTSUP;
-
-	if (!bp->link_info->link_up)
-		rc = bnxt_set_hwrm_link_config(bp, true);
-	if (!rc)
-		eth_dev->data->dev_link.link_status = 1;
-
-	bnxt_print_link_info(eth_dev);
-	return rc;
-}
-
-static int bnxt_dev_set_link_down_op(struct rte_eth_dev *eth_dev)
-{
-	struct bnxt *bp = eth_dev->data->dev_private;
-
-	if (!BNXT_SINGLE_PF(bp))
-		return -ENOTSUP;
-
-	eth_dev->data->dev_link.link_status = 0;
-	bnxt_set_hwrm_link_config(bp, false);
-	bp->link_info->link_up = 0;
-
-	return 0;
-}
-
-static void bnxt_free_switch_domain(struct bnxt *bp)
-{
-	int rc = 0;
-
-	if (!(BNXT_PF(bp) || BNXT_VF_IS_TRUSTED(bp)))
-		return;
-
-	rc = rte_eth_switch_domain_free(bp->switch_domain_id);
-	if (rc)
-		PMD_DRV_LOG_LINE(ERR, "free switch domain:%d fail: %d",
-			    bp->switch_domain_id, rc);
-}
-
-static void bnxt_ptp_get_current_time(void *arg)
-{
-	struct bnxt *bp = arg;
-	struct bnxt_ptp_cfg *ptp = bp->ptp_cfg;
-	int rc;
-
-	rc = is_bnxt_in_error(bp);
-	if (rc)
-		return;
-
-	if (!ptp)
-		return;
-
-	rte_spinlock_lock(&ptp->ptp_lock);
-	ptp->old_time = ptp->current_time;
-	bnxt_hwrm_port_ts_query(bp, BNXT_PTP_FLAGS_CURRENT_TIME,
-				&ptp->current_time);
-	rte_spinlock_unlock(&ptp->ptp_lock);
-	rc = rte_eal_alarm_set(US_PER_S, bnxt_ptp_get_current_time, (void *)bp);
-	if (rc != 0) {
-		PMD_DRV_LOG_LINE(ERR, "Failed to re-schedule PTP alarm");
-		bp->flags2 &= ~BNXT_FLAGS2_PTP_ALARM_SCHEDULED;
-	}
-}
-
-static int bnxt_schedule_ptp_alarm(struct bnxt *bp)
-{
-	struct bnxt_ptp_cfg *ptp = bp->ptp_cfg;
-	int rc;
-
-	if (bp->flags2 & BNXT_FLAGS2_PTP_ALARM_SCHEDULED)
-		return 0;
-
-	rte_spinlock_lock(&ptp->ptp_lock);
-	bnxt_hwrm_port_ts_query(bp, BNXT_PTP_FLAGS_CURRENT_TIME,
-				&ptp->current_time);
-	ptp->old_time = ptp->current_time;
-	rte_spinlock_unlock(&ptp->ptp_lock);
-
-
-	rc = rte_eal_alarm_set(US_PER_S, bnxt_ptp_get_current_time, (void *)bp);
-	return rc;
-}
-
-static void bnxt_cancel_ptp_alarm(struct bnxt *bp)
-{
-	if (bp->flags2 & BNXT_FLAGS2_PTP_ALARM_SCHEDULED) {
-		rte_eal_alarm_cancel(bnxt_ptp_get_current_time, (void *)bp);
-		bp->flags2 &= ~BNXT_FLAGS2_PTP_ALARM_SCHEDULED;
-	}
-}
-
-static void bnxt_ptp_stop(struct bnxt *bp)
-{
-	bnxt_cancel_ptp_alarm(bp);
-	bp->flags2 &= ~BNXT_FLAGS2_PTP_TIMESYNC_ENABLED;
-}
-
-static int bnxt_ptp_start(struct bnxt *bp)
-{
-	int rc;
-
-	rc = bnxt_schedule_ptp_alarm(bp);
-	if (rc != 0) {
-		PMD_DRV_LOG_LINE(ERR, "Failed to schedule PTP alarm");
-	} else {
-		bp->flags2 |= BNXT_FLAGS2_PTP_TIMESYNC_ENABLED;
-		bp->flags2 |= BNXT_FLAGS2_PTP_ALARM_SCHEDULED;
-	}
-
-	return rc;
-}
-
-static int bnxt_dev_stop(struct rte_eth_dev *eth_dev)
-{
-	struct bnxt *bp = eth_dev->data->dev_private;
-	struct rte_pci_device *pci_dev = RTE_ETH_DEV_TO_PCI(eth_dev);
-	struct rte_intr_handle *intr_handle = pci_dev->intr_handle;
-	struct rte_eth_link link;
-	uint16_t i;
-	int ret;
-
-	eth_dev->data->dev_started = 0;
-
-	/* Prevent crashes when queues are still in use */
-	bnxt_stop_rxtx(eth_dev);
-
-	bnxt_disable_int(bp);
-
-	/* disable uio/vfio intr/eventfd mapping */
-	rte_intr_disable(intr_handle);
-
-	/* Stop the child representors for this device */
-	ret = bnxt_rep_stop_all(bp);
-	if (ret != 0)
-		return ret;
-
-	/* delete the bnxt ULP port details */
-	if (bnxt_enable_ulp(bp))
-		bnxt_ulp_port_deinit(bp);
-
-	bnxt_cancel_fw_health_check(bp);
-
-	if (BNXT_P5_PTP_TIMESYNC_ENABLED(bp))
-		bnxt_cancel_ptp_alarm(bp);
-
-	/* Do not bring link down during reset recovery */
-	if (!is_bnxt_in_error(bp)) {
-		bnxt_dev_set_link_down_op(eth_dev);
-		/* Wait for link to be reset */
-		if (BNXT_SINGLE_PF(bp))
-			rte_delay_ms(500);
-		/* clear the recorded link status */
-		memset(&link, 0, sizeof(link));
-		rte_eth_linkstatus_set(eth_dev, &link);
-	}
-
-	/* Clean queue intr-vector mapping */
-	rte_intr_efd_disable(intr_handle);
-	rte_intr_vec_list_free(intr_handle);
-
-	bnxt_hwrm_port_clr_stats(bp);
-	bnxt_free_tx_mbufs(bp);
-	bnxt_free_rx_mbufs(bp);
-	/* Process any remaining notifications in default completion queue */
-	bnxt_int_handler(eth_dev);
-
-	if (mpc != 0)
-		bnxt_mpc_close(bp);
-
-	bnxt_shutdown_nic(bp);
-	bnxt_hwrm_if_change(bp, false);
-
-	rte_free(bp->mark_table);
-	bp->mark_table = NULL;
-
-	bp->flags &= ~BNXT_FLAG_RX_VECTOR_PKT_MODE;
-	bp->rx_cosq_cnt = 0;
-	/* All filters are deleted on a port stop. */
-	if (BNXT_FLOW_XSTATS_EN(bp))
-		bp->flow_stat->flow_count = 0;
-
-	eth_dev->data->scattered_rx = 0;
-
-	for (i = 0; i < eth_dev->data->nb_rx_queues; i++)
-		eth_dev->data->rx_queue_state[i] = RTE_ETH_QUEUE_STATE_STOPPED;
-	for (i = 0; i < eth_dev->data->nb_tx_queues; i++)
-		eth_dev->data->tx_queue_state[i] = RTE_ETH_QUEUE_STATE_STOPPED;
-
-	return 0;
-}
-
-/* Unload the driver, release resources */
-int bnxt_dev_stop_op(struct rte_eth_dev *eth_dev)
-{
-	struct bnxt *bp = eth_dev->data->dev_private;
-
-	pthread_mutex_lock(&bp->err_recovery_lock);
-	if (bp->flags & BNXT_FLAG_FW_RESET) {
-		PMD_DRV_LOG_LINE(ERR,
-			    "Adapter recovering from error..Please retry");
-		pthread_mutex_unlock(&bp->err_recovery_lock);
-		return -EAGAIN;
-	}
-	pthread_mutex_unlock(&bp->err_recovery_lock);
-
-	return bnxt_dev_stop(eth_dev);
-}
-
-int bnxt_dev_start_op(struct rte_eth_dev *eth_dev)
+static int bnxt_dev_start_op(struct rte_eth_dev *eth_dev)
 {
 	struct bnxt *bp = eth_dev->data->dev_private;
 	uint64_t rx_offloads = eth_dev->data->dev_conf.rxmode.offloads;
 	int vlan_mask = 0;
 	int rc, retry_cnt = BNXT_IF_CHANGE_RETRY_COUNT;
 
-	if (bp->rx_cp_nr_rings > RTE_ETHDEV_QUEUE_STAT_CNTRS)
-		PMD_DRV_LOG_LINE(ERR,
-			    "RxQ cnt %d > RTE_ETHDEV_QUEUE_STAT_CNTRS %d",
-			    bp->rx_cp_nr_rings, RTE_ETHDEV_QUEUE_STAT_CNTRS);
+	if (!eth_dev->data->nb_tx_queues || !eth_dev->data->nb_rx_queues) {
+		PMD_DRV_LOG(ERR, "Queues are not configured yet!\n");
+		return -EINVAL;
+	}
+
+	if (bp->rx_cp_nr_rings > RTE_ETHDEV_QUEUE_STAT_CNTRS) {
+		PMD_DRV_LOG(ERR,
+			"RxQ cnt %d > RTE_ETHDEV_QUEUE_STAT_CNTRS %d\n",
+			bp->rx_cp_nr_rings, RTE_ETHDEV_QUEUE_STAT_CNTRS);
+	}
 
 	do {
 		rc = bnxt_hwrm_if_change(bp, true);
@@ -1834,101 +1285,148 @@ int bnxt_dev_start_op(struct rte_eth_dev *eth_dev)
 
 	bnxt_enable_int(bp);
 
+	rc = bnxt_init_chip(bp);
+	if (rc)
+		goto error;
+
 	eth_dev->data->scattered_rx = bnxt_scattered_rx(eth_dev);
-
-	rc = bnxt_start_nic(bp);
-	if (rc)
-		goto error;
-
-	if (mpc != 0) {
-		rc = bnxt_mpc_open(bp);
-		if (rc != 0)
-			PMD_DRV_LOG_LINE(DEBUG, "MPC open failed");
-	}
-
-	rc = bnxt_alloc_prev_ring_stats(bp);
-	if (rc)
-		goto error;
-
 	eth_dev->data->dev_started = 1;
 
-	bnxt_link_update_op(eth_dev, 0);
+	bnxt_link_update_op(eth_dev, 1);
 
-	if (rx_offloads & RTE_ETH_RX_OFFLOAD_VLAN_FILTER)
-		vlan_mask |= RTE_ETH_VLAN_FILTER_MASK;
-	if (rx_offloads & RTE_ETH_RX_OFFLOAD_VLAN_STRIP)
-		vlan_mask |= RTE_ETH_VLAN_STRIP_MASK;
+	if (rx_offloads & DEV_RX_OFFLOAD_VLAN_FILTER)
+		vlan_mask |= ETH_VLAN_FILTER_MASK;
+	if (rx_offloads & DEV_RX_OFFLOAD_VLAN_STRIP)
+		vlan_mask |= ETH_VLAN_STRIP_MASK;
 	rc = bnxt_vlan_offload_set_op(eth_dev, vlan_mask);
 	if (rc)
 		goto error;
 
 	/* Initialize bnxt ULP port details */
-	if (bnxt_enable_ulp(bp)) {
-		if (BNXT_CHIP_P7(bp)) {
-			/* Need to release the Fid from AFM control */
-			rc = bnxt_hwrm_release_afm_func(bp, bp->fw_fid,
-							bp->fw_fid,
-							HWRM_CFA_RELEASE_AFM_FUNC_INPUT_TYPE_RFID,
-							0);
-			if (rc) {
-				PMD_DRV_LOG_LINE(ERR,
-						 "Failed in hwrm release afm func:%u rc=%d",
-						 bp->fw_fid, rc);
-				goto error;
-			}
-			PMD_DRV_LOG_LINE(DEBUG, "Released RFID:%d", bp->fw_fid);
-		}
-
-		rc = bnxt_ulp_port_init(bp);
-		if (rc)
-			goto error;
-	}
+	rc = bnxt_ulp_port_init(bp);
+	if (rc)
+		goto error;
 
 	eth_dev->rx_pkt_burst = bnxt_receive_function(eth_dev);
 	eth_dev->tx_pkt_burst = bnxt_transmit_function(eth_dev);
 
 	bnxt_schedule_fw_health_check(bp);
 
-	if (BNXT_P5_PTP_TIMESYNC_ENABLED(bp))
-		bnxt_schedule_ptp_alarm(bp);
-
 	return 0;
 
 error:
-	bnxt_dev_stop(eth_dev);
+	bnxt_shutdown_nic(bp);
+	bnxt_free_tx_mbufs(bp);
+	bnxt_free_rx_mbufs(bp);
+	bnxt_hwrm_if_change(bp, false);
+	eth_dev->data->dev_started = 0;
 	return rc;
 }
 
-static void
-bnxt_uninit_locks(struct bnxt *bp)
+static int bnxt_dev_set_link_up_op(struct rte_eth_dev *eth_dev)
 {
-	pthread_mutex_destroy(&bp->flow_lock);
-	pthread_mutex_destroy(&bp->def_cp_lock);
-	pthread_mutex_destroy(&bp->health_check_lock);
-	pthread_mutex_destroy(&bp->err_recovery_lock);
-	if (bp->rep_info)
-		pthread_mutex_destroy(&bp->rep_info->vfr_start_lock);
+	struct bnxt *bp = eth_dev->data->dev_private;
+	int rc = 0;
+
+	if (!bp->link_info->link_up)
+		rc = bnxt_set_hwrm_link_config(bp, true);
+	if (!rc)
+		eth_dev->data->dev_link.link_status = 1;
+
+	bnxt_print_link_info(eth_dev);
+	return rc;
 }
 
-static void bnxt_drv_uninit(struct bnxt *bp)
+static int bnxt_dev_set_link_down_op(struct rte_eth_dev *eth_dev)
 {
-	bnxt_free_leds_info(bp);
-	bnxt_free_cos_queues(bp);
-	bnxt_free_link_info(bp);
-	bnxt_free_parent_info(bp);
-	bnxt_uninit_locks(bp);
-	bnxt_free_rep_info(bp);
+	struct bnxt *bp = eth_dev->data->dev_private;
 
-	rte_memzone_free((const struct rte_memzone *)bp->tx_mem_zone);
-	bp->tx_mem_zone = NULL;
-	rte_memzone_free((const struct rte_memzone *)bp->rx_mem_zone);
-	bp->rx_mem_zone = NULL;
+	eth_dev->data->dev_link.link_status = 0;
+	bnxt_set_hwrm_link_config(bp, false);
+	bp->link_info->link_up = 0;
 
-	bnxt_free_vf_info(bp);
-	bnxt_free_pf_info(bp);
+	return 0;
+}
 
-	rte_free(bp->grp_info);
-	bp->grp_info = NULL;
+static void bnxt_free_switch_domain(struct bnxt *bp)
+{
+	int rc = 0;
+
+	if (bp->switch_domain_id) {
+		rc = rte_eth_switch_domain_free(bp->switch_domain_id);
+		if (rc)
+			PMD_DRV_LOG(ERR, "free switch domain:%d fail: %d\n",
+				    bp->switch_domain_id, rc);
+	}
+}
+
+/* Unload the driver, release resources */
+static int bnxt_dev_stop_op(struct rte_eth_dev *eth_dev)
+{
+	struct bnxt *bp = eth_dev->data->dev_private;
+	struct rte_pci_device *pci_dev = RTE_ETH_DEV_TO_PCI(eth_dev);
+	struct rte_intr_handle *intr_handle = &pci_dev->intr_handle;
+	struct rte_eth_link link;
+	int ret;
+
+	eth_dev->data->dev_started = 0;
+	eth_dev->data->scattered_rx = 0;
+
+	/* Prevent crashes when queues are still in use */
+	eth_dev->rx_pkt_burst = &bnxt_dummy_recv_pkts;
+	eth_dev->tx_pkt_burst = &bnxt_dummy_xmit_pkts;
+
+	bnxt_disable_int(bp);
+
+	/* disable uio/vfio intr/eventfd mapping */
+	rte_intr_disable(intr_handle);
+
+	/* Stop the child representors for this device */
+	ret = bnxt_rep_stop_all(bp);
+	if (ret != 0)
+		return ret;
+
+	/* delete the bnxt ULP port details */
+	bnxt_ulp_port_deinit(bp);
+
+	bnxt_cancel_fw_health_check(bp);
+
+	/* Do not bring link down during reset recovery */
+	if (!is_bnxt_in_error(bp)) {
+		bnxt_dev_set_link_down_op(eth_dev);
+		/* Wait for link to be reset */
+		if (BNXT_SINGLE_PF(bp))
+			rte_delay_ms(500);
+		/* clear the recorded link status */
+		memset(&link, 0, sizeof(link));
+		rte_eth_linkstatus_set(eth_dev, &link);
+	}
+
+	/* Clean queue intr-vector mapping */
+	rte_intr_efd_disable(intr_handle);
+	if (intr_handle->intr_vec != NULL) {
+		rte_free(intr_handle->intr_vec);
+		intr_handle->intr_vec = NULL;
+	}
+
+	bnxt_hwrm_port_clr_stats(bp);
+	bnxt_free_tx_mbufs(bp);
+	bnxt_free_rx_mbufs(bp);
+	/* Process any remaining notifications in default completion queue */
+	bnxt_int_handler(eth_dev);
+	bnxt_shutdown_nic(bp);
+	bnxt_hwrm_if_change(bp, false);
+
+	rte_free(bp->mark_table);
+	bp->mark_table = NULL;
+
+	bp->flags &= ~BNXT_FLAG_RX_VECTOR_PKT_MODE;
+	bp->rx_cosq_cnt = 0;
+	/* All filters are deleted on a port stop. */
+	if (BNXT_FLOW_XSTATS_EN(bp))
+		bp->flow_stat->flow_count = 0;
+
+	return 0;
 }
 
 static int bnxt_dev_close_op(struct rte_eth_dev *eth_dev)
@@ -1939,29 +1437,33 @@ static int bnxt_dev_close_op(struct rte_eth_dev *eth_dev)
 	if (rte_eal_process_type() != RTE_PROC_PRIMARY)
 		return 0;
 
-	pthread_mutex_lock(&bp->err_recovery_lock);
-	if (bp->flags & BNXT_FLAG_FW_RESET) {
-		PMD_DRV_LOG_LINE(ERR,
-			    "Adapter recovering from error...Please retry");
-		pthread_mutex_unlock(&bp->err_recovery_lock);
-		return -EAGAIN;
-	}
-	pthread_mutex_unlock(&bp->err_recovery_lock);
-
 	/* cancel the recovery handler before remove dev */
 	rte_eal_alarm_cancel(bnxt_dev_reset_and_resume, (void *)bp);
 	rte_eal_alarm_cancel(bnxt_dev_recover, (void *)bp);
 	bnxt_cancel_fc_thread(bp);
-	rte_eal_alarm_cancel(bnxt_handle_vf_cfg_change, (void *)bp);
 
 	if (eth_dev->data->dev_started)
-		ret = bnxt_dev_stop(eth_dev);
+		ret = bnxt_dev_stop_op(eth_dev);
 
-	bnxt_free_prev_ring_stats_ext(bp);
-	bnxt_free_prev_ring_stats(bp);
+	bnxt_free_switch_domain(bp);
+
 	bnxt_uninit_resources(bp, false);
 
-	bnxt_drv_uninit(bp);
+	bnxt_free_leds_info(bp);
+	bnxt_free_cos_queues(bp);
+	bnxt_free_link_info(bp);
+	bnxt_free_pf_info(bp);
+	bnxt_free_parent_info(bp);
+
+	rte_memzone_free((const struct rte_memzone *)bp->tx_mem_zone);
+	bp->tx_mem_zone = NULL;
+	rte_memzone_free((const struct rte_memzone *)bp->rx_mem_zone);
+	bp->rx_mem_zone = NULL;
+
+	bnxt_hwrm_free_vf_info(bp);
+
+	rte_free(bp->grp_info);
+	bp->grp_info = NULL;
 
 	return ret;
 }
@@ -2011,8 +1513,8 @@ static int bnxt_add_mac_filter(struct bnxt *bp, struct bnxt_vnic_info *vnic,
 	/* Attach requested MAC address to the new l2_filter */
 	STAILQ_FOREACH(filter, &vnic->filter, next) {
 		if (filter->mac_index == index) {
-			PMD_DRV_LOG_LINE(DEBUG,
-				    "MAC addr already existed for pool %d",
+			PMD_DRV_LOG(DEBUG,
+				    "MAC addr already existed for pool %d\n",
 				    pool);
 			return 0;
 		}
@@ -2020,7 +1522,7 @@ static int bnxt_add_mac_filter(struct bnxt *bp, struct bnxt_vnic_info *vnic,
 
 	filter = bnxt_alloc_filter(bp);
 	if (!filter) {
-		PMD_DRV_LOG_LINE(ERR, "L2 filter alloc failed");
+		PMD_DRV_LOG(ERR, "L2 filter alloc failed\n");
 		return -ENODEV;
 	}
 
@@ -2059,12 +1561,12 @@ static int bnxt_mac_addr_add_op(struct rte_eth_dev *eth_dev,
 		return rc;
 
 	if (BNXT_VF(bp) && !BNXT_VF_IS_TRUSTED(bp)) {
-		PMD_DRV_LOG_LINE(ERR, "Cannot add MAC address to a VF interface");
+		PMD_DRV_LOG(ERR, "Cannot add MAC address to a VF interface\n");
 		return -ENOTSUP;
 	}
 
 	if (!vnic) {
-		PMD_DRV_LOG_LINE(ERR, "VNIC not found for pool %d!", pool);
+		PMD_DRV_LOG(ERR, "VNIC not found for pool %d!\n", pool);
 		return -EINVAL;
 	}
 
@@ -2090,26 +1592,14 @@ int bnxt_link_update_op(struct rte_eth_dev *eth_dev, int wait_to_complete)
 		return rc;
 
 	memset(&new, 0, sizeof(new));
-
-	if (bp->link_info == NULL)
-		goto out;
-
-	/* Only single function PF can bring the phy down.
-	 * In certain scenarios, device is not obliged link down even when forced.
-	 * When port is stopped, report link down in those cases.
-	 */
-	if (!eth_dev->data->dev_started &&
-	    (!BNXT_SINGLE_PF(bp) || bnxt_force_link_config(bp)))
-		goto out;
-
 	do {
 		/* Retrieve link info from hardware */
 		rc = bnxt_get_hwrm_link_config(bp, &new);
 		if (rc) {
-			new.link_speed = RTE_ETH_LINK_SPEED_100M;
-			new.link_duplex = RTE_ETH_LINK_FULL_DUPLEX;
-			PMD_DRV_LOG_LINE(ERR,
-				"Failed to retrieve link rc = 0x%x!", rc);
+			new.link_speed = ETH_LINK_SPEED_100M;
+			new.link_duplex = ETH_LINK_FULL_DUPLEX;
+			PMD_DRV_LOG(ERR,
+				"Failed to retrieve link rc = 0x%x!\n", rc);
 			goto out;
 		}
 
@@ -2119,11 +1609,22 @@ int bnxt_link_update_op(struct rte_eth_dev *eth_dev, int wait_to_complete)
 		rte_delay_ms(BNXT_LINK_WAIT_INTERVAL);
 	} while (cnt--);
 
+	/* Only single function PF can bring phy down.
+	 * When port is stopped, report link down for VF/MH/NPAR functions.
+	 */
+	if (!BNXT_SINGLE_PF(bp) && !eth_dev->data->dev_started)
+		memset(&new, 0, sizeof(new));
+
 out:
 	/* Timed out or success */
 	if (new.link_status != eth_dev->data->dev_link.link_status ||
-	    new.link_speed != eth_dev->data->dev_link.link_speed) {
+	new.link_speed != eth_dev->data->dev_link.link_speed) {
 		rte_eth_linkstatus_set(eth_dev, &new);
+
+		rte_eth_dev_callback_process(eth_dev,
+					     RTE_ETH_EVENT_INTR_LSC,
+					     NULL);
+
 		bnxt_print_link_info(eth_dev);
 	}
 
@@ -2148,7 +1649,7 @@ static int bnxt_promiscuous_enable_op(struct rte_eth_dev *eth_dev)
 	if (bp->vnic_info == NULL)
 		return 0;
 
-	vnic = bnxt_get_default_vnic(bp);
+	vnic = BNXT_GET_DEFAULT_VNIC(bp);
 
 	old_flags = vnic->flags;
 	vnic->flags |= BNXT_VNIC_INFO_PROMISC;
@@ -2177,7 +1678,7 @@ static int bnxt_promiscuous_disable_op(struct rte_eth_dev *eth_dev)
 	if (bp->vnic_info == NULL)
 		return 0;
 
-	vnic = bnxt_get_default_vnic(bp);
+	vnic = BNXT_GET_DEFAULT_VNIC(bp);
 
 	old_flags = vnic->flags;
 	vnic->flags &= ~BNXT_VNIC_INFO_PROMISC;
@@ -2206,7 +1707,7 @@ static int bnxt_allmulticast_enable_op(struct rte_eth_dev *eth_dev)
 	if (bp->vnic_info == NULL)
 		return 0;
 
-	vnic = bnxt_get_default_vnic(bp);
+	vnic = BNXT_GET_DEFAULT_VNIC(bp);
 
 	old_flags = vnic->flags;
 	vnic->flags |= BNXT_VNIC_INFO_ALLMULTI;
@@ -2235,7 +1736,7 @@ static int bnxt_allmulticast_disable_op(struct rte_eth_dev *eth_dev)
 	if (bp->vnic_info == NULL)
 		return 0;
 
-	vnic = bnxt_get_default_vnic(bp);
+	vnic = BNXT_GET_DEFAULT_VNIC(bp);
 
 	old_flags = vnic->flags;
 	vnic->flags &= ~BNXT_VNIC_INFO_ALLMULTI;
@@ -2283,7 +1784,7 @@ static int bnxt_reta_update_op(struct rte_eth_dev *eth_dev,
 {
 	struct bnxt *bp = eth_dev->data->dev_private;
 	struct rte_eth_conf *dev_conf = &bp->eth_dev->data->dev_conf;
-	struct bnxt_vnic_info *vnic = bnxt_get_default_vnic(bp);
+	struct bnxt_vnic_info *vnic = BNXT_GET_DEFAULT_VNIC(bp);
 	uint16_t tbl_size = bnxt_rss_hash_tbl_size(bp);
 	uint16_t idx, sft;
 	int i, rc;
@@ -2295,36 +1796,32 @@ static int bnxt_reta_update_op(struct rte_eth_dev *eth_dev,
 	if (!vnic->rss_table)
 		return -EINVAL;
 
-	if (!(dev_conf->rxmode.mq_mode & RTE_ETH_MQ_RX_RSS_FLAG))
+	if (!(dev_conf->rxmode.mq_mode & ETH_MQ_RX_RSS_FLAG))
 		return -EINVAL;
 
 	if (reta_size != tbl_size) {
-		PMD_DRV_LOG_LINE(ERR, "The configured hash table lookup size "
+		PMD_DRV_LOG(ERR, "The configured hash table lookup size "
 			"(%d) must equal the size supported by the hardware "
-			"(%d)", reta_size, tbl_size);
+			"(%d)\n", reta_size, tbl_size);
 		return -EINVAL;
 	}
 
-	if (bnxt_vnic_reta_config_update(bp, vnic, reta_conf, reta_size)) {
-		PMD_DRV_LOG_LINE(ERR, "Error in setting the reta config");
-		return -EINVAL;
-	}
 	for (i = 0; i < reta_size; i++) {
 		struct bnxt_rx_queue *rxq;
 
-		idx = i / RTE_ETH_RETA_GROUP_SIZE;
-		sft = i % RTE_ETH_RETA_GROUP_SIZE;
+		idx = i / RTE_RETA_GROUP_SIZE;
+		sft = i % RTE_RETA_GROUP_SIZE;
 
 		if (!(reta_conf[idx].mask & (1ULL << sft)))
 			continue;
 
 		rxq = bnxt_qid_to_rxq(bp, reta_conf[idx].reta[sft]);
 		if (!rxq) {
-			PMD_DRV_LOG_LINE(ERR, "Invalid ring in reta_conf");
+			PMD_DRV_LOG(ERR, "Invalid ring in reta_conf.\n");
 			return -EINVAL;
 		}
 
-		if (BNXT_CHIP_P5_P7(bp)) {
+		if (BNXT_CHIP_THOR(bp)) {
 			vnic->rss_table[i * 2] =
 				rxq->rx_ring->rx_ring_struct->fw_ring_id;
 			vnic->rss_table[i * 2 + 1] =
@@ -2334,8 +1831,9 @@ static int bnxt_reta_update_op(struct rte_eth_dev *eth_dev,
 			    vnic->fw_grp_ids[reta_conf[idx].reta[sft]];
 		}
 	}
-	rc = bnxt_hwrm_vnic_rss_cfg(bp, vnic);
-	return rc;
+
+	bnxt_hwrm_vnic_rss_cfg(bp, vnic);
+	return 0;
 }
 
 static int bnxt_reta_query_op(struct rte_eth_dev *eth_dev,
@@ -2343,7 +1841,7 @@ static int bnxt_reta_query_op(struct rte_eth_dev *eth_dev,
 			      uint16_t reta_size)
 {
 	struct bnxt *bp = eth_dev->data->dev_private;
-	struct bnxt_vnic_info *vnic = bnxt_get_default_vnic(bp);
+	struct bnxt_vnic_info *vnic = BNXT_GET_DEFAULT_VNIC(bp);
 	uint16_t tbl_size = bnxt_rss_hash_tbl_size(bp);
 	uint16_t idx, sft, i;
 	int rc;
@@ -2352,33 +1850,34 @@ static int bnxt_reta_query_op(struct rte_eth_dev *eth_dev,
 	if (rc)
 		return rc;
 
+	/* Retrieve from the default VNIC */
 	if (!vnic)
 		return -EINVAL;
 	if (!vnic->rss_table)
 		return -EINVAL;
 
 	if (reta_size != tbl_size) {
-		PMD_DRV_LOG_LINE(ERR, "The configured hash table lookup size "
+		PMD_DRV_LOG(ERR, "The configured hash table lookup size "
 			"(%d) must equal the size supported by the hardware "
-			"(%d)", reta_size, tbl_size);
+			"(%d)\n", reta_size, tbl_size);
 		return -EINVAL;
 	}
 
 	for (idx = 0, i = 0; i < reta_size; i++) {
-		idx = i / RTE_ETH_RETA_GROUP_SIZE;
-		sft = i % RTE_ETH_RETA_GROUP_SIZE;
+		idx = i / RTE_RETA_GROUP_SIZE;
+		sft = i % RTE_RETA_GROUP_SIZE;
 
 		if (reta_conf[idx].mask & (1ULL << sft)) {
 			uint16_t qid;
 
-			if (BNXT_CHIP_P5_P7(bp))
+			if (BNXT_CHIP_THOR(bp))
 				qid = bnxt_rss_to_qid(bp,
 						      vnic->rss_table[i * 2]);
 			else
 				qid = bnxt_rss_to_qid(bp, vnic->rss_table[i]);
 
 			if (qid == INVALID_HW_RING_ID) {
-				PMD_DRV_LOG_LINE(ERR, "Inv. entry in rss table.");
+				PMD_DRV_LOG(ERR, "Inv. entry in rss table.\n");
 				return -EINVAL;
 			}
 			reta_conf[idx].reta[sft] = qid;
@@ -2404,29 +1903,25 @@ static int bnxt_rss_hash_update_op(struct rte_eth_dev *eth_dev,
 	 * If RSS enablement were different than dev_configure,
 	 * then return -EINVAL
 	 */
-	if (dev_conf->rxmode.mq_mode & RTE_ETH_MQ_RX_RSS_FLAG) {
+	if (dev_conf->rxmode.mq_mode & ETH_MQ_RX_RSS_FLAG) {
 		if (!rss_conf->rss_hf)
-			PMD_DRV_LOG_LINE(ERR, "Hash type NONE");
+			PMD_DRV_LOG(ERR, "Hash type NONE\n");
 	} else {
-		if (rss_conf->rss_hf & bnxt_eth_rss_support(bp))
+		if (rss_conf->rss_hf & BNXT_ETH_RSS_SUPPORT)
 			return -EINVAL;
 	}
 
+	bp->flags |= BNXT_FLAG_UPDATE_HASH;
+	memcpy(&eth_dev->data->dev_conf.rx_adv_conf.rss_conf,
+	       rss_conf,
+	       sizeof(*rss_conf));
+
 	/* Update the default RSS VNIC(s) */
-	vnic = bnxt_get_default_vnic(bp);
+	vnic = BNXT_GET_DEFAULT_VNIC(bp);
 	vnic->hash_type = bnxt_rte_to_hwrm_hash_types(rss_conf->rss_hf);
 	vnic->hash_mode =
 		bnxt_rte_to_hwrm_hash_level(bp, rss_conf->rss_hf,
-					    RTE_ETH_RSS_LEVEL(rss_conf->rss_hf));
-	rc = bnxt_rte_eth_to_hwrm_ring_select_mode(bp, rss_conf->rss_hf, vnic);
-	if (rc != 0)
-		return rc;
-
-	/* Cache the hash function */
-	bp->rss_conf.rss_hf = rss_conf->rss_hf;
-
-	/* Cache the hash function */
-	bp->rss_conf.rss_hf = rss_conf->rss_hf;
+					    ETH_RSS_LEVEL(rss_conf->rss_hf));
 
 	/*
 	 * If hashkey is not specified, use the previously configured
@@ -2436,42 +1931,77 @@ static int bnxt_rss_hash_update_op(struct rte_eth_dev *eth_dev,
 		goto rss_config;
 
 	if (rss_conf->rss_key_len != HW_HASH_KEY_SIZE) {
-		PMD_DRV_LOG_LINE(ERR,
-			    "Invalid hashkey length, should be %d bytes",
-			    HW_HASH_KEY_SIZE);
+		PMD_DRV_LOG(ERR,
+			    "Invalid hashkey length, should be 16 bytes\n");
 		return -EINVAL;
 	}
 	memcpy(vnic->rss_hash_key, rss_conf->rss_key, rss_conf->rss_key_len);
 
-	/* Cache the hash key */
-	memcpy(bp->rss_conf.rss_key, rss_conf->rss_key, HW_HASH_KEY_SIZE);
-
 rss_config:
-	rc = bnxt_hwrm_vnic_rss_cfg(bp, vnic);
-	return rc;
+	bnxt_hwrm_vnic_rss_cfg(bp, vnic);
+	return 0;
 }
 
 static int bnxt_rss_hash_conf_get_op(struct rte_eth_dev *eth_dev,
 				     struct rte_eth_rss_conf *rss_conf)
 {
 	struct bnxt *bp = eth_dev->data->dev_private;
-	struct bnxt_vnic_info *vnic = bnxt_get_default_vnic(bp);
+	struct bnxt_vnic_info *vnic = BNXT_GET_DEFAULT_VNIC(bp);
 	int len, rc;
+	uint32_t hash_types;
 
 	rc = is_bnxt_in_error(bp);
 	if (rc)
 		return rc;
 
-	/* Return the RSS configuration of the default VNIC. */
+	/* RSS configuration is the same for all VNICs */
 	if (vnic && vnic->rss_hash_key) {
 		if (rss_conf->rss_key) {
 			len = rss_conf->rss_key_len <= HW_HASH_KEY_SIZE ?
 			      rss_conf->rss_key_len : HW_HASH_KEY_SIZE;
 			memcpy(rss_conf->rss_key, vnic->rss_hash_key, len);
 		}
-		bnxt_hwrm_rss_to_rte_hash_conf(vnic, &rss_conf->rss_hf);
+
+		hash_types = vnic->hash_type;
+		rss_conf->rss_hf = 0;
+		if (hash_types & HWRM_VNIC_RSS_CFG_INPUT_HASH_TYPE_IPV4) {
+			rss_conf->rss_hf |= ETH_RSS_IPV4;
+			hash_types &= ~HWRM_VNIC_RSS_CFG_INPUT_HASH_TYPE_IPV4;
+		}
+		if (hash_types & HWRM_VNIC_RSS_CFG_INPUT_HASH_TYPE_TCP_IPV4) {
+			rss_conf->rss_hf |= ETH_RSS_NONFRAG_IPV4_TCP;
+			hash_types &=
+				~HWRM_VNIC_RSS_CFG_INPUT_HASH_TYPE_TCP_IPV4;
+		}
+		if (hash_types & HWRM_VNIC_RSS_CFG_INPUT_HASH_TYPE_UDP_IPV4) {
+			rss_conf->rss_hf |= ETH_RSS_NONFRAG_IPV4_UDP;
+			hash_types &=
+				~HWRM_VNIC_RSS_CFG_INPUT_HASH_TYPE_UDP_IPV4;
+		}
+		if (hash_types & HWRM_VNIC_RSS_CFG_INPUT_HASH_TYPE_IPV6) {
+			rss_conf->rss_hf |= ETH_RSS_IPV6;
+			hash_types &= ~HWRM_VNIC_RSS_CFG_INPUT_HASH_TYPE_IPV6;
+		}
+		if (hash_types & HWRM_VNIC_RSS_CFG_INPUT_HASH_TYPE_TCP_IPV6) {
+			rss_conf->rss_hf |= ETH_RSS_NONFRAG_IPV6_TCP;
+			hash_types &=
+				~HWRM_VNIC_RSS_CFG_INPUT_HASH_TYPE_TCP_IPV6;
+		}
+		if (hash_types & HWRM_VNIC_RSS_CFG_INPUT_HASH_TYPE_UDP_IPV6) {
+			rss_conf->rss_hf |= ETH_RSS_NONFRAG_IPV6_UDP;
+			hash_types &=
+				~HWRM_VNIC_RSS_CFG_INPUT_HASH_TYPE_UDP_IPV6;
+		}
+
 		rss_conf->rss_hf |=
 			bnxt_hwrm_to_rte_rss_level(bp, vnic->hash_mode);
+
+		if (hash_types) {
+			PMD_DRV_LOG(ERR,
+				"Unknown RSS config from firmware (%08x), RSS disabled",
+				vnic->hash_type);
+			return -ENOTSUP;
+		}
 	} else {
 		rss_conf->rss_hf = 0;
 	}
@@ -2494,21 +2024,21 @@ static int bnxt_flow_ctrl_get_op(struct rte_eth_dev *dev,
 		return rc;
 
 	memset(fc_conf, 0, sizeof(*fc_conf));
-	if (bp->link_info->autoneg & BNXT_AUTONEG_FLOW_CTRL)
+	if (bp->link_info->auto_pause)
 		fc_conf->autoneg = 1;
 	switch (bp->link_info->pause) {
 	case 0:
-		fc_conf->mode = RTE_ETH_FC_NONE;
+		fc_conf->mode = RTE_FC_NONE;
 		break;
 	case HWRM_PORT_PHY_QCFG_OUTPUT_PAUSE_TX:
-		fc_conf->mode = RTE_ETH_FC_TX_PAUSE;
+		fc_conf->mode = RTE_FC_TX_PAUSE;
 		break;
 	case HWRM_PORT_PHY_QCFG_OUTPUT_PAUSE_RX:
-		fc_conf->mode = RTE_ETH_FC_RX_PAUSE;
+		fc_conf->mode = RTE_FC_RX_PAUSE;
 		break;
 	case (HWRM_PORT_PHY_QCFG_OUTPUT_PAUSE_TX |
 			HWRM_PORT_PHY_QCFG_OUTPUT_PAUSE_RX):
-		fc_conf->mode = RTE_ETH_FC_FULL;
+		fc_conf->mode = RTE_FC_FULL;
 		break;
 	}
 	return 0;
@@ -2524,26 +2054,17 @@ static int bnxt_flow_ctrl_set_op(struct rte_eth_dev *dev,
 	if (rc)
 		return rc;
 
-	if (!BNXT_SINGLE_PF(bp)) {
-		PMD_DRV_LOG_LINE(ERR,
-			    "Flow Control Settings cannot be modified on VF or on shared PF");
+	if (!BNXT_SINGLE_PF(bp) || BNXT_VF(bp)) {
+		PMD_DRV_LOG(ERR, "Flow Control Settings cannot be modified\n");
 		return -ENOTSUP;
 	}
 
-	if (fc_conf->autoneg) {
-		bp->link_info->autoneg |= BNXT_AUTONEG_FLOW_CTRL;
-	} else {
-		if (bp->link_info->autoneg & BNXT_AUTONEG_FLOW_CTRL)
-			bp->link_info->link_reconfig_needed = true;
-		bp->link_info->autoneg &= ~BNXT_AUTONEG_FLOW_CTRL;
-	}
-
 	switch (fc_conf->mode) {
-	case RTE_ETH_FC_NONE:
+	case RTE_FC_NONE:
 		bp->link_info->auto_pause = 0;
 		bp->link_info->force_pause = 0;
 		break;
-	case RTE_ETH_FC_RX_PAUSE:
+	case RTE_FC_RX_PAUSE:
 		if (fc_conf->autoneg) {
 			bp->link_info->auto_pause =
 					HWRM_PORT_PHY_CFG_INPUT_AUTO_PAUSE_RX;
@@ -2554,7 +2075,7 @@ static int bnxt_flow_ctrl_set_op(struct rte_eth_dev *dev,
 					HWRM_PORT_PHY_CFG_INPUT_FORCE_PAUSE_RX;
 		}
 		break;
-	case RTE_ETH_FC_TX_PAUSE:
+	case RTE_FC_TX_PAUSE:
 		if (fc_conf->autoneg) {
 			bp->link_info->auto_pause =
 					HWRM_PORT_PHY_CFG_INPUT_AUTO_PAUSE_TX;
@@ -2565,7 +2086,7 @@ static int bnxt_flow_ctrl_set_op(struct rte_eth_dev *dev,
 					HWRM_PORT_PHY_CFG_INPUT_FORCE_PAUSE_TX;
 		}
 		break;
-	case RTE_ETH_FC_FULL:
+	case RTE_FC_FULL:
 		if (fc_conf->autoneg) {
 			bp->link_info->auto_pause =
 					HWRM_PORT_PHY_CFG_INPUT_AUTO_PAUSE_TX |
@@ -2579,11 +2100,11 @@ static int bnxt_flow_ctrl_set_op(struct rte_eth_dev *dev,
 		}
 		break;
 	}
-	return bnxt_hwrm_set_pause(bp);
+	return bnxt_set_hwrm_link_config(bp, true);
 }
 
 /* Add UDP tunneling port */
-int
+static int
 bnxt_udp_tunnel_port_add_op(struct rte_eth_dev *eth_dev,
 			 struct rte_eth_udp_tunnel *udp_tunnel)
 {
@@ -2596,12 +2117,12 @@ bnxt_udp_tunnel_port_add_op(struct rte_eth_dev *eth_dev,
 		return rc;
 
 	switch (udp_tunnel->prot_type) {
-	case RTE_ETH_TUNNEL_TYPE_VXLAN:
+	case RTE_TUNNEL_TYPE_VXLAN:
 		if (bp->vxlan_port_cnt) {
-			PMD_DRV_LOG_LINE(ERR, "Tunnel Port %d already programmed",
+			PMD_DRV_LOG(ERR, "Tunnel Port %d already programmed\n",
 				udp_tunnel->udp_port);
 			if (bp->vxlan_port != udp_tunnel->udp_port) {
-				PMD_DRV_LOG_LINE(ERR, "Only one port allowed");
+				PMD_DRV_LOG(ERR, "Only one port allowed\n");
 				return -ENOSPC;
 			}
 			bp->vxlan_port_cnt++;
@@ -2609,13 +2130,14 @@ bnxt_udp_tunnel_port_add_op(struct rte_eth_dev *eth_dev,
 		}
 		tunnel_type =
 			HWRM_TUNNEL_DST_PORT_ALLOC_INPUT_TUNNEL_TYPE_VXLAN;
+		bp->vxlan_port_cnt++;
 		break;
-	case RTE_ETH_TUNNEL_TYPE_GENEVE:
+	case RTE_TUNNEL_TYPE_GENEVE:
 		if (bp->geneve_port_cnt) {
-			PMD_DRV_LOG_LINE(ERR, "Tunnel Port %d already programmed",
+			PMD_DRV_LOG(ERR, "Tunnel Port %d already programmed\n",
 				udp_tunnel->udp_port);
 			if (bp->geneve_port != udp_tunnel->udp_port) {
-				PMD_DRV_LOG_LINE(ERR, "Only one port allowed");
+				PMD_DRV_LOG(ERR, "Only one port allowed\n");
 				return -ENOSPC;
 			}
 			bp->geneve_port_cnt++;
@@ -2623,47 +2145,18 @@ bnxt_udp_tunnel_port_add_op(struct rte_eth_dev *eth_dev,
 		}
 		tunnel_type =
 			HWRM_TUNNEL_DST_PORT_ALLOC_INPUT_TUNNEL_TYPE_GENEVE;
-		break;
-	case RTE_ETH_TUNNEL_TYPE_ECPRI:
-		if (bp->ecpri_port_cnt) {
-			PMD_DRV_LOG_LINE(ERR, "Tunnel Port %d already programmed",
-				udp_tunnel->udp_port);
-			if (bp->ecpri_port != udp_tunnel->udp_port) {
-				PMD_DRV_LOG_LINE(ERR, "Only one port allowed");
-				return -ENOSPC;
-			}
-			bp->ecpri_port_cnt++;
-			return 0;
-		}
-		tunnel_type =
-			HWRM_TUNNEL_DST_PORT_ALLOC_INPUT_TUNNEL_TYPE_ECPRI;
+		bp->geneve_port_cnt++;
 		break;
 	default:
-		PMD_DRV_LOG_LINE(ERR, "Tunnel type is not supported");
+		PMD_DRV_LOG(ERR, "Tunnel type is not supported\n");
 		return -ENOTSUP;
 	}
 	rc = bnxt_hwrm_tunnel_dst_port_alloc(bp, udp_tunnel->udp_port,
 					     tunnel_type);
-
-	if (rc != 0)
-		return rc;
-
-	if (tunnel_type ==
-	    HWRM_TUNNEL_DST_PORT_ALLOC_INPUT_TUNNEL_TYPE_VXLAN)
-		bp->vxlan_port_cnt++;
-
-	if (tunnel_type ==
-	    HWRM_TUNNEL_DST_PORT_ALLOC_INPUT_TUNNEL_TYPE_GENEVE)
-		bp->geneve_port_cnt++;
-
-	if (tunnel_type ==
-	    HWRM_TUNNEL_DST_PORT_ALLOC_INPUT_TUNNEL_TYPE_ECPRI)
-		bp->ecpri_port_cnt++;
-
 	return rc;
 }
 
-int
+static int
 bnxt_udp_tunnel_port_del_op(struct rte_eth_dev *eth_dev,
 			 struct rte_eth_udp_tunnel *udp_tunnel)
 {
@@ -2677,13 +2170,13 @@ bnxt_udp_tunnel_port_del_op(struct rte_eth_dev *eth_dev,
 		return rc;
 
 	switch (udp_tunnel->prot_type) {
-	case RTE_ETH_TUNNEL_TYPE_VXLAN:
+	case RTE_TUNNEL_TYPE_VXLAN:
 		if (!bp->vxlan_port_cnt) {
-			PMD_DRV_LOG_LINE(ERR, "No Tunnel port configured yet");
+			PMD_DRV_LOG(ERR, "No Tunnel port configured yet\n");
 			return -EINVAL;
 		}
 		if (bp->vxlan_port != udp_tunnel->udp_port) {
-			PMD_DRV_LOG_LINE(ERR, "Req Port: %d. Configured port: %d",
+			PMD_DRV_LOG(ERR, "Req Port: %d. Configured port: %d\n",
 				udp_tunnel->udp_port, bp->vxlan_port);
 			return -EINVAL;
 		}
@@ -2694,13 +2187,13 @@ bnxt_udp_tunnel_port_del_op(struct rte_eth_dev *eth_dev,
 			HWRM_TUNNEL_DST_PORT_FREE_INPUT_TUNNEL_TYPE_VXLAN;
 		port = bp->vxlan_fw_dst_port_id;
 		break;
-	case RTE_ETH_TUNNEL_TYPE_GENEVE:
+	case RTE_TUNNEL_TYPE_GENEVE:
 		if (!bp->geneve_port_cnt) {
-			PMD_DRV_LOG_LINE(ERR, "No Tunnel port configured yet");
+			PMD_DRV_LOG(ERR, "No Tunnel port configured yet\n");
 			return -EINVAL;
 		}
 		if (bp->geneve_port != udp_tunnel->udp_port) {
-			PMD_DRV_LOG_LINE(ERR, "Req Port: %d. Configured port: %d",
+			PMD_DRV_LOG(ERR, "Req Port: %d. Configured port: %d\n",
 				udp_tunnel->udp_port, bp->geneve_port);
 			return -EINVAL;
 		}
@@ -2711,25 +2204,8 @@ bnxt_udp_tunnel_port_del_op(struct rte_eth_dev *eth_dev,
 			HWRM_TUNNEL_DST_PORT_FREE_INPUT_TUNNEL_TYPE_GENEVE;
 		port = bp->geneve_fw_dst_port_id;
 		break;
-	case RTE_ETH_TUNNEL_TYPE_ECPRI:
-		if (!bp->ecpri_port_cnt) {
-			PMD_DRV_LOG_LINE(ERR, "No Tunnel port configured yet");
-			return -EINVAL;
-		}
-		if (bp->ecpri_port != udp_tunnel->udp_port) {
-			PMD_DRV_LOG_LINE(ERR, "Req Port: %d. Configured port: %d",
-				udp_tunnel->udp_port, bp->ecpri_port);
-			return -EINVAL;
-		}
-		if (--bp->ecpri_port_cnt)
-			return 0;
-
-		tunnel_type =
-			HWRM_TUNNEL_DST_PORT_FREE_INPUT_TUNNEL_TYPE_ECPRI;
-		port = bp->ecpri_fw_dst_port_id;
-		break;
 	default:
-		PMD_DRV_LOG_LINE(ERR, "Tunnel type is not supported");
+		PMD_DRV_LOG(ERR, "Tunnel type is not supported\n");
 		return -ENOTSUP;
 	}
 
@@ -2744,7 +2220,7 @@ static int bnxt_del_vlan_filter(struct bnxt *bp, uint16_t vlan_id)
 	int rc = 0;
 	uint32_t chk = HWRM_CFA_L2_FILTER_ALLOC_INPUT_ENABLES_L2_IVLAN;
 
-	vnic = bnxt_get_default_vnic(bp);
+	vnic = BNXT_GET_DEFAULT_VNIC(bp);
 	filter = STAILQ_FIRST(&vnic->filter);
 	while (filter) {
 		/* Search for this matching MAC+VLAN filter */
@@ -2756,8 +2232,8 @@ static int bnxt_del_vlan_filter(struct bnxt *bp, uint16_t vlan_id)
 			STAILQ_REMOVE(&vnic->filter, filter,
 				      bnxt_filter_info, next);
 			bnxt_free_filter(bp, filter);
-			PMD_DRV_LOG_LINE(INFO,
-				    "Deleted vlan filter for %d",
+			PMD_DRV_LOG(INFO,
+				    "Deleted vlan filter for %d\n",
 				    vlan_id);
 			return 0;
 		}
@@ -2783,7 +2259,7 @@ static int bnxt_add_vlan_filter(struct bnxt *bp, uint16_t vlan_id)
 	 * then the HWRM shall only create an l2 context id.
 	 */
 
-	vnic = bnxt_get_default_vnic(bp);
+	vnic = BNXT_GET_DEFAULT_VNIC(bp);
 	filter = STAILQ_FIRST(&vnic->filter);
 	/* Check if the VLAN has already been added */
 	while (filter) {
@@ -2798,8 +2274,8 @@ static int bnxt_add_vlan_filter(struct bnxt *bp, uint16_t vlan_id)
 	 */
 	filter = bnxt_alloc_filter(bp);
 	if (!filter) {
-		PMD_DRV_LOG_LINE(ERR,
-			    "MAC/VLAN filter alloc failed");
+		PMD_DRV_LOG(ERR,
+			    "MAC/VLAN filter alloc failed\n");
 		return -ENOMEM;
 	}
 	/* MAC + VLAN ID filter */
@@ -2830,8 +2306,8 @@ static int bnxt_add_vlan_filter(struct bnxt *bp, uint16_t vlan_id)
 	else
 		STAILQ_INSERT_TAIL(&vnic->filter, filter, next);
 
-	PMD_DRV_LOG_LINE(INFO,
-		    "Added Vlan filter for %d", vlan_id);
+	PMD_DRV_LOG(INFO,
+		    "Added Vlan filter for %d\n", vlan_id);
 	return rc;
 }
 
@@ -2846,7 +2322,7 @@ static int bnxt_vlan_filter_set_op(struct rte_eth_dev *eth_dev,
 		return rc;
 
 	if (!eth_dev->data->dev_started) {
-		PMD_DRV_LOG_LINE(ERR, "port must be started before setting vlan");
+		PMD_DRV_LOG(ERR, "port must be started before setting vlan\n");
 		return -EINVAL;
 	}
 
@@ -2888,8 +2364,8 @@ bnxt_config_vlan_hw_filter(struct bnxt *bp, uint64_t rx_offloads)
 	unsigned int i;
 	int rc;
 
-	vnic = bnxt_get_default_vnic(bp);
-	if (!(rx_offloads & RTE_ETH_RX_OFFLOAD_VLAN_FILTER)) {
+	vnic = BNXT_GET_DEFAULT_VNIC(bp);
+	if (!(rx_offloads & DEV_RX_OFFLOAD_VLAN_FILTER)) {
 		/* Remove any VLAN filters programmed */
 		for (i = 0; i < RTE_ETHER_MAX_VLAN_ID; i++)
 			bnxt_del_vlan_filter(bp, i);
@@ -2908,8 +2384,8 @@ bnxt_config_vlan_hw_filter(struct bnxt *bp, uint64_t rx_offloads)
 		/* This filter will allow only untagged packets */
 		bnxt_add_vlan_filter(bp, 0);
 	}
-	PMD_DRV_LOG_LINE(DEBUG, "VLAN Filtering: %d",
-		    !!(rx_offloads & RTE_ETH_RX_OFFLOAD_VLAN_FILTER));
+	PMD_DRV_LOG(DEBUG, "VLAN Filtering: %d\n",
+		    !!(rx_offloads & DEV_RX_OFFLOAD_VLAN_FILTER));
 
 	return 0;
 }
@@ -2922,15 +2398,11 @@ static int bnxt_free_one_vnic(struct bnxt *bp, uint16_t vnic_id)
 
 	/* Destroy vnic filters and vnic */
 	if (bp->eth_dev->data->dev_conf.rxmode.offloads &
-	    RTE_ETH_RX_OFFLOAD_VLAN_FILTER) {
+	    DEV_RX_OFFLOAD_VLAN_FILTER) {
 		for (i = 0; i < RTE_ETHER_MAX_VLAN_ID; i++)
 			bnxt_del_vlan_filter(bp, i);
 	}
 	bnxt_del_dflt_mac_filter(bp, vnic);
-
-	rc = bnxt_hwrm_vnic_ctx_free(bp, vnic);
-	if (rc)
-		return rc;
 
 	rc = bnxt_hwrm_vnic_free(bp, vnic);
 	if (rc)
@@ -2947,23 +2419,21 @@ static int bnxt_free_one_vnic(struct bnxt *bp, uint16_t vnic_id)
 static int
 bnxt_config_vlan_hw_stripping(struct bnxt *bp, uint64_t rx_offloads)
 {
-	struct bnxt_vnic_info *vnic = bnxt_get_default_vnic(bp);
+	struct bnxt_vnic_info *vnic = BNXT_GET_DEFAULT_VNIC(bp);
 	int rc;
 
 	/* Destroy, recreate and reconfigure the default vnic */
-	rc = bnxt_free_one_vnic(bp, bp->vnic_queue_db.dflt_vnic_id);
+	rc = bnxt_free_one_vnic(bp, 0);
 	if (rc)
 		return rc;
 
-	/* setup the default vnic details*/
-	bnxt_vnic_queue_db_update_dlft_vnic(bp);
-
-	rc = bnxt_setup_one_vnic(bp, bp->vnic_queue_db.dflt_vnic_id);
+	/* default vnic 0 */
+	rc = bnxt_setup_one_vnic(bp, 0);
 	if (rc)
 		return rc;
 
 	if (bp->eth_dev->data->dev_conf.rxmode.offloads &
-	    RTE_ETH_RX_OFFLOAD_VLAN_FILTER) {
+	    DEV_RX_OFFLOAD_VLAN_FILTER) {
 		rc = bnxt_add_vlan_filter(bp, 0);
 		if (rc)
 			return rc;
@@ -2980,8 +2450,8 @@ bnxt_config_vlan_hw_stripping(struct bnxt *bp, uint64_t rx_offloads)
 	if (rc)
 		return rc;
 
-	PMD_DRV_LOG_LINE(DEBUG, "VLAN Strip Offload: %d",
-		    !!(rx_offloads & RTE_ETH_RX_OFFLOAD_VLAN_STRIP));
+	PMD_DRV_LOG(DEBUG, "VLAN Strip Offload: %d\n",
+		    !!(rx_offloads & DEV_RX_OFFLOAD_VLAN_STRIP));
 
 	return rc;
 }
@@ -2991,7 +2461,7 @@ bnxt_vlan_offload_set_op(struct rte_eth_dev *dev, int mask)
 {
 	uint64_t rx_offloads = dev->data->dev_conf.rxmode.offloads;
 	struct bnxt *bp = dev->data->dev_private;
-	int rc = 0;
+	int rc;
 
 	rc = is_bnxt_in_error(bp);
 	if (rc)
@@ -3001,29 +2471,25 @@ bnxt_vlan_offload_set_op(struct rte_eth_dev *dev, int mask)
 	if (!dev->data->dev_started)
 		return 0;
 
-	/* For P7 platform, cannot support if truflow is enabled */
-	if (BNXT_TRUFLOW_EN(bp) && BNXT_CHIP_P7(bp))
-		return rc;
-
-	if (mask & RTE_ETH_VLAN_FILTER_MASK) {
+	if (mask & ETH_VLAN_FILTER_MASK) {
 		/* Enable or disable VLAN filtering */
 		rc = bnxt_config_vlan_hw_filter(bp, rx_offloads);
 		if (rc)
 			return rc;
 	}
 
-	if (mask & RTE_ETH_VLAN_STRIP_MASK) {
+	if (mask & ETH_VLAN_STRIP_MASK) {
 		/* Enable or disable VLAN stripping */
 		rc = bnxt_config_vlan_hw_stripping(bp, rx_offloads);
 		if (rc)
 			return rc;
 	}
 
-	if (mask & RTE_ETH_VLAN_EXTEND_MASK) {
-		if (rx_offloads & RTE_ETH_RX_OFFLOAD_VLAN_EXTEND)
-			PMD_DRV_LOG_LINE(DEBUG, "Extend VLAN supported");
+	if (mask & ETH_VLAN_EXTEND_MASK) {
+		if (rx_offloads & DEV_RX_OFFLOAD_VLAN_EXTEND)
+			PMD_DRV_LOG(DEBUG, "Extend VLAN supported\n");
 		else
-			PMD_DRV_LOG_LINE(INFO, "Extend VLAN unsupported");
+			PMD_DRV_LOG(INFO, "Extend VLAN unsupported\n");
 	}
 
 	return 0;
@@ -3035,22 +2501,22 @@ bnxt_vlan_tpid_set_op(struct rte_eth_dev *dev, enum rte_vlan_type vlan_type,
 {
 	struct bnxt *bp = dev->data->dev_private;
 	int qinq = dev->data->dev_conf.rxmode.offloads &
-		   RTE_ETH_RX_OFFLOAD_VLAN_EXTEND;
+		   DEV_RX_OFFLOAD_VLAN_EXTEND;
 
-	if (vlan_type != RTE_ETH_VLAN_TYPE_INNER &&
-	    vlan_type != RTE_ETH_VLAN_TYPE_OUTER) {
-		PMD_DRV_LOG_LINE(ERR,
+	if (vlan_type != ETH_VLAN_TYPE_INNER &&
+	    vlan_type != ETH_VLAN_TYPE_OUTER) {
+		PMD_DRV_LOG(ERR,
 			    "Unsupported vlan type.");
 		return -EINVAL;
 	}
 	if (!qinq) {
-		PMD_DRV_LOG_LINE(ERR,
+		PMD_DRV_LOG(ERR,
 			    "QinQ not enabled. Needs to be ON as we can "
-			    "accelerate only outer vlan");
+			    "accelerate only outer vlan\n");
 		return -EINVAL;
 	}
 
-	if (vlan_type == RTE_ETH_VLAN_TYPE_OUTER) {
+	if (vlan_type == ETH_VLAN_TYPE_OUTER) {
 		switch (tpid) {
 		case RTE_ETHER_TYPE_QINQ:
 			bp->outer_tpid_bd =
@@ -3073,14 +2539,14 @@ bnxt_vlan_tpid_set_op(struct rte_eth_dev *dev, enum rte_vlan_type vlan_type,
 				 TX_BD_LONG_CFA_META_VLAN_TPID_TPID9300;
 				break;
 		default:
-			PMD_DRV_LOG_LINE(ERR, "Invalid TPID: %x", tpid);
+			PMD_DRV_LOG(ERR, "Invalid TPID: %x\n", tpid);
 			return -EINVAL;
 		}
 		bp->outer_tpid_bd |= tpid;
-		PMD_DRV_LOG_LINE(INFO, "outer_tpid_bd = %x", bp->outer_tpid_bd);
-	} else if (vlan_type == RTE_ETH_VLAN_TYPE_INNER) {
-		PMD_DRV_LOG_LINE(ERR,
-			    "Can accelerate only outer vlan in QinQ");
+		PMD_DRV_LOG(INFO, "outer_tpid_bd = %x\n", bp->outer_tpid_bd);
+	} else if (vlan_type == ETH_VLAN_TYPE_INNER) {
+		PMD_DRV_LOG(ERR,
+			    "Can accelerate only outer vlan in QinQ\n");
 		return -EINVAL;
 	}
 
@@ -3093,7 +2559,7 @@ bnxt_set_default_mac_addr_op(struct rte_eth_dev *dev,
 {
 	struct bnxt *bp = dev->data->dev_private;
 	/* Default Filter is tied to VNIC 0 */
-	struct bnxt_vnic_info *vnic = bnxt_get_default_vnic(bp);
+	struct bnxt_vnic_info *vnic = BNXT_GET_DEFAULT_VNIC(bp);
 	int rc;
 
 	rc = is_bnxt_in_error(bp);
@@ -3118,14 +2584,14 @@ bnxt_set_default_mac_addr_op(struct rte_eth_dev *dev,
 	bnxt_del_dflt_mac_filter(bp, vnic);
 
 	memcpy(bp->mac_addr, addr, RTE_ETHER_ADDR_LEN);
-	if (dev->data->dev_conf.rxmode.offloads & RTE_ETH_RX_OFFLOAD_VLAN_FILTER) {
+	if (dev->data->dev_conf.rxmode.offloads & DEV_RX_OFFLOAD_VLAN_FILTER) {
 		/* This filter will allow only untagged packets */
 		rc = bnxt_add_vlan_filter(bp, 0);
 	} else {
 		rc = bnxt_add_mac_filter(bp, vnic, addr, 0, 0);
 	}
 
-	PMD_DRV_LOG_LINE(DEBUG, "Set MAC addr");
+	PMD_DRV_LOG(DEBUG, "Set MAC addr\n");
 	return rc;
 }
 
@@ -3135,51 +2601,38 @@ bnxt_dev_set_mc_addr_list_op(struct rte_eth_dev *eth_dev,
 			  uint32_t nb_mc_addr)
 {
 	struct bnxt *bp = eth_dev->data->dev_private;
+	char *mc_addr_list = (char *)mc_addr_set;
 	struct bnxt_vnic_info *vnic;
-	uint32_t i = 0;
+	uint32_t off = 0, i = 0;
 	int rc;
 
 	rc = is_bnxt_in_error(bp);
 	if (rc)
 		return rc;
 
-	vnic = bnxt_get_default_vnic(bp);
-
-	bp->nb_mc_addr = nb_mc_addr;
+	vnic = BNXT_GET_DEFAULT_VNIC(bp);
 
 	if (nb_mc_addr > BNXT_MAX_MC_ADDRS) {
-		PMD_DRV_LOG_LINE(INFO, "Number of Mcast MACs added (%u) exceeded Max supported (%u)",
-			    nb_mc_addr, BNXT_MAX_MC_ADDRS);
-		PMD_DRV_LOG_LINE(INFO, "Turning on Mcast promiscuous mode");
 		vnic->flags |= BNXT_VNIC_INFO_ALLMULTI;
 		goto allmulti;
 	}
 
 	/* TODO Check for Duplicate mcast addresses */
-	if (vnic->flags & BNXT_VNIC_INFO_ALLMULTI) {
-		PMD_DRV_LOG_LINE(INFO, "Turning off Mcast promiscuous mode");
-		vnic->flags &= ~BNXT_VNIC_INFO_ALLMULTI;
+	vnic->flags &= ~BNXT_VNIC_INFO_ALLMULTI;
+	for (i = 0; i < nb_mc_addr; i++) {
+		memcpy(vnic->mc_list + off, &mc_addr_list[i],
+			RTE_ETHER_ADDR_LEN);
+		off += RTE_ETHER_ADDR_LEN;
 	}
-	for (i = 0; i < nb_mc_addr; i++)
-		rte_ether_addr_copy(&mc_addr_set[i], &bp->mcast_addr_list[i]);
 
-	if (bp->nb_mc_addr)
+	vnic->mc_addr_cnt = i;
+	if (vnic->mc_addr_cnt)
 		vnic->flags |= BNXT_VNIC_INFO_MCAST;
 	else
 		vnic->flags &= ~BNXT_VNIC_INFO_MCAST;
 
 allmulti:
-	rc = bnxt_hwrm_cfa_l2_set_rx_mask(bp, vnic, 0, NULL);
-	if (rc == -ENOSPC && (vnic->flags & BNXT_VNIC_INFO_MCAST)) {
-		/* If MCAST addition failed because FW ran out of
-		 * multicast filters, enable all multicast mode.
-		 */
-		vnic->flags &= ~BNXT_VNIC_INFO_MCAST;
-		vnic->flags |= BNXT_VNIC_INFO_ALLMULTI;
-		goto allmulti;
-	}
-
-	return rc;
+	return bnxt_hwrm_cfa_l2_set_rx_mask(bp, vnic, 0, NULL);
 }
 
 static int
@@ -3194,11 +2647,9 @@ bnxt_fw_version_get(struct rte_eth_dev *dev, char *fw_version, size_t fw_size)
 
 	ret = snprintf(fw_version, fw_size, "%d.%d.%d.%d",
 			fw_major, fw_minor, fw_updt, fw_rsvd);
-	if (ret < 0)
-		return -EINVAL;
 
 	ret += 1; /* add the size of '\0' */
-	if (fw_size < (size_t)ret)
+	if (fw_size < (uint32_t)ret)
 		return ret;
 	else
 		return 0;
@@ -3254,17 +2705,11 @@ static const struct {
 	eth_rx_burst_t pkt_burst;
 	const char *info;
 } bnxt_rx_burst_info[] = {
-	{bnxt_recv_pkts,		"Scalar"},
+	{bnxt_recv_pkts,	"Scalar"},
 #if defined(RTE_ARCH_X86)
-	{bnxt_crx_pkts_vec,		"Vector SSE"},
-	{bnxt_recv_pkts_vec,		"Vector SSE"},
-#endif
-#if defined(RTE_ARCH_X86) && defined(CC_AVX2_SUPPORT)
-	{bnxt_crx_pkts_vec_avx2,	"Vector AVX2"},
-	{bnxt_recv_pkts_vec_avx2,	"Vector AVX2"},
-#endif
-#if defined(RTE_ARCH_ARM64)
-	{bnxt_recv_pkts_vec,		"Vector Neon"},
+	{bnxt_recv_pkts_vec,	"Vector SSE"},
+#elif defined(RTE_ARCH_ARM64)
+	{bnxt_recv_pkts_vec,	"Vector Neon"},
 #endif
 };
 
@@ -3290,13 +2735,11 @@ static const struct {
 	eth_tx_burst_t pkt_burst;
 	const char *info;
 } bnxt_tx_burst_info[] = {
-	{bnxt_xmit_pkts,		"Scalar"},
+	{bnxt_xmit_pkts,	"Scalar"},
 #if defined(RTE_ARCH_X86)
-	{bnxt_xmit_pkts_vec,		"Vector SSE"},
-	{bnxt_xmit_pkts_vec_avx2,	"Vector AVX2"},
-#endif
-#if defined(RTE_ARCH_ARM64)
-	{bnxt_xmit_pkts_vec,		"Vector Neon"},
+	{bnxt_xmit_pkts_vec,	"Vector SSE"},
+#elif defined(RTE_ARCH_ARM64)
+	{bnxt_xmit_pkts_vec,	"Vector Neon"},
 #endif
 };
 
@@ -3321,41 +2764,72 @@ bnxt_tx_burst_mode_get(struct rte_eth_dev *dev, __rte_unused uint16_t queue_id,
 int bnxt_mtu_set_op(struct rte_eth_dev *eth_dev, uint16_t new_mtu)
 {
 	struct bnxt *bp = eth_dev->data->dev_private;
+	uint32_t new_pkt_size;
 	uint32_t rc = 0;
+	uint32_t i;
 
 	rc = is_bnxt_in_error(bp);
 	if (rc)
 		return rc;
 
-	/* Return if port is active */
-	if (eth_dev->data->dev_started) {
-		PMD_DRV_LOG_LINE(ERR, "Stop port before changing MTU");
-		return -EBUSY;
-	}
-
 	/* Exit if receive queues are not configured yet */
 	if (!eth_dev->data->nb_rx_queues)
-		return -ENOTSUP;
-
-	/* Is there a change in mtu setting? */
-	if (eth_dev->data->mtu == new_mtu)
 		return rc;
 
-	if (new_mtu > RTE_ETHER_MTU)
-		bp->flags |= BNXT_FLAG_JUMBO;
-	else
-		bp->flags &= ~BNXT_FLAG_JUMBO;
+	new_pkt_size = new_mtu + RTE_ETHER_HDR_LEN + RTE_ETHER_CRC_LEN +
+		       VLAN_TAG_SIZE * BNXT_NUM_VLANS;
 
-	rc = bnxt_vnic_mru_config(bp, new_mtu);
-	if (rc) {
-		PMD_DRV_LOG_LINE(ERR, "failed to update mtu in vnic context");
-		return rc;
+	/*
+	 * Disallow any MTU change that would require scattered receive support
+	 * if it is not already enabled.
+	 */
+	if (eth_dev->data->dev_started &&
+	    !eth_dev->data->scattered_rx &&
+	    (new_pkt_size >
+	     eth_dev->data->min_rx_buf_size - RTE_PKTMBUF_HEADROOM)) {
+		PMD_DRV_LOG(ERR,
+			    "MTU change would require scattered rx support. ");
+		PMD_DRV_LOG(ERR, "Stop port before changing MTU.\n");
+		return -EINVAL;
 	}
 
-	if (bnxt_hwrm_config_host_mtu(bp))
-		PMD_DRV_LOG_LINE(WARNING, "Failed to configure host MTU");
+	if (new_mtu > RTE_ETHER_MTU) {
+		bp->flags |= BNXT_FLAG_JUMBO;
+		bp->eth_dev->data->dev_conf.rxmode.offloads |=
+			DEV_RX_OFFLOAD_JUMBO_FRAME;
+	} else {
+		bp->eth_dev->data->dev_conf.rxmode.offloads &=
+			~DEV_RX_OFFLOAD_JUMBO_FRAME;
+		bp->flags &= ~BNXT_FLAG_JUMBO;
+	}
 
-	PMD_DRV_LOG_LINE(INFO, "New MTU is %d", new_mtu);
+	/* Is there a change in mtu setting? */
+	if (eth_dev->data->dev_conf.rxmode.max_rx_pkt_len == new_pkt_size)
+		return rc;
+
+	for (i = 0; i < bp->nr_vnics; i++) {
+		struct bnxt_vnic_info *vnic = &bp->vnic_info[i];
+		uint16_t size = 0;
+
+		vnic->mru = BNXT_VNIC_MRU(new_mtu);
+		rc = bnxt_hwrm_vnic_cfg(bp, vnic);
+		if (rc)
+			break;
+
+		size = rte_pktmbuf_data_room_size(bp->rx_queues[0]->mb_pool);
+		size -= RTE_PKTMBUF_HEADROOM;
+
+		if (size < new_mtu) {
+			rc = bnxt_hwrm_vnic_plcmode_cfg(bp, vnic);
+			if (rc)
+				return rc;
+		}
+	}
+
+	if (!rc)
+		eth_dev->data->dev_conf.rxmode.max_rx_pkt_len = new_pkt_size;
+
+	PMD_DRV_LOG(INFO, "New MTU is %d\n", new_mtu);
 
 	return rc;
 }
@@ -3371,8 +2845,9 @@ bnxt_vlan_pvid_set_op(struct rte_eth_dev *dev, uint16_t pvid, int on)
 	if (rc)
 		return rc;
 
-	if (!BNXT_SINGLE_PF(bp)) {
-		PMD_DRV_LOG_LINE(ERR, "PVID cannot be modified on VF or on shared PF");
+	if (!BNXT_SINGLE_PF(bp) || BNXT_VF(bp)) {
+		PMD_DRV_LOG(ERR,
+			"PVID cannot be modified for this function\n");
 		return -ENOTSUP;
 	}
 	bp->vlan = on ? pvid : 0;
@@ -3410,64 +2885,33 @@ bnxt_dev_led_off_op(struct rte_eth_dev *dev)
 }
 
 static uint32_t
-bnxt_rx_queue_count_op(void *rx_queue)
+bnxt_rx_queue_count_op(struct rte_eth_dev *dev, uint16_t rx_queue_id)
 {
-	struct bnxt *bp;
+	struct bnxt *bp = (struct bnxt *)dev->data->dev_private;
+	uint32_t desc = 0, raw_cons = 0, cons;
 	struct bnxt_cp_ring_info *cpr;
-	uint32_t desc = 0, raw_cons, cp_ring_size;
 	struct bnxt_rx_queue *rxq;
 	struct rx_pkt_cmpl *rxcmp;
 	int rc;
-
-	rxq = rx_queue;
-	bp = rxq->bp;
 
 	rc = is_bnxt_in_error(bp);
 	if (rc)
 		return rc;
 
+	rxq = dev->data->rx_queues[rx_queue_id];
 	cpr = rxq->cp_ring;
 	raw_cons = cpr->cp_raw_cons;
-	cp_ring_size = cpr->cp_ring_struct->ring_size;
 
 	while (1) {
-		uint32_t agg_cnt, cons, cmpl_type;
-
 		cons = RING_CMP(cpr->cp_ring_struct, raw_cons);
+		rte_prefetch0(&cpr->cp_desc_ring[cons]);
 		rxcmp = (struct rx_pkt_cmpl *)&cpr->cp_desc_ring[cons];
 
-		if (!bnxt_cpr_cmp_valid(rxcmp, raw_cons, cp_ring_size))
+		if (!CMP_VALID(rxcmp, raw_cons, cpr->cp_ring_struct)) {
 			break;
-
-		cmpl_type = CMP_TYPE(rxcmp);
-
-		switch (cmpl_type) {
-		case CMPL_BASE_TYPE_RX_L2:
-		case CMPL_BASE_TYPE_RX_L2_V2:
-			agg_cnt = BNXT_RX_L2_AGG_BUFS(rxcmp);
-			raw_cons = raw_cons + CMP_LEN(cmpl_type) + agg_cnt;
+		} else {
+			raw_cons++;
 			desc++;
-			break;
-
-		case CMPL_BASE_TYPE_RX_TPA_END:
-			if (BNXT_CHIP_P5_P7(rxq->bp)) {
-				struct rx_tpa_v2_end_cmpl_hi *p5_tpa_end;
-
-				p5_tpa_end = (void *)rxcmp;
-				agg_cnt = BNXT_TPA_END_AGG_BUFS_TH(p5_tpa_end);
-			} else {
-				struct rx_tpa_end_cmpl *tpa_end;
-
-				tpa_end = (void *)rxcmp;
-				agg_cnt = BNXT_TPA_END_AGG_BUFS(tpa_end);
-			}
-
-			raw_cons = raw_cons + CMP_LEN(cmpl_type) + agg_cnt;
-			desc++;
-			break;
-
-		default:
-			raw_cons += CMP_LEN(cmpl_type);
 		}
 	}
 
@@ -3477,110 +2921,42 @@ bnxt_rx_queue_count_op(void *rx_queue)
 static int
 bnxt_rx_descriptor_status_op(void *rx_queue, uint16_t offset)
 {
-	struct bnxt_rx_queue *rxq = rx_queue;
-	struct bnxt_cp_ring_info *cpr;
+	struct bnxt_rx_queue *rxq = (struct bnxt_rx_queue *)rx_queue;
 	struct bnxt_rx_ring_info *rxr;
-	uint32_t desc, raw_cons, cp_ring_size;
-	struct bnxt *bp = rxq->bp;
+	struct bnxt_cp_ring_info *cpr;
+	struct rte_mbuf *rx_buf;
 	struct rx_pkt_cmpl *rxcmp;
+	uint32_t cons, cp_cons;
 	int rc;
 
-	rc = is_bnxt_in_error(bp);
+	if (!rxq)
+		return -EINVAL;
+
+	rc = is_bnxt_in_error(rxq->bp);
 	if (rc)
 		return rc;
+
+	cpr = rxq->cp_ring;
+	rxr = rxq->rx_ring;
 
 	if (offset >= rxq->nb_rx_desc)
 		return -EINVAL;
 
-	rxr = rxq->rx_ring;
-	cpr = rxq->cp_ring;
-	cp_ring_size = cpr->cp_ring_struct->ring_size;
+	cons = RING_CMP(cpr->cp_ring_struct, offset);
+	cp_cons = cpr->cp_raw_cons;
+	rxcmp = (struct rx_pkt_cmpl *)&cpr->cp_desc_ring[cons];
 
-	/*
-	 * For the vector receive case, the completion at the requested
-	 * offset can be indexed directly.
-	 */
-#if defined(RTE_ARCH_X86) || defined(RTE_ARCH_ARM64)
-	if (bp->flags & BNXT_FLAG_RX_VECTOR_PKT_MODE) {
-		struct rx_pkt_cmpl *rxcmp;
-		uint32_t cons;
-
-		/* Check status of completion descriptor. */
-		raw_cons = cpr->cp_raw_cons +
-			   offset * CMP_LEN(CMPL_BASE_TYPE_RX_L2);
-		cons = RING_CMP(cpr->cp_ring_struct, raw_cons);
-		rxcmp = (struct rx_pkt_cmpl *)&cpr->cp_desc_ring[cons];
-
-		if (bnxt_cpr_cmp_valid(rxcmp, raw_cons, cp_ring_size))
+	if (cons > cp_cons) {
+		if (CMPL_VALID(rxcmp, cpr->valid))
 			return RTE_ETH_RX_DESC_DONE;
-
-		/* Check whether rx desc has an mbuf attached. */
-		cons = RING_CMP(rxr->rx_ring_struct, raw_cons / 2);
-		if (cons >= rxq->rxrearm_start &&
-		    cons < rxq->rxrearm_start + rxq->rxrearm_nb) {
-			return RTE_ETH_RX_DESC_UNAVAIL;
-		}
-
-		return RTE_ETH_RX_DESC_AVAIL;
+	} else {
+		if (CMPL_VALID(rxcmp, !cpr->valid))
+			return RTE_ETH_RX_DESC_DONE;
 	}
-#endif
+	rx_buf = rxr->rx_buf_ring[cons];
+	if (rx_buf == NULL || rx_buf == &rxq->fake_mbuf)
+		return RTE_ETH_RX_DESC_UNAVAIL;
 
-	/*
-	 * For the non-vector receive case, scan the completion ring to
-	 * locate the completion descriptor for the requested offset.
-	 */
-	raw_cons = cpr->cp_raw_cons;
-	desc = 0;
-	while (1) {
-		uint32_t agg_cnt, cons, cmpl_type;
-
-		cons = RING_CMP(cpr->cp_ring_struct, raw_cons);
-		rxcmp = (struct rx_pkt_cmpl *)&cpr->cp_desc_ring[cons];
-
-		if (!bnxt_cpr_cmp_valid(rxcmp, raw_cons, cp_ring_size))
-			break;
-
-		cmpl_type = CMP_TYPE(rxcmp);
-
-		switch (cmpl_type) {
-		case CMPL_BASE_TYPE_RX_L2:
-		case CMPL_BASE_TYPE_RX_L2_V2:
-			if (desc == offset) {
-				cons = rxcmp->opaque;
-				if (rxr->rx_buf_ring[cons])
-					return RTE_ETH_RX_DESC_DONE;
-				else
-					return RTE_ETH_RX_DESC_UNAVAIL;
-			}
-			agg_cnt = BNXT_RX_L2_AGG_BUFS(rxcmp);
-			raw_cons = raw_cons + CMP_LEN(cmpl_type) + agg_cnt;
-			desc++;
-			break;
-
-		case CMPL_BASE_TYPE_RX_TPA_END:
-			if (desc == offset)
-				return RTE_ETH_RX_DESC_DONE;
-
-			if (BNXT_CHIP_P5_P7(rxq->bp)) {
-				struct rx_tpa_v2_end_cmpl_hi *p5_tpa_end;
-
-				p5_tpa_end = (void *)rxcmp;
-				agg_cnt = BNXT_TPA_END_AGG_BUFS_TH(p5_tpa_end);
-			} else {
-				struct rx_tpa_end_cmpl *tpa_end;
-
-				tpa_end = (void *)rxcmp;
-				agg_cnt = BNXT_TPA_END_AGG_BUFS(tpa_end);
-			}
-
-			raw_cons = raw_cons + CMP_LEN(cmpl_type) + agg_cnt;
-			desc++;
-			break;
-
-		default:
-			raw_cons += CMP_LEN(cmpl_type);
-		}
-	}
 
 	return RTE_ETH_RX_DESC_AVAIL;
 }
@@ -3589,53 +2965,48 @@ static int
 bnxt_tx_descriptor_status_op(void *tx_queue, uint16_t offset)
 {
 	struct bnxt_tx_queue *txq = (struct bnxt_tx_queue *)tx_queue;
-	struct bnxt_cp_ring_info *cpr = txq->cp_ring;
-	uint32_t ring_mask, raw_cons, nb_tx_pkts = 0;
-	struct cmpl_base *cp_desc_ring;
+	struct bnxt_tx_ring_info *txr;
+	struct bnxt_cp_ring_info *cpr;
+	struct bnxt_sw_tx_bd *tx_buf;
+	struct tx_pkt_cmpl *txcmp;
+	uint32_t cons, cp_cons;
 	int rc;
+
+	if (!txq)
+		return -EINVAL;
 
 	rc = is_bnxt_in_error(txq->bp);
 	if (rc)
 		return rc;
 
+	cpr = txq->cp_ring;
+	txr = txq->tx_ring;
+
 	if (offset >= txq->nb_tx_desc)
 		return -EINVAL;
 
-	/* Return "desc done" if descriptor is available for use. */
-	if (bnxt_tx_bds_in_hw(txq) <= offset)
+	cons = RING_CMP(cpr->cp_ring_struct, offset);
+	txcmp = (struct tx_pkt_cmpl *)&cpr->cp_desc_ring[cons];
+	cp_cons = cpr->cp_raw_cons;
+
+	if (cons > cp_cons) {
+		if (CMPL_VALID(txcmp, cpr->valid))
+			return RTE_ETH_TX_DESC_UNAVAIL;
+	} else {
+		if (CMPL_VALID(txcmp, !cpr->valid))
+			return RTE_ETH_TX_DESC_UNAVAIL;
+	}
+	tx_buf = &txr->tx_buf_ring[cons];
+	if (tx_buf->mbuf == NULL)
 		return RTE_ETH_TX_DESC_DONE;
 
-	raw_cons = cpr->cp_raw_cons;
-	cp_desc_ring = cpr->cp_desc_ring;
-	ring_mask = cpr->cp_ring_struct->ring_mask;
-
-	/* Check to see if hw has posted a completion for the descriptor. */
-	while (1) {
-		struct tx_cmpl *txcmp;
-		uint32_t cons;
-
-		cons = RING_CMPL(ring_mask, raw_cons);
-		txcmp = (struct tx_cmpl *)&cp_desc_ring[cons];
-
-		if (!bnxt_cpr_cmp_valid(txcmp, raw_cons, ring_mask + 1))
-			break;
-
-		if (CMP_TYPE(txcmp) == TX_CMPL_TYPE_TX_L2)
-			nb_tx_pkts += rte_le_to_cpu_32(txcmp->opaque);
-
-		if (nb_tx_pkts > offset)
-			return RTE_ETH_TX_DESC_DONE;
-
-		raw_cons = NEXT_RAW_CMP(raw_cons);
-	}
-
-	/* Descriptor is pending transmit, not yet completed by hardware. */
 	return RTE_ETH_TX_DESC_FULL;
 }
 
 int
-bnxt_flow_ops_get_op(struct rte_eth_dev *dev,
-		     const struct rte_flow_ops **ops)
+bnxt_filter_ctrl_op(struct rte_eth_dev *dev,
+		    enum rte_filter_type filter_type,
+		    enum rte_filter_op filter_op, void *arg)
 {
 	struct bnxt *bp = dev->data->dev_private;
 	int ret = 0;
@@ -3643,13 +3014,15 @@ bnxt_flow_ops_get_op(struct rte_eth_dev *dev,
 	if (!bp)
 		return -EIO;
 
-	if (rte_eth_dev_is_repr(dev)) {
+	if (BNXT_ETH_DEV_IS_REPRESENTOR(dev)) {
 		struct bnxt_representor *vfr = dev->data->dev_private;
 		bp = vfr->parent_dev->data->dev_private;
 		/* parent is deleted while children are still valid */
 		if (!bp) {
-			PMD_DRV_LOG_LINE(DEBUG, "BNXT Port:%d VFR Error",
-				    dev->data->port_id);
+			PMD_DRV_LOG(DEBUG, "BNXT Port:%d VFR Error %d:%d\n",
+				    dev->data->port_id,
+				    filter_type,
+				    filter_op);
 			return -EIO;
 		}
 	}
@@ -3658,22 +3031,32 @@ bnxt_flow_ops_get_op(struct rte_eth_dev *dev,
 	if (ret)
 		return ret;
 
-	/* PMD supports thread-safe flow operations.  rte_flow API
-	 * functions can avoid mutex for multi-thread safety.
-	 */
-	dev->data->dev_flags |= RTE_ETH_DEV_FLOW_OPS_THREAD_SAFE;
+	switch (filter_type) {
+	case RTE_ETH_FILTER_GENERIC:
+		if (filter_op != RTE_ETH_FILTER_GET)
+			return -EINVAL;
 
-	if (bnxt_enable_ulp(bp))
-		*ops = &bnxt_ulp_rte_flow_ops;
-	else
-		*ops = &bnxt_flow_ops;
+		/* PMD supports thread-safe flow operations.  rte_flow API
+		 * functions can avoid mutex for multi-thread safety.
+		 */
+		dev->data->dev_flags |= RTE_ETH_DEV_FLOW_OPS_THREAD_SAFE;
 
+		if (BNXT_TRUFLOW_EN(bp))
+			*(const void **)arg = &bnxt_ulp_rte_flow_ops;
+		else
+			*(const void **)arg = &bnxt_flow_ops;
+		break;
+	default:
+		PMD_DRV_LOG(ERR,
+			"Filter type (%d) not supported", filter_type);
+		ret = -EINVAL;
+		break;
+	}
 	return ret;
 }
 
 static const uint32_t *
-bnxt_dev_supported_ptypes_get_op(struct rte_eth_dev *dev,
-				 size_t *no_of_elements)
+bnxt_dev_supported_ptypes_get_op(struct rte_eth_dev *dev)
 {
 	static const uint32_t ptypes[] = {
 		RTE_PTYPE_L2_ETHER_VLAN,
@@ -3687,13 +3070,127 @@ bnxt_dev_supported_ptypes_get_op(struct rte_eth_dev *dev,
 		RTE_PTYPE_INNER_L4_ICMP,
 		RTE_PTYPE_INNER_L4_TCP,
 		RTE_PTYPE_INNER_L4_UDP,
+		RTE_PTYPE_UNKNOWN
 	};
 
 	if (!dev->rx_pkt_burst)
 		return NULL;
 
-	*no_of_elements = RTE_DIM(ptypes);
 	return ptypes;
+}
+
+static int bnxt_map_regs(struct bnxt *bp, uint32_t *reg_arr, int count,
+			 int reg_win)
+{
+	uint32_t reg_base = *reg_arr & 0xfffff000;
+	uint32_t win_off;
+	int i;
+
+	for (i = 0; i < count; i++) {
+		if ((reg_arr[i] & 0xfffff000) != reg_base)
+			return -ERANGE;
+	}
+	win_off = BNXT_GRCPF_REG_WINDOW_BASE_OUT + (reg_win - 1) * 4;
+	rte_write32(reg_base, (uint8_t *)bp->bar0 + win_off);
+	return 0;
+}
+
+static int bnxt_map_ptp_regs(struct bnxt *bp)
+{
+	struct bnxt_ptp_cfg *ptp = bp->ptp_cfg;
+	uint32_t *reg_arr;
+	int rc, i;
+
+	reg_arr = ptp->rx_regs;
+	rc = bnxt_map_regs(bp, reg_arr, BNXT_PTP_RX_REGS, 5);
+	if (rc)
+		return rc;
+
+	reg_arr = ptp->tx_regs;
+	rc = bnxt_map_regs(bp, reg_arr, BNXT_PTP_TX_REGS, 6);
+	if (rc)
+		return rc;
+
+	for (i = 0; i < BNXT_PTP_RX_REGS; i++)
+		ptp->rx_mapped_regs[i] = 0x5000 + (ptp->rx_regs[i] & 0xfff);
+
+	for (i = 0; i < BNXT_PTP_TX_REGS; i++)
+		ptp->tx_mapped_regs[i] = 0x6000 + (ptp->tx_regs[i] & 0xfff);
+
+	return 0;
+}
+
+static void bnxt_unmap_ptp_regs(struct bnxt *bp)
+{
+	rte_write32(0, (uint8_t *)bp->bar0 +
+			 BNXT_GRCPF_REG_WINDOW_BASE_OUT + 16);
+	rte_write32(0, (uint8_t *)bp->bar0 +
+			 BNXT_GRCPF_REG_WINDOW_BASE_OUT + 20);
+}
+
+static uint64_t bnxt_cc_read(struct bnxt *bp)
+{
+	uint64_t ns;
+
+	ns = rte_le_to_cpu_32(rte_read32((uint8_t *)bp->bar0 +
+			      BNXT_GRCPF_REG_SYNC_TIME));
+	ns |= (uint64_t)(rte_le_to_cpu_32(rte_read32((uint8_t *)bp->bar0 +
+					  BNXT_GRCPF_REG_SYNC_TIME + 4))) << 32;
+	return ns;
+}
+
+static int bnxt_get_tx_ts(struct bnxt *bp, uint64_t *ts)
+{
+	struct bnxt_ptp_cfg *ptp = bp->ptp_cfg;
+	uint32_t fifo;
+
+	fifo = rte_le_to_cpu_32(rte_read32((uint8_t *)bp->bar0 +
+				ptp->tx_mapped_regs[BNXT_PTP_TX_FIFO]));
+	if (fifo & BNXT_PTP_TX_FIFO_EMPTY)
+		return -EAGAIN;
+
+	fifo = rte_le_to_cpu_32(rte_read32((uint8_t *)bp->bar0 +
+				ptp->tx_mapped_regs[BNXT_PTP_TX_FIFO]));
+	*ts = rte_le_to_cpu_32(rte_read32((uint8_t *)bp->bar0 +
+				ptp->tx_mapped_regs[BNXT_PTP_TX_TS_L]));
+	*ts |= (uint64_t)rte_le_to_cpu_32(rte_read32((uint8_t *)bp->bar0 +
+				ptp->tx_mapped_regs[BNXT_PTP_TX_TS_H])) << 32;
+
+	return 0;
+}
+
+static int bnxt_get_rx_ts(struct bnxt *bp, uint64_t *ts)
+{
+	struct bnxt_ptp_cfg *ptp = bp->ptp_cfg;
+	struct bnxt_pf_info *pf = bp->pf;
+	uint16_t port_id;
+	uint32_t fifo;
+
+	if (!ptp)
+		return -ENODEV;
+
+	fifo = rte_le_to_cpu_32(rte_read32((uint8_t *)bp->bar0 +
+				ptp->rx_mapped_regs[BNXT_PTP_RX_FIFO]));
+	if (!(fifo & BNXT_PTP_RX_FIFO_PENDING))
+		return -EAGAIN;
+
+	port_id = pf->port_id;
+	rte_write32(1 << port_id, (uint8_t *)bp->bar0 +
+	       ptp->rx_mapped_regs[BNXT_PTP_RX_FIFO_ADV]);
+
+	fifo = rte_le_to_cpu_32(rte_read32((uint8_t *)bp->bar0 +
+				   ptp->rx_mapped_regs[BNXT_PTP_RX_FIFO]));
+	if (fifo & BNXT_PTP_RX_FIFO_PENDING) {
+/*		bnxt_clr_rx_ts(bp);	  TBD  */
+		return -EBUSY;
+	}
+
+	*ts = rte_le_to_cpu_32(rte_read32((uint8_t *)bp->bar0 +
+				ptp->rx_mapped_regs[BNXT_PTP_RX_TS_L]));
+	*ts |= (uint64_t)rte_le_to_cpu_32(rte_read32((uint8_t *)bp->bar0 +
+				ptp->rx_mapped_regs[BNXT_PTP_RX_TS_H])) << 32;
+
+	return 0;
 }
 
 static int
@@ -3704,13 +3201,11 @@ bnxt_timesync_write_time(struct rte_eth_dev *dev, const struct timespec *ts)
 	struct bnxt_ptp_cfg *ptp = bp->ptp_cfg;
 
 	if (!ptp)
-		return -ENOTSUP;
+		return 0;
 
 	ns = rte_timespec_to_ns(ts);
 	/* Set the timecounters to a new value. */
 	ptp->tc.nsec = ns;
-	ptp->tx_tstamp_tc.nsec = ns;
-	ptp->rx_tstamp_tc.nsec = ns;
 
 	return 0;
 }
@@ -3724,11 +3219,13 @@ bnxt_timesync_read_time(struct rte_eth_dev *dev, struct timespec *ts)
 	int rc = 0;
 
 	if (!ptp)
-		return -ENOTSUP;
+		return 0;
 
-	if (BNXT_CHIP_P5(bp))
+	if (BNXT_CHIP_THOR(bp))
 		rc = bnxt_hwrm_port_ts_query(bp, BNXT_PTP_FLAGS_CURRENT_TIME,
 					     &systime_cycles);
+	else
+		systime_cycles = bnxt_cc_read(bp);
 
 	ns = rte_timecounter_update(&ptp->tc, systime_cycles);
 	*ts = rte_ns_to_timespec(ns);
@@ -3744,19 +3241,16 @@ bnxt_timesync_enable(struct rte_eth_dev *dev)
 	int rc;
 
 	if (!ptp)
-		return -ENOTSUP;
+		return 0;
 
 	ptp->rx_filter = 1;
 	ptp->tx_tstamp_en = 1;
-	ptp->filter_all = 1;
 	ptp->rxctl = BNXT_PTP_MSG_EVENTS;
 
 	rc = bnxt_hwrm_ptp_cfg(bp);
 	if (rc)
 		return rc;
 
-	rte_spinlock_init(&ptp->ptp_lock);
-	bp->ptp_all_rx_tstamp = 1;
 	memset(&ptp->tc, 0, sizeof(struct rte_timecounter));
 	memset(&ptp->rx_tstamp_tc, 0, sizeof(struct rte_timecounter));
 	memset(&ptp->tx_tstamp_tc, 0, sizeof(struct rte_timecounter));
@@ -3773,7 +3267,10 @@ bnxt_timesync_enable(struct rte_eth_dev *dev)
 	ptp->tx_tstamp_tc.cc_shift = shift;
 	ptp->tx_tstamp_tc.nsec_mask = (1ULL << shift) - 1;
 
-	return bnxt_ptp_start(bp);
+	if (!BNXT_CHIP_THOR(bp))
+		bnxt_map_ptp_regs(bp);
+
+	return 0;
 }
 
 static int
@@ -3783,17 +3280,16 @@ bnxt_timesync_disable(struct rte_eth_dev *dev)
 	struct bnxt_ptp_cfg *ptp = bp->ptp_cfg;
 
 	if (!ptp)
-		return -ENOTSUP;
+		return 0;
 
 	ptp->rx_filter = 0;
 	ptp->tx_tstamp_en = 0;
 	ptp->rxctl = 0;
-	ptp->filter_all = 0;
 
 	bnxt_hwrm_ptp_cfg(bp);
 
-	bp->ptp_all_rx_tstamp = 0;
-	bnxt_ptp_stop(bp);
+	if (!BNXT_CHIP_THOR(bp))
+		bnxt_unmap_ptp_regs(bp);
 
 	return 0;
 }
@@ -3809,9 +3305,12 @@ bnxt_timesync_read_rx_timestamp(struct rte_eth_dev *dev,
 	uint64_t ns;
 
 	if (!ptp)
-		return -ENOTSUP;
+		return 0;
 
-	rx_tstamp_cycles = ptp->rx_timestamp;
+	if (BNXT_CHIP_THOR(bp))
+		rx_tstamp_cycles = ptp->rx_timestamp;
+	else
+		bnxt_get_rx_ts(bp, &rx_tstamp_cycles);
 
 	ns = rte_timecounter_update(&ptp->rx_tstamp_tc, rx_tstamp_cycles);
 	*timestamp = rte_ns_to_timespec(ns);
@@ -3829,13 +3328,13 @@ bnxt_timesync_read_tx_timestamp(struct rte_eth_dev *dev,
 	int rc = 0;
 
 	if (!ptp)
-		return -ENOTSUP;
+		return 0;
 
-	if (BNXT_CHIP_P7(bp))
-		tx_tstamp_cycles = ptp->tx_timestamp;
-	else
+	if (BNXT_CHIP_THOR(bp))
 		rc = bnxt_hwrm_port_ts_query(bp, BNXT_PTP_FLAGS_PATH_TX,
 					     &tx_tstamp_cycles);
+	else
+		rc = bnxt_get_tx_ts(bp, &tx_tstamp_cycles);
 
 	ns = rte_timecounter_update(&ptp->tx_tstamp_tc, tx_tstamp_cycles);
 	*timestamp = rte_ns_to_timespec(ns);
@@ -3850,11 +3349,9 @@ bnxt_timesync_adjust_time(struct rte_eth_dev *dev, int64_t delta)
 	struct bnxt_ptp_cfg *ptp = bp->ptp_cfg;
 
 	if (!ptp)
-		return -ENOTSUP;
+		return 0;
 
 	ptp->tc.nsec += delta;
-	ptp->tx_tstamp_tc.nsec += delta;
-	ptp->rx_tstamp_tc.nsec += delta;
 
 	return 0;
 }
@@ -3871,7 +3368,7 @@ bnxt_get_eeprom_length_op(struct rte_eth_dev *dev)
 	if (rc)
 		return rc;
 
-	PMD_DRV_LOG_LINE(INFO, PCI_PRI_FMT,
+	PMD_DRV_LOG(INFO, PCI_PRI_FMT "\n",
 		    bp->pdev->addr.domain, bp->pdev->addr.bus,
 		    bp->pdev->addr.devid, bp->pdev->addr.function);
 
@@ -3895,7 +3392,7 @@ bnxt_get_eeprom_op(struct rte_eth_dev *dev,
 	if (rc)
 		return rc;
 
-	PMD_DRV_LOG_LINE(INFO, PCI_PRI_FMT " in_eeprom->offset = %d len = %d",
+	PMD_DRV_LOG(INFO, PCI_PRI_FMT " in_eeprom->offset = %d len = %d\n",
 		    bp->pdev->addr.domain, bp->pdev->addr.bus,
 		    bp->pdev->addr.devid, bp->pdev->addr.function,
 		    in_eeprom->offset, in_eeprom->length);
@@ -3971,13 +3468,13 @@ bnxt_set_eeprom_op(struct rte_eth_dev *dev,
 	if (rc)
 		return rc;
 
-	PMD_DRV_LOG_LINE(INFO, PCI_PRI_FMT " in_eeprom->offset = %d len = %d",
+	PMD_DRV_LOG(INFO, PCI_PRI_FMT " in_eeprom->offset = %d len = %d\n",
 		    bp->pdev->addr.domain, bp->pdev->addr.bus,
 		    bp->pdev->addr.devid, bp->pdev->addr.function,
 		    in_eeprom->offset, in_eeprom->length);
 
 	if (!BNXT_PF(bp)) {
-		PMD_DRV_LOG_LINE(ERR, "NVM write not supported from a VF");
+		PMD_DRV_LOG(ERR, "NVM write not supported from a VF\n");
 		return -EINVAL;
 	}
 
@@ -4008,247 +3505,6 @@ bnxt_set_eeprom_op(struct rte_eth_dev *dev,
 	return bnxt_hwrm_flash_nvram(bp, type, ordinal, ext, attr,
 				     in_eeprom->data, in_eeprom->length);
 }
-
-static int bnxt_get_module_info(struct rte_eth_dev *dev,
-				struct rte_eth_dev_module_info *modinfo)
-{
-	uint8_t module_info[SFF_DIAG_SUPPORT_OFFSET + 1];
-	struct bnxt *bp = dev->data->dev_private;
-	int rc;
-
-	/* No point in going further if phy status indicates
-	 * module is not inserted or if it is powered down or
-	 * if it is of type 10GBase-T
-	 */
-	if (bp->link_info->module_status >
-	    HWRM_PORT_PHY_QCFG_OUTPUT_MODULE_STATUS_WARNINGMSG) {
-		PMD_DRV_LOG_LINE(NOTICE, "Port %u : Module is not inserted or is powered down",
-			    dev->data->port_id);
-		return -ENOTSUP;
-	}
-
-	/* This feature is not supported in older firmware versions */
-	if (bp->hwrm_spec_code < 0x10202) {
-		PMD_DRV_LOG_LINE(NOTICE, "Port %u : Feature is not supported in older firmware",
-			    dev->data->port_id);
-		return -ENOTSUP;
-	}
-
-	rc = bnxt_hwrm_read_sfp_module_eeprom_info(bp, I2C_DEV_ADDR_A0, 0, 0,
-						   SFF_DIAG_SUPPORT_OFFSET + 1,
-						   module_info);
-
-	if (rc)
-		return rc;
-
-	switch (module_info[0]) {
-	case SFF_MODULE_ID_SFP:
-		modinfo->type = RTE_ETH_MODULE_SFF_8472;
-		modinfo->eeprom_len = RTE_ETH_MODULE_SFF_8472_LEN;
-		if (module_info[SFF_DIAG_SUPPORT_OFFSET] == 0)
-			modinfo->eeprom_len = RTE_ETH_MODULE_SFF_8436_LEN;
-		break;
-	case SFF_MODULE_ID_QSFP:
-	case SFF_MODULE_ID_QSFP_PLUS:
-		modinfo->type = RTE_ETH_MODULE_SFF_8436;
-		modinfo->eeprom_len = RTE_ETH_MODULE_SFF_8436_LEN;
-		break;
-	case SFF_MODULE_ID_QSFP28:
-		modinfo->type = RTE_ETH_MODULE_SFF_8636;
-		modinfo->eeprom_len = RTE_ETH_MODULE_SFF_8636_MAX_LEN;
-		if (module_info[SFF8636_FLATMEM_OFFSET] & SFF8636_FLATMEM_MASK)
-			modinfo->eeprom_len = RTE_ETH_MODULE_SFF_8636_LEN;
-		break;
-	default:
-		PMD_DRV_LOG_LINE(NOTICE, "Port %u : Unsupported module", dev->data->port_id);
-		return -ENOTSUP;
-	}
-
-	PMD_DRV_LOG_LINE(INFO, "Port %u : modinfo->type = %d modinfo->eeprom_len = %d",
-		    dev->data->port_id, modinfo->type, modinfo->eeprom_len);
-
-	return 0;
-}
-
-static int bnxt_get_module_eeprom(struct rte_eth_dev *dev,
-				  struct rte_dev_eeprom_info *info)
-{
-	uint8_t pg_addr[5] = { I2C_DEV_ADDR_A0, I2C_DEV_ADDR_A0 };
-	uint32_t offset = info->offset, length = info->length;
-	uint8_t module_info[SFF_DIAG_SUPPORT_OFFSET + 1];
-	struct bnxt *bp = dev->data->dev_private;
-	uint8_t *data = info->data;
-	uint8_t page = offset >> 7;
-	uint8_t max_pages = 2;
-	uint8_t opt_pages;
-	int rc;
-
-	rc = bnxt_hwrm_read_sfp_module_eeprom_info(bp, I2C_DEV_ADDR_A0, 0, 0,
-						   SFF_DIAG_SUPPORT_OFFSET + 1,
-						   module_info);
-	if (rc)
-		return rc;
-
-	switch (module_info[0]) {
-	case SFF_MODULE_ID_SFP:
-		if (module_info[SFF_DIAG_SUPPORT_OFFSET]) {
-			pg_addr[2] = I2C_DEV_ADDR_A2;
-			pg_addr[3] = I2C_DEV_ADDR_A2;
-			max_pages = 4;
-		}
-		break;
-	case SFF_MODULE_ID_QSFP28:
-		rc = bnxt_hwrm_read_sfp_module_eeprom_info(bp, I2C_DEV_ADDR_A0, 0,
-							   SFF8636_OPT_PAGES_OFFSET,
-							   1, &opt_pages);
-		if (rc)
-			return rc;
-
-		if (opt_pages & SFF8636_PAGE1_MASK) {
-			pg_addr[2] = I2C_DEV_ADDR_A0;
-			max_pages = 3;
-		}
-		if (opt_pages & SFF8636_PAGE2_MASK) {
-			pg_addr[3] = I2C_DEV_ADDR_A0;
-			max_pages = 4;
-		}
-		if (~module_info[SFF8636_FLATMEM_OFFSET] & SFF8636_FLATMEM_MASK) {
-			pg_addr[4] = I2C_DEV_ADDR_A0;
-			max_pages = 5;
-		}
-		break;
-	default:
-		break;
-	}
-
-	memset(data, 0, length);
-
-	offset &= 0xff;
-	while (length && page < max_pages) {
-		uint8_t raw_page = page ? page - 1 : 0;
-		uint16_t chunk;
-
-		if (pg_addr[page] == I2C_DEV_ADDR_A2)
-			raw_page = 0;
-		else if (page)
-			offset |= 0x80;
-		chunk = RTE_MIN(length, 256 - offset);
-
-		if (pg_addr[page]) {
-			rc = bnxt_hwrm_read_sfp_module_eeprom_info(bp, pg_addr[page],
-								   raw_page, offset,
-								   chunk, data);
-			if (rc)
-				return rc;
-		}
-
-		data += chunk;
-		length -= chunk;
-		offset = 0;
-		page += 1 + (chunk > 128);
-	}
-
-	return length ? -EINVAL : 0;
-}
-
-#if (RTE_VERSION_NUM(22, 11, 0, 0) <= RTE_VERSION)
-static int bnxt_speed_lanes_set(struct rte_eth_dev *dev, uint32_t speed_lanes)
-{
-	struct bnxt *bp = dev->data->dev_private;
-
-	if (!BNXT_LINK_SPEEDS_V2(bp))
-		return -ENOTSUP;
-
-	bp->link_info->pmd_speed_lanes = speed_lanes;
-
-	return 0;
-}
-
-static uint32_t
-bnxt_get_speed_lanes_capa(struct rte_eth_speed_lanes_capa *speed_lanes_capa,
-			  uint32_t speed_capa)
-{
-	uint32_t speed_bit;
-	uint32_t num = 0;
-	uint32_t i;
-
-	for (i = 0; i < RTE_DIM(speed_lanes_capa_tbl); i++) {
-		speed_bit =
-			rte_eth_speed_bitflag(speed_lanes_capa_tbl[i].speed,
-					      RTE_ETH_LINK_FULL_DUPLEX);
-		if ((speed_capa & speed_bit) == 0)
-			continue;
-
-		speed_lanes_capa[num].speed = speed_lanes_capa_tbl[i].speed;
-		speed_lanes_capa[num].capa = speed_lanes_capa_tbl[i].capa;
-		num++;
-	}
-
-	return num;
-}
-
-static int bnxt_speed_lanes_get_capa(struct rte_eth_dev *dev,
-				     struct rte_eth_speed_lanes_capa *speed_lanes_capa,
-				     unsigned int num)
-{
-	struct rte_eth_link *link = &dev->data->dev_link;
-	struct bnxt *bp = dev->data->dev_private;
-	unsigned int speed_num;
-	uint32_t speed_capa;
-	int rc;
-
-	rc = is_bnxt_in_error(bp);
-	if (rc)
-		return rc;
-
-	if (!BNXT_LINK_SPEEDS_V2(bp))
-		return -ENOTSUP;
-
-	/* speed_num counts number of speed capabilities.
-	 * When link is down, show the user choice all combinations of speeds x lanes
-	 */
-	if (link->link_status) {
-		speed_capa = bnxt_get_speed_capabilities_v2(bp);
-		speed_num = rte_popcount32(speed_capa & BNXT_SPEEDS_SUPP_SPEED_LANES);
-	} else {
-		speed_capa = BNXT_SPEEDS_SUPP_SPEED_LANES;
-		speed_num = rte_popcount32(BNXT_SPEEDS_SUPP_SPEED_LANES);
-	}
-	if (speed_num == 0)
-		return -ENOTSUP;
-
-	if (speed_lanes_capa == NULL)
-		return speed_num;
-
-	if (num < speed_num)
-		return -EINVAL;
-
-	return bnxt_get_speed_lanes_capa(speed_lanes_capa, speed_capa);
-}
-
-static int bnxt_speed_lanes_get(struct rte_eth_dev *dev, uint32_t *lanes)
-{
-	struct rte_eth_link *link = &dev->data->dev_link;
-	struct bnxt *bp = dev->data->dev_private;
-	int rc;
-
-	rc = is_bnxt_in_error(bp);
-	if (rc)
-		return rc;
-
-	if (!BNXT_LINK_SPEEDS_V2(bp))
-		return -ENOTSUP;
-
-	if (!link->link_status)
-		return -EINVAL;
-
-	 /* user app expects lanes 1 for zero */
-	*lanes = (bp->link_info->active_lanes) ?
-		bp->link_info->active_lanes : 1;
-	return 0;
-}
-
-#endif
 
 /*
  * Initialization
@@ -4306,13 +3562,11 @@ static const struct eth_dev_ops bnxt_dev_ops = {
 	.rx_queue_stop = bnxt_rx_queue_stop,
 	.tx_queue_start = bnxt_tx_queue_start,
 	.tx_queue_stop = bnxt_tx_queue_stop,
-	.flow_ops_get = bnxt_flow_ops_get_op,
+	.filter_ctrl = bnxt_filter_ctrl_op,
 	.dev_supported_ptypes_get = bnxt_dev_supported_ptypes_get_op,
 	.get_eeprom_length    = bnxt_get_eeprom_length_op,
 	.get_eeprom           = bnxt_get_eeprom_op,
 	.set_eeprom           = bnxt_set_eeprom_op,
-	.get_module_info = bnxt_get_module_info,
-	.get_module_eeprom = bnxt_get_module_eeprom,
 	.timesync_enable      = bnxt_timesync_enable,
 	.timesync_disable     = bnxt_timesync_disable,
 	.timesync_read_time   = bnxt_timesync_read_time,
@@ -4320,12 +3574,6 @@ static const struct eth_dev_ops bnxt_dev_ops = {
 	.timesync_adjust_time = bnxt_timesync_adjust_time,
 	.timesync_read_rx_timestamp = bnxt_timesync_read_rx_timestamp,
 	.timesync_read_tx_timestamp = bnxt_timesync_read_tx_timestamp,
-	.mtr_ops_get = bnxt_flow_meter_ops_get,
-#if (RTE_VERSION_NUM(22, 11, 0, 0) <= RTE_VERSION)
-	.speed_lanes_get = bnxt_speed_lanes_get,
-	.speed_lanes_set = bnxt_speed_lanes_set,
-	.speed_lanes_get_capa = bnxt_speed_lanes_get_capa,
-#endif
 };
 
 static uint32_t bnxt_map_reset_regs(struct bnxt *bp, uint32_t reg)
@@ -4382,19 +3630,13 @@ static void bnxt_write_fw_reset_reg(struct bnxt *bp, uint32_t index)
 	uint32_t val = info->reset_reg_val[index];
 	uint32_t reg = info->reset_reg[index];
 	uint32_t type, offset;
-	int ret;
 
 	type = BNXT_FW_STATUS_REG_TYPE(reg);
 	offset = BNXT_FW_STATUS_REG_OFF(reg);
 
 	switch (type) {
 	case BNXT_FW_STATUS_REG_TYPE_CFG:
-		ret = rte_pci_write_config(bp->pdev, &val, sizeof(val), offset);
-		if (ret < 0) {
-			PMD_DRV_LOG_LINE(ERR, "Failed to write %#x at PCI offset %#x",
-				    val, offset);
-			return;
-		}
+		rte_pci_write_config(bp->pdev, &val, sizeof(val), offset);
 		break;
 	case BNXT_FW_STATUS_REG_TYPE_GRC:
 		offset = bnxt_map_reset_regs(bp, offset);
@@ -4414,36 +3656,9 @@ static void bnxt_dev_cleanup(struct bnxt *bp)
 	bp->eth_dev->data->dev_link.link_status = 0;
 	bp->link_info->link_up = 0;
 	if (bp->eth_dev->data->dev_started)
-		bnxt_dev_stop(bp->eth_dev);
+		bnxt_dev_stop_op(bp->eth_dev);
 
 	bnxt_uninit_resources(bp, true);
-}
-
-static int
-bnxt_check_fw_reset_done(struct bnxt *bp)
-{
-	int timeout = bp->fw_reset_max_msecs;
-	uint16_t val = 0;
-	int rc;
-
-	do {
-		rc = rte_pci_read_config(bp->pdev, &val, sizeof(val), PCI_SUBSYSTEM_ID_OFFSET);
-		if (rc < 0) {
-			PMD_DRV_LOG_LINE(ERR, "Failed to read PCI offset 0x%x",
-				PCI_SUBSYSTEM_ID_OFFSET);
-			return rc;
-		}
-		if (val != 0xffff)
-			break;
-		rte_delay_ms(1);
-	} while (timeout--);
-
-	if (val == 0xffff) {
-		PMD_DRV_LOG_LINE(ERR, "Firmware reset aborted, PCI config space invalid");
-		return -1;
-	}
-
-	return 0;
 }
 
 static int bnxt_restore_vlan_filters(struct bnxt *bp)
@@ -4476,7 +3691,7 @@ static int bnxt_restore_mac_filters(struct bnxt *bp)
 	struct rte_ether_addr *addr;
 	uint64_t pool_mask;
 	uint32_t pool = 0;
-	uint32_t i;
+	uint16_t i;
 	int rc;
 
 	if (BNXT_VF(bp) && !BNXT_VF_IS_TRUSTED(bp))
@@ -4511,18 +3726,6 @@ static int bnxt_restore_mac_filters(struct bnxt *bp)
 	return 0;
 }
 
-static int bnxt_restore_mcast_mac_filters(struct bnxt *bp)
-{
-	int ret = 0;
-
-	ret = bnxt_dev_set_mc_addr_list_op(bp->eth_dev, bp->mcast_addr_list,
-					   bp->nb_mc_addr);
-	if (ret)
-		PMD_DRV_LOG_LINE(ERR, "Failed to restore multicast MAC addreeses");
-
-	return ret;
-}
-
 static int bnxt_restore_filters(struct bnxt *bp)
 {
 	struct rte_eth_dev *dev = bp->eth_dev;
@@ -4543,63 +3746,37 @@ static int bnxt_restore_filters(struct bnxt *bp)
 	if (ret)
 		return ret;
 
-	/* if vlans are already programmed, this can fail with -EEXIST */
 	ret = bnxt_restore_vlan_filters(bp);
-	if (ret && ret != -EEXIST)
-		return ret;
-
-	ret = bnxt_restore_mcast_mac_filters(bp);
-	if (ret)
-		return ret;
-
+	/* TODO restore other filters as well */
 	return ret;
-}
-
-static int bnxt_check_fw_ready(struct bnxt *bp)
-{
-	int timeout = bp->fw_reset_max_msecs ? : BNXT_MAX_FW_RESET_TIMEOUT;
-	int rc = 0;
-
-	do {
-		rc = bnxt_hwrm_poll_ver_get(bp);
-		if (rc == 0)
-			break;
-		rte_delay_ms(BNXT_FW_READY_WAIT_INTERVAL);
-		timeout -= BNXT_FW_READY_WAIT_INTERVAL;
-	} while (rc && timeout > 0);
-
-	if (rc)
-		PMD_DRV_LOG_LINE(ERR, "FW is not Ready after reset");
-
-	return rc;
 }
 
 static void bnxt_dev_recover(void *arg)
 {
 	struct bnxt *bp = arg;
+	int timeout = bp->fw_reset_max_msecs;
 	int rc = 0;
-
-	pthread_mutex_lock(&bp->err_recovery_lock);
-
-	if (!bp->fw_reset_min_msecs) {
-		rc = bnxt_check_fw_reset_done(bp);
-		if (rc)
-			goto err;
-	}
 
 	/* Clear Error flag so that device re-init should happen */
 	bp->flags &= ~BNXT_FLAG_FATAL_ERROR;
-	PMD_DRV_LOG_LINE(INFO, "Port: %u Starting recovery...",
-		    bp->eth_dev->data->port_id);
 
-	rc = bnxt_check_fw_ready(bp);
-	if (rc)
+	do {
+		rc = bnxt_hwrm_ver_get(bp, SHORT_HWRM_CMD_TIMEOUT);
+		if (rc == 0)
+			break;
+		rte_delay_ms(BNXT_FW_READY_WAIT_INTERVAL);
+		timeout -= BNXT_FW_READY_WAIT_INTERVAL;
+	} while (rc && timeout);
+
+	if (rc) {
+		PMD_DRV_LOG(ERR, "FW is not Ready after reset\n");
 		goto err;
+	}
 
 	rc = bnxt_init_resources(bp, true);
 	if (rc) {
-		PMD_DRV_LOG_LINE(ERR,
-			    "Failed to initialize resources after reset");
+		PMD_DRV_LOG(ERR,
+			    "Failed to initialize resources after reset\n");
 		goto err;
 	}
 	/* clear reset flag as the device is initialized now */
@@ -4607,7 +3784,7 @@ static void bnxt_dev_recover(void *arg)
 
 	rc = bnxt_dev_start_op(bp->eth_dev);
 	if (rc) {
-		PMD_DRV_LOG_LINE(ERR, "Failed to start port after reset");
+		PMD_DRV_LOG(ERR, "Failed to start port after reset\n");
 		goto err_start;
 	}
 
@@ -4615,72 +3792,29 @@ static void bnxt_dev_recover(void *arg)
 	if (rc)
 		goto err_start;
 
-	rte_eth_fp_ops[bp->eth_dev->data->port_id].rx_pkt_burst =
-		bp->eth_dev->rx_pkt_burst;
-	rte_eth_fp_ops[bp->eth_dev->data->port_id].tx_pkt_burst =
-		bp->eth_dev->tx_pkt_burst;
-	rte_mb();
-
-	PMD_DRV_LOG_LINE(INFO, "Port: %u Recovered from FW reset",
-		    bp->eth_dev->data->port_id);
-	pthread_mutex_unlock(&bp->err_recovery_lock);
-	rte_eth_dev_callback_process(bp->eth_dev,
-				     RTE_ETH_EVENT_RECOVERY_SUCCESS,
-				     NULL);
+	PMD_DRV_LOG(INFO, "Recovered from FW reset\n");
 	return;
 err_start:
-	bnxt_dev_stop(bp->eth_dev);
+	bnxt_dev_stop_op(bp->eth_dev);
 err:
 	bp->flags |= BNXT_FLAG_FATAL_ERROR;
 	bnxt_uninit_resources(bp, false);
-	rte_eth_dev_callback_process(bp->eth_dev,
-				     RTE_ETH_EVENT_RECOVERY_FAILED,
-				     NULL);
-	if (bp->eth_dev->data->dev_conf.intr_conf.rmv)
-		rte_eth_dev_callback_process(bp->eth_dev,
-					     RTE_ETH_EVENT_INTR_RMV,
-					     NULL);
-	pthread_mutex_unlock(&bp->err_recovery_lock);
-	PMD_DRV_LOG_LINE(ERR, "Port %u: Failed to recover from FW reset",
-		    bp->eth_dev->data->port_id);
+	PMD_DRV_LOG(ERR, "Failed to recover from FW reset\n");
 }
 
 void bnxt_dev_reset_and_resume(void *arg)
 {
 	struct bnxt *bp = arg;
-	uint32_t us = US_PER_MS * bp->fw_reset_min_msecs;
-	uint16_t val = 0;
 	int rc;
 
 	bnxt_dev_cleanup(bp);
-	PMD_DRV_LOG_LINE(INFO, "Port: %u Finished bnxt_dev_cleanup",
-		    bp->eth_dev->data->port_id);
 
 	bnxt_wait_for_device_shutdown(bp);
 
-	/* During some fatal firmware error conditions, the PCI config space
-	 * register 0x2e which normally contains the subsystem ID will become
-	 * 0xffff. This register will revert back to the normal value after
-	 * the chip has completed core reset. If we detect this condition,
-	 * we can poll this config register immediately for the value to revert.
-	 */
-	if (bp->flags & BNXT_FLAG_FATAL_ERROR) {
-		rc = rte_pci_read_config(bp->pdev, &val, sizeof(val), PCI_SUBSYSTEM_ID_OFFSET);
-		if (rc < 0) {
-			PMD_DRV_LOG_LINE(ERR, "Failed to read PCI offset 0x%x",
-				PCI_SUBSYSTEM_ID_OFFSET);
-			return;
-		}
-		if (val == 0xffff) {
-			bp->fw_reset_min_msecs = 0;
-			us = 1;
-		}
-	}
-
-	rc = rte_eal_alarm_set(us, bnxt_dev_recover, (void *)bp);
+	rc = rte_eal_alarm_set(US_PER_MS * bp->fw_reset_min_msecs,
+			       bnxt_dev_recover, (void *)bp);
 	if (rc)
-		PMD_DRV_LOG_LINE(ERR, "Port %u: Error setting recovery alarm",
-			    bp->eth_dev->data->port_id);
+		PMD_DRV_LOG(ERR, "Error setting recovery alarm");
 }
 
 uint32_t bnxt_read_fw_status_reg(struct bnxt *bp, uint32_t index)
@@ -4688,17 +3822,13 @@ uint32_t bnxt_read_fw_status_reg(struct bnxt *bp, uint32_t index)
 	struct bnxt_error_recovery_info *info = bp->recovery_info;
 	uint32_t reg = info->status_regs[index];
 	uint32_t type, offset, val = 0;
-	int ret = 0;
 
 	type = BNXT_FW_STATUS_REG_TYPE(reg);
 	offset = BNXT_FW_STATUS_REG_OFF(reg);
 
 	switch (type) {
 	case BNXT_FW_STATUS_REG_TYPE_CFG:
-		ret = rte_pci_read_config(bp->pdev, &val, sizeof(val), offset);
-		if (ret < 0)
-			PMD_DRV_LOG_LINE(ERR, "Failed to read PCI offset %#x",
-				    offset);
+		rte_pci_read_config(bp->pdev, &val, sizeof(val), offset);
 		break;
 	case BNXT_FW_STATUS_REG_TYPE_GRC:
 		offset = info->mapped_status_regs[index];
@@ -4719,16 +3849,16 @@ static int bnxt_fw_reset_all(struct bnxt *bp)
 	int rc = 0;
 
 	if (info->flags & BNXT_FLAG_ERROR_RECOVERY_HOST) {
-		/* Reset through primary function driver */
+		/* Reset through master function driver */
 		for (i = 0; i < info->reg_array_cnt; i++)
 			bnxt_write_fw_reset_reg(bp, i);
 		/* Wait for time specified by FW after triggering reset */
-		rte_delay_ms(info->primary_func_wait_period_after_reset);
+		rte_delay_ms(info->master_func_wait_period_after_reset);
 	} else if (info->flags & BNXT_FLAG_ERROR_RECOVERY_CO_CPU) {
 		/* Reset with the help of Kong processor */
 		rc = bnxt_hwrm_fw_reset(bp);
 		if (rc)
-			PMD_DRV_LOG_LINE(ERR, "Failed to reset FW");
+			PMD_DRV_LOG(ERR, "Failed to reset FW\n");
 	}
 
 	return rc;
@@ -4740,12 +3870,12 @@ static void bnxt_fw_reset_cb(void *arg)
 	struct bnxt_error_recovery_info *info = bp->recovery_info;
 	int rc = 0;
 
-	/* Only Primary function can do FW reset */
-	if (bnxt_is_primary_func(bp) &&
+	/* Only Master function can do FW reset */
+	if (bnxt_is_master_func(bp) &&
 	    bnxt_is_recovery_enabled(bp)) {
 		rc = bnxt_fw_reset_all(bp);
 		if (rc) {
-			PMD_DRV_LOG_LINE(ERR, "Adapter recovery failed");
+			PMD_DRV_LOG(ERR, "Adapter recovery failed\n");
 			return;
 		}
 	}
@@ -4769,8 +3899,8 @@ static void bnxt_fw_reset_cb(void *arg)
  * advertised by FW in HWRM_ERROR_RECOVERY_QCFG.
  * When the driver detects heartbeat stop or change in reset_counter,
  * it has to trigger a reset to recover from the error condition.
- * A “primary function” is the function who will have the privilege to
- * initiate the chimp reset. The primary function will be elected by the
+ * A “master PF” is the function who will have the privilege to
+ * initiate the chimp reset. The master PF will be elected by the
  * firmware and will be notified through async message.
  */
 static void bnxt_check_fw_health(void *arg)
@@ -4804,16 +3934,10 @@ reset:
 	bp->flags |= BNXT_FLAG_FATAL_ERROR;
 	bp->flags |= BNXT_FLAG_FW_RESET;
 
-	bnxt_stop_rxtx(bp->eth_dev);
+	PMD_DRV_LOG(ERR, "Detected FW dead condition\n");
 
-	PMD_DRV_LOG_LINE(ERR, "Detected FW dead condition");
-
-	rte_eth_dev_callback_process(bp->eth_dev,
-				     RTE_ETH_EVENT_ERR_RECOVERING,
-				     NULL);
-
-	if (bnxt_is_primary_func(bp))
-		wait_msec = info->primary_func_wait_period;
+	if (bnxt_is_master_func(bp))
+		wait_msec = info->master_func_wait_period;
 	else
 		wait_msec = info->normal_func_wait_period;
 
@@ -4845,6 +3969,9 @@ done:
 
 static void bnxt_cancel_fw_health_check(struct bnxt *bp)
 {
+	if (!bnxt_is_recovery_enabled(bp))
+		return;
+
 	rte_eal_alarm_cancel(bnxt_check_fw_health, (void *)bp);
 	bp->flags &= ~BNXT_FLAG_FW_HEALTH_CHECK_SCHEDULED;
 }
@@ -4862,8 +3989,6 @@ static bool bnxt_vf_pciid(uint16_t device_id)
 	case BROADCOM_DEV_ID_58802_VF:
 	case BROADCOM_DEV_ID_57500_VF1:
 	case BROADCOM_DEV_ID_57500_VF2:
-	case BROADCOM_DEV_ID_58818_VF:
-	case BROADCOM_DEV_ID_5760X_VF:
 		/* FALLTHROUGH */
 		return true;
 	default:
@@ -4871,8 +3996,7 @@ static bool bnxt_vf_pciid(uint16_t device_id)
 	}
 }
 
-/* Phase 5 device */
-static bool bnxt_p5_device(uint16_t device_id)
+static bool bnxt_thor_device(uint16_t device_id)
 {
 	switch (device_id) {
 	case BROADCOM_DEV_ID_57508:
@@ -4886,26 +4010,6 @@ static bool bnxt_p5_device(uint16_t device_id)
 	case BROADCOM_DEV_ID_57502_MF2:
 	case BROADCOM_DEV_ID_57500_VF1:
 	case BROADCOM_DEV_ID_57500_VF2:
-	case BROADCOM_DEV_ID_58812:
-	case BROADCOM_DEV_ID_58814:
-	case BROADCOM_DEV_ID_58818:
-		/* FALLTHROUGH */
-		return true;
-	default:
-		return false;
-	}
-}
-
-/* Phase 7 device */
-static bool bnxt_p7_device(uint16_t device_id)
-{
-	switch (device_id) {
-	case BROADCOM_DEV_ID_58818_VF:
-	case BROADCOM_DEV_ID_57608:
-	case BROADCOM_DEV_ID_57604:
-	case BROADCOM_DEV_ID_57602:
-	case BROADCOM_DEV_ID_57601:
-	case BROADCOM_DEV_ID_5760X_VF:
 		/* FALLTHROUGH */
 		return true;
 	default:
@@ -4928,7 +4032,7 @@ bool bnxt_stratus_device(struct bnxt *bp)
 	}
 }
 
-static int bnxt_map_pci_bars(struct rte_eth_dev *eth_dev)
+static int bnxt_init_board(struct rte_eth_dev *eth_dev)
 {
 	struct rte_pci_device *pci_dev = RTE_ETH_DEV_TO_PCI(eth_dev);
 	struct bnxt *bp = eth_dev->data->dev_private;
@@ -4937,7 +4041,7 @@ static int bnxt_map_pci_bars(struct rte_eth_dev *eth_dev)
 	bp->bar0 = (void *)pci_dev->mem_resource[0].addr;
 	bp->doorbell_base = (void *)pci_dev->mem_resource[2].addr;
 	if (!bp->bar0 || !bp->doorbell_base) {
-		PMD_DRV_LOG_LINE(ERR, "Unable to access Hardware");
+		PMD_DRV_LOG(ERR, "Unable to access Hardware\n");
 		return -ENODEV;
 	}
 
@@ -4947,33 +4051,15 @@ static int bnxt_map_pci_bars(struct rte_eth_dev *eth_dev)
 	return 0;
 }
 
-static void bnxt_init_ctxm_mem(struct bnxt_ctx_mem *ctxm, void *p, int len)
-{
-	uint8_t init_val = ctxm->init_value;
-	uint16_t offset = ctxm->init_offset;
-	uint8_t *p2 = p;
-	int i;
-
-	if (!init_val)
-		return;
-	if (offset == BNXT_CTX_INIT_INVALID_OFFSET) {
-		memset(p, init_val, len);
-		return;
-	}
-	for (i = 0; i < len; i += ctxm->entry_size)
-		*(p2 + i + offset) = init_val;
-}
-
 static int bnxt_alloc_ctx_mem_blk(struct bnxt *bp,
 				  struct bnxt_ctx_pg_info *ctx_pg,
-				  struct bnxt_ctx_mem *ctxm,
 				  uint32_t mem_size,
 				  const char *suffix,
 				  uint16_t idx)
 {
 	struct bnxt_ring_mem_info *rmem = &ctx_pg->ring_mem;
 	const struct rte_memzone *mz = NULL;
-	char name[RTE_MEMZONE_NAMESIZE];
+	char mz_name[RTE_MEMZONE_NAMESIZE];
 	rte_iova_t mz_phys_addr;
 	uint64_t valid_bits = 0;
 	uint32_t sz;
@@ -4982,74 +4068,59 @@ static int bnxt_alloc_ctx_mem_blk(struct bnxt *bp,
 	if (!mem_size)
 		return 0;
 
-	rmem->nr_pages =
-		RTE_ALIGN_MUL_CEIL(mem_size, BNXT_PAGE_SIZE) / BNXT_PAGE_SIZE;
+	rmem->nr_pages = RTE_ALIGN_MUL_CEIL(mem_size, BNXT_PAGE_SIZE) /
+			 BNXT_PAGE_SIZE;
 	rmem->page_size = BNXT_PAGE_SIZE;
-
-	snprintf(name, RTE_MEMZONE_NAMESIZE, "bnxt_ctx_pg_arr%s_%x_%d",
-		 suffix, idx, bp->eth_dev->data->port_id);
-	ctx_pg->ctx_pg_arr = rte_zmalloc(name, sizeof(void *) * rmem->nr_pages, 0);
-	if (ctx_pg->ctx_pg_arr == NULL)
-		return -ENOMEM;
-
-	snprintf(name, RTE_MEMZONE_NAMESIZE, "bnxt_ctx_dma_arr%s_%x_%d",
-		 suffix, idx, bp->eth_dev->data->port_id);
-	ctx_pg->ctx_dma_arr = rte_zmalloc(name, sizeof(rte_iova_t *) * rmem->nr_pages, 0);
-	if (ctx_pg->ctx_dma_arr == NULL)
-		return -ENOMEM;
-
 	rmem->pg_arr = ctx_pg->ctx_pg_arr;
 	rmem->dma_arr = ctx_pg->ctx_dma_arr;
-	rmem->flags = BNXT_RMEM_VALID_PTE_FLAG | BNXT_RMEM_USE_FULL_PAGE_FLAG;
+	rmem->flags = BNXT_RMEM_VALID_PTE_FLAG;
 
 	valid_bits = PTU_PTE_VALID;
 
 	if (rmem->nr_pages > 1) {
-		snprintf(name, RTE_MEMZONE_NAMESIZE,
-			 "bnxt_ctxpgtbl%s_%x_%d",
+		snprintf(mz_name, RTE_MEMZONE_NAMESIZE,
+			 "bnxt_ctx_pg_tbl%s_%x_%d",
 			 suffix, idx, bp->eth_dev->data->port_id);
-		name[RTE_MEMZONE_NAMESIZE - 1] = 0;
-		mz = rte_memzone_lookup(name);
+		mz_name[RTE_MEMZONE_NAMESIZE - 1] = 0;
+		mz = rte_memzone_lookup(mz_name);
 		if (!mz) {
-			mz = rte_memzone_reserve_aligned(name,
+			mz = rte_memzone_reserve_aligned(mz_name,
 						rmem->nr_pages * 8,
-						bp->eth_dev->device->numa_node,
+						SOCKET_ID_ANY,
 						RTE_MEMZONE_2MB |
-						RTE_MEMZONE_SIZE_HINT_ONLY,
+						RTE_MEMZONE_SIZE_HINT_ONLY |
+						RTE_MEMZONE_IOVA_CONTIG,
 						BNXT_PAGE_SIZE);
 			if (mz == NULL)
 				return -ENOMEM;
 		}
 
-		memset(mz->addr, 0xff, mz->len);
+		memset(mz->addr, 0, mz->len);
 		mz_phys_addr = mz->iova;
 
-		if (ctxm != NULL)
-			bnxt_init_ctxm_mem(ctxm, mz->addr, mz->len);
 		rmem->pg_tbl = mz->addr;
 		rmem->pg_tbl_map = mz_phys_addr;
 		rmem->pg_tbl_mz = mz;
 	}
 
-	snprintf(name, RTE_MEMZONE_NAMESIZE, "bnxt_ctx_%s_%x_%d",
+	snprintf(mz_name, RTE_MEMZONE_NAMESIZE, "bnxt_ctx_%s_%x_%d",
 		 suffix, idx, bp->eth_dev->data->port_id);
-	mz = rte_memzone_lookup(name);
+	mz = rte_memzone_lookup(mz_name);
 	if (!mz) {
-		mz = rte_memzone_reserve_aligned(name,
+		mz = rte_memzone_reserve_aligned(mz_name,
 						 mem_size,
-						 bp->eth_dev->device->numa_node,
+						 SOCKET_ID_ANY,
 						 RTE_MEMZONE_1GB |
-						 RTE_MEMZONE_SIZE_HINT_ONLY,
+						 RTE_MEMZONE_SIZE_HINT_ONLY |
+						 RTE_MEMZONE_IOVA_CONTIG,
 						 BNXT_PAGE_SIZE);
 		if (mz == NULL)
 			return -ENOMEM;
 	}
 
-	memset(mz->addr, 0xff, mz->len);
+	memset(mz->addr, 0, mz->len);
 	mz_phys_addr = mz->iova;
 
-	if (ctxm != NULL)
-		bnxt_init_ctxm_mem(ctxm, mz->addr, mz->len);
 	for (sz = 0, i = 0; sz < mem_size; sz += BNXT_PAGE_SIZE, i++) {
 		rmem->pg_arr[i] = ((char *)mz->addr) + sz;
 		rmem->dma_arr[i] = mz_phys_addr + sz;
@@ -5074,34 +4145,6 @@ static int bnxt_alloc_ctx_mem_blk(struct bnxt *bp,
 	return 0;
 }
 
-static void bnxt_free_ctx_mem_v2(struct bnxt *bp)
-{
-	uint16_t type;
-
-	for (type = 0; type < bp->ctx->types; type++) {
-		struct bnxt_ctx_mem *ctxm = &bp->ctx->ctx_arr[type];
-		struct bnxt_ctx_pg_info *ctx_pg = ctxm->pg_info;
-		int i, n = 1;
-
-		if (!ctx_pg)
-			continue;
-		if (ctxm->instance_bmap)
-			n = hweight32(ctxm->instance_bmap);
-
-		for (i = 0; i < n; i++) {
-			rte_free(ctx_pg[i].ctx_pg_arr);
-			rte_free(ctx_pg[i].ctx_dma_arr);
-			rte_memzone_free(ctx_pg[i].ring_mem.mz);
-			rte_memzone_free(ctx_pg[i].ring_mem.pg_tbl_mz);
-		}
-
-		rte_free(ctx_pg);
-		ctxm->pg_info = NULL;
-	}
-	rte_free(bp->ctx->ctx_arr);
-	bp->ctx->ctx_arr = NULL;
-}
-
 static void bnxt_free_ctx_mem(struct bnxt *bp)
 {
 	int i;
@@ -5110,23 +4153,6 @@ static void bnxt_free_ctx_mem(struct bnxt *bp)
 		return;
 
 	bp->ctx->flags &= ~BNXT_CTX_FLAG_INITED;
-
-	if (BNXT_FW_BACKING_STORE_V2_EN(bp)) {
-		bnxt_free_ctx_mem_v2(bp);
-		goto free_ctx;
-	}
-
-	rte_free(bp->ctx->qp_mem.ctx_pg_arr);
-	rte_free(bp->ctx->srq_mem.ctx_pg_arr);
-	rte_free(bp->ctx->cq_mem.ctx_pg_arr);
-	rte_free(bp->ctx->vnic_mem.ctx_pg_arr);
-	rte_free(bp->ctx->stat_mem.ctx_pg_arr);
-	rte_free(bp->ctx->qp_mem.ctx_dma_arr);
-	rte_free(bp->ctx->srq_mem.ctx_dma_arr);
-	rte_free(bp->ctx->cq_mem.ctx_dma_arr);
-	rte_free(bp->ctx->vnic_mem.ctx_dma_arr);
-	rte_free(bp->ctx->stat_mem.ctx_dma_arr);
-
 	rte_memzone_free(bp->ctx->qp_mem.ring_mem.mz);
 	rte_memzone_free(bp->ctx->srq_mem.ring_mem.mz);
 	rte_memzone_free(bp->ctx->cq_mem.ring_mem.mz);
@@ -5139,168 +4165,80 @@ static void bnxt_free_ctx_mem(struct bnxt *bp)
 	rte_memzone_free(bp->ctx->stat_mem.ring_mem.pg_tbl_mz);
 
 	for (i = 0; i < bp->ctx->tqm_fp_rings_count + 1; i++) {
-		rte_free(bp->ctx->tqm_mem[i]->ctx_pg_arr);
-		rte_free(bp->ctx->tqm_mem[i]->ctx_dma_arr);
 		if (bp->ctx->tqm_mem[i])
 			rte_memzone_free(bp->ctx->tqm_mem[i]->ring_mem.mz);
 	}
 
-free_ctx:
 	rte_free(bp->ctx);
 	bp->ctx = NULL;
 }
 
 #define bnxt_roundup(x, y)   ((((x) + ((y) - 1)) / (y)) * (y))
 
-#define clamp_t(type, _x, min, max) RTE_MIN_T(RTE_MAX_T(_x, min, type), max, type)
+#define min_t(type, x, y) ({                    \
+	type __min1 = (x);                      \
+	type __min2 = (y);                      \
+	__min1 < __min2 ? __min1 : __min2; })
 
-int bnxt_alloc_ctx_pg_tbls(struct bnxt *bp)
-{
-	struct bnxt_ctx_mem_info *ctx = bp->ctx;
-	struct bnxt_ctx_mem *ctx2;
-	uint16_t type;
-	int rc = 0;
+#define max_t(type, x, y) ({                    \
+	type __max1 = (x);                      \
+	type __max2 = (y);                      \
+	__max1 > __max2 ? __max1 : __max2; })
 
-	ctx2 = &ctx->ctx_arr[0];
-	for (type = 0; type < ctx->types && rc == 0; type++) {
-		struct bnxt_ctx_mem *ctxm = &ctx->ctx_arr[type];
-		struct bnxt_ctx_pg_info *ctx_pg;
-		uint32_t entries, mem_size;
-		int w = 1;
-		int i;
-
-		if (ctxm->entry_size == 0)
-			continue;
-
-		ctx_pg = ctxm->pg_info;
-
-		if (ctxm->instance_bmap)
-			w = hweight32(ctxm->instance_bmap);
-
-		for (i = 0; i < w && rc == 0; i++) {
-			char name[RTE_MEMZONE_NAMESIZE] = {0};
-
-			sprintf(name, "_%d_%d", i, type);
-
-			if (ctxm->entry_multiple)
-				entries = bnxt_roundup(ctxm->max_entries,
-						       ctxm->entry_multiple);
-			else
-				entries = ctxm->max_entries;
-
-			if (ctxm->type == HWRM_FUNC_BACKING_STORE_CFG_V2_INPUT_TYPE_CQ)
-				entries = ctxm->cq_l2_entries;
-			else if (ctxm->type == HWRM_FUNC_BACKING_STORE_CFG_V2_INPUT_TYPE_QP)
-				entries = ctxm->qp_l2_entries + ctxm->qp_qp1_entries;
-			else if (ctxm->type == HWRM_FUNC_BACKING_STORE_CFG_V2_INPUT_TYPE_MRAV)
-				entries = ctxm->mrav_av_entries;
-			else if (ctxm->type == HWRM_FUNC_BACKING_STORE_CFG_V2_INPUT_TYPE_TIM)
-				entries = ctx2->qp_l2_entries + ctx2->qp_qp1_entries;
-			entries = clamp_t(uint32_t, entries, ctxm->min_entries,
-					  ctxm->max_entries);
-			ctx_pg[i].entries = entries;
-			mem_size = ctxm->entry_size * entries;
-			PMD_DRV_LOG_LINE(DEBUG,
-				    "Type:0x%x instance:%d entries:%d size:%d",
-				    ctxm->type, i, ctx_pg[i].entries, mem_size);
-			rc = bnxt_alloc_ctx_mem_blk(bp, &ctx_pg[i],
-						    ctxm->init_value ? ctxm : NULL,
-						    mem_size, name, i);
-		}
-	}
-
-	return rc;
-}
+#define clamp_t(type, _x, min, max)     min_t(type, max_t(type, _x, min), max)
 
 int bnxt_alloc_ctx_mem(struct bnxt *bp)
 {
 	struct bnxt_ctx_pg_info *ctx_pg;
 	struct bnxt_ctx_mem_info *ctx;
 	uint32_t mem_size, ena, entries;
-	int types = BNXT_CTX_MIN;
 	uint32_t entries_sp, min;
-	int i, rc = 0;
-
-	if (!BNXT_FW_BACKING_STORE_V1_EN(bp) &&
-	    !BNXT_FW_BACKING_STORE_V2_EN(bp))
-		return rc;
-
-	if (BNXT_FW_BACKING_STORE_V2_EN(bp)) {
-		types = bnxt_hwrm_func_backing_store_types_count(bp);
-		if (types <= 0)
-			return types;
-	}
-
-	rc = bnxt_hwrm_func_backing_store_ctx_alloc(bp, types);
-	if (rc != 0)
-		return rc;
-
-	if (bp->ctx->flags & BNXT_CTX_FLAG_INITED)
-		return 0;
-
-	ctx = bp->ctx;
-	if (BNXT_FW_BACKING_STORE_V2_EN(bp)) {
-		rc = bnxt_hwrm_func_backing_store_qcaps_v2(bp);
-
-		for (i = 0 ; i < bp->ctx->types && rc == 0; i++) {
-			struct bnxt_ctx_mem *ctxm = &ctx->ctx_arr[i];
-
-			rc = bnxt_hwrm_func_backing_store_cfg_v2(bp, ctxm);
-		}
-		goto done;
-	}
+	int i, rc;
 
 	rc = bnxt_hwrm_func_backing_store_qcaps(bp);
 	if (rc) {
-		PMD_DRV_LOG_LINE(ERR, "Query context mem capability failed");
+		PMD_DRV_LOG(ERR, "Query context mem capability failed\n");
 		return rc;
 	}
+	ctx = bp->ctx;
+	if (!ctx || (ctx->flags & BNXT_CTX_FLAG_INITED))
+		return 0;
 
 	ctx_pg = &ctx->qp_mem;
 	ctx_pg->entries = ctx->qp_min_qp1_entries + ctx->qp_max_l2_entries;
-	if (ctx->qp_entry_size) {
-		mem_size = ctx->qp_entry_size * ctx_pg->entries;
-		rc = bnxt_alloc_ctx_mem_blk(bp, ctx_pg, NULL, mem_size, "qp_mem", 0);
-		if (rc)
-			return rc;
-	}
+	mem_size = ctx->qp_entry_size * ctx_pg->entries;
+	rc = bnxt_alloc_ctx_mem_blk(bp, ctx_pg, mem_size, "qp_mem", 0);
+	if (rc)
+		return rc;
 
 	ctx_pg = &ctx->srq_mem;
 	ctx_pg->entries = ctx->srq_max_l2_entries;
-	if (ctx->srq_entry_size) {
-		mem_size = ctx->srq_entry_size * ctx_pg->entries;
-		rc = bnxt_alloc_ctx_mem_blk(bp, ctx_pg, NULL, mem_size, "srq_mem", 0);
-		if (rc)
-			return rc;
-	}
+	mem_size = ctx->srq_entry_size * ctx_pg->entries;
+	rc = bnxt_alloc_ctx_mem_blk(bp, ctx_pg, mem_size, "srq_mem", 0);
+	if (rc)
+		return rc;
 
 	ctx_pg = &ctx->cq_mem;
 	ctx_pg->entries = ctx->cq_max_l2_entries;
-	if (ctx->cq_entry_size) {
-		mem_size = ctx->cq_entry_size * ctx_pg->entries;
-		rc = bnxt_alloc_ctx_mem_blk(bp, ctx_pg, NULL, mem_size, "cq_mem", 0);
-		if (rc)
-			return rc;
-	}
+	mem_size = ctx->cq_entry_size * ctx_pg->entries;
+	rc = bnxt_alloc_ctx_mem_blk(bp, ctx_pg, mem_size, "cq_mem", 0);
+	if (rc)
+		return rc;
 
 	ctx_pg = &ctx->vnic_mem;
 	ctx_pg->entries = ctx->vnic_max_vnic_entries +
 		ctx->vnic_max_ring_table_entries;
-	if (ctx->vnic_entry_size) {
-		mem_size = ctx->vnic_entry_size * ctx_pg->entries;
-		rc = bnxt_alloc_ctx_mem_blk(bp, ctx_pg, NULL, mem_size, "vnic_mem", 0);
-		if (rc)
-			return rc;
-	}
+	mem_size = ctx->vnic_entry_size * ctx_pg->entries;
+	rc = bnxt_alloc_ctx_mem_blk(bp, ctx_pg, mem_size, "vnic_mem", 0);
+	if (rc)
+		return rc;
 
 	ctx_pg = &ctx->stat_mem;
 	ctx_pg->entries = ctx->stat_max_entries;
-	if (ctx->stat_entry_size) {
-		mem_size = ctx->stat_entry_size * ctx_pg->entries;
-		rc = bnxt_alloc_ctx_mem_blk(bp, ctx_pg, NULL, mem_size, "stat_mem", 0);
-		if (rc)
-			return rc;
-	}
+	mem_size = ctx->stat_entry_size * ctx_pg->entries;
+	rc = bnxt_alloc_ctx_mem_blk(bp, ctx_pg, mem_size, "stat_mem", 0);
+	if (rc)
+		return rc;
 
 	min = ctx->tqm_min_entries_per_ring;
 
@@ -5314,30 +4252,20 @@ int bnxt_alloc_ctx_mem(struct bnxt *bp)
 	entries = clamp_t(uint32_t, entries, min,
 			  ctx->tqm_max_entries_per_ring);
 	for (i = 0, ena = 0; i < ctx->tqm_fp_rings_count + 1; i++) {
-		/* i=0 is for TQM_SP. i=1 to i=8 applies to RING0 to RING7.
-		 * i > 8 is other ext rings.
-		 */
 		ctx_pg = ctx->tqm_mem[i];
 		ctx_pg->entries = i ? entries : entries_sp;
-		if (ctx->tqm_entry_size) {
-			mem_size = ctx->tqm_entry_size * ctx_pg->entries;
-			rc = bnxt_alloc_ctx_mem_blk(bp, ctx_pg, NULL,
-						    mem_size, "tqm_mem", i);
-			if (rc)
-				return rc;
-		}
-		if (i < BNXT_MAX_TQM_LEGACY_RINGS)
-			ena |= HWRM_FUNC_BACKING_STORE_CFG_INPUT_ENABLES_TQM_SP << i;
-		else
-			ena |= HWRM_FUNC_BACKING_STORE_CFG_INPUT_ENABLES_TQM_RING8;
+		mem_size = ctx->tqm_entry_size * ctx_pg->entries;
+		rc = bnxt_alloc_ctx_mem_blk(bp, ctx_pg, mem_size, "tqm_mem", i);
+		if (rc)
+			return rc;
+		ena |= HWRM_FUNC_BACKING_STORE_CFG_INPUT_ENABLES_TQM_SP << i;
 	}
 
 	ena |= FUNC_BACKING_STORE_CFG_INPUT_DFLT_ENABLES;
 	rc = bnxt_hwrm_func_backing_store_cfg(bp, ena);
-done:
 	if (rc)
-		PMD_DRV_LOG_LINE(ERR,
-			    "Failed to configure context mem: rc = %d", rc);
+		PMD_DRV_LOG(ERR,
+			    "Failed to configure context mem: rc = %d\n", rc);
 	else
 		ctx->flags |= BNXT_CTX_FLAG_INITED;
 
@@ -5437,18 +4365,14 @@ static int bnxt_alloc_stats_mem(struct bnxt *bp)
 static int bnxt_setup_mac_addr(struct rte_eth_dev *eth_dev)
 {
 	struct bnxt *bp = eth_dev->data->dev_private;
-	size_t max_mac_addr = RTE_MIN(bp->max_l2_ctx, RTE_ETH_NUM_RECEIVE_MAC_ADDR);
 	int rc = 0;
 
-	if (bp->max_l2_ctx > RTE_ETH_NUM_RECEIVE_MAC_ADDR)
-		PMD_DRV_LOG_LINE(INFO, "Max number of MAC addrs supported is %d, but will be limited to %d",
-			    bp->max_l2_ctx, RTE_ETH_NUM_RECEIVE_MAC_ADDR);
-
 	eth_dev->data->mac_addrs = rte_zmalloc("bnxt_mac_addr_tbl",
-					       RTE_ETHER_ADDR_LEN * max_mac_addr,
+					       RTE_ETHER_ADDR_LEN *
+					       bp->max_l2_ctx,
 					       0);
 	if (eth_dev->data->mac_addrs == NULL) {
-		PMD_DRV_LOG_LINE(ERR, "Failed to alloc MAC addr tbl");
+		PMD_DRV_LOG(ERR, "Failed to alloc MAC addr tbl\n");
 		return -ENOMEM;
 	}
 
@@ -5457,10 +4381,10 @@ static int bnxt_setup_mac_addr(struct rte_eth_dev *eth_dev)
 			return -EINVAL;
 
 		/* Generate a random MAC address, if none was assigned by PF */
-		PMD_DRV_LOG_LINE(INFO, "VF MAC address not assigned by Host PF");
+		PMD_DRV_LOG(INFO, "VF MAC address not assigned by Host PF\n");
 		bnxt_eth_hw_addr_random(bp->mac_addr);
-		PMD_DRV_LOG_LINE(INFO,
-			    "Assign random MAC:" RTE_ETHER_ADDR_PRT_FMT,
+		PMD_DRV_LOG(INFO,
+			    "Assign random MAC:%02X:%02X:%02X:%02X:%02X:%02X\n",
 			    bp->mac_addr[0], bp->mac_addr[1], bp->mac_addr[2],
 			    bp->mac_addr[3], bp->mac_addr[4], bp->mac_addr[5]);
 
@@ -5471,23 +4395,6 @@ static int bnxt_setup_mac_addr(struct rte_eth_dev *eth_dev)
 
 	/* Copy the permanent MAC from the FUNC_QCAPS response */
 	memcpy(&eth_dev->data->mac_addrs[0], bp->mac_addr, RTE_ETHER_ADDR_LEN);
-
-	/*
-	 *  Allocate memory to hold multicast mac addresses added.
-	 *  Used to restore them during reset recovery
-	 */
-	bp->mcast_addr_list = rte_zmalloc("bnxt_mcast_addr_tbl",
-					  sizeof(struct rte_ether_addr) *
-					  BNXT_MAX_MC_ADDRS, 0);
-	if (bp->mcast_addr_list == NULL) {
-		PMD_DRV_LOG_LINE(ERR, "Failed to allocate multicast addr table");
-		return -ENOMEM;
-	}
-	bp->mc_list_dma_addr = rte_malloc_virt2iova(bp->mcast_addr_list);
-	if (bp->mc_list_dma_addr == RTE_BAD_IOVA) {
-		PMD_DRV_LOG_LINE(ERR, "Fail to map mcast_addr_list to physical memory");
-		return -ENOMEM;
-	}
 
 	return rc;
 }
@@ -5503,7 +4410,7 @@ static int bnxt_restore_dflt_mac(struct bnxt *bp)
 	/* Restore the old MAC configured */
 	rc = bnxt_hwrm_set_mac(bp);
 	if (rc)
-		PMD_DRV_LOG_LINE(ERR, "Failed to restore MAC address");
+		PMD_DRV_LOG(ERR, "Failed to restore MAC address\n");
 
 	return rc;
 }
@@ -5521,6 +4428,150 @@ static void bnxt_config_vf_req_fwd(struct bnxt *bp)
 	BNXT_HWRM_CMD_TO_FORWARD(HWRM_FUNC_VF_CFG);
 	BNXT_HWRM_CMD_TO_FORWARD(HWRM_CFA_L2_FILTER_ALLOC);
 	BNXT_HWRM_CMD_TO_FORWARD(HWRM_OEM_CMD);
+}
+
+uint16_t
+bnxt_get_svif(uint16_t port_id, bool func_svif,
+	      enum bnxt_ulp_intf_type type)
+{
+	struct rte_eth_dev *eth_dev;
+	struct bnxt *bp;
+
+	eth_dev = &rte_eth_devices[port_id];
+	if (BNXT_ETH_DEV_IS_REPRESENTOR(eth_dev)) {
+		struct bnxt_representor *vfr = eth_dev->data->dev_private;
+		if (!vfr)
+			return 0;
+
+		if (type == BNXT_ULP_INTF_TYPE_VF_REP)
+			return vfr->svif;
+
+		eth_dev = vfr->parent_dev;
+	}
+
+	bp = eth_dev->data->dev_private;
+
+	return func_svif ? bp->func_svif : bp->port_svif;
+}
+
+uint16_t
+bnxt_get_vnic_id(uint16_t port, enum bnxt_ulp_intf_type type)
+{
+	struct rte_eth_dev *eth_dev;
+	struct bnxt_vnic_info *vnic;
+	struct bnxt *bp;
+
+	eth_dev = &rte_eth_devices[port];
+	if (BNXT_ETH_DEV_IS_REPRESENTOR(eth_dev)) {
+		struct bnxt_representor *vfr = eth_dev->data->dev_private;
+		if (!vfr)
+			return 0;
+
+		if (type == BNXT_ULP_INTF_TYPE_VF_REP)
+			return vfr->dflt_vnic_id;
+
+		eth_dev = vfr->parent_dev;
+	}
+
+	bp = eth_dev->data->dev_private;
+
+	vnic = BNXT_GET_DEFAULT_VNIC(bp);
+
+	return vnic->fw_vnic_id;
+}
+
+uint16_t
+bnxt_get_fw_func_id(uint16_t port, enum bnxt_ulp_intf_type type)
+{
+	struct rte_eth_dev *eth_dev;
+	struct bnxt *bp;
+
+	eth_dev = &rte_eth_devices[port];
+	if (BNXT_ETH_DEV_IS_REPRESENTOR(eth_dev)) {
+		struct bnxt_representor *vfr = eth_dev->data->dev_private;
+		if (!vfr)
+			return 0;
+
+		if (type == BNXT_ULP_INTF_TYPE_VF_REP)
+			return vfr->fw_fid;
+
+		eth_dev = vfr->parent_dev;
+	}
+
+	bp = eth_dev->data->dev_private;
+
+	return bp->fw_fid;
+}
+
+enum bnxt_ulp_intf_type
+bnxt_get_interface_type(uint16_t port)
+{
+	struct rte_eth_dev *eth_dev;
+	struct bnxt *bp;
+
+	eth_dev = &rte_eth_devices[port];
+	if (BNXT_ETH_DEV_IS_REPRESENTOR(eth_dev))
+		return BNXT_ULP_INTF_TYPE_VF_REP;
+
+	bp = eth_dev->data->dev_private;
+	if (BNXT_PF(bp))
+		return BNXT_ULP_INTF_TYPE_PF;
+	else if (BNXT_VF_IS_TRUSTED(bp))
+		return BNXT_ULP_INTF_TYPE_TRUSTED_VF;
+	else if (BNXT_VF(bp))
+		return BNXT_ULP_INTF_TYPE_VF;
+
+	return BNXT_ULP_INTF_TYPE_INVALID;
+}
+
+uint16_t
+bnxt_get_phy_port_id(uint16_t port_id)
+{
+	struct bnxt_representor *vfr;
+	struct rte_eth_dev *eth_dev;
+	struct bnxt *bp;
+
+	eth_dev = &rte_eth_devices[port_id];
+	if (BNXT_ETH_DEV_IS_REPRESENTOR(eth_dev)) {
+		vfr = eth_dev->data->dev_private;
+		if (!vfr)
+			return 0;
+
+		eth_dev = vfr->parent_dev;
+	}
+
+	bp = eth_dev->data->dev_private;
+
+	return BNXT_PF(bp) ? bp->pf->port_id : bp->parent->port_id;
+}
+
+uint16_t
+bnxt_get_parif(uint16_t port_id, enum bnxt_ulp_intf_type type)
+{
+	struct rte_eth_dev *eth_dev;
+	struct bnxt *bp;
+
+	eth_dev = &rte_eth_devices[port_id];
+	if (BNXT_ETH_DEV_IS_REPRESENTOR(eth_dev)) {
+		struct bnxt_representor *vfr = eth_dev->data->dev_private;
+		if (!vfr)
+			return 0;
+
+		if (type == BNXT_ULP_INTF_TYPE_VF_REP)
+			return vfr->fw_fid - 1;
+
+		eth_dev = vfr->parent_dev;
+	}
+
+	bp = eth_dev->data->dev_private;
+
+	return BNXT_PF(bp) ? bp->fw_fid - 1 : bp->parent->fid - 1;
+}
+
+uint16_t
+bnxt_get_vport(uint16_t port_id)
+{
+	return (1 << bnxt_get_phy_port_id(port_id));
 }
 
 static void bnxt_alloc_error_recovery_info(struct bnxt *bp)
@@ -5554,7 +4605,7 @@ static void bnxt_check_fw_status(struct bnxt *bp)
 
 	fw_status = bnxt_read_fw_status_reg(bp, BNXT_FW_STATUS_REG);
 	if (fw_status != BNXT_FW_STATUS_HEALTHY)
-		PMD_DRV_LOG_LINE(ERR, "Firmware not responding, status: %#x",
+		PMD_DRV_LOG(ERR, "Firmware not responding, status: %#x\n",
 			    fw_status);
 }
 
@@ -5606,14 +4657,9 @@ static int bnxt_map_hcomm_fw_status_reg(struct bnxt *bp)
 	return 0;
 }
 
-/* This function gets the FW version along with the
- * capabilities(MAX and current) of the function, vnic,
- * error recovery, phy and other chip related info
- */
-static int bnxt_get_config(struct bnxt *bp)
+static int bnxt_init_fw(struct bnxt *bp)
 {
 	uint16_t mtu;
-	int timeout;
 	int rc = 0;
 
 	bp->fw_cap = 0;
@@ -5622,17 +4668,8 @@ static int bnxt_get_config(struct bnxt *bp)
 	if (rc)
 		return rc;
 
-	timeout = BNXT_CHIP_P7(bp) ?
-		  PCI_FUNC_RESET_WAIT_TIMEOUT :
-		  DFLT_HWRM_CMD_TIMEOUT;
-try_again:
-	rc = bnxt_hwrm_ver_get(bp, timeout);
+	rc = bnxt_hwrm_ver_get(bp, DFLT_HWRM_CMD_TIMEOUT);
 	if (rc) {
-		if (rc == -ETIMEDOUT && timeout == PCI_FUNC_RESET_WAIT_TIMEOUT) {
-			bp->flags &= ~BNXT_FLAG_FW_TIMEDOUT;
-			timeout = DFLT_HWRM_CMD_TIMEOUT;
-			goto try_again;
-		}
 		bnxt_check_fw_status(bp);
 		return rc;
 	}
@@ -5681,44 +4718,29 @@ try_again:
 static int
 bnxt_init_locks(struct bnxt *bp)
 {
-	rte_thread_mutex_init_shared(&bp->flow_lock);
-	rte_thread_mutex_init_shared(&bp->def_cp_lock);
-	rte_thread_mutex_init_shared(&bp->health_check_lock);
-	rte_thread_mutex_init_shared(&bp->err_recovery_lock);
+	int err;
 
-	return 0;
-}
-
-/* This should be called after we have queried trusted VF cap */
-static int bnxt_alloc_switch_domain(struct bnxt *bp)
-{
-	int rc = 0;
-
-	if (BNXT_PF(bp) || BNXT_VF_IS_TRUSTED(bp)) {
-		rc = rte_eth_switch_domain_alloc(&bp->switch_domain_id);
-		if (rc)
-			PMD_DRV_LOG_LINE(ERR,
-				    "Failed to alloc switch domain: %d", rc);
-		else
-			PMD_DRV_LOG_LINE(INFO,
-				    "Switch domain allocated %d",
-				    bp->switch_domain_id);
+	err = pthread_mutex_init(&bp->flow_lock, NULL);
+	if (err) {
+		PMD_DRV_LOG(ERR, "Unable to initialize flow_lock\n");
+		return err;
 	}
 
-	return rc;
+	err = pthread_mutex_init(&bp->def_cp_lock, NULL);
+	if (err)
+		PMD_DRV_LOG(ERR, "Unable to initialize def_cp_lock\n");
+
+	err = pthread_mutex_init(&bp->health_check_lock, NULL);
+	if (err)
+		PMD_DRV_LOG(ERR, "Unable to initialize health_check_lock\n");
+	return err;
 }
 
 static int bnxt_init_resources(struct bnxt *bp, bool reconfig_dev)
 {
 	int rc = 0;
 
-	if (reconfig_dev) {
-		rc = bnxt_get_config(bp);
-		if (rc)
-			return rc;
-	}
-
-	rc = bnxt_alloc_switch_domain(bp);
+	rc = bnxt_init_fw(bp);
 	if (rc)
 		return rc;
 
@@ -5736,7 +4758,7 @@ static int bnxt_init_resources(struct bnxt *bp, bool reconfig_dev)
 
 	rc = bnxt_hwrm_func_driver_register(bp);
 	if (rc) {
-		PMD_DRV_LOG_LINE(ERR, "Failed to register driver");
+		PMD_DRV_LOG(ERR, "Failed to register driver");
 		return -EBUSY;
 	}
 
@@ -5744,26 +4766,16 @@ static int bnxt_init_resources(struct bnxt *bp, bool reconfig_dev)
 		if (bp->pdev->max_vfs) {
 			rc = bnxt_hwrm_allocate_vfs(bp, bp->pdev->max_vfs);
 			if (rc) {
-				PMD_DRV_LOG_LINE(ERR, "Failed to allocate VFs");
+				PMD_DRV_LOG(ERR, "Failed to allocate VFs\n");
 				return rc;
 			}
 		} else {
 			rc = bnxt_hwrm_allocate_pf_only(bp);
 			if (rc) {
-				PMD_DRV_LOG_LINE(ERR,
+				PMD_DRV_LOG(ERR,
 					    "Failed to allocate PF resources");
 				return rc;
 			}
-		}
-	}
-
-	if (!reconfig_dev) {
-		bp->rss_conf.rss_key = rte_zmalloc("bnxt_rss_key",
-						   HW_HASH_KEY_SIZE, 0);
-		if (bp->rss_conf.rss_key == NULL) {
-			PMD_DRV_LOG_LINE(ERR, "port %u cannot allocate RSS hash key memory",
-				    bp->eth_dev->data->port_id);
-			return -ENOMEM;
 		}
 	}
 
@@ -5781,8 +4793,51 @@ static int bnxt_init_resources(struct bnxt *bp, bool reconfig_dev)
 
 	rc = bnxt_init_ctx_mem(bp);
 	if (rc) {
-		PMD_DRV_LOG_LINE(ERR, "Failed to init adv_flow_counters");
+		PMD_DRV_LOG(ERR, "Failed to init adv_flow_counters\n");
 		return rc;
+	}
+
+	rc = bnxt_init_locks(bp);
+	if (rc)
+		return rc;
+
+	return 0;
+}
+
+static int
+bnxt_parse_devarg_truflow(__rte_unused const char *key,
+			  const char *value, void *opaque_arg)
+{
+	struct bnxt *bp = opaque_arg;
+	unsigned long truflow;
+	char *end = NULL;
+
+	if (!value || !opaque_arg) {
+		PMD_DRV_LOG(ERR,
+			    "Invalid parameter passed to truflow devargs.\n");
+		return -EINVAL;
+	}
+
+	truflow = strtoul(value, &end, 10);
+	if (end == NULL || *end != '\0' ||
+	    (truflow == ULONG_MAX && errno == ERANGE)) {
+		PMD_DRV_LOG(ERR,
+			    "Invalid parameter passed to truflow devargs.\n");
+		return -EINVAL;
+	}
+
+	if (BNXT_DEVARG_TRUFLOW_INVALID(truflow)) {
+		PMD_DRV_LOG(ERR,
+			    "Invalid value passed to truflow devargs.\n");
+		return -EINVAL;
+	}
+
+	if (truflow) {
+		bp->flags |= BNXT_FLAG_TRUFLOW_EN;
+		PMD_DRV_LOG(INFO, "Host-based truflow feature enabled.\n");
+	} else {
+		bp->flags &= ~BNXT_FLAG_TRUFLOW_EN;
+		PMD_DRV_LOG(INFO, "Host-based truflow feature disabled.\n");
 	}
 
 	return 0;
@@ -5797,28 +4852,28 @@ bnxt_parse_devarg_flow_xstat(__rte_unused const char *key,
 	char *end = NULL;
 
 	if (!value || !opaque_arg) {
-		PMD_DRV_LOG_LINE(ERR,
-			    "Invalid parameter passed to flow_xstat devarg.");
+		PMD_DRV_LOG(ERR,
+			    "Invalid parameter passed to flow_xstat devarg.\n");
 		return -EINVAL;
 	}
 
 	flow_xstat = strtoul(value, &end, 10);
 	if (end == NULL || *end != '\0' ||
 	    (flow_xstat == ULONG_MAX && errno == ERANGE)) {
-		PMD_DRV_LOG_LINE(ERR,
-			    "Invalid parameter passed to flow_xstat devarg.");
+		PMD_DRV_LOG(ERR,
+			    "Invalid parameter passed to flow_xstat devarg.\n");
 		return -EINVAL;
 	}
 
 	if (BNXT_DEVARG_FLOW_XSTAT_INVALID(flow_xstat)) {
-		PMD_DRV_LOG_LINE(ERR,
-			    "Invalid value passed to flow_xstat devarg.");
+		PMD_DRV_LOG(ERR,
+			    "Invalid value passed to flow_xstat devarg.\n");
 		return -EINVAL;
 	}
 
 	bp->flags |= BNXT_FLAG_FLOW_XSTATS_EN;
 	if (BNXT_FLOW_XSTATS_EN(bp))
-		PMD_DRV_LOG_LINE(INFO, "flow_xstat feature enabled.");
+		PMD_DRV_LOG(INFO, "flow_xstat feature enabled.\n");
 
 	return 0;
 }
@@ -5832,169 +4887,29 @@ bnxt_parse_devarg_max_num_kflows(__rte_unused const char *key,
 	char *end = NULL;
 
 	if (!value || !opaque_arg) {
-		PMD_DRV_LOG_LINE(ERR,
-			"Invalid parameter passed to max_num_kflows devarg.");
+		PMD_DRV_LOG(ERR,
+			"Invalid parameter passed to max_num_kflows devarg.\n");
 		return -EINVAL;
 	}
 
 	max_num_kflows = strtoul(value, &end, 10);
 	if (end == NULL || *end != '\0' ||
 		(max_num_kflows == ULONG_MAX && errno == ERANGE)) {
-		PMD_DRV_LOG_LINE(ERR,
-			"Invalid parameter passed to max_num_kflows devarg.");
+		PMD_DRV_LOG(ERR,
+			"Invalid parameter passed to max_num_kflows devarg.\n");
 		return -EINVAL;
 	}
 
 	if (bnxt_devarg_max_num_kflow_invalid(max_num_kflows)) {
-		PMD_DRV_LOG_LINE(ERR,
-			"Invalid value passed to max_num_kflows devarg.");
+		PMD_DRV_LOG(ERR,
+			"Invalid value passed to max_num_kflows devarg.\n");
 		return -EINVAL;
 	}
 
 	bp->max_num_kflows = max_num_kflows;
 	if (bp->max_num_kflows)
-		PMD_DRV_LOG_LINE(INFO, "max_num_kflows set as %ldK.",
+		PMD_DRV_LOG(INFO, "max_num_kflows set as %ldK.\n",
 				max_num_kflows);
-
-	return 0;
-}
-
-static int
-bnxt_parse_devarg_cqe_mode(__rte_unused const char *key,
-			   const char *value, void *opaque_arg)
-{
-	struct bnxt *bp = opaque_arg;
-	unsigned long cqe_mode;
-	char *end = NULL;
-
-	if (!value || !opaque_arg) {
-		PMD_DRV_LOG_LINE(ERR,
-			    "Invalid parameter passed to cqe-mode "
-			    "devargs.");
-		return -EINVAL;
-	}
-
-	cqe_mode = strtoul(value, &end, 10);
-	if (end == NULL || *end != '\0' ||
-	    (cqe_mode == ULONG_MAX && errno == ERANGE)) {
-		PMD_DRV_LOG_LINE(ERR,
-			    "Invalid parameter passed to cqe-mode "
-			    "devargs.");
-		return -EINVAL;
-	}
-
-	if (BNXT_DEVARG_CQE_MODE_INVALID(cqe_mode)) {
-		PMD_DRV_LOG_LINE(ERR, "Invalid cqe-mode(%d) devargs.",
-			    (uint16_t)cqe_mode);
-		return -EINVAL;
-	}
-
-	if (cqe_mode == 1)
-		bp->flags2 |= BNXT_FLAGS2_COMPRESSED_RX_CQE;
-	PMD_DRV_LOG_LINE(INFO, "cqe-mode=%d feature enabled.", (uint8_t)cqe_mode);
-
-	return 0;
-}
-
-static int
-bnxt_parse_devarg_app_id(__rte_unused const char *key,
-				 const char *value, void *opaque_arg)
-{
-	struct bnxt *bp = opaque_arg;
-	unsigned long app_id;
-	char *end = NULL;
-
-	if (!value || !opaque_arg) {
-		PMD_DRV_LOG_LINE(ERR,
-			    "Invalid parameter passed to app-id "
-			    "devargs.");
-		return -EINVAL;
-	}
-
-	app_id = strtoul(value, &end, 10);
-	if (end == NULL || *end != '\0' ||
-	    (app_id == ULONG_MAX && errno == ERANGE)) {
-		PMD_DRV_LOG_LINE(ERR,
-			    "Invalid parameter passed to app_id "
-			    "devargs.");
-		return -EINVAL;
-	}
-
-	if (BNXT_DEVARG_APP_ID_INVALID(app_id)) {
-		PMD_DRV_LOG_LINE(ERR, "Invalid app-id(%d) devargs.",
-			    (uint16_t)app_id);
-		return -EINVAL;
-	}
-
-	bp->app_id = app_id;
-	PMD_DRV_LOG_LINE(INFO, "app-id=%d feature enabled.", (uint16_t)app_id);
-
-	return 0;
-}
-
-static int
-bnxt_parse_devarg_mpc(__rte_unused const char *key,
-		      const char *value, __rte_unused void *opaque_arg)
-{
-	char *end = NULL;
-
-	if (!value || !opaque_arg) {
-		PMD_DRV_LOG_LINE(ERR,
-				 "Invalid parameter passed to app-id "
-				 "devargs");
-		return -EINVAL;
-	}
-
-	mpc = strtoul(value, &end, 10);
-	if (end == NULL || *end != '\0' ||
-	    (mpc == ULONG_MAX && errno == ERANGE)) {
-		PMD_DRV_LOG_LINE(ERR, "Invalid parameter passed to mpc "
-				 "devargs");
-		return -EINVAL;
-	}
-
-	if (BNXT_DEVARG_MPC_INVALID(mpc)) {
-		PMD_DRV_LOG_LINE(ERR, "Invalid mpc(%d) devargs",
-				 (uint16_t)mpc);
-		return -EINVAL;
-	}
-
-	PMD_DRV_LOG_LINE(INFO, "MPC%d feature enabled", (uint16_t)mpc);
-	return 0;
-}
-
-static int
-bnxt_parse_devarg_ieee_1588(__rte_unused const char *key,
-			    const char *value, void *opaque_arg)
-{
-	struct bnxt *bp = opaque_arg;
-	unsigned long ieee_1588;
-	char *end = NULL;
-
-	if (!value || !opaque_arg) {
-		PMD_DRV_LOG_LINE(ERR,
-			    "Invalid parameter passed to ieee-1588 "
-			    "devargs.");
-		return -EINVAL;
-	}
-
-	ieee_1588 = strtoul(value, &end, 10);
-	if (end == NULL || *end != '\0' ||
-	    (ieee_1588 == ULONG_MAX && errno == ERANGE)) {
-		PMD_DRV_LOG_LINE(ERR,
-			    "Invalid parameter passed to ieee_1588 "
-			    "devargs.");
-		return -EINVAL;
-	}
-
-	if (BNXT_DEVARG_IEEE_1588_INVALID(ieee_1588)) {
-		PMD_DRV_LOG_LINE(ERR, "Invalid ieee-1588(%d) devargs.",
-			    (uint16_t)ieee_1588);
-		return -EINVAL;
-	}
-
-	bp->ieee_1588 = ieee_1588;
-	PMD_DRV_LOG_LINE(INFO, "ieee-1588=%d feature enabled.", (uint16_t)ieee_1588);
 
 	return 0;
 }
@@ -6008,30 +4923,30 @@ bnxt_parse_devarg_rep_is_pf(__rte_unused const char *key,
 	char *end = NULL;
 
 	if (!value || !opaque_arg) {
-		PMD_DRV_LOG_LINE(ERR,
-			    "Invalid parameter passed to rep_is_pf devargs.");
+		PMD_DRV_LOG(ERR,
+			    "Invalid parameter passed to rep_is_pf devargs.\n");
 		return -EINVAL;
 	}
 
 	rep_is_pf = strtoul(value, &end, 10);
 	if (end == NULL || *end != '\0' ||
 	    (rep_is_pf == ULONG_MAX && errno == ERANGE)) {
-		PMD_DRV_LOG_LINE(ERR,
-			    "Invalid parameter passed to rep_is_pf devargs.");
+		PMD_DRV_LOG(ERR,
+			    "Invalid parameter passed to rep_is_pf devargs.\n");
 		return -EINVAL;
 	}
 
 	if (BNXT_DEVARG_REP_IS_PF_INVALID(rep_is_pf)) {
-		PMD_DRV_LOG_LINE(ERR,
-			    "Invalid value passed to rep_is_pf devargs.");
+		PMD_DRV_LOG(ERR,
+			    "Invalid value passed to rep_is_pf devargs.\n");
 		return -EINVAL;
 	}
 
 	vfr_bp->flags |= rep_is_pf;
 	if (BNXT_REP_PF(vfr_bp))
-		PMD_DRV_LOG_LINE(INFO, "PF representor");
+		PMD_DRV_LOG(INFO, "PF representor\n");
 	else
-		PMD_DRV_LOG_LINE(INFO, "VF representor");
+		PMD_DRV_LOG(INFO, "VF representor\n");
 
 	return 0;
 }
@@ -6045,31 +4960,31 @@ bnxt_parse_devarg_rep_based_pf(__rte_unused const char *key,
 	char *end = NULL;
 
 	if (!value || !opaque_arg) {
-		PMD_DRV_LOG_LINE(ERR,
+		PMD_DRV_LOG(ERR,
 			    "Invalid parameter passed to rep_based_pf "
-			    "devargs.");
+			    "devargs.\n");
 		return -EINVAL;
 	}
 
 	rep_based_pf = strtoul(value, &end, 10);
 	if (end == NULL || *end != '\0' ||
 	    (rep_based_pf == ULONG_MAX && errno == ERANGE)) {
-		PMD_DRV_LOG_LINE(ERR,
+		PMD_DRV_LOG(ERR,
 			    "Invalid parameter passed to rep_based_pf "
-			    "devargs.");
+			    "devargs.\n");
 		return -EINVAL;
 	}
 
 	if (BNXT_DEVARG_REP_BASED_PF_INVALID(rep_based_pf)) {
-		PMD_DRV_LOG_LINE(ERR,
-			    "Invalid value passed to rep_based_pf devargs.");
+		PMD_DRV_LOG(ERR,
+			    "Invalid value passed to rep_based_pf devargs.\n");
 		return -EINVAL;
 	}
 
 	vfr_bp->rep_based_pf = rep_based_pf;
 	vfr_bp->flags |= BNXT_REP_BASED_PF_VALID;
 
-	PMD_DRV_LOG_LINE(INFO, "rep-based-pf = %d", vfr_bp->rep_based_pf);
+	PMD_DRV_LOG(INFO, "rep-based-pf = %d\n", vfr_bp->rep_based_pf);
 
 	return 0;
 }
@@ -6083,30 +4998,30 @@ bnxt_parse_devarg_rep_q_r2f(__rte_unused const char *key,
 	char *end = NULL;
 
 	if (!value || !opaque_arg) {
-		PMD_DRV_LOG_LINE(ERR,
+		PMD_DRV_LOG(ERR,
 			    "Invalid parameter passed to rep_q_r2f "
-			    "devargs.");
+			    "devargs.\n");
 		return -EINVAL;
 	}
 
 	rep_q_r2f = strtoul(value, &end, 10);
 	if (end == NULL || *end != '\0' ||
 	    (rep_q_r2f == ULONG_MAX && errno == ERANGE)) {
-		PMD_DRV_LOG_LINE(ERR,
+		PMD_DRV_LOG(ERR,
 			    "Invalid parameter passed to rep_q_r2f "
-			    "devargs.");
+			    "devargs.\n");
 		return -EINVAL;
 	}
 
 	if (BNXT_DEVARG_REP_Q_R2F_INVALID(rep_q_r2f)) {
-		PMD_DRV_LOG_LINE(ERR,
-			    "Invalid value passed to rep_q_r2f devargs.");
+		PMD_DRV_LOG(ERR,
+			    "Invalid value passed to rep_q_r2f devargs.\n");
 		return -EINVAL;
 	}
 
 	vfr_bp->rep_q_r2f = rep_q_r2f;
 	vfr_bp->flags |= BNXT_REP_Q_R2F_VALID;
-	PMD_DRV_LOG_LINE(INFO, "rep-q-r2f = %d", vfr_bp->rep_q_r2f);
+	PMD_DRV_LOG(INFO, "rep-q-r2f = %d\n", vfr_bp->rep_q_r2f);
 
 	return 0;
 }
@@ -6120,30 +5035,30 @@ bnxt_parse_devarg_rep_q_f2r(__rte_unused const char *key,
 	char *end = NULL;
 
 	if (!value || !opaque_arg) {
-		PMD_DRV_LOG_LINE(ERR,
+		PMD_DRV_LOG(ERR,
 			    "Invalid parameter passed to rep_q_f2r "
-			    "devargs.");
+			    "devargs.\n");
 		return -EINVAL;
 	}
 
 	rep_q_f2r = strtoul(value, &end, 10);
 	if (end == NULL || *end != '\0' ||
 	    (rep_q_f2r == ULONG_MAX && errno == ERANGE)) {
-		PMD_DRV_LOG_LINE(ERR,
+		PMD_DRV_LOG(ERR,
 			    "Invalid parameter passed to rep_q_f2r "
-			    "devargs.");
+			    "devargs.\n");
 		return -EINVAL;
 	}
 
 	if (BNXT_DEVARG_REP_Q_F2R_INVALID(rep_q_f2r)) {
-		PMD_DRV_LOG_LINE(ERR,
-			    "Invalid value passed to rep_q_f2r devargs.");
+		PMD_DRV_LOG(ERR,
+			    "Invalid value passed to rep_q_f2r devargs.\n");
 		return -EINVAL;
 	}
 
 	vfr_bp->rep_q_f2r = rep_q_f2r;
 	vfr_bp->flags |= BNXT_REP_Q_F2R_VALID;
-	PMD_DRV_LOG_LINE(INFO, "rep-q-f2r = %d", vfr_bp->rep_q_f2r);
+	PMD_DRV_LOG(INFO, "rep-q-f2r = %d\n", vfr_bp->rep_q_f2r);
 
 	return 0;
 }
@@ -6157,30 +5072,30 @@ bnxt_parse_devarg_rep_fc_r2f(__rte_unused const char *key,
 	char *end = NULL;
 
 	if (!value || !opaque_arg) {
-		PMD_DRV_LOG_LINE(ERR,
+		PMD_DRV_LOG(ERR,
 			    "Invalid parameter passed to rep_fc_r2f "
-			    "devargs.");
+			    "devargs.\n");
 		return -EINVAL;
 	}
 
 	rep_fc_r2f = strtoul(value, &end, 10);
 	if (end == NULL || *end != '\0' ||
 	    (rep_fc_r2f == ULONG_MAX && errno == ERANGE)) {
-		PMD_DRV_LOG_LINE(ERR,
+		PMD_DRV_LOG(ERR,
 			    "Invalid parameter passed to rep_fc_r2f "
-			    "devargs.");
+			    "devargs.\n");
 		return -EINVAL;
 	}
 
 	if (BNXT_DEVARG_REP_FC_R2F_INVALID(rep_fc_r2f)) {
-		PMD_DRV_LOG_LINE(ERR,
-			    "Invalid value passed to rep_fc_r2f devargs.");
+		PMD_DRV_LOG(ERR,
+			    "Invalid value passed to rep_fc_r2f devargs.\n");
 		return -EINVAL;
 	}
 
 	vfr_bp->flags |= BNXT_REP_FC_R2F_VALID;
 	vfr_bp->rep_fc_r2f = rep_fc_r2f;
-	PMD_DRV_LOG_LINE(INFO, "rep-fc-r2f = %lu", rep_fc_r2f);
+	PMD_DRV_LOG(INFO, "rep-fc-r2f = %lu\n", rep_fc_r2f);
 
 	return 0;
 }
@@ -6194,179 +5109,83 @@ bnxt_parse_devarg_rep_fc_f2r(__rte_unused const char *key,
 	char *end = NULL;
 
 	if (!value || !opaque_arg) {
-		PMD_DRV_LOG_LINE(ERR,
+		PMD_DRV_LOG(ERR,
 			    "Invalid parameter passed to rep_fc_f2r "
-			    "devargs.");
+			    "devargs.\n");
 		return -EINVAL;
 	}
 
 	rep_fc_f2r = strtoul(value, &end, 10);
 	if (end == NULL || *end != '\0' ||
 	    (rep_fc_f2r == ULONG_MAX && errno == ERANGE)) {
-		PMD_DRV_LOG_LINE(ERR,
+		PMD_DRV_LOG(ERR,
 			    "Invalid parameter passed to rep_fc_f2r "
-			    "devargs.");
+			    "devargs.\n");
 		return -EINVAL;
 	}
 
 	if (BNXT_DEVARG_REP_FC_F2R_INVALID(rep_fc_f2r)) {
-		PMD_DRV_LOG_LINE(ERR,
-			    "Invalid value passed to rep_fc_f2r devargs.");
+		PMD_DRV_LOG(ERR,
+			    "Invalid value passed to rep_fc_f2r devargs.\n");
 		return -EINVAL;
 	}
 
 	vfr_bp->flags |= BNXT_REP_FC_F2R_VALID;
 	vfr_bp->rep_fc_f2r = rep_fc_f2r;
-	PMD_DRV_LOG_LINE(INFO, "rep-fc-f2r = %lu", rep_fc_f2r);
+	PMD_DRV_LOG(INFO, "rep-fc-f2r = %lu\n", rep_fc_f2r);
 
 	return 0;
 }
 
-static int
+static void
 bnxt_parse_dev_args(struct bnxt *bp, struct rte_devargs *devargs)
 {
 	struct rte_kvargs *kvlist;
-	int ret = 0;
 
 	if (devargs == NULL)
-		return 0;
+		return;
 
 	kvlist = rte_kvargs_parse(devargs->args, bnxt_dev_args);
 	if (kvlist == NULL)
-		return -EINVAL;
+		return;
+
+	/*
+	 * Handler for "truflow" devarg.
+	 * Invoked as for ex: "-a 0000:00:0d.0,host-based-truflow=1"
+	 */
+	rte_kvargs_process(kvlist, BNXT_DEVARG_TRUFLOW,
+			   bnxt_parse_devarg_truflow, bp);
 
 	/*
 	 * Handler for "flow_xstat" devarg.
 	 * Invoked as for ex: "-a 0000:00:0d.0,flow_xstat=1"
 	 */
-	ret = rte_kvargs_process(kvlist, BNXT_DEVARG_FLOW_XSTAT,
-				 bnxt_parse_devarg_flow_xstat, bp);
-	if (ret)
-		goto err;
+	rte_kvargs_process(kvlist, BNXT_DEVARG_FLOW_XSTAT,
+			   bnxt_parse_devarg_flow_xstat, bp);
 
 	/*
 	 * Handler for "max_num_kflows" devarg.
 	 * Invoked as for ex: "-a 000:00:0d.0,max_num_kflows=32"
 	 */
-	ret = rte_kvargs_process(kvlist, BNXT_DEVARG_MAX_NUM_KFLOWS,
-				 bnxt_parse_devarg_max_num_kflows, bp);
-	if (ret)
-		goto err;
-
-err:
-	/*
-	 * Handler for "app-id" devarg.
-	 * Invoked as for ex: "-a 000:00:0d.0,app-id=1"
-	 */
-	rte_kvargs_process(kvlist, BNXT_DEVARG_APP_ID,
-			   bnxt_parse_devarg_app_id, bp);
-
-	/*
-	 * Handler for "ieee-1588" devarg.
-	 * Invoked as for ex: "-a 000:00:0d.0,ieee-1588=1"
-	 */
-	rte_kvargs_process(kvlist, BNXT_DEVARG_IEEE_1588,
-			   bnxt_parse_devarg_ieee_1588, bp);
-
-	/*
-	 * Handler for "mpc" devarg.
-	 * Invoked as for ex: "-a 000:00:0d.0,mpc=1"
-	 */
-	rte_kvargs_process(kvlist, BNXT_DEVARG_MPC,
-			   bnxt_parse_devarg_mpc, bp);
-
-	/*
-	 * Handler for "cqe-mode" devarg.
-	 * Invoked as for ex: "-a 000:00:0d.0,cqe-mode=1"
-	 */
-	rte_kvargs_process(kvlist, BNXT_DEVARG_CQE_MODE,
-			   bnxt_parse_devarg_cqe_mode, bp);
+	rte_kvargs_process(kvlist, BNXT_DEVARG_MAX_NUM_KFLOWS,
+			   bnxt_parse_devarg_max_num_kflows, bp);
 
 	rte_kvargs_free(kvlist);
-	return ret;
 }
 
-/* Allocate and initialize various fields in bnxt struct that
- * need to be allocated/destroyed only once in the lifetime of the driver
- */
-static int bnxt_drv_init(struct rte_eth_dev *eth_dev)
+static int bnxt_alloc_switch_domain(struct bnxt *bp)
 {
-	struct rte_pci_device *pci_dev = RTE_ETH_DEV_TO_PCI(eth_dev);
-	struct bnxt *bp = eth_dev->data->dev_private;
 	int rc = 0;
 
-	bp->flags &= ~BNXT_FLAG_RX_VECTOR_PKT_MODE;
-
-	if (bnxt_vf_pciid(pci_dev->id.device_id))
-		bp->flags |= BNXT_FLAG_VF;
-
-	if (bnxt_p5_device(pci_dev->id.device_id))
-		bp->flags |= BNXT_FLAG_CHIP_P5;
-
-	if (bnxt_p7_device(pci_dev->id.device_id))
-		bp->flags |= BNXT_FLAG_CHIP_P7;
-
-	if (pci_dev->id.device_id == BROADCOM_DEV_ID_58802 ||
-	    pci_dev->id.device_id == BROADCOM_DEV_ID_58804 ||
-	    pci_dev->id.device_id == BROADCOM_DEV_ID_58808 ||
-	    pci_dev->id.device_id == BROADCOM_DEV_ID_58802_VF)
-		bp->flags |= BNXT_FLAG_STINGRAY;
-
-	rc = bnxt_map_pci_bars(eth_dev);
-	if (rc) {
-		PMD_DRV_LOG_LINE(ERR,
-			    "Failed to initialize board rc: %x", rc);
-		return rc;
-	}
-
-	rc = bnxt_alloc_pf_info(bp);
-	if (rc)
-		return rc;
-
-	rc = bnxt_alloc_link_info(bp);
-	if (rc)
-		return rc;
-
-	rc = bnxt_alloc_parent_info(bp);
-	if (rc)
-		return rc;
-
-	rc = bnxt_alloc_hwrm_resources(bp);
-	if (rc) {
-		PMD_DRV_LOG_LINE(ERR,
-			    "Failed to allocate response buffer rc: %x", rc);
-		return rc;
-	}
-	rc = bnxt_alloc_leds_info(bp);
-	if (rc)
-		return rc;
-
-	rc = bnxt_alloc_cos_queues(bp);
-	if (rc)
-		return rc;
-
-	rc = bnxt_init_locks(bp);
-	if (rc)
-		return rc;
-
-	rc = bnxt_get_config(bp);
-	if (rc)
-		return rc;
-
-	if (BNXT_TRUFLOW_EN(bp)) {
-		/* extra mbuf field is required to store CFA code from mark */
-		static const struct rte_mbuf_dynfield bnxt_cfa_code_dynfield_desc = {
-			.name = RTE_PMD_BNXT_CFA_CODE_DYNFIELD_NAME,
-			.size = sizeof(bnxt_cfa_code_dynfield_t),
-			.align = alignof(bnxt_cfa_code_dynfield_t),
-		};
-		bnxt_cfa_code_dynfield_offset =
-			rte_mbuf_dynfield_register(&bnxt_cfa_code_dynfield_desc);
-		if (bnxt_cfa_code_dynfield_offset < 0) {
-			PMD_DRV_LOG_LINE(ERR,
-			    "Failed to register mbuf field for TruFlow mark");
-			return -rte_errno;
-		}
+	if (BNXT_PF(bp) || BNXT_VF_IS_TRUSTED(bp)) {
+		rc = rte_eth_switch_domain_alloc(&bp->switch_domain_id);
+		if (rc)
+			PMD_DRV_LOG(ERR,
+				    "Failed to alloc switch domain: %d\n", rc);
+		else
+			PMD_DRV_LOG(INFO,
+				    "Switch domain allocated %d\n",
+				    bp->switch_domain_id);
 	}
 
 	return rc;
@@ -6381,7 +5200,7 @@ bnxt_dev_init(struct rte_eth_dev *eth_dev, void *params __rte_unused)
 	int rc;
 
 	if (version_printed++ == 0)
-		PMD_DRV_LOG_LINE(INFO, "%s", bnxt_version);
+		PMD_DRV_LOG(INFO, "%s\n", bnxt_version);
 
 	eth_dev->dev_ops = &bnxt_dev_ops;
 	eth_dev->rx_queue_count = bnxt_rx_queue_count_op;
@@ -6399,19 +5218,72 @@ bnxt_dev_init(struct rte_eth_dev *eth_dev, void *params __rte_unused)
 
 	rte_eth_copy_pci_info(eth_dev, pci_dev);
 	eth_dev->data->dev_flags |= RTE_ETH_DEV_AUTOFILL_QUEUE_XSTATS;
-	eth_dev->data->dev_flags |= RTE_ETH_DEV_INTR_LSC;
 
 	bp = eth_dev->data->dev_private;
 
-	/* set the default app id */
-	bp->app_id = bnxt_ulp_default_app_id_get();
-
 	/* Parse dev arguments passed on when starting the DPDK application. */
-	rc = bnxt_parse_dev_args(bp, pci_dev->device.devargs);
+	bnxt_parse_dev_args(bp, pci_dev->device.devargs);
+
+	bp->flags &= ~BNXT_FLAG_RX_VECTOR_PKT_MODE;
+
+	if (bnxt_vf_pciid(pci_dev->id.device_id))
+		bp->flags |= BNXT_FLAG_VF;
+
+	if (bnxt_thor_device(pci_dev->id.device_id))
+		bp->flags |= BNXT_FLAG_THOR_CHIP;
+
+	if (pci_dev->id.device_id == BROADCOM_DEV_ID_58802 ||
+	    pci_dev->id.device_id == BROADCOM_DEV_ID_58804 ||
+	    pci_dev->id.device_id == BROADCOM_DEV_ID_58808 ||
+	    pci_dev->id.device_id == BROADCOM_DEV_ID_58802_VF)
+		bp->flags |= BNXT_FLAG_STINGRAY;
+
+	if (BNXT_TRUFLOW_EN(bp)) {
+		/* extra mbuf field is required to store CFA code from mark */
+		static const struct rte_mbuf_dynfield bnxt_cfa_code_dynfield_desc = {
+			.name = RTE_PMD_BNXT_CFA_CODE_DYNFIELD_NAME,
+			.size = sizeof(bnxt_cfa_code_dynfield_t),
+			.align = __alignof__(bnxt_cfa_code_dynfield_t),
+		};
+		bnxt_cfa_code_dynfield_offset =
+			rte_mbuf_dynfield_register(&bnxt_cfa_code_dynfield_desc);
+		if (bnxt_cfa_code_dynfield_offset < 0) {
+			PMD_DRV_LOG(ERR,
+			    "Failed to register mbuf field for TruFlow mark\n");
+			return -rte_errno;
+		}
+	}
+
+	rc = bnxt_init_board(eth_dev);
+	if (rc) {
+		PMD_DRV_LOG(ERR,
+			    "Failed to initialize board rc: %x\n", rc);
+		return rc;
+	}
+
+	rc = bnxt_alloc_pf_info(bp);
 	if (rc)
 		goto error_free;
 
-	rc = bnxt_drv_init(eth_dev);
+	rc = bnxt_alloc_link_info(bp);
+	if (rc)
+		goto error_free;
+
+	rc = bnxt_alloc_parent_info(bp);
+	if (rc)
+		goto error_free;
+
+	rc = bnxt_alloc_hwrm_resources(bp);
+	if (rc) {
+		PMD_DRV_LOG(ERR,
+			    "Failed to allocate hwrm resource rc: %x\n", rc);
+		goto error_free;
+	}
+	rc = bnxt_alloc_leds_info(bp);
+	if (rc)
+		goto error_free;
+
+	rc = bnxt_alloc_cos_queues(bp);
 	if (rc)
 		goto error_free;
 
@@ -6423,9 +5295,10 @@ bnxt_dev_init(struct rte_eth_dev *eth_dev, void *params __rte_unused)
 	if (rc)
 		goto error_free;
 
-	PMD_DRV_LOG_LINE(INFO,
-		    "Found %s device at mem %" PRIX64 ", node addr %pM",
-		    DRV_MODULE_NAME,
+	bnxt_alloc_switch_domain(bp);
+
+	PMD_DRV_LOG(INFO,
+		    DRV_MODULE_NAME "found at mem %" PRIX64 ", node addr %pM\n",
 		    pci_dev->mem_resource[0].phys_addr,
 		    pci_dev->mem_resource[0].addr);
 
@@ -6442,7 +5315,8 @@ static void bnxt_free_ctx_mem_buf(struct bnxt_ctx_mem_buf_info *ctx)
 	if (!ctx)
 		return;
 
-	rte_free(ctx->va);
+	if (ctx->va)
+		rte_free(ctx->va);
 
 	ctx->va = NULL;
 	ctx->dma = RTE_BAD_IOVA;
@@ -6504,6 +5378,18 @@ bnxt_free_error_recovery_info(struct bnxt *bp)
 	bp->fw_cap &= ~BNXT_FW_CAP_ERROR_RECOVERY;
 }
 
+static void
+bnxt_uninit_locks(struct bnxt *bp)
+{
+	pthread_mutex_destroy(&bp->flow_lock);
+	pthread_mutex_destroy(&bp->def_cp_lock);
+	pthread_mutex_destroy(&bp->health_check_lock);
+	if (bp->rep_info) {
+		pthread_mutex_destroy(&bp->rep_info->vfr_lock);
+		pthread_mutex_destroy(&bp->rep_info->vfr_start_lock);
+	}
+}
+
 static int
 bnxt_uninit_resources(struct bnxt *bp, bool reconfig_dev)
 {
@@ -6513,27 +5399,21 @@ bnxt_uninit_resources(struct bnxt *bp, bool reconfig_dev)
 	bnxt_free_mem(bp, reconfig_dev);
 
 	bnxt_hwrm_func_buf_unrgtr(bp);
-	if (bp->pf != NULL) {
-		rte_free(bp->pf->vf_req_buf);
-		bp->pf->vf_req_buf = NULL;
-	}
+	rte_free(bp->pf->vf_req_buf);
 
-	rc = bnxt_hwrm_func_driver_unregister(bp);
+	rc = bnxt_hwrm_func_driver_unregister(bp, 0);
 	bp->flags &= ~BNXT_FLAG_REGISTERED;
 	bnxt_free_ctx_mem(bp);
 	if (!reconfig_dev) {
 		bnxt_free_hwrm_resources(bp);
 		bnxt_free_error_recovery_info(bp);
-		rte_free(bp->mcast_addr_list);
-		bp->mcast_addr_list = NULL;
-		rte_free(bp->rss_conf.rss_key);
-		bp->rss_conf.rss_key = NULL;
 	}
 
 	bnxt_uninit_ctx_mem(bp);
 
+	bnxt_uninit_locks(bp);
 	bnxt_free_flow_stats_info(bp);
-	bnxt_free_switch_domain(bp);
+	bnxt_free_rep_info(bp);
 	rte_free(bp->ptp_cfg);
 	bp->ptp_cfg = NULL;
 	return rc;
@@ -6545,7 +5425,7 @@ bnxt_dev_uninit(struct rte_eth_dev *eth_dev)
 	if (rte_eal_process_type() != RTE_PROC_PRIMARY)
 		return -EPERM;
 
-	PMD_DRV_LOG_LINE(DEBUG, "Calling Device uninit");
+	PMD_DRV_LOG(DEBUG, "Calling Device uninit\n");
 
 	if (eth_dev->state != RTE_ETH_DEV_UNUSED)
 		bnxt_dev_close_op(eth_dev);
@@ -6566,11 +5446,11 @@ static int bnxt_pci_remove_dev_with_reps(struct rte_eth_dev *eth_dev)
 		vf_rep_eth_dev = bp->rep_info[i].vfr_eth_dev;
 		if (!vf_rep_eth_dev)
 			continue;
-		PMD_DRV_LOG_LINE(DEBUG, "BNXT Port:%d VFR pci remove",
+		PMD_DRV_LOG(DEBUG, "BNXT Port:%d VFR pci remove\n",
 			    vf_rep_eth_dev->data->port_id);
 		rte_eth_dev_destroy(vf_rep_eth_dev, bnxt_representor_uninit);
 	}
-	PMD_DRV_LOG_LINE(DEBUG, "BNXT Port:%d pci remove",
+	PMD_DRV_LOG(DEBUG, "BNXT Port:%d pci remove\n",
 		    eth_dev->data->port_id);
 	ret = rte_eth_dev_destroy(eth_dev, bnxt_dev_uninit);
 
@@ -6587,23 +5467,23 @@ static void bnxt_free_rep_info(struct bnxt *bp)
 
 static int bnxt_init_rep_info(struct bnxt *bp)
 {
-	int i = 0;
+	int i = 0, rc;
 
 	if (bp->rep_info)
 		return 0;
 
 	bp->rep_info = rte_zmalloc("bnxt_rep_info",
-				   sizeof(bp->rep_info[0]) * BNXT_MAX_VF_REPS(bp),
+				   sizeof(bp->rep_info[0]) * BNXT_MAX_VF_REPS,
 				   0);
 	if (!bp->rep_info) {
-		PMD_DRV_LOG_LINE(ERR, "Failed to alloc memory for rep info");
+		PMD_DRV_LOG(ERR, "Failed to alloc memory for rep info\n");
 		return -ENOMEM;
 	}
 	bp->cfa_code_map = rte_zmalloc("bnxt_cfa_code_map",
 				       sizeof(*bp->cfa_code_map) *
 				       BNXT_MAX_CFA_CODE, 0);
 	if (!bp->cfa_code_map) {
-		PMD_DRV_LOG_LINE(ERR, "Failed to alloc memory for cfa_code_map");
+		PMD_DRV_LOG(ERR, "Failed to alloc memory for cfa_code_map\n");
 		bnxt_free_rep_info(bp);
 		return -ENOMEM;
 	}
@@ -6611,8 +5491,21 @@ static int bnxt_init_rep_info(struct bnxt *bp)
 	for (i = 0; i < BNXT_MAX_CFA_CODE; i++)
 		bp->cfa_code_map[i] = BNXT_VF_IDX_INVALID;
 
-	rte_thread_mutex_init_shared(&bp->rep_info->vfr_start_lock);
-	return 0;
+	rc = pthread_mutex_init(&bp->rep_info->vfr_lock, NULL);
+	if (rc) {
+		PMD_DRV_LOG(ERR, "Unable to initialize vfr_lock\n");
+		bnxt_free_rep_info(bp);
+		return rc;
+	}
+
+	rc = pthread_mutex_init(&bp->rep_info->vfr_start_lock, NULL);
+	if (rc) {
+		PMD_DRV_LOG(ERR, "Unable to initialize vfr_start_lock\n");
+		bnxt_free_rep_info(bp);
+		return rc;
+	}
+
+	return rc;
 }
 
 static int bnxt_rep_port_probe(struct rte_pci_device *pci_dev,
@@ -6622,37 +5515,30 @@ static int bnxt_rep_port_probe(struct rte_pci_device *pci_dev,
 {
 	struct rte_eth_dev *vf_rep_eth_dev;
 	char name[RTE_ETH_NAME_MAX_LEN];
-	struct bnxt *backing_bp = backing_eth_dev->data->dev_private;
-	uint16_t max_vf_reps = BNXT_MAX_VF_REPS(backing_bp);
-
+	struct bnxt *backing_bp;
 	uint16_t num_rep;
 	int i, ret = 0;
 	struct rte_kvargs *kvlist = NULL;
 
-	if (eth_da->type == RTE_ETH_REPRESENTOR_NONE)
-		return 0;
-	if (eth_da->type != RTE_ETH_REPRESENTOR_VF) {
-		PMD_DRV_LOG_LINE(ERR, "unsupported representor type %d",
-			    eth_da->type);
-		return -ENOTSUP;
-	}
 	num_rep = eth_da->nb_representor_ports;
-	if (num_rep > max_vf_reps) {
-		PMD_DRV_LOG_LINE(ERR, "nb_representor_ports = %d > %d MAX VF REPS",
-			    num_rep, max_vf_reps);
+	if (num_rep > BNXT_MAX_VF_REPS) {
+		PMD_DRV_LOG(ERR, "nb_representor_ports = %d > %d MAX VF REPS\n",
+			    num_rep, BNXT_MAX_VF_REPS);
 		return -EINVAL;
 	}
 
 	if (num_rep >= RTE_MAX_ETHPORTS) {
-		PMD_DRV_LOG_LINE(ERR,
-			    "nb_representor_ports = %d > %d MAX ETHPORTS",
+		PMD_DRV_LOG(ERR,
+			    "nb_representor_ports = %d > %d MAX ETHPORTS\n",
 			    num_rep, RTE_MAX_ETHPORTS);
 		return -EINVAL;
 	}
 
+	backing_bp = backing_eth_dev->data->dev_private;
+
 	if (!(BNXT_PF(backing_bp) || BNXT_VF_IS_TRUSTED(backing_bp))) {
-		PMD_DRV_LOG_LINE(ERR,
-			    "Not a PF or trusted VF. No Representor support");
+		PMD_DRV_LOG(ERR,
+			    "Not a PF or trusted VF. No Representor support\n");
 		/* Returning an error is not an option.
 		 * Applications are not handling this correctly
 		 */
@@ -6669,9 +5555,9 @@ static int bnxt_rep_port_probe(struct rte_pci_device *pci_dev,
 			.parent_dev = backing_eth_dev
 		};
 
-		if (representor.vf_id >= max_vf_reps) {
-			PMD_DRV_LOG_LINE(ERR, "VF-Rep id %d >= %d MAX VF ID",
-				    representor.vf_id, max_vf_reps);
+		if (representor.vf_id >= BNXT_MAX_VF_REPS) {
+			PMD_DRV_LOG(ERR, "VF-Rep id %d >= %d MAX VF ID\n",
+				    representor.vf_id, BNXT_MAX_VF_REPS);
 			continue;
 		}
 
@@ -6762,20 +5648,20 @@ static int bnxt_rep_port_probe(struct rte_pci_device *pci_dev,
 					 bnxt_representor_init,
 					 &representor);
 		if (ret) {
-			PMD_DRV_LOG_LINE(ERR, "failed to create bnxt vf "
+			PMD_DRV_LOG(ERR, "failed to create bnxt vf "
 				    "representor %s.", name);
 			goto err;
 		}
 
 		vf_rep_eth_dev = rte_eth_dev_allocated(name);
 		if (!vf_rep_eth_dev) {
-			PMD_DRV_LOG_LINE(ERR, "Failed to find the eth_dev"
+			PMD_DRV_LOG(ERR, "Failed to find the eth_dev"
 				    " for VF-Rep: %s.", name);
 			ret = -ENODEV;
 			goto err;
 		}
 
-		PMD_DRV_LOG_LINE(DEBUG, "BNXT Port:%d VFR pci probe",
+		PMD_DRV_LOG(DEBUG, "BNXT Port:%d VFR pci probe\n",
 			    backing_eth_dev->data->port_id);
 		backing_bp->rep_info[representor.vf_id].vfr_eth_dev =
 							 vf_rep_eth_dev;
@@ -6808,13 +5694,13 @@ static int bnxt_pci_probe(struct rte_pci_driver *pci_drv __rte_unused,
 
 	if (pci_dev->device.devargs) {
 		ret = rte_eth_devargs_parse(pci_dev->device.devargs->args,
-					    &eth_da, 1);
-		if (ret < 0)
+					    &eth_da);
+		if (ret)
 			return ret;
 	}
 
 	num_rep = eth_da.nb_representor_ports;
-	PMD_DRV_LOG_LINE(DEBUG, "nb_representor_ports = %d",
+	PMD_DRV_LOG(DEBUG, "nb_representor_ports = %d\n",
 		    num_rep);
 
 	/* We could come here after first level of probe is already invoked
@@ -6833,7 +5719,7 @@ static int bnxt_pci_probe(struct rte_pci_driver *pci_drv __rte_unused,
 
 		backing_eth_dev = rte_eth_dev_allocated(pci_dev->device.name);
 	}
-	PMD_DRV_LOG_LINE(DEBUG, "BNXT Port:%d pci probe",
+	PMD_DRV_LOG(DEBUG, "BNXT Port:%d pci probe\n",
 		    backing_eth_dev->data->port_id);
 
 	if (!num_rep)
@@ -6849,8 +5735,6 @@ static int bnxt_pci_probe(struct rte_pci_driver *pci_drv __rte_unused,
 static int bnxt_pci_remove(struct rte_pci_device *pci_dev)
 {
 	struct rte_eth_dev *eth_dev;
-	uint16_t port_id;
-	int rc = 0;
 
 	eth_dev = rte_eth_dev_allocated(pci_dev->device.name);
 	if (!eth_dev)
@@ -6860,20 +5744,14 @@ static int bnxt_pci_remove(struct rte_pci_device *pci_dev)
 			   * +ve value will at least help in proper cleanup
 			   */
 
+	PMD_DRV_LOG(DEBUG, "BNXT Port:%d pci remove\n", eth_dev->data->port_id);
 	if (rte_eal_process_type() == RTE_PROC_PRIMARY) {
-		RTE_ETH_FOREACH_DEV_OF(port_id, &pci_dev->device) {
-			PMD_DRV_LOG_LINE(DEBUG, "BNXT Port:%d pci remove", port_id);
-			eth_dev = &rte_eth_devices[port_id];
-			if (eth_dev->data->dev_flags & RTE_ETH_DEV_REPRESENTOR)
-				rc = rte_eth_dev_destroy(eth_dev,
-							 bnxt_representor_uninit);
-			else
-				rc = rte_eth_dev_destroy(eth_dev,
-							 bnxt_dev_uninit);
-			if (rc != 0)
-				return rc;
-		}
-		return rc;
+		if (eth_dev->data->dev_flags & RTE_ETH_DEV_REPRESENTOR)
+			return rte_eth_dev_destroy(eth_dev,
+						   bnxt_representor_uninit);
+		else
+			return rte_eth_dev_destroy(eth_dev,
+						   bnxt_dev_uninit);
 	} else {
 		return rte_eth_dev_pci_generic_remove(pci_dev, NULL);
 	}
@@ -6882,7 +5760,6 @@ static int bnxt_pci_remove(struct rte_pci_device *pci_dev)
 static struct rte_pci_driver bnxt_rte_pmd = {
 	.id_table = bnxt_pci_id_map,
 	.drv_flags = RTE_PCI_DRV_NEED_MAPPING | RTE_PCI_DRV_INTR_LSC |
-			RTE_PCI_DRV_INTR_RMV |
 			RTE_PCI_DRV_PROBE_AGAIN, /* Needed in case of VF-REPs
 						  * and OVS-DPDK
 						  */
@@ -6904,47 +5781,7 @@ bool is_bnxt_supported(struct rte_eth_dev *dev)
 	return is_device_supported(dev, &bnxt_rte_pmd);
 }
 
-struct bnxt *
-bnxt_pmd_get_bp(uint16_t port)
-{
-	struct bnxt *bp;
-	struct rte_eth_dev *dev;
-
-	if (!rte_eth_dev_is_valid_port(port)) {
-		PMD_DRV_LOG_LINE(ERR, "Invalid port %d", port);
-		return NULL;
-	}
-
-	dev = &rte_eth_devices[port];
-	if (!is_bnxt_supported(dev)) {
-		PMD_DRV_LOG_LINE(ERR, "Device %d not supported", port);
-		return NULL;
-	}
-
-	bp = (struct bnxt *)dev->data->dev_private;
-	if (!BNXT_TRUFLOW_EN(bp)) {
-		PMD_DRV_LOG_LINE(ERR, "TRUFLOW not enabled");
-		return NULL;
-	}
-
-	return bp;
-}
-
-/* check if ULP should be enabled or not */
-static bool bnxt_enable_ulp(struct bnxt *bp)
-{
-	/* truflow and MPC should be enabled */
-	/* not enabling ulp for cli and no truflow apps */
-	if (BNXT_TRUFLOW_EN(bp) && bp->app_id != 254 &&
-	    bp->app_id != 255) {
-		if (BNXT_CHIP_P7(bp) && !mpc)
-			return false;
-		return true;
-	}
-	return false;
-}
-
-RTE_LOG_REGISTER_SUFFIX(bnxt_logtype_driver, driver, NOTICE);
+RTE_LOG_REGISTER(bnxt_logtype_driver, pmd.net.bnxt.driver, NOTICE);
 RTE_PMD_REGISTER_PCI(net_bnxt, bnxt_rte_pmd);
 RTE_PMD_REGISTER_PCI_TABLE(net_bnxt, bnxt_pci_id_map);
 RTE_PMD_REGISTER_KMOD_DEP(net_bnxt, "* igb_uio | uio_pci_generic | vfio-pci");

@@ -9,6 +9,10 @@
 
 #include <rte_compat.h>
 
+#ifdef __cplusplus
+extern "C" {
+#endif
+
 /* Status field in FD is updated on Rx side by FMAN with following information.
  * Refer to field description in FM BG.
  */
@@ -60,18 +64,6 @@ void fman_if_stats_reset(struct fman_if *p);
 __rte_internal
 void fman_if_stats_get_all(struct fman_if *p, uint64_t *value, int n);
 
-__rte_internal
-void fman_if_bmi_stats_enable(struct fman_if *p);
-
-__rte_internal
-void fman_if_bmi_stats_disable(struct fman_if *p);
-
-__rte_internal
-void fman_if_bmi_stats_get_all(struct fman_if *p, uint64_t *value);
-
-__rte_internal
-void fman_if_bmi_stats_reset(struct fman_if *p);
-
 /* Set ignore pause option for a specific interface */
 void fman_if_set_rx_ignore_pause_frames(struct fman_if *p, bool enable);
 
@@ -89,8 +81,6 @@ __rte_internal
 void fman_if_enable_rx(struct fman_if *p);
 __rte_internal
 void fman_if_disable_rx(struct fman_if *p);
-__rte_internal
-int fman_if_get_rx_status(struct fman_if *p);
 
 /* Enable/disable loopback on specific interfaces */
 __rte_internal
@@ -149,7 +139,6 @@ __rte_internal
 void fman_if_set_sg(struct fman_if *fm_if, int enable);
 
 /* Get interface Max Frame length (MTU) */
-__rte_internal
 uint16_t fman_if_get_maxfrm(struct fman_if *fm_if);
 
 /* Set interface  Max Frame length (MTU) */

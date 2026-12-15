@@ -16,12 +16,10 @@
 #include <fcntl.h>
 
 #include <rte_malloc.h>
-#include <ethdev_driver.h>
-#include <ethdev_pci.h>
+#include <rte_ethdev_driver.h>
+#include <rte_ethdev_pci.h>
 #include <rte_pci.h>
-#include <bus_driver.h>
-#include <bus_pci_driver.h>
-#include <bus_auxiliary_driver.h>
+#include <rte_bus_pci.h>
 #include <rte_common.h>
 #include <rte_kvargs.h>
 #include <rte_rwlock.h>
@@ -42,14 +40,15 @@
 #include "mlx5_common_os.h"
 #include "mlx5_utils.h"
 #include "mlx5_rxtx.h"
-#include "mlx5_rx.h"
-#include "mlx5_tx.h"
 #include "mlx5_autoconf.h"
+#include "mlx5_mr.h"
 #include "mlx5_flow.h"
 #include "rte_pmd_mlx5.h"
 #include "mlx5_verbs.h"
 #include "mlx5_nl.h"
 #include "mlx5_devx.h"
+
+#define MLX5_TAGS_HLIST_ARRAY_SIZE 8192
 
 #ifndef HAVE_IBV_MLX5_MOD_MPW
 #define MLX5DV_CONTEXT_FLAGS_MPW_ALLOWED (1 << 2)
@@ -68,44 +67,6 @@ static rte_spinlock_t mlx5_shared_data_lock = RTE_SPINLOCK_INITIALIZER;
 /* Process local data for secondary processes. */
 static struct mlx5_local_data mlx5_local_data;
 
-/* rte flow indexed pool configuration. */
-static const struct mlx5_indexed_pool_config default_icfg[] = {
-	{
-		.size = sizeof(struct rte_flow),
-		.trunk_size = 64,
-		.need_lock = 1,
-		.release_mem_en = 0,
-		.malloc = mlx5_malloc,
-		.free = mlx5_free,
-		.per_core_cache = 0,
-		.type = "ctl_flow_ipool",
-	},
-	{
-		.size = sizeof(struct rte_flow),
-		.trunk_size = 64,
-		.grow_trunk = 3,
-		.grow_shift = 2,
-		.need_lock = 1,
-		.release_mem_en = 0,
-		.malloc = mlx5_malloc,
-		.free = mlx5_free,
-		.per_core_cache = 1 << 14,
-		.type = "rte_flow_ipool",
-	},
-	{
-		.size = sizeof(struct rte_flow),
-		.trunk_size = 64,
-		.grow_trunk = 3,
-		.grow_shift = 2,
-		.need_lock = 1,
-		.release_mem_en = 0,
-		.malloc = mlx5_malloc,
-		.free = mlx5_free,
-		.per_core_cache = 0,
-		.type = "mcp_flow_ipool",
-	},
-};
-
 /**
  * Set the completion channel file descriptor interrupt as non-blocking.
  *
@@ -113,7 +74,7 @@ static const struct mlx5_indexed_pool_config default_icfg[] = {
  *   Pointer to RQ channel object, which includes the channel fd
  *
  * @param[out] fd
- *   The file descriptor (representing the interrupt) used in this channel.
+ *   The file descriptor (representing the intetrrupt) used in this channel.
  *
  * @return
  *   0 on successfully setting the fd to non-blocking, non-zero otherwise.
@@ -132,353 +93,139 @@ mlx5_os_set_nonblock_channel_fd(int fd)
  * with out parameter of type 'struct ibv_device_attr_ex *'. Then fill in mlx5
  * device attributes from the glue out parameter.
  *
- * @param sh
- *   Pointer to shared device context.
+ * @param dev
+ *   Pointer to ibv context.
+ *
+ * @param device_attr
+ *   Pointer to mlx5 device attributes.
  *
  * @return
- *   0 on success, a negative errno value otherwise and rte_errno is set.
+ *   0 on success, non zero error number otherwise
  */
 int
-mlx5_os_capabilities_prepare(struct mlx5_dev_ctx_shared *sh)
+mlx5_os_get_dev_attr(void *ctx, struct mlx5_dev_attr *device_attr)
 {
 	int err;
-	struct mlx5_common_device *cdev = sh->cdev;
-	struct mlx5_hca_attr *hca_attr = &cdev->config.hca_attr;
-	struct ibv_device_attr_ex attr_ex = { .comp_mask = 0 };
+	struct ibv_device_attr_ex attr_ex;
+	memset(device_attr, 0, sizeof(*device_attr));
+	err = mlx5_glue->query_device_ex(ctx, NULL, &attr_ex);
+	if (err)
+		return err;
+
+	device_attr->device_cap_flags_ex = attr_ex.device_cap_flags_ex;
+	device_attr->max_qp_wr = attr_ex.orig_attr.max_qp_wr;
+	device_attr->max_sge = attr_ex.orig_attr.max_sge;
+	device_attr->max_cq = attr_ex.orig_attr.max_cq;
+	device_attr->max_qp = attr_ex.orig_attr.max_qp;
+	device_attr->raw_packet_caps = attr_ex.raw_packet_caps;
+	device_attr->max_rwq_indirection_table_size =
+		attr_ex.rss_caps.max_rwq_indirection_table_size;
+	device_attr->max_tso = attr_ex.tso_caps.max_tso;
+	device_attr->tso_supported_qpts = attr_ex.tso_caps.supported_qpts;
+
 	struct mlx5dv_context dv_attr = { .comp_mask = 0 };
+	err = mlx5_glue->dv_query_device(ctx, &dv_attr);
+	if (err)
+		return err;
 
-	err = mlx5_glue->query_device_ex(cdev->ctx, NULL, &attr_ex);
-	if (err) {
-		rte_errno = errno;
-		return -rte_errno;
-	}
+	device_attr->flags = dv_attr.flags;
+	device_attr->comp_mask = dv_attr.comp_mask;
 #ifdef HAVE_IBV_MLX5_MOD_SWP
-	dv_attr.comp_mask |= MLX5DV_CONTEXT_MASK_SWP;
+	device_attr->sw_parsing_offloads =
+		dv_attr.sw_parsing_caps.sw_parsing_offloads;
 #endif
+	device_attr->min_single_stride_log_num_of_bytes =
+		dv_attr.striding_rq_caps.min_single_stride_log_num_of_bytes;
+	device_attr->max_single_stride_log_num_of_bytes =
+		dv_attr.striding_rq_caps.max_single_stride_log_num_of_bytes;
+	device_attr->min_single_wqe_log_num_of_strides =
+		dv_attr.striding_rq_caps.min_single_wqe_log_num_of_strides;
+	device_attr->max_single_wqe_log_num_of_strides =
+		dv_attr.striding_rq_caps.max_single_wqe_log_num_of_strides;
+	device_attr->stride_supported_qpts =
+		dv_attr.striding_rq_caps.supported_qpts;
 #ifdef HAVE_IBV_DEVICE_TUNNEL_SUPPORT
-	dv_attr.comp_mask |= MLX5DV_CONTEXT_MASK_TUNNEL_OFFLOADS;
+	device_attr->tunnel_offloads_caps = dv_attr.tunnel_offloads_caps;
 #endif
-#ifdef HAVE_IBV_DEVICE_STRIDING_RQ_SUPPORT
-	dv_attr.comp_mask |= MLX5DV_CONTEXT_MASK_STRIDING_RQ;
-#endif
-#ifdef HAVE_IBV_DEVICE_ATTR_ESW_MGR_REG_C0
-	dv_attr.comp_mask |= MLX5DV_CONTEXT_MASK_REG_C0;
-#endif
-	err = mlx5_glue->dv_query_device(cdev->ctx, &dv_attr);
-	if (err) {
-		rte_errno = errno;
-		return -rte_errno;
-	}
-	memset(&sh->dev_cap, 0, sizeof(struct mlx5_dev_cap));
-	if (mlx5_dev_is_pci(cdev->dev))
-		sh->dev_cap.vf = mlx5_dev_is_vf_pci(RTE_DEV_TO_PCI(cdev->dev));
-	else
-		sh->dev_cap.sf = 1;
-	sh->dev_cap.max_qp_wr = attr_ex.orig_attr.max_qp_wr;
-	sh->dev_cap.max_sge = attr_ex.orig_attr.max_sge;
-	sh->dev_cap.max_cq = attr_ex.orig_attr.max_cq;
-	sh->dev_cap.max_qp = attr_ex.orig_attr.max_qp;
-#ifdef HAVE_MLX5DV_DR_ACTION_DEST_DEVX_TIR
-	sh->dev_cap.dest_tir = 1;
-#endif
-#if defined(HAVE_IBV_FLOW_DV_SUPPORT) && defined(HAVE_MLX5DV_DR)
-	DRV_LOG(DEBUG, "DV flow is supported.");
-	sh->dev_cap.dv_flow_en = 1;
-#endif
-#ifdef HAVE_MLX5DV_DR_ESWITCH
-	if (hca_attr->eswitch_manager && sh->dev_cap.dv_flow_en && sh->esw_mode)
-		sh->dev_cap.dv_esw_en = 1;
-#endif
-	/*
-	 * Multi-packet send is supported by ConnectX-4 Lx PF as well
-	 * as all ConnectX-5 devices.
-	 */
-	if (dv_attr.flags & MLX5DV_CONTEXT_FLAGS_MPW_ALLOWED) {
-		if (dv_attr.flags & MLX5DV_CONTEXT_FLAGS_ENHANCED_MPW) {
-			DRV_LOG(DEBUG, "Enhanced MPW is supported.");
-			sh->dev_cap.mps = MLX5_MPW_ENHANCED;
-		} else {
-			DRV_LOG(DEBUG, "MPW is supported.");
-			sh->dev_cap.mps = MLX5_MPW;
-		}
-	} else {
-		DRV_LOG(DEBUG, "MPW isn't supported.");
-		sh->dev_cap.mps = MLX5_MPW_DISABLED;
-	}
-#if (RTE_CACHE_LINE_SIZE == 128)
-	if (dv_attr.flags & MLX5DV_CONTEXT_FLAGS_CQE_128B_COMP)
-		sh->dev_cap.cqe_comp = 1;
-	DRV_LOG(DEBUG, "Rx CQE 128B compression is %ssupported.",
-		sh->dev_cap.cqe_comp ? "" : "not ");
-#else
-	sh->dev_cap.cqe_comp = 1;
-#endif
-#ifdef HAVE_IBV_DEVICE_MPLS_SUPPORT
-	sh->dev_cap.mpls_en =
-		((dv_attr.tunnel_offloads_caps &
-		  MLX5DV_RAW_PACKET_CAP_TUNNELED_OFFLOAD_CW_MPLS_OVER_GRE) &&
-		 (dv_attr.tunnel_offloads_caps &
-		  MLX5DV_RAW_PACKET_CAP_TUNNELED_OFFLOAD_CW_MPLS_OVER_UDP));
-	DRV_LOG(DEBUG, "MPLS over GRE/UDP tunnel offloading is %ssupported.",
-		sh->dev_cap.mpls_en ? "" : "not ");
-#else
-	DRV_LOG(WARNING,
-		"MPLS over GRE/UDP tunnel offloading disabled due to old OFED/rdma-core version or firmware configuration");
-#endif
-#if defined(HAVE_IBV_WQ_FLAG_RX_END_PADDING)
-	sh->dev_cap.hw_padding = !!attr_ex.rx_pad_end_addr_align;
-#elif defined(HAVE_IBV_WQ_FLAGS_PCI_WRITE_END_PADDING)
-	sh->dev_cap.hw_padding = !!(attr_ex.device_cap_flags_ex &
-				    IBV_DEVICE_PCI_WRITE_END_PADDING);
-#endif
-	sh->dev_cap.hw_csum =
-		!!(attr_ex.device_cap_flags_ex & IBV_DEVICE_RAW_IP_CSUM);
-	DRV_LOG(DEBUG, "Checksum offloading is %ssupported.",
-		sh->dev_cap.hw_csum ? "" : "not ");
-	sh->dev_cap.hw_vlan_strip = !!(attr_ex.raw_packet_caps &
-				       IBV_RAW_PACKET_CAP_CVLAN_STRIPPING);
-	DRV_LOG(DEBUG, "VLAN stripping is %ssupported.",
-		(sh->dev_cap.hw_vlan_strip ? "" : "not "));
-	sh->dev_cap.hw_fcs_strip = !!(attr_ex.raw_packet_caps &
-				      IBV_RAW_PACKET_CAP_SCATTER_FCS);
-#if !defined(HAVE_IBV_DEVICE_COUNTERS_SET_V42) && \
-	!defined(HAVE_IBV_DEVICE_COUNTERS_SET_V45)
-	DRV_LOG(DEBUG, "Counters are not supported.");
-#endif
-	/*
-	 * DPDK doesn't support larger/variable indirection tables.
-	 * Once DPDK supports it, take max size from device attr.
-	 */
-	sh->dev_cap.ind_table_max_size =
-			RTE_MIN(attr_ex.rss_caps.max_rwq_indirection_table_size,
-				(unsigned int)RTE_ETH_RSS_RETA_SIZE_512);
-	DRV_LOG(DEBUG, "Maximum Rx indirection table size is %u",
-		sh->dev_cap.ind_table_max_size);
-	sh->dev_cap.tso = (attr_ex.tso_caps.max_tso > 0 &&
-			   (attr_ex.tso_caps.supported_qpts &
-			    (1 << IBV_QPT_RAW_PACKET)));
-	if (sh->dev_cap.tso)
-		sh->dev_cap.tso_max_payload_sz = attr_ex.tso_caps.max_tso;
-	strlcpy(sh->dev_cap.fw_ver, attr_ex.orig_attr.fw_ver,
-		sizeof(sh->dev_cap.fw_ver));
-#ifdef HAVE_IBV_MLX5_MOD_SWP
-	if (dv_attr.comp_mask & MLX5DV_CONTEXT_MASK_SWP)
-		sh->dev_cap.swp = dv_attr.sw_parsing_caps.sw_parsing_offloads &
-				  (MLX5_SW_PARSING_CAP |
-				   MLX5_SW_PARSING_CSUM_CAP |
-				   MLX5_SW_PARSING_TSO_CAP);
-	DRV_LOG(DEBUG, "SWP support: %u", sh->dev_cap.swp);
-#endif
-#ifdef HAVE_IBV_DEVICE_STRIDING_RQ_SUPPORT
-	if (dv_attr.comp_mask & MLX5DV_CONTEXT_MASK_STRIDING_RQ) {
-		struct mlx5dv_striding_rq_caps *strd_rq_caps =
-				&dv_attr.striding_rq_caps;
 
-		sh->dev_cap.mprq.enabled = 1;
-		sh->dev_cap.mprq.log_min_stride_size =
-			strd_rq_caps->min_single_stride_log_num_of_bytes;
-		sh->dev_cap.mprq.log_max_stride_size =
-			strd_rq_caps->max_single_stride_log_num_of_bytes;
-		sh->dev_cap.mprq.log_min_stride_num =
-			strd_rq_caps->min_single_wqe_log_num_of_strides;
-		sh->dev_cap.mprq.log_max_stride_num =
-			strd_rq_caps->max_single_wqe_log_num_of_strides;
-		sh->dev_cap.mprq.log_min_stride_wqe_size =
-					cdev->config.devx ?
-					hca_attr->log_min_stride_wqe_sz :
-					MLX5_MPRQ_LOG_MIN_STRIDE_WQE_SIZE;
-		DRV_LOG(DEBUG, "\tmin_single_stride_log_num_of_bytes: %u",
-			sh->dev_cap.mprq.log_min_stride_size);
-		DRV_LOG(DEBUG, "\tmax_single_stride_log_num_of_bytes: %u",
-			sh->dev_cap.mprq.log_max_stride_size);
-		DRV_LOG(DEBUG, "\tmin_single_wqe_log_num_of_strides: %u",
-			sh->dev_cap.mprq.log_min_stride_num);
-		DRV_LOG(DEBUG, "\tmax_single_wqe_log_num_of_strides: %u",
-			sh->dev_cap.mprq.log_max_stride_num);
-		DRV_LOG(DEBUG, "\tmin_stride_wqe_log_size: %u",
-			sh->dev_cap.mprq.log_min_stride_wqe_size);
-		DRV_LOG(DEBUG, "\tsupported_qpts: %d",
-			strd_rq_caps->supported_qpts);
-		DRV_LOG(DEBUG, "Device supports Multi-Packet RQ.");
-	}
-#endif
-#ifdef HAVE_IBV_DEVICE_TUNNEL_SUPPORT
-	if (dv_attr.comp_mask & MLX5DV_CONTEXT_MASK_TUNNEL_OFFLOADS) {
-		sh->dev_cap.tunnel_en = dv_attr.tunnel_offloads_caps &
-					(MLX5_TUNNELED_OFFLOADS_VXLAN_CAP |
-					 MLX5_TUNNELED_OFFLOADS_GRE_CAP |
-					 MLX5_TUNNELED_OFFLOADS_GENEVE_CAP);
-	}
-	if (sh->dev_cap.tunnel_en) {
-		DRV_LOG(DEBUG, "Tunnel offloading is supported for %s%s%s",
-			sh->dev_cap.tunnel_en &
-			MLX5_TUNNELED_OFFLOADS_VXLAN_CAP ? "[VXLAN]" : "",
-			sh->dev_cap.tunnel_en &
-			MLX5_TUNNELED_OFFLOADS_GRE_CAP ? "[GRE]" : "",
-			sh->dev_cap.tunnel_en &
-			MLX5_TUNNELED_OFFLOADS_GENEVE_CAP ? "[GENEVE]" : "");
-	} else {
-		DRV_LOG(DEBUG, "Tunnel offloading is not supported.");
-	}
-#else
-	DRV_LOG(WARNING,
-		"Tunnel offloading disabled due to old OFED/rdma-core version");
-#endif
-	if (!sh->cdev->config.devx)
-		return 0;
-	/* Check capabilities for Packet Pacing. */
-	DRV_LOG(DEBUG, "Timestamp counter frequency %u kHz.",
-		hca_attr->dev_freq_khz);
-	DRV_LOG(DEBUG, "Packet pacing is %ssupported.",
-		hca_attr->qos.packet_pacing ? "" : "not ");
-	DRV_LOG(DEBUG, "Cross channel ops are %ssupported.",
-		hca_attr->cross_channel ? "" : "not ");
-	DRV_LOG(DEBUG, "WQE index ignore is %ssupported.",
-		hca_attr->wqe_index_ignore ? "" : "not ");
-	DRV_LOG(DEBUG, "Non-wire SQ feature is %ssupported.",
-		hca_attr->non_wire_sq ? "" : "not ");
-	DRV_LOG(DEBUG, "Static WQE SQ feature is %ssupported (%d)",
-		hca_attr->log_max_static_sq_wq ? "" : "not ",
-		hca_attr->log_max_static_sq_wq);
-	DRV_LOG(DEBUG, "WQE rate PP mode is %ssupported.",
-		hca_attr->qos.wqe_rate_pp ? "" : "not ");
-	sh->dev_cap.txpp_en = hca_attr->qos.packet_pacing;
-	if (!hca_attr->cross_channel) {
-		DRV_LOG(DEBUG,
-			"Cross channel operations are required for packet pacing.");
-		sh->dev_cap.txpp_en = 0;
-	}
-	if (!hca_attr->wqe_index_ignore) {
-		DRV_LOG(DEBUG,
-			"WQE index ignore feature is required for packet pacing.");
-		sh->dev_cap.txpp_en = 0;
-	}
-	if (!hca_attr->non_wire_sq) {
-		DRV_LOG(DEBUG,
-			"Non-wire SQ feature is required for packet pacing.");
-		sh->dev_cap.txpp_en = 0;
-	}
-	if (!hca_attr->log_max_static_sq_wq) {
-		DRV_LOG(DEBUG,
-			"Static WQE SQ feature is required for packet pacing.");
-		sh->dev_cap.txpp_en = 0;
-	}
-	if (!hca_attr->qos.wqe_rate_pp) {
-		DRV_LOG(DEBUG,
-			"WQE rate mode is required for packet pacing.");
-		sh->dev_cap.txpp_en = 0;
-	}
-#ifndef HAVE_MLX5DV_DEVX_UAR_OFFSET
-	DRV_LOG(DEBUG,
-		"DevX does not provide UAR offset, can't create queues for packet pacing.");
-	sh->dev_cap.txpp_en = 0;
-#endif
-	sh->dev_cap.scatter_fcs_w_decap_disable =
-					hca_attr->scatter_fcs_w_decap_disable;
-	sh->dev_cap.rq_delay_drop_en = hca_attr->rq_delay_drop;
-	mlx5_rt_timestamp_config(sh, hca_attr);
-#ifdef HAVE_IBV_DEVICE_ATTR_ESW_MGR_REG_C0
-	if (dv_attr.comp_mask & MLX5DV_CONTEXT_MASK_REG_C0) {
-		sh->dev_cap.esw_info.regc_value = dv_attr.reg_c0.value;
-		sh->dev_cap.esw_info.regc_mask = dv_attr.reg_c0.mask;
-	}
-#else
-	sh->dev_cap.esw_info.regc_value = 0;
-	sh->dev_cap.esw_info.regc_mask = 0;
-#endif
-	return 0;
+	return err;
 }
 
 /**
- * Detect misc5 support or not
+ * Verbs callback to allocate a memory. This function should allocate the space
+ * according to the size provided residing inside a huge page.
+ * Please note that all allocation must respect the alignment from libmlx5
+ * (i.e. currently rte_mem_page_size()).
  *
- * @param[in] priv
- *   Device private data pointer
+ * @param[in] size
+ *   The size in bytes of the memory to allocate.
+ * @param[in] data
+ *   A pointer to the callback data.
+ *
+ * @return
+ *   Allocated buffer, NULL otherwise and rte_errno is set.
  */
-#ifdef HAVE_MLX5DV_DR
-static void
-__mlx5_discovery_misc5_cap(struct mlx5_priv *priv)
+static void *
+mlx5_alloc_verbs_buf(size_t size, void *data)
 {
-#ifdef HAVE_IBV_FLOW_DV_SUPPORT
-	/* Dummy VxLAN matcher to detect rdma-core misc5 cap
-	 * Case: IPv4--->UDP--->VxLAN--->vni
-	 */
-	void *tbl;
-	struct mlx5_flow_dv_match_params matcher_mask;
-	void *match_m;
-	void *matcher;
-	void *headers_m;
-	void *misc5_m;
-	uint32_t *tunnel_header_m;
-	struct mlx5dv_flow_matcher_attr dv_attr;
+	struct mlx5_priv *priv = data;
+	void *ret;
+	unsigned int socket = SOCKET_ID_ANY;
+	size_t alignment = rte_mem_page_size();
+	if (alignment == (size_t)-1) {
+		DRV_LOG(ERR, "Failed to get mem page size");
+		rte_errno = ENOMEM;
+		return NULL;
+	}
 
-	memset(&matcher_mask, 0, sizeof(matcher_mask));
-	matcher_mask.size = sizeof(matcher_mask.buf);
-	match_m = matcher_mask.buf;
-	headers_m = MLX5_ADDR_OF(fte_match_param, match_m, outer_headers);
-	misc5_m = MLX5_ADDR_OF(fte_match_param,
-			       match_m, misc_parameters_5);
-	tunnel_header_m = (uint32_t *)
-				MLX5_ADDR_OF(fte_match_set_misc5,
-				misc5_m, tunnel_header_1);
-	MLX5_SET(fte_match_set_lyr_2_4, headers_m, ip_protocol, 0xff);
-	MLX5_SET(fte_match_set_lyr_2_4, headers_m, ip_version, 4);
-	MLX5_SET(fte_match_set_lyr_2_4, headers_m, udp_dport, 0xffff);
-	*tunnel_header_m = 0xffffff;
+	if (priv->verbs_alloc_ctx.type == MLX5_VERBS_ALLOC_TYPE_TX_QUEUE) {
+		const struct mlx5_txq_ctrl *ctrl = priv->verbs_alloc_ctx.obj;
 
-	tbl = mlx5_glue->dr_create_flow_tbl(priv->sh->rx_domain, 1);
-	if (!tbl) {
-		DRV_LOG(INFO, "No SW steering support");
-		return;
+		socket = ctrl->socket;
+	} else if (priv->verbs_alloc_ctx.type ==
+		   MLX5_VERBS_ALLOC_TYPE_RX_QUEUE) {
+		const struct mlx5_rxq_ctrl *ctrl = priv->verbs_alloc_ctx.obj;
+
+		socket = ctrl->socket;
 	}
-	dv_attr.type = IBV_FLOW_ATTR_NORMAL;
-	dv_attr.match_mask = (void *)&matcher_mask;
-	dv_attr.match_criteria_enable =
-			(1 << MLX5_MATCH_CRITERIA_ENABLE_OUTER_BIT) |
-			(1 << MLX5_MATCH_CRITERIA_ENABLE_MISC5_BIT);
-	dv_attr.priority = 3;
-#ifdef HAVE_MLX5DV_DR_ESWITCH
-	void *misc2_m;
-	if (priv->sh->config.dv_esw_en) {
-		/* FDB enabled reg_c_0 */
-		dv_attr.match_criteria_enable |=
-				(1 << MLX5_MATCH_CRITERIA_ENABLE_MISC2_BIT);
-		misc2_m = MLX5_ADDR_OF(fte_match_param,
-				       match_m, misc_parameters_2);
-		MLX5_SET(fte_match_set_misc2, misc2_m,
-			 metadata_reg_c_0, 0xffff);
-	}
-#endif
-	matcher = mlx5_glue->dv_create_flow_matcher(priv->sh->cdev->ctx,
-						    &dv_attr, tbl);
-	if (matcher) {
-		priv->sh->misc5_cap = 1;
-		mlx5_glue->dv_destroy_flow_matcher(matcher);
-	}
-	mlx5_glue->dr_destroy_flow_tbl(tbl);
-#else
-	RTE_SET_USED(priv);
-#endif
+	MLX5_ASSERT(data != NULL);
+	ret = mlx5_malloc(0, size, alignment, socket);
+	if (!ret && size)
+		rte_errno = ENOMEM;
+	return ret;
 }
-#endif
+
+/**
+ * Verbs callback to free a memory.
+ *
+ * @param[in] ptr
+ *   A pointer to the memory to free.
+ * @param[in] data
+ *   A pointer to the callback data.
+ */
+static void
+mlx5_free_verbs_buf(void *ptr, void *data __rte_unused)
+{
+	MLX5_ASSERT(data != NULL);
+	mlx5_free(ptr);
+}
 
 /**
  * Initialize DR related data within private structure.
  * Routine checks the reference counter and does actual
  * resources creation/initialization only if counter is zero.
  *
- * @param[in] eth_dev
- *   Pointer to the device.
+ * @param[in] priv
+ *   Pointer to the private device data structure.
  *
  * @return
  *   Zero on success, positive error code otherwise.
  */
 static int
-mlx5_alloc_shared_dr(struct rte_eth_dev *eth_dev)
+mlx5_alloc_shared_dr(struct mlx5_priv *priv)
 {
-	struct mlx5_priv *priv = eth_dev->data->dev_private;
 	struct mlx5_dev_ctx_shared *sh = priv->sh;
-	char s[MLX5_NAME_SIZE] __rte_unused;
+	char s[MLX5_HLIST_NAMESIZE] __rte_unused;
 	int err;
 
 	MLX5_ASSERT(sh && sh->refcnt);
@@ -487,90 +234,77 @@ mlx5_alloc_shared_dr(struct rte_eth_dev *eth_dev)
 	err = mlx5_alloc_table_hash_list(priv);
 	if (err)
 		goto error;
-	sh->default_miss_action =
-			mlx5_glue->dr_create_flow_action_default_miss();
-	if (!sh->default_miss_action)
-		DRV_LOG(WARNING, "Default miss action is not supported.");
 	/* The resources below are only valid with DV support. */
 #ifdef HAVE_IBV_FLOW_DV_SUPPORT
-	/* Init shared flex parsers list, no need lcore_share */
-	snprintf(s, sizeof(s), "%s_flex_parsers_list", sh->ibdev_name);
-	sh->flex_parsers_dv = mlx5_list_create(s, sh, false,
-					       mlx5_flex_parser_create_cb,
-					       mlx5_flex_parser_match_cb,
-					       mlx5_flex_parser_remove_cb,
-					       mlx5_flex_parser_clone_cb,
-					       mlx5_flex_parser_clone_free_cb);
-	if (!sh->flex_parsers_dv)
+	/* Init port id action cache list. */
+	snprintf(s, sizeof(s), "%s_port_id_action_cache", sh->ibdev_name);
+	mlx5_cache_list_init(&sh->port_id_action_list, s, 0, sh,
+			     flow_dv_port_id_create_cb,
+			     flow_dv_port_id_match_cb,
+			     flow_dv_port_id_remove_cb);
+	/* Init push vlan action cache list. */
+	snprintf(s, sizeof(s), "%s_push_vlan_action_cache", sh->ibdev_name);
+	mlx5_cache_list_init(&sh->push_vlan_action_list, s, 0, sh,
+			     flow_dv_push_vlan_create_cb,
+			     flow_dv_push_vlan_match_cb,
+			     flow_dv_push_vlan_remove_cb);
+	/* Init sample action cache list. */
+	snprintf(s, sizeof(s), "%s_sample_action_cache", sh->ibdev_name);
+	mlx5_cache_list_init(&sh->sample_action_list, s, 0, sh,
+			     flow_dv_sample_create_cb,
+			     flow_dv_sample_match_cb,
+			     flow_dv_sample_remove_cb);
+	/* Init dest array action cache list. */
+	snprintf(s, sizeof(s), "%s_dest_array_cache", sh->ibdev_name);
+	mlx5_cache_list_init(&sh->dest_array_list, s, 0, sh,
+			     flow_dv_dest_array_create_cb,
+			     flow_dv_dest_array_match_cb,
+			     flow_dv_dest_array_remove_cb);
+	/* Create tags hash list table. */
+	snprintf(s, sizeof(s), "%s_tags", sh->ibdev_name);
+	sh->tag_table = mlx5_hlist_create(s, MLX5_TAGS_HLIST_ARRAY_SIZE, 0,
+					  MLX5_HLIST_WRITE_MOST,
+					  flow_dv_tag_create_cb, NULL,
+					  flow_dv_tag_remove_cb);
+	if (!sh->tag_table) {
+		DRV_LOG(ERR, "tags with hash creation failed.");
+		err = ENOMEM;
 		goto error;
-	if (priv->sh->config.dv_flow_en == 2) {
-		if (sh->config.dv_xmeta_en != MLX5_XMETA_MODE_LEGACY &&
-		    sh->dv_regc0_mask) {
-			/* Reuse DV callback functions. */
-			sh->mreg_cp_tbl = mlx5_hlist_create(MLX5_FLOW_MREG_HNAME,
-							    MLX5_FLOW_MREG_HTABLE_SZ,
-							    false, true, eth_dev,
-							    flow_nta_mreg_create_cb,
-							    flow_dv_mreg_match_cb,
-							    flow_nta_mreg_remove_cb,
-							    flow_dv_mreg_clone_cb,
-							    flow_dv_mreg_clone_free_cb);
-			if (!sh->mreg_cp_tbl) {
-				err = ENOMEM;
-				goto error;
-			}
-		}
-		return 0;
 	}
-	/* Init port id action list. */
-	snprintf(s, sizeof(s), "%s_port_id_action_list", sh->ibdev_name);
-	sh->port_id_action_list = mlx5_list_create(s, sh, true,
-						   flow_dv_port_id_create_cb,
-						   flow_dv_port_id_match_cb,
-						   flow_dv_port_id_remove_cb,
-						   flow_dv_port_id_clone_cb,
-						 flow_dv_port_id_clone_free_cb);
-	if (!sh->port_id_action_list)
+	sh->tag_table->ctx = sh;
+	snprintf(s, sizeof(s), "%s_hdr_modify", sh->ibdev_name);
+	sh->modify_cmds = mlx5_hlist_create(s, MLX5_FLOW_HDR_MODIFY_HTABLE_SZ,
+					    0, MLX5_HLIST_WRITE_MOST |
+					    MLX5_HLIST_DIRECT_KEY,
+					    flow_dv_modify_create_cb,
+					    flow_dv_modify_match_cb,
+					    flow_dv_modify_remove_cb);
+	if (!sh->modify_cmds) {
+		DRV_LOG(ERR, "hdr modify hash creation failed");
+		err = ENOMEM;
 		goto error;
-	/* Init push vlan action list. */
-	snprintf(s, sizeof(s), "%s_push_vlan_action_list", sh->ibdev_name);
-	sh->push_vlan_action_list = mlx5_list_create(s, sh, true,
-						    flow_dv_push_vlan_create_cb,
-						    flow_dv_push_vlan_match_cb,
-						    flow_dv_push_vlan_remove_cb,
-						    flow_dv_push_vlan_clone_cb,
-					       flow_dv_push_vlan_clone_free_cb);
-	if (!sh->push_vlan_action_list)
+	}
+	sh->modify_cmds->ctx = sh;
+	snprintf(s, sizeof(s), "%s_encaps_decaps", sh->ibdev_name);
+	sh->encaps_decaps = mlx5_hlist_create(s,
+					      MLX5_FLOW_ENCAP_DECAP_HTABLE_SZ,
+					      0, MLX5_HLIST_DIRECT_KEY |
+					      MLX5_HLIST_WRITE_MOST,
+					      flow_dv_encap_decap_create_cb,
+					      flow_dv_encap_decap_match_cb,
+					      flow_dv_encap_decap_remove_cb);
+	if (!sh->encaps_decaps) {
+		DRV_LOG(ERR, "encap decap hash creation failed");
+		err = ENOMEM;
 		goto error;
-	/* Init sample action list. */
-	snprintf(s, sizeof(s), "%s_sample_action_list", sh->ibdev_name);
-	sh->sample_action_list = mlx5_list_create(s, sh, true,
-						  flow_dv_sample_create_cb,
-						  flow_dv_sample_match_cb,
-						  flow_dv_sample_remove_cb,
-						  flow_dv_sample_clone_cb,
-						  flow_dv_sample_clone_free_cb);
-	if (!sh->sample_action_list)
-		goto error;
-	/* Init dest array action list. */
-	snprintf(s, sizeof(s), "%s_dest_array_list", sh->ibdev_name);
-	sh->dest_array_list = mlx5_list_create(s, sh, true,
-					       flow_dv_dest_array_create_cb,
-					       flow_dv_dest_array_match_cb,
-					       flow_dv_dest_array_remove_cb,
-					       flow_dv_dest_array_clone_cb,
-					      flow_dv_dest_array_clone_free_cb);
-	if (!sh->dest_array_list)
-		goto error;
-#else
-	if (priv->sh->config.dv_flow_en == 2)
-		return 0;
+	}
+	sh->encaps_decaps->ctx = sh;
 #endif
 #ifdef HAVE_MLX5DV_DR
 	void *domain;
 
 	/* Reference counter is zero, we should initialize structures. */
-	domain = mlx5_glue->dr_create_domain(sh->cdev->ctx,
+	domain = mlx5_glue->dr_create_domain(sh->ctx,
 					     MLX5DV_DR_DOMAIN_TYPE_NIC_RX);
 	if (!domain) {
 		DRV_LOG(ERR, "ingress mlx5dv_dr_create_domain failed");
@@ -578,7 +312,7 @@ mlx5_alloc_shared_dr(struct rte_eth_dev *eth_dev)
 		goto error;
 	}
 	sh->rx_domain = domain;
-	domain = mlx5_glue->dr_create_domain(sh->cdev->ctx,
+	domain = mlx5_glue->dr_create_domain(sh->ctx,
 					     MLX5DV_DR_DOMAIN_TYPE_NIC_TX);
 	if (!domain) {
 		DRV_LOG(ERR, "egress mlx5dv_dr_create_domain failed");
@@ -587,92 +321,36 @@ mlx5_alloc_shared_dr(struct rte_eth_dev *eth_dev)
 	}
 	sh->tx_domain = domain;
 #ifdef HAVE_MLX5DV_DR_ESWITCH
-	if (sh->config.dv_esw_en) {
-		domain = mlx5_glue->dr_create_domain(sh->cdev->ctx,
-						     MLX5DV_DR_DOMAIN_TYPE_FDB);
+	if (priv->config.dv_esw_en) {
+		domain  = mlx5_glue->dr_create_domain
+			(sh->ctx, MLX5DV_DR_DOMAIN_TYPE_FDB);
 		if (!domain) {
 			DRV_LOG(ERR, "FDB mlx5dv_dr_create_domain failed");
 			err = errno;
 			goto error;
 		}
 		sh->fdb_domain = domain;
-	}
-	/*
-	 * The drop action is just some dummy placeholder in rdma-core. It
-	 * does not belong to domains and has no any attributes, and, can be
-	 * shared by the entire device.
-	 */
-	sh->dr_drop_action = mlx5_glue->dr_create_flow_action_drop();
-	if (!sh->dr_drop_action) {
-		DRV_LOG(ERR, "FDB mlx5dv_dr_create_flow_action_drop");
-		err = errno;
-		goto error;
-	}
-
-	if (sh->config.dv_flow_en == 1) {
-		/* Query availability of metadata reg_c's. */
-		if (!priv->sh->metadata_regc_check_flag) {
-			err = mlx5_flow_discover_mreg_c(eth_dev);
-			if (err < 0) {
-				err = -err;
-				goto error;
-			}
-		}
-		if (!mlx5_flow_ext_mreg_supported(eth_dev)) {
-			DRV_LOG(DEBUG,
-				"port %u extensive metadata register is not supported",
-				eth_dev->data->port_id);
-			if (sh->config.dv_xmeta_en != MLX5_XMETA_MODE_LEGACY) {
-				DRV_LOG(ERR, "metadata mode %u is not supported "
-					     "(no metadata registers available)",
-					     sh->config.dv_xmeta_en);
-				err = ENOTSUP;
-				goto error;
-			}
-		}
-		if (sh->config.dv_xmeta_en != MLX5_XMETA_MODE_LEGACY &&
-		    mlx5_flow_ext_mreg_supported(eth_dev) && sh->dv_regc0_mask) {
-			sh->mreg_cp_tbl = mlx5_hlist_create(MLX5_FLOW_MREG_HNAME,
-							    MLX5_FLOW_MREG_HTABLE_SZ,
-							    false, true, eth_dev,
-							    flow_dv_mreg_create_cb,
-							    flow_dv_mreg_match_cb,
-							    flow_dv_mreg_remove_cb,
-							    flow_dv_mreg_clone_cb,
-							    flow_dv_mreg_clone_free_cb);
-			if (!sh->mreg_cp_tbl) {
-				err = ENOMEM;
-				goto error;
-			}
-		}
+		sh->esw_drop_action = mlx5_glue->dr_create_flow_action_drop();
 	}
 #endif
-	if (!sh->tunnel_hub && sh->config.dv_miss_info)
+	if (!sh->tunnel_hub)
 		err = mlx5_alloc_tunnel_hub(sh);
 	if (err) {
 		DRV_LOG(ERR, "mlx5_alloc_tunnel_hub failed err=%d", err);
 		goto error;
 	}
-	if (sh->config.reclaim_mode == MLX5_RCM_AGGR) {
+	if (priv->config.reclaim_mode == MLX5_RCM_AGGR) {
 		mlx5_glue->dr_reclaim_domain_memory(sh->rx_domain, 1);
 		mlx5_glue->dr_reclaim_domain_memory(sh->tx_domain, 1);
 		if (sh->fdb_domain)
 			mlx5_glue->dr_reclaim_domain_memory(sh->fdb_domain, 1);
 	}
 	sh->pop_vlan_action = mlx5_glue->dr_create_flow_action_pop_vlan();
-	if (!sh->config.allow_duplicate_pattern) {
-#ifndef HAVE_MLX5_DR_ALLOW_DUPLICATE
-		DRV_LOG(WARNING, "Disallow duplicate pattern is not supported - maybe old rdma-core version?");
-#endif
-		mlx5_glue->dr_allow_duplicate_rules(sh->rx_domain, 0);
-		mlx5_glue->dr_allow_duplicate_rules(sh->tx_domain, 0);
-		if (sh->fdb_domain)
-			mlx5_glue->dr_allow_duplicate_rules(sh->fdb_domain, 0);
-	}
-
-	__mlx5_discovery_misc5_cap(priv);
 #endif /* HAVE_MLX5DV_DR */
-	LIST_INIT(&sh->shared_rxqs);
+	sh->default_miss_action =
+			mlx5_glue->dr_create_flow_action_default_miss();
+	if (!sh->default_miss_action)
+		DRV_LOG(WARNING, "Default miss action is not supported.");
 	return 0;
 error:
 	/* Rollback the created objects. */
@@ -688,9 +366,9 @@ error:
 		mlx5_glue->dr_destroy_domain(sh->fdb_domain);
 		sh->fdb_domain = NULL;
 	}
-	if (sh->dr_drop_action) {
-		mlx5_glue->destroy_flow_action(sh->dr_drop_action);
-		sh->dr_drop_action = NULL;
+	if (sh->esw_drop_action) {
+		mlx5_glue->destroy_flow_action(sh->esw_drop_action);
+		sh->esw_drop_action = NULL;
 	}
 	if (sh->pop_vlan_action) {
 		mlx5_glue->destroy_flow_action(sh->pop_vlan_action);
@@ -714,52 +392,8 @@ error:
 		sh->tunnel_hub = NULL;
 	}
 	mlx5_free_table_hash_list(priv);
-	if (sh->port_id_action_list) {
-		mlx5_list_destroy(sh->port_id_action_list);
-		sh->port_id_action_list = NULL;
-	}
-	if (sh->push_vlan_action_list) {
-		mlx5_list_destroy(sh->push_vlan_action_list);
-		sh->push_vlan_action_list = NULL;
-	}
-	if (sh->sample_action_list) {
-		mlx5_list_destroy(sh->sample_action_list);
-		sh->sample_action_list = NULL;
-	}
-	if (sh->dest_array_list) {
-		mlx5_list_destroy(sh->dest_array_list);
-		sh->dest_array_list = NULL;
-	}
-	if (sh->mreg_cp_tbl) {
-		mlx5_hlist_destroy(sh->mreg_cp_tbl);
-		sh->mreg_cp_tbl = NULL;
-	}
 	return err;
 }
-
-#ifdef HAVE_MLX5DV_DR
-static void
-mlx5_destroy_send_to_kernel_action(struct mlx5_dev_ctx_shared *sh)
-{
-	int i;
-
-	for (i = 0; i < MLX5DR_TABLE_TYPE_MAX; i++) {
-		if (sh->send_to_kernel_action[i].action) {
-			void *action = sh->send_to_kernel_action[i].action;
-
-			mlx5_glue->destroy_flow_action(action);
-			sh->send_to_kernel_action[i].action = NULL;
-		}
-		if (sh->send_to_kernel_action[i].tbl) {
-			struct mlx5_flow_tbl_resource *tbl =
-					sh->send_to_kernel_action[i].tbl;
-
-			flow_dv_tbl_resource_release(sh, tbl);
-			sh->send_to_kernel_action[i].tbl = NULL;
-		}
-	}
-}
-#endif /* HAVE_MLX5DV_DR */
 
 /**
  * Destroy DR related data within private structure.
@@ -771,23 +405,11 @@ void
 mlx5_os_free_shared_dr(struct mlx5_priv *priv)
 {
 	struct mlx5_dev_ctx_shared *sh = priv->sh;
-	struct mlx5_rxq_ctrl *rxq_ctrl;
-	int i = 0;
 
 	MLX5_ASSERT(sh && sh->refcnt);
 	if (sh->refcnt > 1)
 		return;
-	LIST_FOREACH(rxq_ctrl, &sh->shared_rxqs, next) {
-		DRV_LOG(DEBUG, "port %u Rx Queue %u still referenced",
-			priv->dev_data->port_id, rxq_ctrl->rxq.idx);
-		++i;
-	}
-	if (i > 0)
-		DRV_LOG(WARNING, "port %u some Rx queues still remain %d",
-			priv->dev_data->port_id, i);
-	MLX5_ASSERT(LIST_EMPTY(&sh->shared_rxqs));
 #ifdef HAVE_MLX5DV_DR
-	mlx5_destroy_send_to_kernel_action(sh);
 	if (sh->rx_domain) {
 		mlx5_glue->dr_destroy_domain(sh->rx_domain);
 		sh->rx_domain = NULL;
@@ -801,9 +423,9 @@ mlx5_os_free_shared_dr(struct mlx5_priv *priv)
 		mlx5_glue->dr_destroy_domain(sh->fdb_domain);
 		sh->fdb_domain = NULL;
 	}
-	if (sh->dr_drop_action) {
-		mlx5_glue->destroy_flow_action(sh->dr_drop_action);
-		sh->dr_drop_action = NULL;
+	if (sh->esw_drop_action) {
+		mlx5_glue->destroy_flow_action(sh->esw_drop_action);
+		sh->esw_drop_action = NULL;
 	}
 #endif
 	if (sh->pop_vlan_action) {
@@ -831,27 +453,9 @@ mlx5_os_free_shared_dr(struct mlx5_priv *priv)
 		mlx5_release_tunnel_hub(sh, priv->dev_port);
 		sh->tunnel_hub = NULL;
 	}
+	mlx5_cache_list_destroy(&sh->port_id_action_list);
+	mlx5_cache_list_destroy(&sh->push_vlan_action_list);
 	mlx5_free_table_hash_list(priv);
-	if (sh->port_id_action_list) {
-		mlx5_list_destroy(sh->port_id_action_list);
-		sh->port_id_action_list = NULL;
-	}
-	if (sh->push_vlan_action_list) {
-		mlx5_list_destroy(sh->push_vlan_action_list);
-		sh->push_vlan_action_list = NULL;
-	}
-	if (sh->sample_action_list) {
-		mlx5_list_destroy(sh->sample_action_list);
-		sh->sample_action_list = NULL;
-	}
-	if (sh->dest_array_list) {
-		mlx5_list_destroy(sh->dest_array_list);
-		sh->dest_array_list = NULL;
-	}
-	if (sh->mreg_cp_tbl) {
-		mlx5_hlist_destroy(sh->mreg_cp_tbl);
-		sh->mreg_cp_tbl = NULL;
-	}
 }
 
 /**
@@ -929,6 +533,10 @@ mlx5_init_once(void)
 	case RTE_PROC_PRIMARY:
 		if (sd->init_done)
 			break;
+		LIST_INIT(&sd->mem_event_cb_list);
+		rte_rwlock_init(&sd->mem_event_rwlock);
+		rte_mem_event_callback_register("MLX5_MEM_EVENT_CB",
+						mlx5_mr_mem_event_cb, NULL);
 		ret = mlx5_mp_init_primary(MLX5_MP_NAME,
 					   mlx5_mp_os_primary_handle);
 		if (ret)
@@ -954,310 +562,92 @@ out:
 }
 
 /**
- * DR flow drop action support detect.
+ * Create the Tx queue DevX/Verbs object.
+ *
+ * @param dev
+ *   Pointer to Ethernet device.
+ * @param idx
+ *   Queue index in DPDK Tx queue array.
+ *
+ * @return
+ *   0 on success, a negative errno value otherwise and rte_errno is set.
+ */
+static int
+mlx5_os_txq_obj_new(struct rte_eth_dev *dev, uint16_t idx)
+{
+	struct mlx5_priv *priv = dev->data->dev_private;
+	struct mlx5_txq_data *txq_data = (*priv->txqs)[idx];
+	struct mlx5_txq_ctrl *txq_ctrl =
+			container_of(txq_data, struct mlx5_txq_ctrl, txq);
+
+	if (txq_ctrl->type == MLX5_TXQ_TYPE_HAIRPIN)
+		return mlx5_txq_devx_obj_new(dev, idx);
+#ifdef HAVE_MLX5DV_DEVX_UAR_OFFSET
+	if (!priv->config.dv_esw_en)
+		return mlx5_txq_devx_obj_new(dev, idx);
+#endif
+	return mlx5_txq_ibv_obj_new(dev, idx);
+}
+
+/**
+ * Release an Tx DevX/verbs queue object.
+ *
+ * @param txq_obj
+ *   DevX/Verbs Tx queue object.
+ */
+static void
+mlx5_os_txq_obj_release(struct mlx5_txq_obj *txq_obj)
+{
+	if (txq_obj->txq_ctrl->type == MLX5_TXQ_TYPE_HAIRPIN) {
+		mlx5_txq_devx_obj_release(txq_obj);
+		return;
+	}
+#ifdef HAVE_MLX5DV_DEVX_UAR_OFFSET
+	if (!txq_obj->txq_ctrl->priv->config.dv_esw_en) {
+		mlx5_txq_devx_obj_release(txq_obj);
+		return;
+	}
+#endif
+	mlx5_txq_ibv_obj_release(txq_obj);
+}
+
+/**
+ * DV flow counter mode detect and config.
  *
  * @param dev
  *   Pointer to rte_eth_dev structure.
  *
  */
 static void
-mlx5_flow_drop_action_config(struct rte_eth_dev *dev __rte_unused)
+mlx5_flow_counter_mode_config(struct rte_eth_dev *dev __rte_unused)
 {
-#ifdef HAVE_MLX5DV_DR
+#ifdef HAVE_IBV_FLOW_DV_SUPPORT
 	struct mlx5_priv *priv = dev->data->dev_private;
+	struct mlx5_dev_ctx_shared *sh = priv->sh;
+	bool fallback;
 
-	if (!priv->sh->config.dv_flow_en || !priv->sh->dr_drop_action)
-		return;
-	/**
-	 * DR supports drop action placeholder when it is supported;
-	 * otherwise, use the queue drop action.
-	 */
-	if (!priv->sh->drop_action_check_flag) {
-		if (!mlx5_flow_discover_dr_action_support(dev))
-			priv->sh->dr_root_drop_action_en = 1;
-		priv->sh->drop_action_check_flag = 1;
-	}
-	if (priv->sh->dr_root_drop_action_en)
-		priv->root_drop_action = priv->sh->dr_drop_action;
-	else
-		priv->root_drop_action = priv->drop_queue.hrxq->action;
+#ifndef HAVE_IBV_DEVX_ASYNC
+	fallback = true;
+#else
+	fallback = false;
+	if (!priv->config.devx || !priv->config.dv_flow_en ||
+	    !priv->config.hca_attr.flow_counters_dump ||
+	    !(priv->config.hca_attr.flow_counter_bulk_alloc_bitmap & 0x4) ||
+	    (mlx5_flow_dv_discover_counter_offset_support(dev) == -ENOTSUP))
+		fallback = true;
 #endif
-}
-
-static void
-mlx5_queue_counter_id_prepare(struct rte_eth_dev *dev)
-{
-	struct mlx5_priv *priv = dev->data->dev_private;
-	void *ctx = priv->sh->cdev->ctx;
-
-	priv->q_counters = mlx5_devx_cmd_queue_counter_alloc(ctx);
-	if (!priv->q_counters) {
-		struct ibv_cq *cq = mlx5_glue->create_cq(ctx, 1, NULL, NULL, 0);
-		struct ibv_wq *wq;
-
-		DRV_LOG(DEBUG, "Port %d queue counter object cannot be created "
-			"by DevX - fall-back to use the kernel driver global "
-			"queue counter.", dev->data->port_id);
-		priv->q_counters_allocation_failure = 1;
-
-		/* Create WQ by kernel and query its queue counter ID. */
-		if (cq) {
-			wq = mlx5_glue->create_wq(ctx,
-						  &(struct ibv_wq_init_attr){
-						    .wq_type = IBV_WQT_RQ,
-						    .max_wr = 1,
-						    .max_sge = 1,
-						    .pd = priv->sh->cdev->pd,
-						    .cq = cq,
-						});
-			if (wq) {
-				/* Counter is assigned only on RDY state. */
-				int ret = mlx5_glue->modify_wq(wq,
-						 &(struct ibv_wq_attr){
-						 .attr_mask = IBV_WQ_ATTR_STATE,
-						 .wq_state = IBV_WQS_RDY,
-						});
-
-				if (ret == 0)
-					mlx5_devx_cmd_wq_query(wq,
-							 &priv->counter_set_id);
-				claim_zero(mlx5_glue->destroy_wq(wq));
-			}
-			claim_zero(mlx5_glue->destroy_cq(cq));
-		}
-	} else {
-		priv->counter_set_id = priv->q_counters->id;
-	}
-	if (priv->counter_set_id == 0)
-		DRV_LOG(INFO, "Part of the port %d statistics will not be "
-			"available.", dev->data->port_id);
-}
-
-static bool
-is_standard_eswitch(const struct mlx5_dev_spawn_data *spawn)
-{
-	bool is_bond = spawn->pf_bond >= 0;
-
-	return !is_bond && spawn->nb_uplinks <= 1 && spawn->nb_hpfs <= 1;
-}
-
-static bool
-is_hpf(const struct mlx5_dev_spawn_data *spawn)
-{
-	return spawn->info.port_name == -1 &&
-	       spawn->info.name_type == MLX5_PHYS_PORT_NAME_TYPE_PFHPF;
-}
-
-static int
-build_port_name(struct rte_device *dpdk_dev,
-		struct mlx5_dev_spawn_data *spawn,
-		char *name,
-		size_t name_sz)
-{
-	bool is_bond = spawn->pf_bond >= 0;
-	int written = 0;
-	int ret;
-
-	ret = snprintf(name, name_sz, "%s", dpdk_dev->name);
-	if (ret < 0)
-		return ret;
-	written += ret;
-	if (written >= (int)name_sz)
-		return written;
-
-	/*
-	 * Whenever bond device is detected, include IB device name.
-	 * This is kept to keep port naming backward compatible.
-	 */
-	if (is_bond) {
-		ret = snprintf(name + written, name_sz - written, "_%s", spawn->phys_dev_name);
-		if (ret < 0)
-			return ret;
-		written += ret;
-		if (written >= (int)name_sz)
-			return written;
-	}
-
-	if (spawn->info.name_type == MLX5_PHYS_PORT_NAME_TYPE_UPLINK) {
-		/* Add port to name if and only if there is more than one uplink. */
-		if (spawn->nb_uplinks <= 1)
-			goto end;
-
-		ret = snprintf(name + written, name_sz - written, "_p%u", spawn->info.port_name);
-		if (ret < 0)
-			return ret;
-		written += ret;
-		if (written >= (int)name_sz)
-			return written;
-	} else if (spawn->info.representor) {
-		/*
-		 * If port is a representor, then switchdev has been enabled.
-		 * In that case add controller, PF and VF/SF indexes to port name
-		 * if at least one of these conditions are met:
-		 * 1. Device is a bond (VF-LAG).
-		 * 2. There are multiple uplinks (MPESW).
-		 * 3. There are multiple host PFs (BlueField socket direct).
-		 *
-		 * If none of these conditions apply, then it is assumed that
-		 * this device manages a single non-shared E-Switch with single controller,
-		 * where there is only one uplink/PF and one host PF (on BlueField).
-		 */
-		if (!is_standard_eswitch(spawn))
-			ret = snprintf(name + written, name_sz - written,
-				       "_representor_c%dpf%d%s%u",
-				       spawn->info.ctrl_num,
-				       spawn->info.pf_num,
-				       spawn->info.name_type ==
-				       MLX5_PHYS_PORT_NAME_TYPE_PFSF ? "sf" : "vf",
-				       spawn->info.port_name);
-		else
-			ret = snprintf(name + written, name_sz - written, "_representor_%s%u",
-				       spawn->info.name_type ==
-				       MLX5_PHYS_PORT_NAME_TYPE_PFSF ? "sf" : "vf",
-				       spawn->info.port_name);
-		if (ret < 0)
-			return ret;
-		written += ret;
-		if (written >= (int)name_sz)
-			return written;
-	}
-
-end:
-	return written;
-}
-
-static bool
-representor_match_uplink(const struct mlx5_dev_spawn_data *spawn,
-			 uint16_t port_name,
-			 uint16_t eth_da_pf_num)
-{
-	if (spawn->info.name_type != MLX5_PHYS_PORT_NAME_TYPE_UPLINK)
-		return false;
-	/* One of the uplinks will be a transfer proxy. Must be probed always. */
-	if (spawn->info.master)
-		return true;
-
-	return port_name == eth_da_pf_num;
-}
-
-static bool
-representor_match_port(const struct mlx5_dev_spawn_data *spawn,
-		       const struct rte_eth_devargs *eth_da)
-{
-	for (uint16_t p = 0; p < eth_da->nb_ports; ++p) {
-		uint16_t pf_num = eth_da->ports[p];
-
-		/* PF representor in devargs is interpreted as probing uplink port. */
-		if (eth_da->type == RTE_ETH_REPRESENTOR_PF) {
-			if (representor_match_uplink(spawn, spawn->info.port_name, pf_num))
-				return true;
-
-			continue;
-		}
-
-		/* Allow probing related uplink when VF/SF representor is requested. */
-		if ((eth_da->type == RTE_ETH_REPRESENTOR_VF ||
-		     eth_da->type == RTE_ETH_REPRESENTOR_SF) &&
-		    representor_match_uplink(spawn, spawn->info.pf_num, pf_num))
-			return true;
-
-		/* Uplink ports should not be matched against representor_ports. */
-		if (spawn->info.name_type == MLX5_PHYS_PORT_NAME_TYPE_UPLINK)
-			continue;
-
-		for (uint16_t f = 0; f < eth_da->nb_representor_ports; ++f) {
-			uint16_t port_num = eth_da->representor_ports[f];
-			bool pf_num_match;
-			bool rep_num_match;
-
-			/*
-			 * In standard E-Switch case, allow probing VFs even if wrong PF index
-			 * was provided.
-			 */
-			if (is_standard_eswitch(spawn))
-				pf_num_match = true;
-			else
-				pf_num_match = spawn->info.pf_num == pf_num;
-
-			/* Host PF is indicated through VF/SF representor index == -1. */
-			if (is_hpf(spawn))
-				rep_num_match = port_num == UINT16_MAX;
-			else
-				rep_num_match = port_num == spawn->info.port_name;
-
-			if (pf_num_match && rep_num_match)
-				return true;
-		}
-	}
-
-	return false;
-}
-
-/**
- * Check if representor spawn info match devargs.
- *
- * @param spawn
- *   Verbs device parameters (name, port, switch_info) to spawn.
- * @param eth_da
- *   Device devargs to probe.
- *
- * @return
- *   Match result.
- */
-static bool
-mlx5_representor_match(struct mlx5_dev_spawn_data *spawn,
-		       struct rte_eth_devargs *eth_da)
-{
-	struct mlx5_switch_info *switch_info = &spawn->info;
-	unsigned int c;
-	bool ignore_ctrl_num = eth_da->nb_mh_controllers == 0 ||
-			       switch_info->name_type == MLX5_PHYS_PORT_NAME_TYPE_UPLINK;
-
-	switch (eth_da->type) {
-	case RTE_ETH_REPRESENTOR_PF:
-		if (switch_info->name_type != MLX5_PHYS_PORT_NAME_TYPE_UPLINK) {
-			rte_errno = EBUSY;
-			return false;
-		}
-		break;
-	case RTE_ETH_REPRESENTOR_SF:
-		if (!is_hpf(spawn) &&
-		    switch_info->name_type != MLX5_PHYS_PORT_NAME_TYPE_PFSF &&
-		    switch_info->name_type != MLX5_PHYS_PORT_NAME_TYPE_UPLINK) {
-			rte_errno = EBUSY;
-			return false;
-		}
-		break;
-	case RTE_ETH_REPRESENTOR_VF:
-		if (!is_hpf(spawn) &&
-		    switch_info->name_type != MLX5_PHYS_PORT_NAME_TYPE_PFVF &&
-		    switch_info->name_type != MLX5_PHYS_PORT_NAME_TYPE_UPLINK) {
-			rte_errno = EBUSY;
-			return false;
-		}
-		break;
-	case RTE_ETH_REPRESENTOR_NONE:
-		rte_errno = EBUSY;
-		return false;
-	default:
-		rte_errno = ENOTSUP;
-		DRV_LOG(ERR, "unsupported representor type");
-		return false;
-	}
-	if (!ignore_ctrl_num) {
-		for (c = 0; c < eth_da->nb_mh_controllers; ++c) {
-			uint16_t ctrl_num = eth_da->mh_controllers[c];
-
-			if (spawn->info.ctrl_num == ctrl_num &&
-			    representor_match_port(spawn, eth_da))
-				return true;
-		}
-	} else {
-		if (representor_match_port(spawn, eth_da))
-			return true;
-	}
-	rte_errno = EBUSY;
-	return false;
+	if (fallback)
+		DRV_LOG(INFO, "Use fall-back DV counter management. Flow "
+			"counter dump:%d, bulk_alloc_bitmap:0x%hhx.",
+			priv->config.hca_attr.flow_counters_dump,
+			priv->config.hca_attr.flow_counter_bulk_alloc_bitmap);
+	/* Initialize fallback mode only on the port initializes sh. */
+	if (sh->refcnt == 1)
+		sh->cmng.counter_fallback = fallback;
+	else if (fallback != sh->cmng.counter_fallback)
+		DRV_LOG(WARNING, "Port %d in sh has different fallback mode "
+			"with others:%d.", PORT_ID(priv), fallback);
+#endif
 }
 
 /**
@@ -1267,10 +657,8 @@ mlx5_representor_match(struct mlx5_dev_spawn_data *spawn,
  *   Backing DPDK device.
  * @param spawn
  *   Verbs device parameters (name, port, switch_info) to spawn.
- * @param eth_da
- *   Device arguments.
- * @param mkvlist
- *   Pointer to mlx5 kvargs control, can be NULL if there is no devargs.
+ * @param config
+ *   Device configuration parameters.
  *
  * @return
  *   A valid Ethernet device object on success, NULL otherwise and rte_errno
@@ -1282,54 +670,84 @@ mlx5_representor_match(struct mlx5_dev_spawn_data *spawn,
 static struct rte_eth_dev *
 mlx5_dev_spawn(struct rte_device *dpdk_dev,
 	       struct mlx5_dev_spawn_data *spawn,
-	       struct rte_eth_devargs *eth_da,
-	       struct mlx5_kvargs_ctrl *mkvlist)
+	       struct mlx5_dev_config *config)
 {
 	const struct mlx5_switch_info *switch_info = &spawn->info;
 	struct mlx5_dev_ctx_shared *sh = NULL;
-	struct ibv_port_attr port_attr = { .state = IBV_PORT_NOP };
+	struct ibv_port_attr port_attr;
+	struct mlx5dv_context dv_attr = { .comp_mask = 0 };
 	struct rte_eth_dev *eth_dev = NULL;
 	struct mlx5_priv *priv = NULL;
 	int err = 0;
+	unsigned int hw_padding = 0;
+	unsigned int mps;
+	unsigned int cqe_comp;
+	unsigned int cqe_pad = 0;
+	unsigned int tunnel_en = 0;
+	unsigned int mpls_en = 0;
+	unsigned int swp = 0;
+	unsigned int mprq = 0;
+	unsigned int mprq_min_stride_size_n = 0;
+	unsigned int mprq_max_stride_size_n = 0;
+	unsigned int mprq_min_stride_num_n = 0;
+	unsigned int mprq_max_stride_num_n = 0;
 	struct rte_ether_addr mac;
 	char name[RTE_ETH_NAME_MAX_LEN];
 	int own_domain_id = 0;
 	uint16_t port_id;
-	struct mlx5_port_info vport_info = { .query_flags = 0 };
-	int nl_rdma;
-	int i;
-	struct mlx5_indexed_pool_config icfg[RTE_DIM(default_icfg)];
+	unsigned int i;
+#ifdef HAVE_MLX5DV_DR_DEVX_PORT
+	struct mlx5dv_devx_port devx_port = { .comp_mask = 0 };
+#endif
 
-	memcpy(icfg, default_icfg, sizeof(icfg));
 	/* Determine if this port representor is supposed to be spawned. */
-	if (switch_info->representor && dpdk_dev->devargs &&
-	    !mlx5_representor_match(spawn, eth_da))
-		return NULL;
-	/* Build device name. */
-	err = build_port_name(dpdk_dev, spawn, name, sizeof(name));
-	if (err < 0) {
-		DRV_LOG(ERR, "Failed to build port name for IB device %s/%u",
-			spawn->phys_dev_name, spawn->phys_port);
-		rte_errno = EINVAL;
-		return NULL;
+	if (switch_info->representor && dpdk_dev->devargs) {
+		struct rte_eth_devargs eth_da;
+
+		err = rte_eth_devargs_parse(dpdk_dev->devargs->args, &eth_da);
+		if (err) {
+			rte_errno = -err;
+			DRV_LOG(ERR, "failed to process device arguments: %s",
+				strerror(rte_errno));
+			return NULL;
+		}
+		for (i = 0; i < eth_da.nb_representor_ports; ++i)
+			if (eth_da.representor_ports[i] ==
+			    (uint16_t)switch_info->port_name)
+				break;
+		if (i == eth_da.nb_representor_ports) {
+			rte_errno = EBUSY;
+			return NULL;
+		}
 	}
-	if (err >= (int)sizeof(name))
-		DRV_LOG(WARNING, "device name overflow %s", name);
+	/* Build device name. */
+	if (spawn->pf_bond <  0) {
+		/* Single device. */
+		if (!switch_info->representor)
+			strlcpy(name, dpdk_dev->name, sizeof(name));
+		else
+			snprintf(name, sizeof(name), "%s_representor_%u",
+				 dpdk_dev->name, switch_info->port_name);
+	} else {
+		/* Bonding device. */
+		if (!switch_info->representor)
+			snprintf(name, sizeof(name), "%s_%s",
+				 dpdk_dev->name,
+				 mlx5_os_get_dev_device_name(spawn->phys_dev));
+		else
+			snprintf(name, sizeof(name), "%s_%s_representor_%u",
+				 dpdk_dev->name,
+				 mlx5_os_get_dev_device_name(spawn->phys_dev),
+				 switch_info->port_name);
+	}
 	/* check if the device is already spawned */
 	if (rte_eth_dev_get_port_by_name(name, &port_id) == 0) {
-		/*
-		 * When device is already spawned, its devargs should be set
-		 * as used. otherwise, mlx5_kvargs_validate() will fail.
-		 */
-		if (mkvlist)
-			mlx5_port_args_set_used(name, port_id, mkvlist);
 		rte_errno = EEXIST;
 		return NULL;
 	}
 	DRV_LOG(DEBUG, "naming Ethernet device \"%s\"", name);
 	if (rte_eal_process_type() == RTE_PROC_SECONDARY) {
 		struct mlx5_mp_id mp_id;
-		int fd;
 
 		eth_dev = rte_eth_dev_attach_secondary(name);
 		if (eth_dev == NULL) {
@@ -1337,21 +755,27 @@ mlx5_dev_spawn(struct rte_device *dpdk_dev,
 			rte_errno = ENOMEM;
 			return NULL;
 		}
-		eth_dev->device = dpdk_dev;
-		eth_dev->dev_ops = &mlx5_dev_sec_ops;
+		priv = eth_dev->data->dev_private;
+		if (priv->sh->bond_dev != UINT16_MAX)
+			/* For bonding port, use primary PCI device. */
+			eth_dev->device =
+				rte_eth_devices[priv->sh->bond_dev].device;
+		else
+			eth_dev->device = dpdk_dev;
+		eth_dev->dev_ops = &mlx5_os_dev_sec_ops;
 		eth_dev->rx_descriptor_status = mlx5_rx_descriptor_status;
 		eth_dev->tx_descriptor_status = mlx5_tx_descriptor_status;
 		err = mlx5_proc_priv_init(eth_dev);
 		if (err)
 			return NULL;
-		mlx5_mp_id_init(&mp_id, eth_dev->data->port_id);
+		mp_id.port_id = eth_dev->data->port_id;
+		strlcpy(mp_id.name, MLX5_MP_NAME, RTE_MP_MAX_NAME_LEN);
 		/* Receive command fd from primary process */
-		fd = mlx5_mp_req_verbs_cmd_fd(&mp_id);
-		if (fd < 0)
+		err = mlx5_mp_req_verbs_cmd_fd(&mp_id);
+		if (err < 0)
 			goto err_secondary;
 		/* Remap UAR for Tx queues. */
-		err = mlx5_tx_uar_init_secondary(eth_dev, fd);
-		close(fd);
+		err = mlx5_tx_uar_init_secondary(eth_dev, err);
 		if (err)
 			goto err_secondary;
 		/*
@@ -1366,39 +790,142 @@ err_secondary:
 		mlx5_dev_close(eth_dev);
 		return NULL;
 	}
-	sh = mlx5_alloc_shared_dev_ctx(spawn, mkvlist);
+	/*
+	 * Some parameters ("tx_db_nc" in particularly) are needed in
+	 * advance to create dv/verbs device context. We proceed the
+	 * devargs here to get ones, and later proceed devargs again
+	 * to override some hardware settings.
+	 */
+	err = mlx5_args(config, dpdk_dev->devargs);
+	if (err) {
+		err = rte_errno;
+		DRV_LOG(ERR, "failed to process device arguments: %s",
+			strerror(rte_errno));
+		goto error;
+	}
+	if (config->dv_miss_info) {
+		if (switch_info->master || switch_info->representor)
+			config->dv_xmeta_en = MLX5_XMETA_MODE_META16;
+	}
+	mlx5_malloc_mem_select(config->sys_mem_en);
+	sh = mlx5_alloc_shared_dev_ctx(spawn, config);
 	if (!sh)
 		return NULL;
-	nl_rdma = mlx5_nl_init(NETLINK_RDMA, 0);
+	config->devx = sh->devx;
+#ifdef HAVE_MLX5DV_DR_ACTION_DEST_DEVX_TIR
+	config->dest_tir = 1;
+#endif
+#ifdef HAVE_IBV_MLX5_MOD_SWP
+	dv_attr.comp_mask |= MLX5DV_CONTEXT_MASK_SWP;
+#endif
+	/*
+	 * Multi-packet send is supported by ConnectX-4 Lx PF as well
+	 * as all ConnectX-5 devices.
+	 */
+#ifdef HAVE_IBV_DEVICE_TUNNEL_SUPPORT
+	dv_attr.comp_mask |= MLX5DV_CONTEXT_MASK_TUNNEL_OFFLOADS;
+#endif
+#ifdef HAVE_IBV_DEVICE_STRIDING_RQ_SUPPORT
+	dv_attr.comp_mask |= MLX5DV_CONTEXT_MASK_STRIDING_RQ;
+#endif
+	mlx5_glue->dv_query_device(sh->ctx, &dv_attr);
+	if (dv_attr.flags & MLX5DV_CONTEXT_FLAGS_MPW_ALLOWED) {
+		if (dv_attr.flags & MLX5DV_CONTEXT_FLAGS_ENHANCED_MPW) {
+			DRV_LOG(DEBUG, "enhanced MPW is supported");
+			mps = MLX5_MPW_ENHANCED;
+		} else {
+			DRV_LOG(DEBUG, "MPW is supported");
+			mps = MLX5_MPW;
+		}
+	} else {
+		DRV_LOG(DEBUG, "MPW isn't supported");
+		mps = MLX5_MPW_DISABLED;
+	}
+#ifdef HAVE_IBV_MLX5_MOD_SWP
+	if (dv_attr.comp_mask & MLX5DV_CONTEXT_MASK_SWP)
+		swp = dv_attr.sw_parsing_caps.sw_parsing_offloads;
+	DRV_LOG(DEBUG, "SWP support: %u", swp);
+#endif
+	config->swp = !!swp;
+#ifdef HAVE_IBV_DEVICE_STRIDING_RQ_SUPPORT
+	if (dv_attr.comp_mask & MLX5DV_CONTEXT_MASK_STRIDING_RQ) {
+		struct mlx5dv_striding_rq_caps mprq_caps =
+			dv_attr.striding_rq_caps;
+
+		DRV_LOG(DEBUG, "\tmin_single_stride_log_num_of_bytes: %d",
+			mprq_caps.min_single_stride_log_num_of_bytes);
+		DRV_LOG(DEBUG, "\tmax_single_stride_log_num_of_bytes: %d",
+			mprq_caps.max_single_stride_log_num_of_bytes);
+		DRV_LOG(DEBUG, "\tmin_single_wqe_log_num_of_strides: %d",
+			mprq_caps.min_single_wqe_log_num_of_strides);
+		DRV_LOG(DEBUG, "\tmax_single_wqe_log_num_of_strides: %d",
+			mprq_caps.max_single_wqe_log_num_of_strides);
+		DRV_LOG(DEBUG, "\tsupported_qpts: %d",
+			mprq_caps.supported_qpts);
+		DRV_LOG(DEBUG, "device supports Multi-Packet RQ");
+		mprq = 1;
+		mprq_min_stride_size_n =
+			mprq_caps.min_single_stride_log_num_of_bytes;
+		mprq_max_stride_size_n =
+			mprq_caps.max_single_stride_log_num_of_bytes;
+		mprq_min_stride_num_n =
+			mprq_caps.min_single_wqe_log_num_of_strides;
+		mprq_max_stride_num_n =
+			mprq_caps.max_single_wqe_log_num_of_strides;
+	}
+#endif
+	if (RTE_CACHE_LINE_SIZE == 128 &&
+	    !(dv_attr.flags & MLX5DV_CONTEXT_FLAGS_CQE_128B_COMP))
+		cqe_comp = 0;
+	else
+		cqe_comp = 1;
+	config->cqe_comp = cqe_comp;
+#ifdef HAVE_IBV_MLX5_MOD_CQE_128B_PAD
+	/* Whether device supports 128B Rx CQE padding. */
+	cqe_pad = RTE_CACHE_LINE_SIZE == 128 &&
+		  (dv_attr.flags & MLX5DV_CONTEXT_FLAGS_CQE_128B_PAD);
+#endif
+#ifdef HAVE_IBV_DEVICE_TUNNEL_SUPPORT
+	if (dv_attr.comp_mask & MLX5DV_CONTEXT_MASK_TUNNEL_OFFLOADS) {
+		tunnel_en = ((dv_attr.tunnel_offloads_caps &
+			      MLX5DV_RAW_PACKET_CAP_TUNNELED_OFFLOAD_VXLAN) &&
+			     (dv_attr.tunnel_offloads_caps &
+			      MLX5DV_RAW_PACKET_CAP_TUNNELED_OFFLOAD_GRE) &&
+			     (dv_attr.tunnel_offloads_caps &
+			      MLX5DV_RAW_PACKET_CAP_TUNNELED_OFFLOAD_GENEVE));
+	}
+	DRV_LOG(DEBUG, "tunnel offloading is %ssupported",
+		tunnel_en ? "" : "not ");
+#else
+	DRV_LOG(WARNING,
+		"tunnel offloading disabled due to old OFED/rdma-core version");
+#endif
+	config->tunnel_en = tunnel_en;
+#ifdef HAVE_IBV_DEVICE_MPLS_SUPPORT
+	mpls_en = ((dv_attr.tunnel_offloads_caps &
+		    MLX5DV_RAW_PACKET_CAP_TUNNELED_OFFLOAD_CW_MPLS_OVER_GRE) &&
+		   (dv_attr.tunnel_offloads_caps &
+		    MLX5DV_RAW_PACKET_CAP_TUNNELED_OFFLOAD_CW_MPLS_OVER_UDP));
+	DRV_LOG(DEBUG, "MPLS over GRE/UDP tunnel offloading is %ssupported",
+		mpls_en ? "" : "not ");
+#else
+	DRV_LOG(WARNING, "MPLS over GRE/UDP tunnel offloading disabled due to"
+		" old OFED/rdma-core version or firmware configuration");
+#endif
+	config->mpls_en = mpls_en;
 	/* Check port status. */
-	if (spawn->phys_port <= UINT8_MAX) {
-		/* Legacy Verbs api only support u8 port number. */
-		err = mlx5_glue->query_port(sh->cdev->ctx, spawn->phys_port,
-					    &port_attr);
-		if (err) {
-			DRV_LOG(ERR, "port query failed: %s", strerror(err));
-			goto error;
-		}
-		if (port_attr.link_layer != IBV_LINK_LAYER_ETHERNET) {
-			DRV_LOG(ERR, "port is not configured in Ethernet mode");
-			err = EINVAL;
-			goto error;
-		}
-	} else if (nl_rdma >= 0) {
-		/* IB doesn't allow more than 255 ports, must be Ethernet. */
-		err = mlx5_nl_port_state(nl_rdma,
-			spawn->phys_dev_name,
-			spawn->phys_port);
-		if (err < 0) {
-			DRV_LOG(INFO, "Failed to get netlink port state: %s",
-				strerror(rte_errno));
-			err = -rte_errno;
-			goto error;
-		}
-		port_attr.state = (enum ibv_port_state)err;
+	err = mlx5_glue->query_port(sh->ctx, spawn->phys_port, &port_attr);
+	if (err) {
+		DRV_LOG(ERR, "port query failed: %s", strerror(err));
+		goto error;
+	}
+	if (port_attr.link_layer != IBV_LINK_LAYER_ETHERNET) {
+		DRV_LOG(ERR, "port is not configured in Ethernet mode");
+		err = EINVAL;
+		goto error;
 	}
 	if (port_attr.state != IBV_PORT_ACTIVE)
-		DRV_LOG(INFO, "port is not active: \"%s\" (%d)",
+		DRV_LOG(DEBUG, "port is not active: \"%s\" (%d)",
 			mlx5_glue->port_state_str(port_attr.state),
 			port_attr.state);
 	/* Allocate private eth device data. */
@@ -1410,128 +937,100 @@ err_secondary:
 		err = ENOMEM;
 		goto error;
 	}
-	/*
-	 * When user configures remote PD and CTX and device creates RxQ by
-	 * DevX, external RxQ is both supported and requested.
-	 */
-	if (mlx5_imported_pd_and_ctx(sh->cdev) && mlx5_devx_obj_ops_en(sh)) {
-		priv->ext_rxqs = mlx5_malloc(MLX5_MEM_ZERO | MLX5_MEM_RTE,
-					     sizeof(struct mlx5_external_q) *
-					     MLX5_MAX_EXT_RX_QUEUES, 0,
-					     SOCKET_ID_ANY);
-		if (priv->ext_rxqs == NULL) {
-			DRV_LOG(ERR, "Fail to allocate external RxQ array.");
-			err = ENOMEM;
-			goto error;
-		}
-		priv->ext_txqs = mlx5_malloc(MLX5_MEM_ZERO | MLX5_MEM_RTE,
-					     sizeof(struct mlx5_external_q) *
-					     MLX5_MAX_EXT_TX_QUEUES, 0,
-					     SOCKET_ID_ANY);
-		if (priv->ext_txqs == NULL) {
-			DRV_LOG(ERR, "Fail to allocate external TxQ array.");
-			err = ENOMEM;
-			goto error;
-		}
-		DRV_LOG(DEBUG, "External queue is supported.");
-	}
 	priv->sh = sh;
 	priv->dev_port = spawn->phys_port;
 	priv->pci_dev = spawn->pci_dev;
+	priv->mtu = RTE_ETHER_MTU;
+	priv->mp_id.port_id = port_id;
+	strlcpy(priv->mp_id.name, MLX5_MP_NAME, RTE_MP_MAX_NAME_LEN);
 	/* Some internal functions rely on Netlink sockets, open them now. */
-	priv->nl_socket_rdma = nl_rdma;
-	priv->nl_socket_route =	mlx5_nl_init(NETLINK_ROUTE, 0);
+	priv->nl_socket_rdma = mlx5_nl_init(NETLINK_RDMA);
+	priv->nl_socket_route =	mlx5_nl_init(NETLINK_ROUTE);
 	priv->representor = !!switch_info->representor;
 	priv->master = !!switch_info->master;
 	priv->domain_id = RTE_ETH_DEV_SWITCH_DOMAIN_ID_INVALID;
 	priv->vport_meta_tag = 0;
 	priv->vport_meta_mask = 0;
 	priv->pf_bond = spawn->pf_bond;
-	priv->mpesw_port = spawn->mpesw_port;
-	priv->mpesw_uplink = false;
-	priv->mpesw_owner = spawn->info.mpesw_owner;
-	if (mlx5_is_port_on_mpesw_device(priv))
-		priv->mpesw_uplink = (spawn->info.name_type == MLX5_PHYS_PORT_NAME_TYPE_UPLINK);
-
-	DRV_LOG(DEBUG,
-		"dev_port=%u bus=%s pci=%s master=%d representor=%d pf_bond=%d "
-		"mpesw_port=%d mpesw_uplink=%d",
-		priv->dev_port, dpdk_dev->bus->name,
-		priv->pci_dev ? priv->pci_dev->name : "NONE",
-		priv->master, priv->representor, priv->pf_bond,
-		priv->mpesw_port, priv->mpesw_uplink);
-
-	if (mlx5_is_port_on_mpesw_device(priv) && priv->sh->config.dv_flow_en != 2) {
-		DRV_LOG(ERR, "MPESW device is supported only with HWS");
-		err = ENOTSUP;
-		goto error;
-	}
+#ifdef HAVE_MLX5DV_DR_DEVX_PORT
 	/*
-	 * If we have E-Switch we should determine the vport attributes.
-	 * E-Switch may use either source vport field or reg_c[0] metadata
-	 * register to match on vport index. The engaged part of metadata
-	 * register is defined by mask.
+	 * The DevX port query API is implemented. E-Switch may use
+	 * either vport or reg_c[0] metadata register to match on
+	 * vport index. The engaged part of metadata register is
+	 * defined by mask.
 	 */
-	if (sh->esw_mode) {
-		err = mlx5_glue->devx_port_query(sh->cdev->ctx,
-						 spawn->phys_port,
-						 &vport_info);
+	if (switch_info->representor || switch_info->master) {
+		devx_port.comp_mask = MLX5DV_DEVX_PORT_VPORT |
+				      MLX5DV_DEVX_PORT_MATCH_REG_C_0;
+		err = mlx5_glue->devx_port_query(sh->ctx, spawn->phys_port,
+						 &devx_port);
 		if (err) {
 			DRV_LOG(WARNING,
-				"Cannot query devx port %d on device %s",
-				spawn->phys_port, spawn->phys_dev_name);
-			vport_info.query_flags = 0;
+				"can't query devx port %d on device %s",
+				spawn->phys_port,
+				mlx5_os_get_dev_device_name(spawn->phys_dev));
+			devx_port.comp_mask = 0;
 		}
 	}
-	if (vport_info.query_flags & MLX5_PORT_QUERY_REG_C0) {
-		priv->vport_meta_tag = vport_info.vport_meta_tag;
-		priv->vport_meta_mask = vport_info.vport_meta_mask;
+	if (devx_port.comp_mask & MLX5DV_DEVX_PORT_MATCH_REG_C_0) {
+		priv->vport_meta_tag = devx_port.reg_c_0.value;
+		priv->vport_meta_mask = devx_port.reg_c_0.mask;
 		if (!priv->vport_meta_mask) {
-			DRV_LOG(ERR,
-				"vport zero mask for port %d on bonding device %s",
-				spawn->phys_port, spawn->phys_dev_name);
+			DRV_LOG(ERR, "vport zero mask for port %d"
+				     " on bonding device %s",
+				     spawn->phys_port,
+				     mlx5_os_get_dev_device_name
+							(spawn->phys_dev));
 			err = ENOTSUP;
 			goto error;
 		}
 		if (priv->vport_meta_tag & ~priv->vport_meta_mask) {
-			DRV_LOG(ERR,
-				"Invalid vport tag for port %d on bonding device %s",
-				spawn->phys_port, spawn->phys_dev_name);
+			DRV_LOG(ERR, "invalid vport tag for port %d"
+				     " on bonding device %s",
+				     spawn->phys_port,
+				     mlx5_os_get_dev_device_name
+							(spawn->phys_dev));
 			err = ENOTSUP;
 			goto error;
 		}
 	}
-	if (vport_info.query_flags & MLX5_PORT_QUERY_VPORT) {
-		priv->vport_id = vport_info.vport_id;
-	} else if (spawn->pf_bond >= 0 && sh->esw_mode) {
-		DRV_LOG(ERR,
-			"Cannot deduce vport index for port %d on bonding device %s",
-			spawn->phys_port, spawn->phys_dev_name);
+	if (devx_port.comp_mask & MLX5DV_DEVX_PORT_VPORT) {
+		priv->vport_id = devx_port.vport_num;
+	} else if (spawn->pf_bond >= 0) {
+		DRV_LOG(ERR, "can't deduce vport index for port %d"
+			     " on bonding device %s",
+			     spawn->phys_port,
+			     mlx5_os_get_dev_device_name(spawn->phys_dev));
 		err = ENOTSUP;
 		goto error;
 	} else {
-		/*
-		 * Suppose vport index in compatible way. Kernel/rdma_core
-		 * support single E-Switch per PF configurations only and
-		 * vport_id field contains the vport index for associated VF,
-		 * which is deduced from representor port name.
-		 * For example, let's have the IB device port 10, it has
-		 * attached network device eth0, which has port name attribute
-		 * pf0vf2, we can deduce the VF number as 2, and set vport index
-		 * as 3 (2+1). This assigning schema should be changed if the
-		 * multiple E-Switch instances per PF configurations or/and PCI
-		 * subfunctions are added.
-		 */
+		/* Suppose vport index in compatible way. */
 		priv->vport_id = switch_info->representor ?
 				 switch_info->port_name + 1 : -1;
 	}
-	priv->representor_id = mlx5_representor_id_encode(switch_info,
-							  eth_da->type);
+#else
+	/*
+	 * Kernel/rdma_core support single E-Switch per PF configurations
+	 * only and vport_id field contains the vport index for
+	 * associated VF, which is deduced from representor port name.
+	 * For example, let's have the IB device port 10, it has
+	 * attached network device eth0, which has port name attribute
+	 * pf0vf2, we can deduce the VF number as 2, and set vport index
+	 * as 3 (2+1). This assigning schema should be changed if the
+	 * multiple E-Switch instances per PF configurations or/and PCI
+	 * subfunctions are added.
+	 */
+	priv->vport_id = switch_info->representor ?
+			 switch_info->port_name + 1 : -1;
+#endif
+	/* representor_id field keeps the unmodified VF index. */
+	priv->representor_id = switch_info->representor ?
+			       switch_info->port_name : -1;
 	/*
 	 * Look for sibling devices in order to reuse their switch domain
 	 * if any, otherwise allocate one.
 	 */
-	MLX5_ETH_FOREACH_DEV(port_id, dpdk_dev) {
+	MLX5_ETH_FOREACH_DEV(port_id, priv->pci_dev) {
 		const struct mlx5_priv *opriv =
 			rte_eth_devices[port_id].data->dev_private;
 
@@ -1541,8 +1040,6 @@ err_secondary:
 			RTE_ETH_DEV_SWITCH_DOMAIN_ID_INVALID)
 			continue;
 		priv->domain_id = opriv->domain_id;
-		DRV_LOG(DEBUG, "dev_port-%u inherit domain_id=%u\n",
-			priv->dev_port, priv->domain_id);
 		break;
 	}
 	if (priv->domain_id == RTE_ETH_DEV_SWITCH_DOMAIN_ID_INVALID) {
@@ -1554,44 +1051,156 @@ err_secondary:
 			goto error;
 		}
 		own_domain_id = 1;
-		DRV_LOG(DEBUG, "dev_port-%u new domain_id=%u\n",
-			priv->dev_port, priv->domain_id);
 	}
-	if (sh->cdev->config.devx) {
-		struct mlx5_hca_attr *hca_attr = &sh->cdev->config.hca_attr;
-
-		sh->steering_format_version = hca_attr->steering_format_version;
-#if defined(HAVE_MLX5_DR_CREATE_ACTION_ASO_EXT)
-		if (hca_attr->qos.sup && hca_attr->qos.flow_meter_old &&
-		    sh->config.dv_flow_en) {
-			if (sh->registers.aso_reg != REG_NON) {
+	/* Override some values set by hardware configuration. */
+	mlx5_args(config, dpdk_dev->devargs);
+	err = mlx5_dev_check_sibling_config(priv, config);
+	if (err)
+		goto error;
+	config->hw_csum = !!(sh->device_attr.device_cap_flags_ex &
+			    IBV_DEVICE_RAW_IP_CSUM);
+	DRV_LOG(DEBUG, "checksum offloading is %ssupported",
+		(config->hw_csum ? "" : "not "));
+#if !defined(HAVE_IBV_DEVICE_COUNTERS_SET_V42) && \
+	!defined(HAVE_IBV_DEVICE_COUNTERS_SET_V45)
+	DRV_LOG(DEBUG, "counters are not supported");
+#endif
+#if !defined(HAVE_IBV_FLOW_DV_SUPPORT) || !defined(HAVE_MLX5DV_DR)
+	if (config->dv_flow_en) {
+		DRV_LOG(WARNING, "DV flow is not supported");
+		config->dv_flow_en = 0;
+	}
+#endif
+	config->ind_table_max_size =
+		sh->device_attr.max_rwq_indirection_table_size;
+	/*
+	 * Remove this check once DPDK supports larger/variable
+	 * indirection tables.
+	 */
+	if (config->ind_table_max_size > (unsigned int)ETH_RSS_RETA_SIZE_512)
+		config->ind_table_max_size = ETH_RSS_RETA_SIZE_512;
+	DRV_LOG(DEBUG, "maximum Rx indirection table size is %u",
+		config->ind_table_max_size);
+	config->hw_vlan_strip = !!(sh->device_attr.raw_packet_caps &
+				  IBV_RAW_PACKET_CAP_CVLAN_STRIPPING);
+	DRV_LOG(DEBUG, "VLAN stripping is %ssupported",
+		(config->hw_vlan_strip ? "" : "not "));
+	config->hw_fcs_strip = !!(sh->device_attr.raw_packet_caps &
+				 IBV_RAW_PACKET_CAP_SCATTER_FCS);
+#if defined(HAVE_IBV_WQ_FLAG_RX_END_PADDING)
+	hw_padding = !!sh->device_attr.rx_pad_end_addr_align;
+#elif defined(HAVE_IBV_WQ_FLAGS_PCI_WRITE_END_PADDING)
+	hw_padding = !!(sh->device_attr.device_cap_flags_ex &
+			IBV_DEVICE_PCI_WRITE_END_PADDING);
+#endif
+	if (config->hw_padding && !hw_padding) {
+		DRV_LOG(DEBUG, "Rx end alignment padding isn't supported");
+		config->hw_padding = 0;
+	} else if (config->hw_padding) {
+		DRV_LOG(DEBUG, "Rx end alignment padding is enabled");
+	}
+	config->tso = (sh->device_attr.max_tso > 0 &&
+		      (sh->device_attr.tso_supported_qpts &
+		       (1 << IBV_QPT_RAW_PACKET)));
+	if (config->tso)
+		config->tso_max_payload_sz = sh->device_attr.max_tso;
+	/*
+	 * MPW is disabled by default, while the Enhanced MPW is enabled
+	 * by default.
+	 */
+	if (config->mps == MLX5_ARG_UNSET)
+		config->mps = (mps == MLX5_MPW_ENHANCED) ? MLX5_MPW_ENHANCED :
+							  MLX5_MPW_DISABLED;
+	else
+		config->mps = config->mps ? mps : MLX5_MPW_DISABLED;
+	DRV_LOG(INFO, "%sMPS is %s",
+		config->mps == MLX5_MPW_ENHANCED ? "enhanced " :
+		config->mps == MLX5_MPW ? "legacy " : "",
+		config->mps != MLX5_MPW_DISABLED ? "enabled" : "disabled");
+	if (config->cqe_comp && !cqe_comp) {
+		DRV_LOG(WARNING, "Rx CQE compression isn't supported");
+		config->cqe_comp = 0;
+	}
+	if (config->cqe_pad && !cqe_pad) {
+		DRV_LOG(WARNING, "Rx CQE padding isn't supported");
+		config->cqe_pad = 0;
+	} else if (config->cqe_pad) {
+		DRV_LOG(INFO, "Rx CQE padding is enabled");
+	}
+	if (config->devx) {
+		err = mlx5_devx_cmd_query_hca_attr(sh->ctx, &config->hca_attr);
+		if (err) {
+			err = -err;
+			goto error;
+		}
+		/* Check relax ordering support. */
+		if (!haswell_broadwell_cpu) {
+			sh->cmng.relaxed_ordering_write =
+				config->hca_attr.relaxed_ordering_write;
+			sh->cmng.relaxed_ordering_read =
+				config->hca_attr.relaxed_ordering_read;
+		} else {
+			sh->cmng.relaxed_ordering_read = 0;
+			sh->cmng.relaxed_ordering_write = 0;
+		}
+		/* Check for LRO support. */
+		if (config->dest_tir && config->hca_attr.lro_cap &&
+		    config->dv_flow_en) {
+			/* TBD check tunnel lro caps. */
+			config->lro.supported = config->hca_attr.lro_cap;
+			DRV_LOG(DEBUG, "Device supports LRO");
+			/*
+			 * If LRO timeout is not configured by application,
+			 * use the minimal supported value.
+			 */
+			if (!config->lro.timeout)
+				config->lro.timeout =
+				config->hca_attr.lro_timer_supported_periods[0];
+			DRV_LOG(DEBUG, "LRO session timeout set to %d usec",
+				config->lro.timeout);
+			DRV_LOG(DEBUG, "LRO minimal size of TCP segment "
+				"required for coalescing is %d bytes",
+				config->hca_attr.lro_min_mss_size);
+		}
+#if defined(HAVE_MLX5DV_DR) && defined(HAVE_MLX5_DR_CREATE_ACTION_FLOW_METER)
+		if (config->hca_attr.qos.sup &&
+		    config->hca_attr.qos.srtcm_sup &&
+		    config->dv_flow_en) {
+			uint8_t reg_c_mask =
+				config->hca_attr.qos.flow_meter_reg_c_ids;
+			/*
+			 * Meter needs two REG_C's for color match and pre-sfx
+			 * flow match. Here get the REG_C for color match.
+			 * REG_C_0 and REG_C_1 is reserved for metadata feature.
+			 */
+			reg_c_mask &= 0xfc;
+			if (__builtin_popcount(reg_c_mask) < 1) {
+				priv->mtr_en = 0;
+				DRV_LOG(WARNING, "No available register for"
+					" meter.");
+			} else {
+				/*
+				 * The meter color register is used by the
+				 * flow-hit feature as well.
+				 * The flow-hit feature must use REG_C_3
+				 * Prefer REG_C_3 if it is available.
+				 */
+				if (reg_c_mask & (1 << (REG_C_3 - REG_C_0)))
+					priv->mtr_color_reg = REG_C_3;
+				else
+					priv->mtr_color_reg = ffs(reg_c_mask)
+							      - 1 + REG_C_0;
 				priv->mtr_en = 1;
-				priv->mtr_reg_share = hca_attr->qos.flow_meter;
+				priv->mtr_reg_share =
+				      config->hca_attr.qos.flow_meter_reg_share;
+				DRV_LOG(DEBUG, "The REG_C meter uses is %d",
+					priv->mtr_color_reg);
 			}
 		}
-		if (hca_attr->qos.sup && hca_attr->qos.flow_meter_aso_sup) {
-			uint32_t log_obj_size =
-				rte_log2_u32(MLX5_ASO_MTRS_PER_POOL >> 1);
-			if (log_obj_size >=
-			    hca_attr->qos.log_meter_aso_granularity &&
-			    log_obj_size <=
-			    hca_attr->qos.log_meter_aso_max_alloc)
-				sh->meter_aso_en = 1;
-		}
-		if (priv->mtr_en) {
-			err = mlx5_aso_flow_mtrs_mng_init(priv->sh);
-			if (err) {
-				err = -err;
-				goto error;
-			}
-		}
-		if (hca_attr->flow.tunnel_header_0_1)
-			sh->tunnel_header_0_1 = 1;
-		if (hca_attr->flow.tunnel_header_2_3)
-			sh->tunnel_header_2_3 = 1;
-#endif /* HAVE_MLX5_DR_CREATE_ACTION_ASO_EXT */
+#endif
 #ifdef HAVE_MLX5_DR_CREATE_ACTION_ASO
-		if (hca_attr->flow_hit_aso && sh->registers.aso_reg == REG_C_3) {
+		if (config->hca_attr.flow_hit_aso &&
+		    priv->mtr_color_reg == REG_C_3) {
 			sh->flow_hit_aso_en = 1;
 			err = mlx5_flow_aso_age_mng_init(sh);
 			if (err) {
@@ -1601,78 +1210,160 @@ err_secondary:
 			DRV_LOG(DEBUG, "Flow Hit ASO is supported.");
 		}
 #endif /* HAVE_MLX5_DR_CREATE_ACTION_ASO */
-#if defined (HAVE_MLX5_DR_CREATE_ACTION_ASO) && \
-    defined (HAVE_MLX5_DR_ACTION_ASO_CT)
-		/* HWS create CT ASO SQ based on HWS configure queue number. */
-		if (sh->config.dv_flow_en != 2 &&
-		    hca_attr->ct_offload && sh->registers.aso_reg == REG_C_3) {
-			err = mlx5_flow_aso_ct_mng_init(sh);
-			if (err) {
-				err = -err;
-				goto error;
-			}
-			DRV_LOG(DEBUG, "CT ASO is supported.");
-			sh->ct_aso_en = 1;
-		}
-#endif /* HAVE_MLX5_DR_CREATE_ACTION_ASO && HAVE_MLX5_DR_ACTION_ASO_CT */
 #if defined(HAVE_MLX5DV_DR) && defined(HAVE_MLX5_DR_CREATE_ACTION_FLOW_SAMPLE)
-		if (hca_attr->log_max_ft_sampler_num > 0  &&
-		    sh->config.dv_flow_en) {
+		if (config->hca_attr.log_max_ft_sampler_num > 0  &&
+		    config->dv_flow_en) {
 			priv->sampler_en = 1;
-			DRV_LOG(DEBUG, "Sampler enabled!");
+			DRV_LOG(DEBUG, "The Sampler enabled!\n");
 		} else {
 			priv->sampler_en = 0;
-			if (!hca_attr->log_max_ft_sampler_num)
-				DRV_LOG(WARNING,
-					"No available register for sampler.");
+			if (!config->hca_attr.log_max_ft_sampler_num)
+				DRV_LOG(WARNING, "No available register for"
+						" Sampler.");
 			else
-				DRV_LOG(DEBUG, "DV flow is not supported!");
+				DRV_LOG(DEBUG, "DV flow is not supported!\n");
 		}
 #endif
-		if (hca_attr->lag_rx_port_affinity) {
-			sh->lag_rx_port_affinity_en = 1;
-			DRV_LOG(DEBUG, "LAG Rx Port Affinity enabled");
+	}
+	if (config->tx_pp) {
+		DRV_LOG(DEBUG, "Timestamp counter frequency %u kHz",
+			config->hca_attr.dev_freq_khz);
+		DRV_LOG(DEBUG, "Packet pacing is %ssupported",
+			config->hca_attr.qos.packet_pacing ? "" : "not ");
+		DRV_LOG(DEBUG, "Cross channel ops are %ssupported",
+			config->hca_attr.cross_channel ? "" : "not ");
+		DRV_LOG(DEBUG, "WQE index ignore is %ssupported",
+			config->hca_attr.wqe_index_ignore ? "" : "not ");
+		DRV_LOG(DEBUG, "Non-wire SQ feature is %ssupported",
+			config->hca_attr.non_wire_sq ? "" : "not ");
+		DRV_LOG(DEBUG, "Static WQE SQ feature is %ssupported (%d)",
+			config->hca_attr.log_max_static_sq_wq ? "" : "not ",
+			config->hca_attr.log_max_static_sq_wq);
+		DRV_LOG(DEBUG, "WQE rate PP mode is %ssupported",
+			config->hca_attr.qos.wqe_rate_pp ? "" : "not ");
+		if (!config->devx) {
+			DRV_LOG(ERR, "DevX is required for packet pacing");
+			err = ENODEV;
+			goto error;
 		}
-		priv->num_lag_ports = hca_attr->num_lag_ports;
-		DRV_LOG(DEBUG, "The number of lag ports is %d", priv->num_lag_ports);
-	}
-	/* Process parameters and store port configuration on priv structure. */
-	err = mlx5_port_args_config(priv, mkvlist, &priv->config);
-	if (err) {
-		err = rte_errno;
-		DRV_LOG(ERR, "Failed to process port configure: %s",
-			strerror(rte_errno));
+		if (!config->hca_attr.qos.packet_pacing) {
+			DRV_LOG(ERR, "Packet pacing is not supported");
+			err = ENODEV;
+			goto error;
+		}
+		if (!config->hca_attr.cross_channel) {
+			DRV_LOG(ERR, "Cross channel operations are"
+				     " required for packet pacing");
+			err = ENODEV;
+			goto error;
+		}
+		if (!config->hca_attr.wqe_index_ignore) {
+			DRV_LOG(ERR, "WQE index ignore feature is"
+				     " required for packet pacing");
+			err = ENODEV;
+			goto error;
+		}
+		if (!config->hca_attr.non_wire_sq) {
+			DRV_LOG(ERR, "Non-wire SQ feature is"
+				     " required for packet pacing");
+			err = ENODEV;
+			goto error;
+		}
+		if (!config->hca_attr.log_max_static_sq_wq) {
+			DRV_LOG(ERR, "Static WQE SQ feature is"
+				     " required for packet pacing");
+			err = ENODEV;
+			goto error;
+		}
+		if (!config->hca_attr.qos.wqe_rate_pp) {
+			DRV_LOG(ERR, "WQE rate mode is required"
+				     " for packet pacing");
+			err = ENODEV;
+			goto error;
+		}
+#ifndef HAVE_MLX5DV_DEVX_UAR_OFFSET
+		DRV_LOG(ERR, "DevX does not provide UAR offset,"
+			     " can't create queues for packet pacing");
+		err = ENODEV;
 		goto error;
+#endif
 	}
+	if (config->devx) {
+		uint32_t reg[MLX5_ST_SZ_DW(register_mtutc)];
+
+		err = config->hca_attr.access_register_user ?
+			mlx5_devx_cmd_register_read
+				(sh->ctx, MLX5_REGISTER_ID_MTUTC, 0,
+				reg, MLX5_ST_SZ_DW(register_mtutc)) : ENOTSUP;
+		if (!err) {
+			uint32_t ts_mode;
+
+			/* MTUTC register is read successfully. */
+			ts_mode = MLX5_GET(register_mtutc, reg,
+					   time_stamp_mode);
+			if (ts_mode == MLX5_MTUTC_TIMESTAMP_MODE_REAL_TIME)
+				config->rt_timestamp = 1;
+		} else {
+			/* Kernel does not support register reading. */
+			if (config->hca_attr.dev_freq_khz ==
+						 (NS_PER_S / MS_PER_S))
+				config->rt_timestamp = 1;
+		}
+	}
+	/*
+	 * If HW has bug working with tunnel packet decapsulation and
+	 * scatter FCS, and decapsulation is needed, clear the hw_fcs_strip
+	 * bit. Then DEV_RX_OFFLOAD_KEEP_CRC bit will not be set anymore.
+	 */
+	if (config->hca_attr.scatter_fcs_w_decap_disable && config->decap_en)
+		config->hw_fcs_strip = 0;
+	DRV_LOG(DEBUG, "FCS stripping configuration is %ssupported",
+		(config->hw_fcs_strip ? "" : "not "));
+	if (config->mprq.enabled && mprq) {
+		if (config->mprq.stride_num_n &&
+		    (config->mprq.stride_num_n > mprq_max_stride_num_n ||
+		     config->mprq.stride_num_n < mprq_min_stride_num_n)) {
+			config->mprq.stride_num_n =
+				RTE_MIN(RTE_MAX(MLX5_MPRQ_STRIDE_NUM_N,
+						mprq_min_stride_num_n),
+					mprq_max_stride_num_n);
+			DRV_LOG(WARNING,
+				"the number of strides"
+				" for Multi-Packet RQ is out of range,"
+				" setting default value (%u)",
+				1 << config->mprq.stride_num_n);
+		}
+		if (config->mprq.stride_size_n &&
+		    (config->mprq.stride_size_n > mprq_max_stride_size_n ||
+		     config->mprq.stride_size_n < mprq_min_stride_size_n)) {
+			config->mprq.stride_size_n =
+				RTE_MIN(RTE_MAX(MLX5_MPRQ_STRIDE_SIZE_N,
+						mprq_min_stride_size_n),
+					mprq_max_stride_size_n);
+			DRV_LOG(WARNING,
+				"the size of a stride"
+				" for Multi-Packet RQ is out of range,"
+				" setting default value (%u)",
+				1 << config->mprq.stride_size_n);
+		}
+		config->mprq.min_stride_size_n = mprq_min_stride_size_n;
+		config->mprq.max_stride_size_n = mprq_max_stride_size_n;
+	} else if (config->mprq.enabled && !mprq) {
+		DRV_LOG(WARNING, "Multi-Packet RQ isn't supported");
+		config->mprq.enabled = 0;
+	}
+	if (config->max_dump_files_num == 0)
+		config->max_dump_files_num = 128;
 	eth_dev = rte_eth_dev_allocate(name);
 	if (eth_dev == NULL) {
 		DRV_LOG(ERR, "can not allocate rte ethdev");
 		err = ENOMEM;
 		goto error;
 	}
-	priv->port_info.type = spawn->info.name_type;
-	priv->port_info.ctrl_num = spawn->info.ctrl_num;
-	priv->port_info.pf_num = spawn->info.pf_num;
-	priv->port_info.port_num = spawn->info.port_name;
 	if (priv->representor) {
 		eth_dev->data->dev_flags |= RTE_ETH_DEV_REPRESENTOR;
-		eth_dev->data->representor_id = eth_dev->data->port_id;
-		MLX5_ETH_FOREACH_DEV(port_id, dpdk_dev) {
-			struct mlx5_priv *opriv =
-				rte_eth_devices[port_id].data->dev_private;
-			if (opriv &&
-			    opriv->master &&
-			    opriv->domain_id == priv->domain_id &&
-			    opriv->sh == priv->sh) {
-				eth_dev->data->backer_port_id = port_id;
-				break;
-			}
-		}
-		if (port_id >= RTE_MAX_ETHPORTS)
-			eth_dev->data->backer_port_id = eth_dev->data->port_id;
+		eth_dev->data->representor_id = priv->representor_id;
 	}
-	priv->mp_id.port_id = eth_dev->data->port_id;
-	strlcpy(priv->mp_id.name, MLX5_MP_NAME, RTE_MP_MAX_NAME_LEN);
 	/*
 	 * Store associated network device interface index. This index
 	 * is permanent throughout the lifetime of device. So, we may store
@@ -1680,14 +1371,34 @@ err_secondary:
 	 */
 	MLX5_ASSERT(spawn->ifindex);
 	priv->if_index = spawn->ifindex;
-	priv->lag_affinity_idx = sh->refcnt - 1;
+	if (priv->pf_bond >= 0 && priv->master) {
+		/* Get bond interface info */
+		err = mlx5_sysfs_bond_info(priv->if_index,
+				     &priv->bond_ifindex,
+				     priv->bond_name);
+		if (err)
+			DRV_LOG(ERR, "unable to get bond info: %s",
+				strerror(rte_errno));
+		else
+			DRV_LOG(INFO, "PF device %u, bond device %u(%s)",
+				priv->if_index, priv->bond_ifindex,
+				priv->bond_name);
+	}
 	eth_dev->data->dev_private = priv;
 	priv->dev_data = eth_dev->data;
 	eth_dev->data->mac_addrs = priv->mac;
-	eth_dev->device = dpdk_dev;
+	if (spawn->pf_bond < 0) {
+		eth_dev->device = dpdk_dev;
+	} else {
+		/* Use primary bond PCI as device. */
+		if (sh->bond_dev == UINT16_MAX) {
+			sh->bond_dev = eth_dev->data->port_id;
+			eth_dev->device = dpdk_dev;
+		} else {
+			eth_dev->device = rte_eth_devices[sh->bond_dev].device;
+		}
+	}
 	eth_dev->data->dev_flags |= RTE_ETH_DEV_AUTOFILL_QUEUE_XSTATS;
-	/* Fetch minimum and maximum allowed MTU from the device. */
-	mlx5_get_mtu_bounds(eth_dev, &priv->min_mtu, &priv->max_mtu);
 	/* Configure the first MAC address by default. */
 	if (mlx5_get_mac(eth_dev, &mac.addr_bytes)) {
 		DRV_LOG(ERR,
@@ -1698,13 +1409,16 @@ err_secondary:
 		goto error;
 	}
 	DRV_LOG(INFO,
-		"port %u MAC address is " RTE_ETHER_ADDR_PRT_FMT,
-		eth_dev->data->port_id, RTE_ETHER_ADDR_BYTES(&mac));
+		"port %u MAC address is %02x:%02x:%02x:%02x:%02x:%02x",
+		eth_dev->data->port_id,
+		mac.addr_bytes[0], mac.addr_bytes[1],
+		mac.addr_bytes[2], mac.addr_bytes[3],
+		mac.addr_bytes[4], mac.addr_bytes[5]);
 #ifdef RTE_LIBRTE_MLX5_DEBUG
 	{
-		char ifname[MLX5_NAMESIZE];
+		char ifname[IF_NAMESIZE];
 
-		if (mlx5_get_ifname(eth_dev, ifname) == 0)
+		if (mlx5_get_ifname(eth_dev, &ifname) == 0)
 			DRV_LOG(DEBUG, "port %u ifname is \"%s\"",
 				eth_dev->data->port_id, ifname);
 		else
@@ -1713,247 +1427,173 @@ err_secondary:
 	}
 #endif
 	/* Get actual MTU if possible. */
-	err = mlx5_get_mtu(eth_dev, &eth_dev->data->mtu);
+	err = mlx5_get_mtu(eth_dev, &priv->mtu);
 	if (err) {
 		err = rte_errno;
 		goto error;
 	}
 	DRV_LOG(DEBUG, "port %u MTU is %u", eth_dev->data->port_id,
-		eth_dev->data->mtu);
+		priv->mtu);
 	/* Initialize burst functions to prevent crashes before link-up. */
-	eth_dev->rx_pkt_burst = rte_eth_pkt_burst_dummy;
-	eth_dev->tx_pkt_burst = rte_eth_pkt_burst_dummy;
-	eth_dev->dev_ops = &mlx5_dev_ops;
+	eth_dev->rx_pkt_burst = removed_rx_burst;
+	eth_dev->tx_pkt_burst = removed_tx_burst;
+	eth_dev->dev_ops = &mlx5_os_dev_ops;
 	eth_dev->rx_descriptor_status = mlx5_rx_descriptor_status;
 	eth_dev->tx_descriptor_status = mlx5_tx_descriptor_status;
 	eth_dev->rx_queue_count = mlx5_rx_queue_count;
 	/* Register MAC address. */
 	claim_zero(mlx5_mac_addr_add(eth_dev, &mac, 0, 0));
-	/* Sync mac addresses for PF or VF/SF if vf_nl_en is true */
-	if ((!sh->dev_cap.vf && !sh->dev_cap.sf) || sh->config.vf_nl_en)
+	if (config->vf && config->vf_nl_en)
 		mlx5_nl_mac_addr_sync(priv->nl_socket_route,
 				      mlx5_ifindex(eth_dev),
 				      eth_dev->data->mac_addrs,
 				      MLX5_MAX_MAC_ADDRESSES);
+	priv->flows = 0;
 	priv->ctrl_flows = 0;
 	rte_spinlock_init(&priv->flow_list_lock);
 	TAILQ_INIT(&priv->flow_meters);
-	if (priv->mtr_en) {
-		priv->mtr_profile_tbl = mlx5_l3t_create(MLX5_L3T_TYPE_PTR);
-		if (!priv->mtr_profile_tbl)
-			goto error;
-	}
+	TAILQ_INIT(&priv->flow_meter_profiles);
+	/* Hint libmlx5 to use PMD allocator for data plane resources */
+	mlx5_glue->dv_set_context_attr(sh->ctx,
+			MLX5DV_CTX_ATTR_BUF_ALLOCATORS,
+			(void *)((uintptr_t)&(struct mlx5dv_ctx_allocators){
+				.alloc = &mlx5_alloc_verbs_buf,
+				.free = &mlx5_free_verbs_buf,
+				.data = priv,
+			}));
 	/* Bring Ethernet device up. */
 	DRV_LOG(DEBUG, "port %u forcing Ethernet interface up",
 		eth_dev->data->port_id);
-	/* Read link status in case it is up and there will be no event. */
-	mlx5_link_update(eth_dev, 0);
-	/* Watch LSC interrupts between port probe and port start. */
-	priv->sh->port[priv->dev_port - 1].nl_ih_port_id = eth_dev->data->port_id;
 	mlx5_set_link_up(eth_dev);
-	for (i = 0; i < MLX5_FLOW_TYPE_MAXI; i++) {
-		icfg[i].release_mem_en = !!sh->config.reclaim_mode;
-		if (sh->config.reclaim_mode)
-			icfg[i].per_core_cache = 0;
-#ifdef HAVE_MLX5_HWS_SUPPORT
-		if (priv->sh->config.dv_flow_en == 2) {
-			icfg[i].size = sizeof(struct rte_flow_hw) + sizeof(struct rte_flow_nt2hws);
-			icfg[i].size += sizeof(struct rte_flow_hw_aux);
-		}
+	/*
+	 * Even though the interrupt handler is not installed yet,
+	 * interrupts will still trigger on the async_fd from
+	 * Verbs context returned by ibv_open_device().
+	 */
+	mlx5_link_update(eth_dev, 0);
+#ifdef HAVE_MLX5DV_DR_ESWITCH
+	if (!(config->hca_attr.eswitch_manager && config->dv_flow_en &&
+	      (switch_info->representor || switch_info->master)))
+		config->dv_esw_en = 0;
+#else
+	config->dv_esw_en = 0;
 #endif
-		priv->flows[i] = mlx5_ipool_create(&icfg[i]);
-		if (!priv->flows[i])
-			goto error;
-	}
+	/* Detect minimal data bytes to inline. */
+	mlx5_set_min_inline(spawn, config);
+	/* Store device configuration on private structure. */
+	priv->config = *config;
 	/* Create context for virtual machine VLAN workaround. */
 	priv->vmwa_context = mlx5_vlan_vmwa_init(eth_dev, spawn->ifindex);
-	if (mlx5_devx_obj_ops_en(sh)) {
+	if (config->dv_flow_en) {
+		err = mlx5_alloc_shared_dr(priv);
+		if (err)
+			goto error;
+	}
+	if (config->devx && config->dv_flow_en && config->dest_tir) {
 		priv->obj_ops = devx_obj_ops;
-		mlx5_queue_counter_id_prepare(eth_dev);
-		priv->obj_ops.lb_dummy_queue_create =
-					mlx5_rxq_ibv_obj_dummy_lb_create;
-		priv->obj_ops.lb_dummy_queue_release =
-					mlx5_rxq_ibv_obj_dummy_lb_release;
-	} else if (spawn->max_port > UINT8_MAX) {
-		/* Verbs can't support ports larger than 255 by design. */
-		DRV_LOG(ERR, "must enable DV and ESW when RDMA link ports > 255");
-		err = ENOTSUP;
-		goto error;
+		priv->obj_ops.drop_action_create =
+						ibv_obj_ops.drop_action_create;
+		priv->obj_ops.drop_action_destroy =
+						ibv_obj_ops.drop_action_destroy;
+#ifndef HAVE_MLX5DV_DEVX_UAR_OFFSET
+		priv->obj_ops.txq_obj_modify = ibv_obj_ops.txq_obj_modify;
+#else
+		if (config->dv_esw_en)
+			priv->obj_ops.txq_obj_modify =
+						ibv_obj_ops.txq_obj_modify;
+#endif
+		/* Use specific wrappers for Tx object. */
+		priv->obj_ops.txq_obj_new = mlx5_os_txq_obj_new;
+		priv->obj_ops.txq_obj_release = mlx5_os_txq_obj_release;
+
 	} else {
 		priv->obj_ops = ibv_obj_ops;
-	}
-	if (sh->config.tx_pp &&
-	    priv->obj_ops.txq_obj_new != mlx5_txq_devx_obj_new) {
-		/*
-		 * HAVE_MLX5DV_DEVX_UAR_OFFSET is required to support
-		 * packet pacing and already checked above.
-		 * Hence, we should only make sure the SQs will be created
-		 * with DevX, not with Verbs.
-		 * Verbs allocates the SQ UAR on its own and it can't be shared
-		 * with Clock Queue UAR as required for Tx scheduling.
-		 */
-		DRV_LOG(ERR, "Verbs SQs, UAR can't be shared as required for packet pacing");
-		err = ENODEV;
-		goto error;
 	}
 	priv->drop_queue.hrxq = mlx5_drop_action_create(eth_dev);
 	if (!priv->drop_queue.hrxq)
 		goto error;
-	priv->hrxqs = mlx5_list_create("hrxq", eth_dev, true,
-				       mlx5_hrxq_create_cb,
-				       mlx5_hrxq_match_cb,
-				       mlx5_hrxq_remove_cb,
-				       mlx5_hrxq_clone_cb,
-				       mlx5_hrxq_clone_free_cb);
-	if (!priv->hrxqs)
-		goto error;
-	mlx5_set_metadata_mask(eth_dev);
-	if (sh->config.dv_xmeta_en != MLX5_XMETA_MODE_LEGACY &&
-	    !priv->sh->dv_regc0_mask) {
-		DRV_LOG(ERR, "metadata mode %u is not supported "
-			     "(no metadata reg_c[0] is available)",
-			     sh->config.dv_xmeta_en);
-			err = ENOTSUP;
-			goto error;
-	}
-	rte_rwlock_init(&priv->ind_tbls_lock);
-	if (sh->config.dv_flow_en) {
-		err = mlx5_alloc_shared_dr(eth_dev);
-		if (err)
-			goto error;
-		if (mlx5_flex_item_port_init(eth_dev) < 0)
-			goto error;
-	}
-	if (sh->phdev->config.ipv6_tc_fallback == MLX5_IPV6_TC_UNKNOWN) {
-		sh->phdev->config.ipv6_tc_fallback = MLX5_IPV6_TC_OK;
-		if (!sh->cdev->config.hca_attr.modify_outer_ipv6_traffic_class ||
-		    (sh->config.dv_flow_en == 1 && mlx5_flow_discover_ipv6_tc_support(eth_dev)))
-			sh->phdev->config.ipv6_tc_fallback = MLX5_IPV6_TC_FALLBACK;
-	}
-	rte_spinlock_init(&priv->hw_ctrl_lock);
-	LIST_INIT(&priv->hw_ctrl_flows);
-	LIST_INIT(&priv->hw_ext_ctrl_flows);
-	if (priv->sh->config.dv_flow_en == 2) {
-#ifdef HAVE_MLX5_HWS_SUPPORT
-		if (priv->sh->config.dv_esw_en) {
-			uint32_t usable_bits;
-			uint32_t required_bits;
-
-			if (priv->sh->dv_regc0_mask == UINT32_MAX) {
-				DRV_LOG(ERR, "E-Switch port metadata is required when using HWS "
-					     "but it is disabled (configure it through devlink)");
-				err = ENOTSUP;
-				goto error;
-			}
-			if (priv->sh->dv_regc0_mask == 0) {
-				DRV_LOG(ERR, "E-Switch with HWS is not supported "
-					     "(no available bits in reg_c[0])");
-				err = ENOTSUP;
-				goto error;
-			}
-			usable_bits = rte_popcount32(priv->sh->dv_regc0_mask);
-			required_bits = rte_popcount32(priv->vport_meta_mask);
-			if (usable_bits < required_bits) {
-				DRV_LOG(ERR, "Not enough bits available in reg_c[0] to provide "
-					     "representor matching.");
-				err = ENOTSUP;
-				goto error;
-			}
-		}
-		if (priv->vport_meta_mask)
-			flow_hw_set_port_info(eth_dev);
-		if (priv->sh->config.dv_esw_en &&
-		    priv->sh->config.dv_xmeta_en != MLX5_XMETA_MODE_LEGACY &&
-		    priv->sh->config.dv_xmeta_en != MLX5_XMETA_MODE_META32_HWS) {
-			DRV_LOG(ERR,
-				"metadata mode %u is not supported in HWS eswitch mode",
-				priv->sh->config.dv_xmeta_en);
-				err = ENOTSUP;
-				goto error;
-		}
-		if (priv->sh->config.dv_esw_en &&
-		    flow_hw_create_vport_action(eth_dev)) {
-			DRV_LOG(ERR, "port %u failed to create vport action",
-				eth_dev->data->port_id);
-			err = EINVAL;
-			goto error;
-		}
-		/*
-		 * If representor matching is disabled, PMD cannot create default flow rules
-		 * to receive traffic for all ports, since implicit source port match is not added.
-		 * Isolated mode is forced.
-		 */
-		if (priv->sh->config.dv_esw_en && !priv->sh->config.repr_matching) {
-			err = mlx5_flow_isolate(eth_dev, 1, NULL);
-			if (err < 0) {
-				err = -err;
-				goto error;
-			}
-			DRV_LOG(WARNING, "port %u ingress traffic is restricted to defined "
-					 "flow rules (isolated mode) since representor "
-					 "matching is disabled",
-				eth_dev->data->port_id);
-		}
-		eth_dev->data->dev_flags |= RTE_ETH_DEV_FLOW_OPS_THREAD_SAFE;
-		return eth_dev;
-#else
-		DRV_LOG(ERR, "DV support is missing for HWS.");
-		goto error;
-#endif
-	}
-	if (!priv->sh->flow_priority_check_flag) {
-		/* Supported Verbs flow priority number detection. */
-		err = mlx5_flow_discover_priorities(eth_dev);
-		priv->sh->flow_max_priority = err;
-		priv->sh->flow_priority_check_flag = 1;
-	} else {
-		err = priv->sh->flow_max_priority;
-	}
+	/* Supported Verbs flow priority number detection. */
+	err = mlx5_flow_discover_priorities(eth_dev);
 	if (err < 0) {
 		err = -err;
 		goto error;
 	}
+	priv->config.flow_prio = err;
+	if (!priv->config.dv_esw_en &&
+	    priv->config.dv_xmeta_en != MLX5_XMETA_MODE_LEGACY) {
+		DRV_LOG(WARNING, "metadata mode %u is not supported "
+				 "(no E-Switch)", priv->config.dv_xmeta_en);
+		priv->config.dv_xmeta_en = MLX5_XMETA_MODE_LEGACY;
+	}
+	mlx5_set_metadata_mask(eth_dev);
+	if (priv->config.dv_xmeta_en != MLX5_XMETA_MODE_LEGACY &&
+	    !priv->sh->dv_regc0_mask) {
+		DRV_LOG(ERR, "metadata mode %u is not supported "
+			     "(no metadata reg_c[0] is available)",
+			     priv->config.dv_xmeta_en);
+			err = ENOTSUP;
+			goto error;
+	}
+	mlx5_cache_list_init(&priv->hrxqs, "hrxq", 0, eth_dev,
+			     mlx5_hrxq_create_cb,
+			     mlx5_hrxq_match_cb,
+			     mlx5_hrxq_remove_cb);
+	/* Query availability of metadata reg_c's. */
+	err = mlx5_flow_discover_mreg_c(eth_dev);
+	if (err < 0) {
+		err = -err;
+		goto error;
+	}
+	if (!mlx5_flow_ext_mreg_supported(eth_dev)) {
+		DRV_LOG(DEBUG,
+			"port %u extensive metadata register is not supported",
+			eth_dev->data->port_id);
+		if (priv->config.dv_xmeta_en != MLX5_XMETA_MODE_LEGACY) {
+			DRV_LOG(ERR, "metadata mode %u is not supported "
+				     "(no metadata registers available)",
+				     priv->config.dv_xmeta_en);
+			err = ENOTSUP;
+			goto error;
+		}
+	}
+	if (priv->config.dv_flow_en &&
+	    priv->config.dv_xmeta_en != MLX5_XMETA_MODE_LEGACY &&
+	    mlx5_flow_ext_mreg_supported(eth_dev) &&
+	    priv->sh->dv_regc0_mask) {
+		priv->mreg_cp_tbl = mlx5_hlist_create(MLX5_FLOW_MREG_HNAME,
+						      MLX5_FLOW_MREG_HTABLE_SZ,
+						      0, 0,
+						      flow_dv_mreg_create_cb,
+						      NULL,
+						      flow_dv_mreg_remove_cb);
+		if (!priv->mreg_cp_tbl) {
+			err = ENOMEM;
+			goto error;
+		}
+		priv->mreg_cp_tbl->ctx = eth_dev;
+	}
 	rte_spinlock_init(&priv->shared_act_sl);
 	mlx5_flow_counter_mode_config(eth_dev);
-	mlx5_flow_drop_action_config(eth_dev);
-	if (sh->config.dv_flow_en)
+	if (priv->config.dv_flow_en)
 		eth_dev->data->dev_flags |= RTE_ETH_DEV_FLOW_OPS_THREAD_SAFE;
 	return eth_dev;
 error:
 	if (priv) {
-		priv->sh->port[priv->dev_port - 1].nl_ih_port_id =
-							       RTE_MAX_ETHPORTS;
-		rte_io_wmb();
-#ifdef HAVE_MLX5_HWS_SUPPORT
-		if (eth_dev &&
-		    priv->sh &&
-		    priv->sh->config.dv_flow_en == 2 &&
-		    priv->sh->config.dv_esw_en)
-			flow_hw_destroy_vport_action(eth_dev);
-#endif
+		if (priv->mreg_cp_tbl)
+			mlx5_hlist_destroy(priv->mreg_cp_tbl);
 		if (priv->sh)
 			mlx5_os_free_shared_dr(priv);
 		if (priv->nl_socket_route >= 0)
 			close(priv->nl_socket_route);
+		if (priv->nl_socket_rdma >= 0)
+			close(priv->nl_socket_rdma);
 		if (priv->vmwa_context)
 			mlx5_vlan_vmwa_exit(priv->vmwa_context);
-		for (i = 0; i < MLX5_FLOW_TYPE_MAXI; i++) {
-			if (!priv->flows[i])
-				continue;
-			mlx5_ipool_destroy(priv->flows[i]);
-		}
 		if (eth_dev && priv->drop_queue.hrxq)
 			mlx5_drop_action_destroy(eth_dev);
-		if (priv->mtr_profile_tbl)
-			mlx5_l3t_destroy(priv->mtr_profile_tbl);
 		if (own_domain_id)
 			claim_zero(rte_eth_switch_domain_free(priv->domain_id));
-		if (priv->hrxqs)
-			mlx5_list_destroy(priv->hrxqs);
-		if (eth_dev && priv->flex_item_map)
-			mlx5_flex_item_port_cleanup(eth_dev);
-		mlx5_free(priv->ext_rxqs);
-		mlx5_free(priv->ext_txqs);
+		mlx5_cache_list_destroy(&priv->hrxqs);
 		mlx5_free(priv);
 		if (eth_dev != NULL)
 			eth_dev->data->dev_private = NULL;
@@ -1967,8 +1607,6 @@ error:
 	}
 	if (sh)
 		mlx5_free_shared_dev_ctx(sh);
-	if (nl_rdma >= 0)
-		close(nl_rdma);
 	MLX5_ASSERT(err > 0);
 	rte_errno = err;
 	return NULL;
@@ -1995,15 +1633,9 @@ mlx5_dev_spawn_data_cmp(const void *a, const void *b)
 		&((const struct mlx5_dev_spawn_data *)a)->info;
 	const struct mlx5_switch_info *si_b =
 		&((const struct mlx5_dev_spawn_data *)b)->info;
-	int uplink_a = si_a->name_type == MLX5_PHYS_PORT_NAME_TYPE_UPLINK;
-	int uplink_b = si_b->name_type == MLX5_PHYS_PORT_NAME_TYPE_UPLINK;
 	int ret;
 
-	/* Uplink ports first. */
-	ret = uplink_b - uplink_a;
-	if (ret)
-		return ret;
-	/* Then master devices. */
+	/* Master device first. */
 	ret = si_b->master - si_a->master;
 	if (ret)
 		return ret;
@@ -2021,58 +1653,49 @@ mlx5_dev_spawn_data_cmp(const void *a, const void *b)
 /**
  * Match PCI information for possible slaves of bonding device.
  *
- * @param[in] ibdev
- *   Pointer to IB device.
+ * @param[in] ibv_dev
+ *   Pointer to Infiniband device structure.
  * @param[in] pci_dev
- *   Pointer to primary PCI address structure to match.
+ *   Pointer to PCI device structure to match PCI address.
  * @param[in] nl_rdma
  *   Netlink RDMA group socket handle.
- * @param[in] owner
- *   Representor owner PF index.
- * @param[out] bond_info
- *   Pointer to bonding information.
  *
  * @return
  *   negative value if no bonding device found, otherwise
  *   positive index of slave PF in bonding.
  */
 static int
-mlx5_device_bond_pci_match(const struct ibv_device *ibdev,
-			   const struct rte_pci_addr *pci_dev,
-			   int nl_rdma, uint16_t owner,
-			   struct mlx5_bond_info *bond_info)
+mlx5_device_bond_pci_match(const struct ibv_device *ibv_dev,
+			   const struct rte_pci_device *pci_dev,
+			   int nl_rdma)
 {
 	char ifname[IF_NAMESIZE + 1];
 	unsigned int ifindex;
 	unsigned int np, i;
-	FILE *bond_file = NULL, *file;
+	FILE *file = NULL;
 	int pf = -1;
-	int ret;
-	uint8_t cur_guid[32] = {0};
-	uint8_t guid[32] = {0};
 
 	/*
-	 * Try to get master device name. If something goes wrong suppose
-	 * the lack of kernel support and no bonding devices.
+	 * Try to get master device name. If something goes
+	 * wrong suppose the lack of kernel support and no
+	 * bonding devices.
 	 */
-	memset(bond_info, 0, sizeof(*bond_info));
 	if (nl_rdma < 0)
 		return -1;
-	if (!mlx5_os_is_device_bond(ibdev))
+	if (!strstr(ibv_dev->name, "bond"))
 		return -1;
-	np = mlx5_nl_portnum(nl_rdma, ibdev->name);
+	np = mlx5_nl_portnum(nl_rdma, ibv_dev->name);
 	if (!np)
 		return -1;
-	if (mlx5_get_device_guid(pci_dev, cur_guid, sizeof(cur_guid)) < 0)
-		return -1;
 	/*
-	 * The master device might not be on the predefined port(not on port
-	 * index 1, it is not guaranteed), we have to scan all Infiniband
-	 * device ports and find master.
+	 * The Master device might not be on the predefined
+	 * port (not on port index 1, it is not garanted),
+	 * we have to scan all Infiniband device port and
+	 * find master.
 	 */
 	for (i = 1; i <= np; ++i) {
 		/* Check whether Infiniband port is populated. */
-		ifindex = mlx5_nl_ifindex(nl_rdma, ibdev->name, i);
+		ifindex = mlx5_nl_ifindex(nl_rdma, ibv_dev->name, i);
 		if (!ifindex)
 			continue;
 		if (!if_indextoname(ifindex, ifname))
@@ -2080,30 +1703,34 @@ mlx5_device_bond_pci_match(const struct ibv_device *ibdev,
 		/* Try to read bonding slave names from sysfs. */
 		MKSTR(slaves,
 		      "/sys/class/net/%s/master/bonding/slaves", ifname);
-		bond_file = fopen(slaves, "r");
-		if (bond_file)
+		file = fopen(slaves, "r");
+		if (file)
 			break;
 	}
-	if (!bond_file)
+	if (!file)
 		return -1;
 	/* Use safe format to check maximal buffer length. */
 	MLX5_ASSERT(atol(RTE_STR(IF_NAMESIZE)) == IF_NAMESIZE);
-	while (fscanf(bond_file, "%" RTE_STR(IF_NAMESIZE) "s", ifname) == 1) {
+	while (fscanf(file, "%" RTE_STR(IF_NAMESIZE) "s", ifname) == 1) {
 		char tmp_str[IF_NAMESIZE + 32];
 		struct rte_pci_addr pci_addr;
 		struct mlx5_switch_info	info;
-		int ret;
 
 		/* Process slave interface names in the loop. */
 		snprintf(tmp_str, sizeof(tmp_str),
 			 "/sys/class/net/%s", ifname);
-		if (mlx5_get_pci_addr(tmp_str, &pci_addr)) {
-			DRV_LOG(WARNING,
-				"Cannot get PCI address for netdev \"%s\".",
-				ifname);
+		if (mlx5_dev_to_pci_addr(tmp_str, &pci_addr)) {
+			DRV_LOG(WARNING, "can not get PCI address"
+					 " for netdev \"%s\"", ifname);
 			continue;
 		}
+		if (pci_dev->addr.domain != pci_addr.domain ||
+		    pci_dev->addr.bus != pci_addr.bus ||
+		    pci_dev->addr.devid != pci_addr.devid ||
+		    pci_dev->addr.function != pci_addr.function)
+			continue;
 		/* Slave interface PCI address match found. */
+		fclose(file);
 		snprintf(tmp_str, sizeof(tmp_str),
 			 "/sys/class/net/%s/phys_port_name", ifname);
 		file = fopen(tmp_str, "rb");
@@ -2112,337 +1739,32 @@ mlx5_device_bond_pci_match(const struct ibv_device *ibdev,
 		info.name_type = MLX5_PHYS_PORT_NAME_TYPE_NOTSET;
 		if (fscanf(file, "%32s", tmp_str) == 1)
 			mlx5_translate_port_name(tmp_str, &info);
-		fclose(file);
-		/* Only process PF ports. */
-		if (info.name_type != MLX5_PHYS_PORT_NAME_TYPE_LEGACY &&
-		    info.name_type != MLX5_PHYS_PORT_NAME_TYPE_UPLINK)
-			continue;
-		/* Check max bonding member. */
-		if (info.port_name >= MLX5_BOND_MAX_PORTS) {
-			DRV_LOG(WARNING, "bonding index out of range, "
-				"please increase MLX5_BOND_MAX_PORTS: %s",
-				tmp_str);
-			break;
-		}
-		/* Get ifindex. */
-		snprintf(tmp_str, sizeof(tmp_str),
-			 "/sys/class/net/%s/ifindex", ifname);
-		file = fopen(tmp_str, "rb");
-		if (!file)
-			break;
-		ret = fscanf(file, "%u", &ifindex);
-		fclose(file);
-		if (ret != 1)
-			break;
-		/* Save bonding info. */
-		strncpy(bond_info->ports[info.port_name].ifname, ifname,
-			sizeof(bond_info->ports[0].ifname));
-		bond_info->ports[info.port_name].pci_addr = pci_addr;
-		bond_info->ports[info.port_name].ifindex = ifindex;
-		bond_info->n_port++;
-		/*
-		 * Under socket direct mode, bonding will use
-		 * system_image_guid as identification.
-		 * After OFED 5.4, guid is readable (ret >= 0) under sysfs.
-		 * All bonding members should have the same guid even if driver
-		 * is using PCIe BDF.
-		 */
-		ret = mlx5_get_device_guid(&pci_addr, guid, sizeof(guid));
-		if (ret < 0)
-			break;
-		else if (ret > 0) {
-			if (!memcmp(guid, cur_guid, sizeof(guid)) &&
-			    owner == info.port_name &&
-			    (owner != 0 || (owner == 0 &&
-			    !rte_pci_addr_cmp(pci_dev, &pci_addr))))
-				pf = info.port_name;
-		} else if (pci_dev->domain == pci_addr.domain &&
-		    pci_dev->bus == pci_addr.bus &&
-		    pci_dev->devid == pci_addr.devid &&
-		    ((pci_dev->function == 0 &&
-		      pci_dev->function + owner == pci_addr.function) ||
-		     (pci_dev->function == owner &&
-		      pci_addr.function == owner)))
+		if (info.name_type == MLX5_PHYS_PORT_NAME_TYPE_LEGACY ||
+		    info.name_type == MLX5_PHYS_PORT_NAME_TYPE_UPLINK)
 			pf = info.port_name;
+		break;
 	}
-	if (pf >= 0) {
-		/* Get bond interface info */
-		ret = mlx5_sysfs_bond_info(ifindex, &bond_info->ifindex,
-					   bond_info->ifname);
-		if (ret)
-			DRV_LOG(ERR, "unable to get bond info: %s",
-				strerror(rte_errno));
-		else
-			DRV_LOG(INFO, "PF device %u, bond device %u(%s)",
-				ifindex, bond_info->ifindex, bond_info->ifname);
-	}
-	if (owner == 0 && pf != 0) {
-		DRV_LOG(INFO, "PCIe instance " PCI_PRI_FMT " isn't bonding owner",
-				pci_dev->domain, pci_dev->bus, pci_dev->devid,
-				pci_dev->function);
-	}
+	if (file)
+		fclose(file);
 	return pf;
 }
 
-static int
-mlx5_nl_esw_multiport_get(struct rte_pci_addr *pci_addr, int *enabled)
-{
-	char pci_addr_str[PCI_PRI_STR_SIZE] = { 0 };
-	int nlsk_fd;
-	int devlink_id;
-	int ret;
-
-	/* Provide correct value to have defined enabled state in case of an error. */
-	*enabled = 0;
-	rte_pci_device_name(pci_addr, pci_addr_str, sizeof(pci_addr_str));
-	nlsk_fd = mlx5_nl_init(NETLINK_GENERIC, 0);
-	if (nlsk_fd < 0)
-		return nlsk_fd;
-	devlink_id = mlx5_nl_devlink_family_id_get(nlsk_fd);
-	if (devlink_id < 0) {
-		ret = devlink_id;
-		DRV_LOG(DEBUG, "Unable to get devlink family id for Multiport E-Switch checks "
-			       "by netlink, for PCI device %s", pci_addr_str);
-		goto close_nlsk_fd;
-	}
-	ret = mlx5_nl_devlink_esw_multiport_get(nlsk_fd, devlink_id, pci_addr_str, enabled);
-	if (ret < 0)
-		DRV_LOG(DEBUG, "Unable to get Multiport E-Switch state by Netlink.");
-close_nlsk_fd:
-	close(nlsk_fd);
-	return ret;
-}
-
-#define SYSFS_MPESW_PARAM_MAX_LEN 16
-
-static int
-mlx5_sysfs_esw_multiport_get(struct ibv_device *ibv, struct rte_pci_addr *pci_addr, int *enabled)
-{
-	int nl_rdma;
-	unsigned int n_ports;
-	unsigned int i;
-	int ret;
-
-	/* Provide correct value to have defined enabled state in case of an error. */
-	*enabled = 0;
-	nl_rdma = mlx5_nl_init(NETLINK_RDMA, 0);
-	if (nl_rdma < 0)
-		return nl_rdma;
-	n_ports = mlx5_nl_portnum(nl_rdma, ibv->name);
-	if (!n_ports) {
-		ret = -rte_errno;
-		goto close_nl_rdma;
-	}
-	for (i = 1; i <= n_ports; ++i) {
-		unsigned int ifindex;
-		char ifname[IF_NAMESIZE + 1];
-		struct rte_pci_addr if_pci_addr;
-		char mpesw[SYSFS_MPESW_PARAM_MAX_LEN + 1];
-		FILE *sysfs;
-		int n;
-
-		ifindex = mlx5_nl_ifindex(nl_rdma, ibv->name, i);
-		if (!ifindex)
-			continue;
-		if (!if_indextoname(ifindex, ifname))
-			continue;
-		MKSTR(sysfs_if_path, "/sys/class/net/%s", ifname);
-		if (mlx5_get_pci_addr(sysfs_if_path, &if_pci_addr))
-			continue;
-		if (pci_addr->domain != if_pci_addr.domain ||
-		    pci_addr->bus != if_pci_addr.bus ||
-		    pci_addr->devid != if_pci_addr.devid ||
-		    pci_addr->function != if_pci_addr.function)
-			continue;
-		MKSTR(sysfs_mpesw_path,
-		      "/sys/class/net/%s/compat/devlink/lag_port_select_mode", ifname);
-		sysfs = fopen(sysfs_mpesw_path, "r");
-		if (!sysfs)
-			continue;
-		n = fscanf(sysfs, "%" RTE_STR(SYSFS_MPESW_PARAM_MAX_LEN) "s", mpesw);
-		fclose(sysfs);
-		if (n != 1)
-			continue;
-		ret = 0;
-		if (strcmp(mpesw, "multiport_esw") == 0) {
-			*enabled = 1;
-			break;
-		}
-		*enabled = 0;
-		break;
-	}
-	if (i > n_ports) {
-		DRV_LOG(DEBUG, "Unable to get Multiport E-Switch state by sysfs.");
-		rte_errno = ENOENT;
-		ret = -rte_errno;
-	}
-
-close_nl_rdma:
-	close(nl_rdma);
-	return ret;
-}
-
-static int
-mlx5_is_mpesw_enabled(struct ibv_device *ibv, struct rte_pci_addr *ibv_pci_addr, int *enabled)
-{
-	/*
-	 * Try getting Multiport E-Switch state through netlink interface
-	 * If unable, try sysfs interface. If that is unable as well,
-	 * assume that Multiport E-Switch is disabled and return an error.
-	 */
-	if (mlx5_nl_esw_multiport_get(ibv_pci_addr, enabled) >= 0 ||
-	    mlx5_sysfs_esw_multiport_get(ibv, ibv_pci_addr, enabled) >= 0)
-		return 0;
-	DRV_LOG(DEBUG, "Unable to check MPESW state for IB device %s "
-		       "(PCI: " PCI_PRI_FMT ")",
-		       ibv->name,
-		       ibv_pci_addr->domain, ibv_pci_addr->bus,
-		       ibv_pci_addr->devid, ibv_pci_addr->function);
-	*enabled = 0;
-	return -rte_errno;
-}
-
-static int
-mlx5_device_mpesw_pci_match(struct ibv_device *ibv,
-			    const struct rte_pci_addr *owner_pci,
-			    int nl_rdma)
-{
-	struct rte_pci_addr ibdev_pci_addr = { 0 };
-	char ifname[IF_NAMESIZE + 1] = { 0 };
-	unsigned int ifindex;
-	unsigned int np;
-	unsigned int i;
-	int enabled = 0;
-	int ret;
-
-	/* Check if IB device's PCI address matches the probed PCI address. */
-	if (mlx5_get_pci_addr(ibv->ibdev_path, &ibdev_pci_addr)) {
-		DRV_LOG(DEBUG, "Skipping MPESW check for IB device %s since "
-			       "there is no underlying PCI device", ibv->name);
-		rte_errno = ENOENT;
-		return -rte_errno;
-	}
-	if (ibdev_pci_addr.domain != owner_pci->domain ||
-	    ibdev_pci_addr.bus != owner_pci->bus ||
-	    ibdev_pci_addr.devid != owner_pci->devid ||
-	    ibdev_pci_addr.function != owner_pci->function) {
-		return -1;
-	}
-	/* Check if IB device has MPESW enabled. */
-	if (mlx5_is_mpesw_enabled(ibv, &ibdev_pci_addr, &enabled))
-		return -1;
-	if (!enabled)
-		return -1;
-	/* Iterate through IB ports to find MPESW master uplink port. */
-	if (nl_rdma < 0)
-		return -1;
-	np = mlx5_nl_portnum(nl_rdma, ibv->name);
-	if (!np)
-		return -1;
-	for (i = 1; i <= np; ++i) {
-		struct rte_pci_addr pci_addr;
-		FILE *file;
-		char port_name[IF_NAMESIZE + 1];
-		struct mlx5_switch_info	info;
-
-		/* Check whether IB port has a corresponding netdev. */
-		ifindex = mlx5_nl_ifindex(nl_rdma, ibv->name, i);
-		if (!ifindex)
-			continue;
-		if (!if_indextoname(ifindex, ifname))
-			continue;
-		/* Read port name and determine its type. */
-		MKSTR(ifphysportname, "/sys/class/net/%s/phys_port_name", ifname);
-		file = fopen(ifphysportname, "rb");
-		if (!file)
-			continue;
-		ret = fscanf(file, "%16s", port_name);
-		fclose(file);
-		if (ret != 1)
-			continue;
-		memset(&info, 0, sizeof(info));
-		mlx5_translate_port_name(port_name, &info);
-		if (info.name_type != MLX5_PHYS_PORT_NAME_TYPE_UPLINK)
-			continue;
-		/* Fetch PCI address of the device to which the netdev is bound. */
-		MKSTR(ifpath, "/sys/class/net/%s", ifname);
-		if (mlx5_get_pci_addr(ifpath, &pci_addr))
-			continue;
-		if (pci_addr.domain == ibdev_pci_addr.domain &&
-		    pci_addr.bus == ibdev_pci_addr.bus &&
-		    pci_addr.devid == ibdev_pci_addr.devid &&
-		    pci_addr.function == ibdev_pci_addr.function) {
-			MLX5_ASSERT(info.port_name >= 0);
-			return info.port_name;
-		}
-	}
-	/* No matching MPESW uplink port was found. */
-	return -1;
-}
-
-static void
-calc_nb_uplinks_hpfs(struct ibv_device **ibv_match,
-		     unsigned int nd,
-		     struct mlx5_dev_spawn_data *list,
-		     unsigned int ns)
-{
-	for (unsigned int i = 0; i != nd; i++) {
-		uint32_t nb_uplinks = 0;
-		uint32_t nb_hpfs = 0;
-		uint32_t j;
-
-		for (unsigned int j = 0; j != ns; j++) {
-			if (strcmp(ibv_match[i]->name, list[j].phys_dev_name) != 0)
-				continue;
-
-			if (list[j].info.name_type == MLX5_PHYS_PORT_NAME_TYPE_UPLINK)
-				nb_uplinks++;
-			else if (list[j].info.name_type == MLX5_PHYS_PORT_NAME_TYPE_PFHPF)
-				nb_hpfs++;
-		}
-
-		if (nb_uplinks > 0 || nb_hpfs > 0) {
-			for (j = 0; j != ns; j++) {
-				if (strcmp(ibv_match[i]->name, list[j].phys_dev_name) != 0)
-					continue;
-
-				list[j].nb_uplinks = nb_uplinks;
-				list[j].nb_hpfs = nb_hpfs;
-			}
-
-			DRV_LOG(DEBUG, "IB device %s has %u uplinks, %u host PFs",
-				ibv_match[i]->name,
-				nb_uplinks,
-				nb_hpfs);
-		} else {
-			DRV_LOG(DEBUG, "IB device %s unable to recognize uplinks/host PFs",
-				ibv_match[i]->name);
-		}
-	}
-}
-
 /**
- * Register a PCI device within bonding.
+ * DPDK callback to register a PCI device.
  *
- * This function spawns Ethernet devices out of a given PCI device and
- * bonding owner PF index.
+ * This function spawns Ethernet devices out of a given PCI device.
  *
- * @param[in] cdev
- *   Pointer to common mlx5 device structure.
- * @param[in] req_eth_da
- *   Requested ethdev device argument.
- * @param[in] owner_id
- *   Requested owner PF port ID within bonding device, default to 0.
- * @param[in, out] mkvlist
- *   Pointer to mlx5 kvargs control, can be NULL if there is no devargs.
+ * @param[in] pci_drv
+ *   PCI driver structure (mlx5_driver).
+ * @param[in] pci_dev
+ *   PCI device information.
  *
  * @return
  *   0 on success, a negative errno value otherwise and rte_errno is set.
  */
-static int
-mlx5_os_pci_probe_pf(struct mlx5_common_device *cdev,
-		     struct rte_eth_devargs *req_eth_da,
-		     uint16_t owner_id, struct mlx5_kvargs_ctrl *mkvlist)
+int
+mlx5_os_pci_probe(struct rte_pci_driver *pci_drv __rte_unused,
+		  struct rte_pci_device *pci_dev)
 {
 	struct ibv_device **ibv_list;
 	/*
@@ -2469,24 +1791,24 @@ mlx5_os_pci_probe_pf(struct mlx5_common_device *cdev,
 	 *  >= 0 - bonding device (value is slave PF index)
 	 */
 	int bd = -1;
-	/*
-	 * Multiport E-Switch (MPESW) device:
-	 *   < 0 - no MPESW device or could not determine if it is MPESW device,
-	 *  >= 0 - MPESW device. Value is the port index of the MPESW owner.
-	 */
-	int mpesw = MLX5_MPESW_PORT_INVALID;
-	struct rte_pci_device *pci_dev = RTE_DEV_TO_PCI(cdev->dev);
 	struct mlx5_dev_spawn_data *list = NULL;
-	struct rte_eth_devargs eth_da = *req_eth_da;
-	struct rte_pci_addr owner_pci = pci_dev->addr; /* Owner PF. */
-	struct mlx5_bond_info bond_info;
-	int ret = -1;
+	struct mlx5_dev_config dev_config;
+	unsigned int dev_config_vf;
+	int ret;
 
+	if (rte_eal_process_type() == RTE_PROC_PRIMARY)
+		mlx5_pmd_socket_init();
+	ret = mlx5_init_once();
+	if (ret) {
+		DRV_LOG(ERR, "unable to init PMD global data: %s",
+			strerror(rte_errno));
+		return -rte_errno;
+	}
 	errno = 0;
 	ibv_list = mlx5_glue->get_device_list(&ret);
 	if (!ibv_list) {
 		rte_errno = errno ? errno : ENOSYS;
-		DRV_LOG(ERR, "Cannot list devices, is ib_uverbs loaded?");
+		DRV_LOG(ERR, "cannot list devices, is ib_uverbs loaded?");
 		return -rte_errno;
 	}
 	/*
@@ -2494,16 +1816,16 @@ mlx5_os_pci_probe_pf(struct mlx5_common_device *cdev,
 	 * matching ones, gathering into the list.
 	 */
 	struct ibv_device *ibv_match[ret + 1];
-	int nl_route = mlx5_nl_init(NETLINK_ROUTE, 0);
-	int nl_rdma = mlx5_nl_init(NETLINK_RDMA, 0);
+	int nl_route = mlx5_nl_init(NETLINK_ROUTE);
+	int nl_rdma = mlx5_nl_init(NETLINK_RDMA);
 	unsigned int i;
 
 	while (ret-- > 0) {
 		struct rte_pci_addr pci_addr;
 
-		DRV_LOG(DEBUG, "Checking device \"%s\"", ibv_list[ret]->name);
-		bd = mlx5_device_bond_pci_match(ibv_list[ret], &owner_pci,
-						nl_rdma, owner_id, &bond_info);
+		DRV_LOG(DEBUG, "checking device \"%s\"", ibv_list[ret]->name);
+		bd = mlx5_device_bond_pci_match
+				(ibv_list[ret], pci_dev, nl_rdma);
 		if (bd >= 0) {
 			/*
 			 * Bonding device detected. Only one match is allowed,
@@ -2520,42 +1842,19 @@ mlx5_os_pci_probe_pf(struct mlx5_common_device *cdev,
 				ret = -rte_errno;
 				goto exit;
 			}
-			/* Amend owner pci address if owner PF ID specified. */
-			if (eth_da.nb_representor_ports)
-				owner_pci.function += owner_id;
-			DRV_LOG(INFO,
-				"PCI information matches for slave %d bonding device \"%s\"",
-				bd, ibv_list[ret]->name);
+			DRV_LOG(INFO, "PCI information matches for"
+				      " slave %d bonding device \"%s\"",
+				      bd, ibv_list[ret]->name);
 			ibv_match[nd++] = ibv_list[ret];
 			break;
 		}
-		mpesw = mlx5_device_mpesw_pci_match(ibv_list[ret], &owner_pci, nl_rdma);
-		if (mpesw >= 0) {
-			/*
-			 * MPESW device detected. Only one matching IB device is allowed,
-			 * so if any matches were found previously, fail gracefully.
-			 */
-			if (nd) {
-				DRV_LOG(ERR,
-					"PCI information matches MPESW device \"%s\", "
-					"but multiple matching PCI devices were found. "
-					"Probing failed.",
-					ibv_list[ret]->name);
-				rte_errno = ENOENT;
-				ret = -rte_errno;
-				goto exit;
-			}
-			DRV_LOG(INFO,
-				"PCI information matches MPESW device \"%s\"",
-				ibv_list[ret]->name);
-			ibv_match[nd++] = ibv_list[ret];
-			break;
-		}
-		/* Bonding or MPESW device was not found. */
-		if (mlx5_get_pci_addr(ibv_list[ret]->ibdev_path,
-					&pci_addr))
+		if (mlx5_dev_to_pci_addr
+			(ibv_list[ret]->ibdev_path, &pci_addr))
 			continue;
-		if (rte_pci_addr_cmp(&owner_pci, &pci_addr) != 0)
+		if (pci_dev->addr.domain != pci_addr.domain ||
+		    pci_dev->addr.bus != pci_addr.bus ||
+		    pci_dev->addr.devid != pci_addr.devid ||
+		    pci_dev->addr.function != pci_addr.function)
 			continue;
 		DRV_LOG(INFO, "PCI information matches for device \"%s\"",
 			ibv_list[ret]->name);
@@ -2565,10 +1864,10 @@ mlx5_os_pci_probe_pf(struct mlx5_common_device *cdev,
 	if (!nd) {
 		/* No device matches, just complain and bail out. */
 		DRV_LOG(WARNING,
-			"PF %u doesn't have Verbs device matches PCI device " PCI_PRI_FMT ","
+			"no Verbs device matches PCI device " PCI_PRI_FMT ","
 			" are kernel drivers loaded?",
-			owner_id, owner_pci.domain, owner_pci.bus,
-			owner_pci.devid, owner_pci.function);
+			pci_dev->addr.domain, pci_dev->addr.bus,
+			pci_dev->addr.devid, pci_dev->addr.function);
 		rte_errno = ENOENT;
 		ret = -rte_errno;
 		goto exit;
@@ -2582,33 +1881,44 @@ mlx5_os_pci_probe_pf(struct mlx5_common_device *cdev,
 		if (nl_rdma >= 0)
 			np = mlx5_nl_portnum(nl_rdma, ibv_match[0]->name);
 		if (!np)
-			DRV_LOG(WARNING,
-				"Cannot get IB device \"%s\" ports number.",
-				ibv_match[0]->name);
+			DRV_LOG(WARNING, "can not get IB device \"%s\""
+					 " ports number", ibv_match[0]->name);
 		if (bd >= 0 && !np) {
-			DRV_LOG(ERR, "Cannot get ports for bonding device.");
-			rte_errno = ENOENT;
-			ret = -rte_errno;
-			goto exit;
-		}
-		if (mpesw >= 0 && !np) {
-			DRV_LOG(ERR, "Cannot get ports for MPESW device.");
+			DRV_LOG(ERR, "can not get ports"
+				     " for bonding device");
 			rte_errno = ENOENT;
 			ret = -rte_errno;
 			goto exit;
 		}
 	}
-	/* Now we can determine the maximal amount of devices to be spawned. */
+#ifndef HAVE_MLX5DV_DR_DEVX_PORT
+	if (bd >= 0) {
+		/*
+		 * This may happen if there is VF LAG kernel support and
+		 * application is compiled with older rdma_core library.
+		 */
+		DRV_LOG(ERR,
+			"No kernel/verbs support for VF LAG bonding found.");
+		rte_errno = ENOTSUP;
+		ret = -rte_errno;
+		goto exit;
+	}
+#endif
+	/*
+	 * Now we can determine the maximal
+	 * amount of devices to be spawned.
+	 */
 	list = mlx5_malloc(MLX5_MEM_ZERO,
-			   sizeof(struct mlx5_dev_spawn_data) * (np ? np : nd),
+			   sizeof(struct mlx5_dev_spawn_data) *
+			   (np ? np : nd),
 			   RTE_CACHE_LINE_SIZE, SOCKET_ID_ANY);
 	if (!list) {
-		DRV_LOG(ERR, "Spawn data array allocation failure.");
+		DRV_LOG(ERR, "spawn data array allocation failure");
 		rte_errno = ENOMEM;
 		ret = -rte_errno;
 		goto exit;
 	}
-	if (bd >= 0 || mpesw >= 0 || np > 1) {
+	if (bd >= 0 || np > 1) {
 		/*
 		 * Single IB device with multiple ports found,
 		 * it may be E-Switch master device and representors.
@@ -2619,18 +1929,16 @@ mlx5_os_pci_probe_pf(struct mlx5_common_device *cdev,
 		MLX5_ASSERT(nd == 1);
 		MLX5_ASSERT(np);
 		for (i = 1; i <= np; ++i) {
-			list[ns].bond_info = &bond_info;
 			list[ns].max_port = np;
 			list[ns].phys_port = i;
-			list[ns].phys_dev_name = ibv_match[0]->name;
+			list[ns].phys_dev = ibv_match[0];
 			list[ns].eth_dev = NULL;
 			list[ns].pci_dev = pci_dev;
-			list[ns].cdev = cdev;
 			list[ns].pf_bond = bd;
-			list[ns].mpesw_port = MLX5_MPESW_PORT_INVALID;
-			list[ns].ifindex = mlx5_nl_ifindex(nl_rdma,
-							   ibv_match[0]->name,
-							   i);
+			list[ns].ifindex = mlx5_nl_ifindex
+				(nl_rdma,
+				mlx5_os_get_dev_device_name
+						(list[ns].phys_dev), i);
 			if (!list[ns].ifindex) {
 				/*
 				 * No network interface index found for the
@@ -2643,9 +1951,10 @@ mlx5_os_pci_probe_pf(struct mlx5_common_device *cdev,
 			}
 			ret = -1;
 			if (nl_route >= 0)
-				ret = mlx5_nl_switch_info(nl_route,
-							  list[ns].ifindex,
-							  &list[ns].info);
+				ret = mlx5_nl_switch_info
+					       (nl_route,
+						list[ns].ifindex,
+						&list[ns].info);
 			if (ret || (!list[ns].info.representor &&
 				    !list[ns].info.master)) {
 				/*
@@ -2653,28 +1962,20 @@ mlx5_os_pci_probe_pf(struct mlx5_common_device *cdev,
 				 * Netlink, let's try to perform the task
 				 * with sysfs.
 				 */
-				ret = mlx5_sysfs_switch_info(list[ns].ifindex,
-							     &list[ns].info);
+				ret =  mlx5_sysfs_switch_info
+						(list[ns].ifindex,
+						 &list[ns].info);
 			}
+#ifdef HAVE_MLX5DV_DR_DEVX_PORT
 			if (!ret && bd >= 0) {
 				switch (list[ns].info.name_type) {
 				case MLX5_PHYS_PORT_NAME_TYPE_UPLINK:
-					if (np == 1) {
-						/*
-						 * Force standalone bonding
-						 * device for ROCE LAG
-						 * configurations.
-						 */
-						list[ns].info.master = 0;
-						list[ns].info.representor = 0;
-					}
-					ns++;
+					if (list[ns].info.port_name == bd)
+						ns++;
 					break;
 				case MLX5_PHYS_PORT_NAME_TYPE_PFHPF:
 					/* Fallthrough */
 				case MLX5_PHYS_PORT_NAME_TYPE_PFVF:
-					/* Fallthrough */
-				case MLX5_PHYS_PORT_NAME_TYPE_PFSF:
 					if (list[ns].info.pf_num == bd)
 						ns++;
 					break;
@@ -2683,46 +1984,18 @@ mlx5_os_pci_probe_pf(struct mlx5_common_device *cdev,
 				}
 				continue;
 			}
-			if (!ret && mpesw >= 0) {
-				switch (list[ns].info.name_type) {
-				case MLX5_PHYS_PORT_NAME_TYPE_UPLINK:
-					/* Owner port is treated as master port. */
-					if (list[ns].info.port_name == mpesw) {
-						list[ns].info.master = 1;
-						list[ns].info.representor = 0;
-					} else {
-						list[ns].info.master = 0;
-						list[ns].info.representor = 1;
-					}
-					/*
-					 * Ports of this type have uplink port index
-					 * encoded in the name. This index is also a PF index.
-					 */
-					list[ns].info.pf_num = list[ns].info.port_name;
-					list[ns].mpesw_port = list[ns].info.port_name;
-					list[ns].info.mpesw_owner = mpesw;
-					ns++;
-					break;
-				case MLX5_PHYS_PORT_NAME_TYPE_PFHPF:
-				case MLX5_PHYS_PORT_NAME_TYPE_PFVF:
-				case MLX5_PHYS_PORT_NAME_TYPE_PFSF:
-					/*
-					 * Ports of this type have PF index encoded in name,
-					 * which translate to the related uplink port index.
-					 */
-					list[ns].mpesw_port = list[ns].info.pf_num;
-					/* MPESW owner is also saved but not used now. */
-					list[ns].info.mpesw_owner = mpesw;
-					ns++;
-					break;
-				default:
-					break;
-				}
-				continue;
-			}
+#endif
 			if (!ret && (list[ns].info.representor ^
 				     list[ns].info.master))
 				ns++;
+		}
+		if (!ns) {
+			DRV_LOG(ERR,
+				"unable to recognize master/representors"
+				" on the IB device with multiple ports");
+			rte_errno = ENOENT;
+			ret = -rte_errno;
+			goto exit;
 		}
 	} else {
 		/*
@@ -2744,21 +2017,18 @@ mlx5_os_pci_probe_pf(struct mlx5_common_device *cdev,
 		 */
 		for (i = 0; i != nd; ++i) {
 			memset(&list[ns].info, 0, sizeof(list[ns].info));
-			list[ns].bond_info = NULL;
 			list[ns].max_port = 1;
 			list[ns].phys_port = 1;
-			list[ns].phys_dev_name = ibv_match[i]->name;
+			list[ns].phys_dev = ibv_match[i];
 			list[ns].eth_dev = NULL;
 			list[ns].pci_dev = pci_dev;
-			list[ns].cdev = cdev;
 			list[ns].pf_bond = -1;
-			list[ns].mpesw_port = MLX5_MPESW_PORT_INVALID;
 			list[ns].ifindex = 0;
 			if (nl_rdma >= 0)
 				list[ns].ifindex = mlx5_nl_ifindex
-							    (nl_rdma,
-							     ibv_match[i]->name,
-							     1);
+				(nl_rdma,
+				mlx5_os_get_dev_device_name
+						(list[ns].phys_dev), 1);
 			if (!list[ns].ifindex) {
 				char ifname[IF_NAMESIZE];
 
@@ -2797,9 +2067,10 @@ mlx5_os_pci_probe_pf(struct mlx5_common_device *cdev,
 			}
 			ret = -1;
 			if (nl_route >= 0)
-				ret = mlx5_nl_switch_info(nl_route,
-							  list[ns].ifindex,
-							  &list[ns].info);
+				ret = mlx5_nl_switch_info
+					       (nl_route,
+						list[ns].ifindex,
+						&list[ns].info);
 			if (ret || (!list[ns].info.representor &&
 				    !list[ns].info.master)) {
 				/*
@@ -2807,8 +2078,9 @@ mlx5_os_pci_probe_pf(struct mlx5_common_device *cdev,
 				 * Netlink, let's try to perform the task
 				 * with sysfs.
 				 */
-				ret = mlx5_sysfs_switch_info(list[ns].ifindex,
-							     &list[ns].info);
+				ret =  mlx5_sysfs_switch_info
+						(list[ns].ifindex,
+						 &list[ns].info);
 			}
 			if (!ret && (list[ns].info.representor ^
 				     list[ns].info.master)) {
@@ -2817,62 +2089,71 @@ mlx5_os_pci_probe_pf(struct mlx5_common_device *cdev,
 				   !list[ns].info.representor &&
 				   !list[ns].info.master) {
 				/*
-				 * Single IB device with one physical port and
+				 * Single IB device with
+				 * one physical port and
 				 * attached network device.
-				 * May be SRIOV is not enabled or there is no
-				 * representors.
+				 * May be SRIOV is not enabled
+				 * or there is no representors.
 				 */
-				DRV_LOG(INFO, "No E-Switch support detected.");
+				DRV_LOG(INFO, "no E-Switch support detected");
 				ns++;
 				break;
 			}
 		}
 		if (!ns) {
 			DRV_LOG(ERR,
-				"Unable to recognize master/representors on the multiple IB devices.");
+				"unable to recognize master/representors"
+				" on the multiple IB devices");
 			rte_errno = ENOENT;
 			ret = -rte_errno;
 			goto exit;
 		}
-		/*
-		 * New kernels may add the switch_id attribute for the case
-		 * there is no E-Switch and we wrongly recognized the only
-		 * device as master. Override this if there is the single
-		 * device with single port and new device name format present.
-		 */
-		if (nd == 1 &&
-		    list[0].info.name_type == MLX5_PHYS_PORT_NAME_TYPE_UPLINK) {
-			list[0].info.master = 0;
-			list[0].info.representor = 0;
-		}
 	}
 	MLX5_ASSERT(ns);
-	/* Calculate number of uplinks and host PFs for each matched IB device. */
-	calc_nb_uplinks_hpfs(ibv_match, nd, list, ns);
 	/*
 	 * Sort list to probe devices in natural order for users convenience
 	 * (i.e. master first, then representors from lowest to highest ID).
 	 */
 	qsort(list, ns, sizeof(*list), mlx5_dev_spawn_data_cmp);
-	if (eth_da.type != RTE_ETH_REPRESENTOR_NONE) {
-		/* Set devargs default values. */
-		if (eth_da.nb_ports == 0 && ns > 0) {
-			if (list[0].pf_bond >= 0 && list[0].info.representor)
-				DRV_LOG(WARNING, "Representor on Bonding device should use pf#vf# syntax: %s",
-					pci_dev->device.devargs->args);
-			eth_da.nb_ports = 1;
-			eth_da.ports[0] = list[0].info.port_name;
-		}
-		if (eth_da.nb_representor_ports == 0) {
-			eth_da.nb_representor_ports = 1;
-			eth_da.representor_ports[0] = 0;
-		}
+	/* Device specific configuration. */
+	switch (pci_dev->id.device_id) {
+	case PCI_DEVICE_ID_MELLANOX_CONNECTX4VF:
+	case PCI_DEVICE_ID_MELLANOX_CONNECTX4LXVF:
+	case PCI_DEVICE_ID_MELLANOX_CONNECTX5VF:
+	case PCI_DEVICE_ID_MELLANOX_CONNECTX5EXVF:
+	case PCI_DEVICE_ID_MELLANOX_CONNECTX5BFVF:
+	case PCI_DEVICE_ID_MELLANOX_CONNECTX6VF:
+	case PCI_DEVICE_ID_MELLANOX_CONNECTXVF:
+		dev_config_vf = 1;
+		break;
+	default:
+		dev_config_vf = 0;
+		break;
 	}
 	for (i = 0; i != ns; ++i) {
 		uint32_t restore;
 
-		list[i].eth_dev = mlx5_dev_spawn(cdev->dev, &list[i], &eth_da,
-						 mkvlist);
+		/* Default configuration. */
+		memset(&dev_config, 0, sizeof(struct mlx5_dev_config));
+		dev_config.vf = dev_config_vf;
+		dev_config.mps = MLX5_ARG_UNSET;
+		dev_config.dbnc = MLX5_ARG_UNSET;
+		dev_config.rx_vec_en = 1;
+		dev_config.txq_inline_max = MLX5_ARG_UNSET;
+		dev_config.txq_inline_min = MLX5_ARG_UNSET;
+		dev_config.txq_inline_mpw = MLX5_ARG_UNSET;
+		dev_config.txqs_inline = MLX5_ARG_UNSET;
+		dev_config.vf_nl_en = 1;
+		dev_config.mr_ext_memseg_en = 1;
+		dev_config.mprq.max_memcpy_len = MLX5_MPRQ_MEMCPY_DEFAULT_LEN;
+		dev_config.mprq.min_rxqs_num = MLX5_MPRQ_MIN_RXQS;
+		dev_config.dv_esw_en = 1;
+		dev_config.dv_flow_en = 1;
+		dev_config.decap_en = 1;
+		dev_config.log_hp_size = MLX5_ARG_UNSET;
+		list[i].eth_dev = mlx5_dev_spawn(&pci_dev->device,
+						 &list[i],
+						 &dev_config);
 		if (!list[i].eth_dev) {
 			if (rte_errno != EBUSY && rte_errno != EEXIST)
 				break;
@@ -2881,29 +2162,6 @@ mlx5_os_pci_probe_pf(struct mlx5_common_device *cdev,
 		}
 		restore = list[i].eth_dev->data->dev_flags;
 		rte_eth_copy_pci_info(list[i].eth_dev, pci_dev);
-		/**
-		 * Each representor has a dedicated interrupts vector.
-		 * rte_eth_copy_pci_info() assigns PF interrupts handle to
-		 * representor eth_dev object because representor and PF
-		 * share the same PCI address.
-		 * Override representor device with a dedicated
-		 * interrupts handle here.
-		 * Representor interrupts handle is released in mlx5_dev_stop().
-		 */
-		if (list[i].info.representor) {
-			struct rte_intr_handle *intr_handle =
-				rte_intr_instance_alloc(RTE_INTR_INSTANCE_F_SHARED);
-			if (intr_handle == NULL) {
-				DRV_LOG(ERR,
-					"port %u failed to allocate memory for interrupt handler "
-					"Rx interrupts will not be supported",
-					i);
-				rte_errno = ENOMEM;
-				ret = -rte_errno;
-				goto exit;
-			}
-			list[i].eth_dev->intr_handle = intr_handle;
-		}
 		/* Restore non-PCI flags cleared by the above call. */
 		list[i].eth_dev->data->dev_flags |= restore;
 		rte_eth_dev_probing_finish(list[i].eth_dev);
@@ -2912,8 +2170,8 @@ mlx5_os_pci_probe_pf(struct mlx5_common_device *cdev,
 		DRV_LOG(ERR,
 			"probe of PCI device " PCI_PRI_FMT " aborted after"
 			" encountering an error: %s",
-			owner_pci.domain, owner_pci.bus,
-			owner_pci.devid, owner_pci.function,
+			pci_dev->addr.domain, pci_dev->addr.bus,
+			pci_dev->addr.devid, pci_dev->addr.function,
 			strerror(rte_errno));
 		ret = -rte_errno;
 		/* Roll back. */
@@ -2949,173 +2207,124 @@ exit:
 }
 
 static int
-mlx5_os_parse_eth_devargs(struct rte_device *dev,
-			  struct rte_eth_devargs *eth_da)
+mlx5_config_doorbell_mapping_env(const struct mlx5_dev_config *config)
 {
-	int ret = 0;
+	char *env;
+	int value;
 
-	if (dev->devargs == NULL)
-		return 0;
-	memset(eth_da, 0, sizeof(*eth_da));
-	/* Parse representor information first from class argument. */
-	if (dev->devargs->cls_str)
-		ret = rte_eth_devargs_parse(dev->devargs->cls_str, eth_da, 1);
-	if (ret < 0) {
-		DRV_LOG(ERR, "failed to parse device arguments: %s",
-			dev->devargs->cls_str);
-		return -rte_errno;
-	}
-	if (eth_da->type == RTE_ETH_REPRESENTOR_NONE && dev->devargs->args) {
-		/* Parse legacy device argument */
-		ret = rte_eth_devargs_parse(dev->devargs->args, eth_da, 1);
-		if (ret < 0) {
-			DRV_LOG(ERR, "failed to parse device arguments: %s",
-				dev->devargs->args);
-			return -rte_errno;
-		}
-	}
-	return 0;
+	MLX5_ASSERT(rte_eal_process_type() == RTE_PROC_PRIMARY);
+	/* Get environment variable to store. */
+	env = getenv(MLX5_SHUT_UP_BF);
+	value = env ? !!strcmp(env, "0") : MLX5_ARG_UNSET;
+	if (config->dbnc == MLX5_ARG_UNSET)
+		setenv(MLX5_SHUT_UP_BF, MLX5_SHUT_UP_BF_DEFAULT, 1);
+	else
+		setenv(MLX5_SHUT_UP_BF,
+		       config->dbnc == MLX5_TXDB_NCACHED ? "1" : "0", 1);
+	return value;
+}
+
+static void
+mlx5_restore_doorbell_mapping_env(int value)
+{
+	MLX5_ASSERT(rte_eal_process_type() == RTE_PROC_PRIMARY);
+	/* Restore the original environment variable state. */
+	if (value == MLX5_ARG_UNSET)
+		unsetenv(MLX5_SHUT_UP_BF);
+	else
+		setenv(MLX5_SHUT_UP_BF, value ? "1" : "0", 1);
 }
 
 /**
- * Callback to register a PCI device.
+ * Extract pdn of PD object using DV API.
  *
- * This function spawns Ethernet devices out of a given PCI device.
- *
- * @param[in] cdev
- *   Pointer to common mlx5 device structure.
- * @param[in, out] mkvlist
- *   Pointer to mlx5 kvargs control, can be NULL if there is no devargs.
+ * @param[in] pd
+ *   Pointer to the verbs PD object.
+ * @param[out] pdn
+ *   Pointer to the PD object number variable.
  *
  * @return
- *   0 on success, a negative errno value otherwise and rte_errno is set.
- */
-static int
-mlx5_os_pci_probe(struct mlx5_common_device *cdev,
-		  struct mlx5_kvargs_ctrl *mkvlist)
-{
-	struct rte_pci_device *pci_dev = RTE_DEV_TO_PCI(cdev->dev);
-	struct rte_eth_devargs eth_da = { .nb_ports = 0 };
-	int ret = 0;
-	uint16_t p;
-
-	ret = mlx5_os_parse_eth_devargs(cdev->dev, &eth_da);
-	if (ret != 0)
-		return ret;
-
-	if (eth_da.nb_ports > 0) {
-		/* Iterate all port if devargs pf is range: "pf[0-1]vf[...]". */
-		for (p = 0; p < eth_da.nb_ports; p++) {
-			ret = mlx5_os_pci_probe_pf(cdev, &eth_da,
-						   eth_da.ports[p], mkvlist);
-			if (ret) {
-				DRV_LOG(INFO, "Probe of PCI device " PCI_PRI_FMT " "
-					"aborted due to proding failure of PF %u",
-					pci_dev->addr.domain, pci_dev->addr.bus,
-					pci_dev->addr.devid, pci_dev->addr.function,
-					eth_da.ports[p]);
-				mlx5_net_remove(cdev);
-				if (p != 0)
-					break;
-			}
-		}
-	} else {
-		ret = mlx5_os_pci_probe_pf(cdev, &eth_da, 0, mkvlist);
-	}
-	return ret;
-}
-
-/* Probe a single SF device on auxiliary bus, no representor support. */
-static int
-mlx5_os_auxiliary_probe(struct mlx5_common_device *cdev,
-			struct mlx5_kvargs_ctrl *mkvlist)
-{
-	struct rte_eth_devargs eth_da = { .nb_ports = 0 };
-	struct mlx5_dev_spawn_data spawn = {
-		.pf_bond = -1,
-		.mpesw_port = MLX5_MPESW_PORT_INVALID,
-	};
-	struct rte_device *dev = cdev->dev;
-	struct rte_auxiliary_device *adev = RTE_DEV_TO_AUXILIARY(dev);
-	struct rte_eth_dev *eth_dev;
-	int ret = 0;
-
-	/* Parse ethdev devargs. */
-	ret = mlx5_os_parse_eth_devargs(dev, &eth_da);
-	if (ret != 0)
-		return ret;
-	/* Init spawn data. */
-	spawn.max_port = 1;
-	spawn.phys_port = 1;
-	spawn.phys_dev_name = mlx5_os_get_ctx_device_name(cdev->ctx);
-	ret = mlx5_auxiliary_get_ifindex(dev->name);
-	if (ret < 0) {
-		DRV_LOG(ERR, "failed to get ethdev ifindex: %s", dev->name);
-		return ret;
-	}
-	spawn.ifindex = ret;
-	spawn.cdev = cdev;
-	/* Spawn device. */
-	eth_dev = mlx5_dev_spawn(dev, &spawn, &eth_da, mkvlist);
-	if (eth_dev == NULL)
-		return -rte_errno;
-	/* Post create. */
-	eth_dev->intr_handle = adev->intr_handle;
-	if (rte_eal_process_type() == RTE_PROC_PRIMARY) {
-		eth_dev->data->dev_flags |= RTE_ETH_DEV_INTR_LSC;
-		eth_dev->data->dev_flags |= RTE_ETH_DEV_INTR_RMV;
-		eth_dev->data->numa_node = dev->numa_node;
-	}
-	rte_eth_dev_probing_finish(eth_dev);
-	return 0;
-}
-
-/**
- * Net class driver callback to probe a device.
- *
- * This function probe PCI bus device(s) or a single SF on auxiliary bus.
- *
- * @param[in] cdev
- *   Pointer to the common mlx5 device.
- * @param[in, out] mkvlist
- *   Pointer to mlx5 kvargs control, can be NULL if there is no devargs.
- *
- * @return
- *   0 on success, a negative errno value otherwise and rte_errno is set.
+ *   0 on success, error value otherwise.
  */
 int
-mlx5_os_net_probe(struct mlx5_common_device *cdev,
-		  struct mlx5_kvargs_ctrl *mkvlist)
+mlx5_os_get_pdn(void *pd, uint32_t *pdn)
 {
-	int ret;
+#ifdef HAVE_IBV_FLOW_DV_SUPPORT
+	struct mlx5dv_obj obj;
+	struct mlx5dv_pd pd_info;
+	int ret = 0;
 
-	if (rte_eal_process_type() == RTE_PROC_PRIMARY)
-		mlx5_pmd_socket_init();
-	ret = mlx5_init_once();
+	obj.pd.in = pd;
+	obj.pd.out = &pd_info;
+	ret = mlx5_glue->dv_init_obj(&obj, MLX5DV_OBJ_PD);
 	if (ret) {
-		DRV_LOG(ERR, "Unable to init PMD global data: %s",
-			strerror(rte_errno));
-		return -rte_errno;
+		DRV_LOG(DEBUG, "Fail to get PD object info");
+		return ret;
 	}
-	ret = mlx5_probe_again_args_validate(cdev, mkvlist);
-	if (ret) {
-		DRV_LOG(ERR, "Probe again parameters are not compatible : %s",
-			strerror(rte_errno));
-		return -rte_errno;
-	}
-	if (mlx5_dev_is_pci(cdev->dev))
-		return mlx5_os_pci_probe(cdev, mkvlist);
-	else
-		return mlx5_os_auxiliary_probe(cdev, mkvlist);
+	*pdn = pd_info.pdn;
+	return 0;
+#else
+	(void)pd;
+	(void)pdn;
+	return -ENOTSUP;
+#endif /* HAVE_IBV_FLOW_DV_SUPPORT */
 }
 
 /**
- * Cleanup resources when the last device is closed.
+ * Function API to open IB device.
+ *
+ * This function calls the Linux glue APIs to open a device.
+ *
+ * @param[in] spawn
+ *   Pointer to the IB device attributes (name, port, etc).
+ * @param[out] config
+ *   Pointer to device configuration structure.
+ * @param[out] sh
+ *   Pointer to shared context structure.
+ *
+ * @return
+ *   0 on success, a positive error value otherwise.
  */
-void
-mlx5_os_net_cleanup(void)
+int
+mlx5_os_open_device(const struct mlx5_dev_spawn_data *spawn,
+		     const struct mlx5_dev_config *config,
+		     struct mlx5_dev_ctx_shared *sh)
 {
-	mlx5_pmd_socket_uninit();
+	int dbmap_env;
+	int err = 0;
+
+	sh->numa_node = spawn->pci_dev->device.numa_node;
+	pthread_mutex_init(&sh->txpp.mutex, NULL);
+	/*
+	 * Configure environment variable "MLX5_BF_SHUT_UP"
+	 * before the device creation. The rdma_core library
+	 * checks the variable at device creation and
+	 * stores the result internally.
+	 */
+	dbmap_env = mlx5_config_doorbell_mapping_env(config);
+	/* Try to open IB device with DV first, then usual Verbs. */
+	errno = 0;
+	sh->ctx = mlx5_glue->dv_open_device(spawn->phys_dev);
+	if (sh->ctx) {
+		sh->devx = 1;
+		DRV_LOG(DEBUG, "DevX is supported");
+		/* The device is created, no need for environment. */
+		mlx5_restore_doorbell_mapping_env(dbmap_env);
+	} else {
+		/* The environment variable is still configured. */
+		sh->ctx = mlx5_glue->open_device(spawn->phys_dev);
+		err = errno ? errno : ENODEV;
+		/*
+		 * The environment variable is not needed anymore,
+		 * all device creation attempts are completed.
+		 */
+		mlx5_restore_doorbell_mapping_env(dbmap_env);
+		if (!sh->ctx)
+			return err;
+		DRV_LOG(DEBUG, "DevX is NOT supported");
+		err = 0;
+	}
+	return err;
 }
 
 /**
@@ -3129,46 +2338,49 @@ mlx5_os_net_cleanup(void)
 void
 mlx5_os_dev_shared_handler_install(struct mlx5_dev_ctx_shared *sh)
 {
-	struct ibv_context *ctx = sh->cdev->ctx;
-	int nlsk_fd;
+	int ret;
+	int flags;
 
-	sh->intr_handle = mlx5_os_interrupt_handler_create
-		(RTE_INTR_INSTANCE_F_SHARED, true,
-		 ctx->async_fd, mlx5_dev_interrupt_handler, sh);
-	if (!sh->intr_handle) {
-		DRV_LOG(ERR, "Failed to allocate intr_handle.");
-		return;
+	sh->intr_handle.fd = -1;
+	flags = fcntl(((struct ibv_context *)sh->ctx)->async_fd, F_GETFL);
+	ret = fcntl(((struct ibv_context *)sh->ctx)->async_fd,
+		    F_SETFL, flags | O_NONBLOCK);
+	if (ret) {
+		DRV_LOG(INFO, "failed to change file descriptor async event"
+			" queue");
+	} else {
+		sh->intr_handle.fd = ((struct ibv_context *)sh->ctx)->async_fd;
+		sh->intr_handle.type = RTE_INTR_HANDLE_EXT;
+		if (rte_intr_callback_register(&sh->intr_handle,
+					mlx5_dev_interrupt_handler, sh)) {
+			DRV_LOG(INFO, "Fail to install the shared interrupt.");
+			sh->intr_handle.fd = -1;
+		}
 	}
-	nlsk_fd = mlx5_nl_init(NETLINK_ROUTE, RTMGRP_LINK);
-	if (nlsk_fd < 0) {
-		DRV_LOG(ERR, "Failed to create a socket for Netlink events: %s",
-			rte_strerror(rte_errno));
-		return;
-	}
-	sh->intr_handle_nl = mlx5_os_interrupt_handler_create
-		(RTE_INTR_INSTANCE_F_SHARED, true,
-		 nlsk_fd, mlx5_dev_interrupt_handler_nl, sh);
-	if (sh->intr_handle_nl == NULL) {
-		DRV_LOG(ERR, "Fail to allocate intr_handle");
-		return;
-	}
-	if (sh->cdev->config.devx) {
+	if (sh->devx) {
 #ifdef HAVE_IBV_DEVX_ASYNC
-		struct mlx5dv_devx_cmd_comp *devx_comp;
-
-		sh->devx_comp = (void *)mlx5_glue->devx_create_cmd_comp(ctx);
-		devx_comp = sh->devx_comp;
+		sh->intr_handle_devx.fd = -1;
+		sh->devx_comp =
+			(void *)mlx5_glue->devx_create_cmd_comp(sh->ctx);
+		struct mlx5dv_devx_cmd_comp *devx_comp = sh->devx_comp;
 		if (!devx_comp) {
 			DRV_LOG(INFO, "failed to allocate devx_comp.");
 			return;
 		}
-		sh->intr_handle_devx = mlx5_os_interrupt_handler_create
-			(RTE_INTR_INSTANCE_F_SHARED, true,
-			 devx_comp->fd,
-			 mlx5_dev_interrupt_handler_devx, sh);
-		if (!sh->intr_handle_devx) {
-			DRV_LOG(ERR, "Failed to allocate intr_handle.");
+		flags = fcntl(devx_comp->fd, F_GETFL);
+		ret = fcntl(devx_comp->fd, F_SETFL, flags | O_NONBLOCK);
+		if (ret) {
+			DRV_LOG(INFO, "failed to change file descriptor"
+				" devx comp");
 			return;
+		}
+		sh->intr_handle_devx.fd = devx_comp->fd;
+		sh->intr_handle_devx.type = RTE_INTR_HANDLE_EXT;
+		if (rte_intr_callback_register(&sh->intr_handle_devx,
+					mlx5_dev_interrupt_handler_devx, sh)) {
+			DRV_LOG(INFO, "Fail to install the devx shared"
+				" interrupt.");
+			sh->intr_handle_devx.fd = -1;
 		}
 #endif /* HAVE_IBV_DEVX_ASYNC */
 	}
@@ -3185,18 +2397,13 @@ mlx5_os_dev_shared_handler_install(struct mlx5_dev_ctx_shared *sh)
 void
 mlx5_os_dev_shared_handler_uninstall(struct mlx5_dev_ctx_shared *sh)
 {
-	int fd;
-
-	mlx5_os_interrupt_handler_destroy(sh->intr_handle,
-					  mlx5_dev_interrupt_handler, sh);
-	fd = rte_intr_fd_get(sh->intr_handle_nl);
-	mlx5_os_interrupt_handler_destroy(sh->intr_handle_nl,
-					  mlx5_dev_interrupt_handler_nl, sh);
-	if (fd >= 0)
-		close(fd);
+	if (sh->intr_handle.fd >= 0)
+		mlx5_intr_callback_unregister(&sh->intr_handle,
+					      mlx5_dev_interrupt_handler, sh);
 #ifdef HAVE_IBV_DEVX_ASYNC
-	mlx5_os_interrupt_handler_destroy(sh->intr_handle_devx,
-					  mlx5_dev_interrupt_handler_devx, sh);
+	if (sh->intr_handle_devx.fd >= 0)
+		rte_intr_callback_unregister(&sh->intr_handle_devx,
+				  mlx5_dev_interrupt_handler_devx, sh);
 	if (sh->devx_comp)
 		mlx5_glue->devx_destroy_cmd_comp(sh->devx_comp);
 #endif
@@ -3223,26 +2430,6 @@ mlx5_os_read_dev_stat(struct mlx5_priv *priv, const char *ctr_name,
 	int fd;
 
 	if (priv->sh) {
-		if (priv->q_counters != NULL &&
-		    strcmp(ctr_name, "out_of_buffer") == 0) {
-			if (rte_eal_process_type() == RTE_PROC_SECONDARY) {
-				DRV_LOG(WARNING, "DevX out_of_buffer counter is not supported in the secondary process");
-				rte_errno = ENOTSUP;
-				return 1;
-			}
-			return mlx5_devx_cmd_queue_counter_query
-					(priv->q_counters, 0, (uint32_t *)stat);
-		}
-		if (priv->q_counters_hairpin != NULL &&
-		    strcmp(ctr_name, "hairpin_out_of_buffer") == 0) {
-			if (rte_eal_process_type() == RTE_PROC_SECONDARY) {
-				DRV_LOG(WARNING, "DevX out_of_buffer counter is not supported in the secondary process");
-				rte_errno = ENOTSUP;
-				return 1;
-			}
-			return mlx5_devx_cmd_queue_counter_query
-					(priv->q_counters_hairpin, 0, (uint32_t *)stat);
-		}
 		MKSTR(path, "%s/ports/%d/hw_counters/%s",
 		      priv->sh->ibdev_path,
 		      priv->dev_port,
@@ -3274,6 +2461,23 @@ mlx5_os_read_dev_stat(struct mlx5_priv *priv, const char *ctr_name,
 }
 
 /**
+ * Set the reg_mr and dereg_mr call backs
+ *
+ * @param reg_mr_cb[out]
+ *   Pointer to reg_mr func
+ * @param dereg_mr_cb[out]
+ *   Pointer to dereg_mr func
+ *
+ */
+void
+mlx5_os_set_reg_mr_cb(mlx5_reg_mr_t *reg_mr_cb,
+		      mlx5_dereg_mr_t *dereg_mr_cb)
+{
+	*reg_mr_cb = mlx5_verbs_ops.reg_mr;
+	*dereg_mr_cb = mlx5_verbs_ops.dereg_mr;
+}
+
+/**
  * Remove a MAC address from device
  *
  * @param dev
@@ -3285,7 +2489,7 @@ void
 mlx5_os_mac_addr_remove(struct rte_eth_dev *dev, uint32_t index)
 {
 	struct mlx5_priv *priv = dev->data->dev_private;
-	const int vf = priv->sh->dev_cap.vf;
+	const int vf = priv->config.vf;
 
 	if (vf)
 		mlx5_nl_mac_addr_remove(priv->nl_socket_route,
@@ -3311,7 +2515,7 @@ mlx5_os_mac_addr_add(struct rte_eth_dev *dev, struct rte_ether_addr *mac,
 		     uint32_t index)
 {
 	struct mlx5_priv *priv = dev->data->dev_private;
-	const int vf = priv->sh->dev_cap.vf;
+	const int vf = priv->config.vf;
 	int ret = 0;
 
 	if (vf)
@@ -3402,3 +2606,153 @@ mlx5_os_mac_addr_flush(struct rte_eth_dev *dev)
 			       dev->data->mac_addrs,
 			       MLX5_MAX_MAC_ADDRESSES, priv->mac_own);
 }
+
+const struct eth_dev_ops mlx5_os_dev_ops = {
+	.dev_configure = mlx5_dev_configure,
+	.dev_start = mlx5_dev_start,
+	.dev_stop = mlx5_dev_stop,
+	.dev_set_link_down = mlx5_set_link_down,
+	.dev_set_link_up = mlx5_set_link_up,
+	.dev_close = mlx5_dev_close,
+	.promiscuous_enable = mlx5_promiscuous_enable,
+	.promiscuous_disable = mlx5_promiscuous_disable,
+	.allmulticast_enable = mlx5_allmulticast_enable,
+	.allmulticast_disable = mlx5_allmulticast_disable,
+	.link_update = mlx5_link_update,
+	.stats_get = mlx5_stats_get,
+	.stats_reset = mlx5_stats_reset,
+	.xstats_get = mlx5_xstats_get,
+	.xstats_reset = mlx5_xstats_reset,
+	.xstats_get_names = mlx5_xstats_get_names,
+	.fw_version_get = mlx5_fw_version_get,
+	.dev_infos_get = mlx5_dev_infos_get,
+	.read_clock = mlx5_txpp_read_clock,
+	.dev_supported_ptypes_get = mlx5_dev_supported_ptypes_get,
+	.vlan_filter_set = mlx5_vlan_filter_set,
+	.rx_queue_setup = mlx5_rx_queue_setup,
+	.rx_hairpin_queue_setup = mlx5_rx_hairpin_queue_setup,
+	.tx_queue_setup = mlx5_tx_queue_setup,
+	.tx_hairpin_queue_setup = mlx5_tx_hairpin_queue_setup,
+	.rx_queue_release = mlx5_rx_queue_release,
+	.tx_queue_release = mlx5_tx_queue_release,
+	.rx_queue_start = mlx5_rx_queue_start,
+	.rx_queue_stop = mlx5_rx_queue_stop,
+	.tx_queue_start = mlx5_tx_queue_start,
+	.tx_queue_stop = mlx5_tx_queue_stop,
+	.flow_ctrl_get = mlx5_dev_get_flow_ctrl,
+	.flow_ctrl_set = mlx5_dev_set_flow_ctrl,
+	.mac_addr_remove = mlx5_mac_addr_remove,
+	.mac_addr_add = mlx5_mac_addr_add,
+	.mac_addr_set = mlx5_mac_addr_set,
+	.set_mc_addr_list = mlx5_set_mc_addr_list,
+	.mtu_set = mlx5_dev_set_mtu,
+	.vlan_strip_queue_set = mlx5_vlan_strip_queue_set,
+	.vlan_offload_set = mlx5_vlan_offload_set,
+	.reta_update = mlx5_dev_rss_reta_update,
+	.reta_query = mlx5_dev_rss_reta_query,
+	.rss_hash_update = mlx5_rss_hash_update,
+	.rss_hash_conf_get = mlx5_rss_hash_conf_get,
+	.filter_ctrl = mlx5_dev_filter_ctrl,
+	.rxq_info_get = mlx5_rxq_info_get,
+	.txq_info_get = mlx5_txq_info_get,
+	.rx_burst_mode_get = mlx5_rx_burst_mode_get,
+	.tx_burst_mode_get = mlx5_tx_burst_mode_get,
+	.rx_queue_intr_enable = mlx5_rx_intr_enable,
+	.rx_queue_intr_disable = mlx5_rx_intr_disable,
+	.is_removed = mlx5_is_removed,
+	.udp_tunnel_port_add  = mlx5_udp_tunnel_port_add,
+	.get_module_info = mlx5_get_module_info,
+	.get_module_eeprom = mlx5_get_module_eeprom,
+	.hairpin_cap_get = mlx5_hairpin_cap_get,
+	.mtr_ops_get = mlx5_flow_meter_ops_get,
+	.hairpin_bind = mlx5_hairpin_bind,
+	.hairpin_unbind = mlx5_hairpin_unbind,
+	.hairpin_get_peer_ports = mlx5_hairpin_get_peer_ports,
+	.hairpin_queue_peer_update = mlx5_hairpin_queue_peer_update,
+	.hairpin_queue_peer_bind = mlx5_hairpin_queue_peer_bind,
+	.hairpin_queue_peer_unbind = mlx5_hairpin_queue_peer_unbind,
+};
+
+/* Available operations from secondary process. */
+const struct eth_dev_ops mlx5_os_dev_sec_ops = {
+	.stats_get = mlx5_stats_get,
+	.stats_reset = mlx5_stats_reset,
+	.xstats_get = mlx5_xstats_get,
+	.xstats_reset = mlx5_xstats_reset,
+	.xstats_get_names = mlx5_xstats_get_names,
+	.fw_version_get = mlx5_fw_version_get,
+	.dev_infos_get = mlx5_dev_infos_get,
+	.read_clock = mlx5_txpp_read_clock,
+	.rx_queue_start = mlx5_rx_queue_start,
+	.rx_queue_stop = mlx5_rx_queue_stop,
+	.tx_queue_start = mlx5_tx_queue_start,
+	.tx_queue_stop = mlx5_tx_queue_stop,
+	.rxq_info_get = mlx5_rxq_info_get,
+	.txq_info_get = mlx5_txq_info_get,
+	.rx_burst_mode_get = mlx5_rx_burst_mode_get,
+	.tx_burst_mode_get = mlx5_tx_burst_mode_get,
+	.get_module_info = mlx5_get_module_info,
+	.get_module_eeprom = mlx5_get_module_eeprom,
+};
+
+/* Available operations in flow isolated mode. */
+const struct eth_dev_ops mlx5_os_dev_ops_isolate = {
+	.dev_configure = mlx5_dev_configure,
+	.dev_start = mlx5_dev_start,
+	.dev_stop = mlx5_dev_stop,
+	.dev_set_link_down = mlx5_set_link_down,
+	.dev_set_link_up = mlx5_set_link_up,
+	.dev_close = mlx5_dev_close,
+	.promiscuous_enable = mlx5_promiscuous_enable,
+	.promiscuous_disable = mlx5_promiscuous_disable,
+	.allmulticast_enable = mlx5_allmulticast_enable,
+	.allmulticast_disable = mlx5_allmulticast_disable,
+	.link_update = mlx5_link_update,
+	.stats_get = mlx5_stats_get,
+	.stats_reset = mlx5_stats_reset,
+	.xstats_get = mlx5_xstats_get,
+	.xstats_reset = mlx5_xstats_reset,
+	.xstats_get_names = mlx5_xstats_get_names,
+	.fw_version_get = mlx5_fw_version_get,
+	.dev_infos_get = mlx5_dev_infos_get,
+	.read_clock = mlx5_txpp_read_clock,
+	.dev_supported_ptypes_get = mlx5_dev_supported_ptypes_get,
+	.vlan_filter_set = mlx5_vlan_filter_set,
+	.rx_queue_setup = mlx5_rx_queue_setup,
+	.rx_hairpin_queue_setup = mlx5_rx_hairpin_queue_setup,
+	.tx_queue_setup = mlx5_tx_queue_setup,
+	.tx_hairpin_queue_setup = mlx5_tx_hairpin_queue_setup,
+	.rx_queue_release = mlx5_rx_queue_release,
+	.tx_queue_release = mlx5_tx_queue_release,
+	.rx_queue_start = mlx5_rx_queue_start,
+	.rx_queue_stop = mlx5_rx_queue_stop,
+	.tx_queue_start = mlx5_tx_queue_start,
+	.tx_queue_stop = mlx5_tx_queue_stop,
+	.flow_ctrl_get = mlx5_dev_get_flow_ctrl,
+	.flow_ctrl_set = mlx5_dev_set_flow_ctrl,
+	.mac_addr_remove = mlx5_mac_addr_remove,
+	.mac_addr_add = mlx5_mac_addr_add,
+	.mac_addr_set = mlx5_mac_addr_set,
+	.set_mc_addr_list = mlx5_set_mc_addr_list,
+	.mtu_set = mlx5_dev_set_mtu,
+	.vlan_strip_queue_set = mlx5_vlan_strip_queue_set,
+	.vlan_offload_set = mlx5_vlan_offload_set,
+	.filter_ctrl = mlx5_dev_filter_ctrl,
+	.rxq_info_get = mlx5_rxq_info_get,
+	.txq_info_get = mlx5_txq_info_get,
+	.rx_burst_mode_get = mlx5_rx_burst_mode_get,
+	.tx_burst_mode_get = mlx5_tx_burst_mode_get,
+	.rx_queue_intr_enable = mlx5_rx_intr_enable,
+	.rx_queue_intr_disable = mlx5_rx_intr_disable,
+	.is_removed = mlx5_is_removed,
+	.get_module_info = mlx5_get_module_info,
+	.get_module_eeprom = mlx5_get_module_eeprom,
+	.hairpin_cap_get = mlx5_hairpin_cap_get,
+	.mtr_ops_get = mlx5_flow_meter_ops_get,
+	.hairpin_bind = mlx5_hairpin_bind,
+	.hairpin_unbind = mlx5_hairpin_unbind,
+	.hairpin_get_peer_ports = mlx5_hairpin_get_peer_ports,
+	.hairpin_queue_peer_update = mlx5_hairpin_queue_peer_update,
+	.hairpin_queue_peer_bind = mlx5_hairpin_queue_peer_bind,
+	.hairpin_queue_peer_unbind = mlx5_hairpin_queue_peer_unbind,
+};

@@ -8,10 +8,10 @@
 #include <stdbool.h>
 
 extern int ntb_logtype;
-#define RTE_LOGTYPE_NTB ntb_logtype
 
-#define NTB_LOG(level, ...) \
-	RTE_LOG_LINE_PREFIX(level, NTB, "%s(): ", __func__, __VA_ARGS__)
+#define NTB_LOG(level, fmt, args...) \
+	rte_log(RTE_LOG_ ## level, ntb_logtype,	"%s(): " fmt "\n", \
+		__func__, ##args)
 
 /* Vendor ID */
 #define NTB_INTEL_VENDOR_ID         0x8086
@@ -19,7 +19,6 @@ extern int ntb_logtype;
 /* Device IDs */
 #define NTB_INTEL_DEV_ID_B2B_SKX    0x201C
 #define NTB_INTEL_DEV_ID_B2B_ICX    0x347E
-#define NTB_INTEL_DEV_ID_B2B_SPR    0x347E
 
 /* Reserved to app to use. */
 #define NTB_SPAD_USER               "spad_user_"
@@ -96,7 +95,7 @@ enum ntb_spad_idx {
  * @spad_write: Write val to local/peer spad register.
  * @db_read: Read doorbells status.
  * @db_clear: Clear local doorbells.
- * @db_set_mask: Set bits in db mask, preventing db interrupts generated
+ * @db_set_mask: Set bits in db mask, preventing db interrpts generated
  * for those db bits.
  * @peer_db_set: Set doorbell bit to generate peer interrupt for that bit.
  * @vector_bind: Bind vector source [intr] to msix vector [msix].
@@ -186,9 +185,9 @@ struct ntb_tx_queue {
 };
 
 struct ntb_header {
-	alignas(RTE_CACHE_LINE_SIZE) uint16_t avail_cnt;
-	alignas(RTE_CACHE_LINE_SIZE) uint16_t used_cnt;
-	alignas(RTE_CACHE_LINE_SIZE) struct ntb_desc desc_ring[];
+	uint16_t avail_cnt __rte_cache_aligned;
+	uint16_t used_cnt __rte_cache_aligned;
+	struct ntb_desc desc_ring[] __rte_cache_aligned;
 };
 
 /* ntb private data. */

@@ -2,34 +2,23 @@
  * Copyright (c) 2020 Red Hat, Inc.
  */
 
-#include <sched.h>
+#include <pthread.h>
 #include <string.h>
-#include <unistd.h>
 
 #include <rte_common.h>
 #include <rte_errno.h>
 #include <rte_lcore.h>
-#include <rte_thread.h>
-#include <rte_stdatomic.h>
 
 #include "test.h"
 
-#ifndef _POSIX_PRIORITY_SCHEDULING
-/* sched_yield(2):
- * POSIX systems on which sched_yield() is available define
- * _POSIX_PRIORITY_SCHEDULING in <unistd.h>.
- */
-#define sched_yield()
-#endif
-
 struct thread_context {
-	enum { Thread_INIT, Thread_ERROR, Thread_DONE } state;
+	enum { INIT, ERROR, DONE } state;
 	bool lcore_id_any;
-	rte_thread_t id;
-	RTE_ATOMIC(unsigned int) *registered_count;
+	pthread_t id;
+	unsigned int *registered_count;
 };
 
-static uint32_t thread_loop(void *arg)
+static void *thread_loop(void *arg)
 {
 	struct thread_context *t = arg;
 	unsigned int lcore_id;
@@ -37,7 +26,7 @@ static uint32_t thread_loop(void *arg)
 	lcore_id = rte_lcore_id();
 	if (lcore_id != LCORE_ID_ANY) {
 		printf("Error: incorrect lcore id for new thread %u\n", lcore_id);
-		t->state = Thread_ERROR;
+		t->state = ERROR;
 	}
 	if (rte_thread_register() < 0)
 		printf("Warning: could not register new thread (this might be expected during this test), reason %s\n",
@@ -47,26 +36,26 @@ static uint32_t thread_loop(void *arg)
 			(!t->lcore_id_any && lcore_id == LCORE_ID_ANY)) {
 		printf("Error: could not register new thread, got %u while %sexpecting %u\n",
 			lcore_id, t->lcore_id_any ? "" : "not ", LCORE_ID_ANY);
-		t->state = Thread_ERROR;
+		t->state = ERROR;
 	}
 	/* Report register happened to the control thread. */
-	rte_atomic_fetch_add_explicit(t->registered_count, 1, rte_memory_order_release);
+	__atomic_add_fetch(t->registered_count, 1, __ATOMIC_RELEASE);
 
 	/* Wait for release from the control thread. */
-	while (rte_atomic_load_explicit(t->registered_count, rte_memory_order_acquire) != 0)
-		sched_yield();
+	while (__atomic_load_n(t->registered_count, __ATOMIC_ACQUIRE) != 0)
+		;
 	rte_thread_unregister();
 	lcore_id = rte_lcore_id();
 	if (lcore_id != LCORE_ID_ANY) {
 		printf("Error: could not unregister new thread, %u still assigned\n",
 			lcore_id);
-		t->state = Thread_ERROR;
+		t->state = ERROR;
 	}
 
-	if (t->state != Thread_ERROR)
-		t->state = Thread_DONE;
+	if (t->state != ERROR)
+		t->state = DONE;
 
-	return 0;
+	return NULL;
 }
 
 static int
@@ -74,7 +63,7 @@ test_non_eal_lcores(unsigned int eal_threads_count)
 {
 	struct thread_context thread_contexts[RTE_MAX_LCORE];
 	unsigned int non_eal_threads_count;
-	RTE_ATOMIC(unsigned int) registered_count;
+	unsigned int registered_count;
 	struct thread_context *t;
 	unsigned int i;
 	int ret;
@@ -85,18 +74,18 @@ test_non_eal_lcores(unsigned int eal_threads_count)
 	/* Try to create as many threads as possible. */
 	for (i = 0; i < RTE_MAX_LCORE - eal_threads_count; i++) {
 		t = &thread_contexts[i];
-		t->state = Thread_INIT;
+		t->state = INIT;
 		t->registered_count = &registered_count;
 		t->lcore_id_any = false;
-		if (rte_thread_create(&t->id, NULL, thread_loop, t) != 0)
+		if (pthread_create(&t->id, NULL, thread_loop, t) != 0)
 			break;
 		non_eal_threads_count++;
 	}
 	printf("non-EAL threads count: %u\n", non_eal_threads_count);
 	/* Wait all non-EAL threads to register. */
-	while (rte_atomic_load_explicit(&registered_count, rte_memory_order_acquire) !=
+	while (__atomic_load_n(&registered_count, __ATOMIC_ACQUIRE) !=
 			non_eal_threads_count)
-		sched_yield();
+		;
 
 	/* We managed to create the max number of threads, let's try to create
 	 * one more. This will allow one more check.
@@ -104,25 +93,25 @@ test_non_eal_lcores(unsigned int eal_threads_count)
 	if (eal_threads_count + non_eal_threads_count < RTE_MAX_LCORE)
 		goto skip_lcore_any;
 	t = &thread_contexts[non_eal_threads_count];
-	t->state = Thread_INIT;
+	t->state = INIT;
 	t->registered_count = &registered_count;
 	t->lcore_id_any = true;
-	if (rte_thread_create(&t->id, NULL, thread_loop, t) == 0) {
+	if (pthread_create(&t->id, NULL, thread_loop, t) == 0) {
 		non_eal_threads_count++;
 		printf("non-EAL threads count: %u\n", non_eal_threads_count);
-		while (rte_atomic_load_explicit(&registered_count, rte_memory_order_acquire) !=
+		while (__atomic_load_n(&registered_count, __ATOMIC_ACQUIRE) !=
 				non_eal_threads_count)
-			sched_yield();
+			;
 	}
 
 skip_lcore_any:
 	/* Release all threads, and check their states. */
-	rte_atomic_store_explicit(&registered_count, 0, rte_memory_order_release);
+	__atomic_store_n(&registered_count, 0, __ATOMIC_RELEASE);
 	ret = 0;
 	for (i = 0; i < non_eal_threads_count; i++) {
 		t = &thread_contexts[i];
-		rte_thread_join(t->id, NULL);
-		if (t->state != Thread_DONE)
+		pthread_join(t->id, NULL);
+		if (t->state != DONE)
 			ret = -1;
 	}
 
@@ -226,7 +215,7 @@ test_non_eal_lcores_callback(unsigned int eal_threads_count)
 	struct thread_context thread_contexts[2];
 	unsigned int non_eal_threads_count = 0;
 	struct limit_lcore_context l[2] = {};
-	RTE_ATOMIC(unsigned int) registered_count = 0;
+	unsigned int registered_count = 0;
 	struct thread_context *t;
 	void *handle[2] = {};
 	unsigned int i;
@@ -270,15 +259,15 @@ test_non_eal_lcores_callback(unsigned int eal_threads_count)
 	}
 	/* First thread that expects a valid lcore id. */
 	t = &thread_contexts[0];
-	t->state = Thread_INIT;
+	t->state = INIT;
 	t->registered_count = &registered_count;
 	t->lcore_id_any = false;
-	if (rte_thread_create(&t->id, NULL, thread_loop, t) != 0)
+	if (pthread_create(&t->id, NULL, thread_loop, t) != 0)
 		goto cleanup_threads;
 	non_eal_threads_count++;
-	while (rte_atomic_load_explicit(&registered_count, rte_memory_order_acquire) !=
+	while (__atomic_load_n(&registered_count, __ATOMIC_ACQUIRE) !=
 			non_eal_threads_count)
-		sched_yield();
+		;
 	if (l[0].init != eal_threads_count + 1 ||
 			l[1].init != eal_threads_count + 1) {
 		printf("Error: incorrect init calls, expected %u, %u, got %u, %u\n",
@@ -293,15 +282,15 @@ test_non_eal_lcores_callback(unsigned int eal_threads_count)
 	}
 	/* Second thread, that expects LCORE_ID_ANY because of init refusal. */
 	t = &thread_contexts[1];
-	t->state = Thread_INIT;
+	t->state = INIT;
 	t->registered_count = &registered_count;
 	t->lcore_id_any = true;
-	if (rte_thread_create(&t->id, NULL, thread_loop, t) != 0)
+	if (pthread_create(&t->id, NULL, thread_loop, t) != 0)
 		goto cleanup_threads;
 	non_eal_threads_count++;
-	while (rte_atomic_load_explicit(&registered_count, rte_memory_order_acquire) !=
+	while (__atomic_load_n(&registered_count, __ATOMIC_ACQUIRE) !=
 			non_eal_threads_count)
-		sched_yield();
+		;
 	if (l[0].init != eal_threads_count + 2 ||
 			l[1].init != eal_threads_count + 2) {
 		printf("Error: incorrect init calls, expected %u, %u, got %u, %u\n",
@@ -316,12 +305,12 @@ test_non_eal_lcores_callback(unsigned int eal_threads_count)
 	}
 	rte_lcore_dump(stdout);
 	/* Release all threads, and check their states. */
-	rte_atomic_store_explicit(&registered_count, 0, rte_memory_order_release);
+	__atomic_store_n(&registered_count, 0, __ATOMIC_RELEASE);
 	ret = 0;
 	for (i = 0; i < non_eal_threads_count; i++) {
 		t = &thread_contexts[i];
-		rte_thread_join(t->id, NULL);
-		if (t->state != Thread_DONE)
+		pthread_join(t->id, NULL);
+		if (t->state != DONE)
 			ret = -1;
 	}
 	if (ret < 0)
@@ -338,10 +327,10 @@ test_non_eal_lcores_callback(unsigned int eal_threads_count)
 
 cleanup_threads:
 	/* Release all threads */
-	rte_atomic_store_explicit(&registered_count, 0, rte_memory_order_release);
+	__atomic_store_n(&registered_count, 0, __ATOMIC_RELEASE);
 	for (i = 0; i < non_eal_threads_count; i++) {
 		t = &thread_contexts[i];
-		rte_thread_join(t->id, NULL);
+		pthread_join(t->id, NULL);
 	}
 error:
 	if (handle[1] != NULL)
@@ -349,44 +338,6 @@ error:
 	if (handle[0] != NULL)
 		rte_lcore_callback_unregister(handle[0]);
 	return -1;
-}
-
-static uint32_t ctrl_thread_loop(void *arg)
-{
-	struct thread_context *t = arg;
-
-	printf("Control thread running successfully\n");
-
-	/* Set the thread state to DONE */
-	t->state = Thread_DONE;
-
-	return 0;
-}
-
-static int
-test_ctrl_thread(void)
-{
-	struct thread_context ctrl_thread_context;
-	struct thread_context *t;
-
-	/* Create one control thread */
-	t = &ctrl_thread_context;
-	t->state = Thread_INIT;
-	if (rte_thread_create_control(&t->id, "dpdk-test-ctrlt",
-				ctrl_thread_loop, t) != 0)
-		return -1;
-
-	/* Wait till the control thread exits.
-	 * This also acts as the barrier such that the memory operations
-	 * in control thread are visible to this thread.
-	 */
-	rte_thread_join(t->id, NULL);
-
-	/* Check if the control thread set the correct state */
-	if (t->state != Thread_DONE)
-		return -1;
-
-	return 0;
 }
 
 static int
@@ -416,10 +367,7 @@ test_lcores(void)
 	if (test_non_eal_lcores_callback(eal_threads_count) < 0)
 		return TEST_FAILED;
 
-	if (test_ctrl_thread() < 0)
-		return TEST_FAILED;
-
 	return TEST_SUCCESS;
 }
 
-REGISTER_FAST_TEST(lcores_autotest, true, true, test_lcores);
+REGISTER_TEST_COMMAND(lcores_autotest, test_lcores);

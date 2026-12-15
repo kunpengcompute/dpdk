@@ -14,7 +14,7 @@
 #include <rte_string_fns.h>
 #include <rte_pci.h>
 #include <rte_ether.h>
-#include <ethdev_driver.h>
+#include <rte_ethdev_driver.h>
 #include <rte_malloc.h>
 #include <rte_memcpy.h>
 
@@ -28,28 +28,6 @@
 #include "rte_pmd_i40e.h"
 
 #define I40E_CFG_CRCSTRIP_DEFAULT 1
-
-/* Supported RSS offloads */
-#define I40E_DEFAULT_RSS_HENA ( \
-	BIT_ULL(I40E_FILTER_PCTYPE_NONF_IPV4_UDP) | \
-	BIT_ULL(I40E_FILTER_PCTYPE_NONF_IPV4_SCTP) | \
-	BIT_ULL(I40E_FILTER_PCTYPE_NONF_IPV4_TCP) | \
-	BIT_ULL(I40E_FILTER_PCTYPE_NONF_IPV4_OTHER) | \
-	BIT_ULL(I40E_FILTER_PCTYPE_FRAG_IPV4) | \
-	BIT_ULL(I40E_FILTER_PCTYPE_NONF_IPV6_UDP) | \
-	BIT_ULL(I40E_FILTER_PCTYPE_NONF_IPV6_TCP) | \
-	BIT_ULL(I40E_FILTER_PCTYPE_NONF_IPV6_SCTP) | \
-	BIT_ULL(I40E_FILTER_PCTYPE_NONF_IPV6_OTHER) | \
-	BIT_ULL(I40E_FILTER_PCTYPE_FRAG_IPV6) | \
-	BIT_ULL(I40E_FILTER_PCTYPE_L2_PAYLOAD))
-
-#define I40E_DEFAULT_RSS_HENA_EXPANDED (I40E_DEFAULT_RSS_HENA | \
-	BIT_ULL(I40E_FILTER_PCTYPE_NONF_IPV4_TCP_SYN_NO_ACK) | \
-	BIT_ULL(I40E_FILTER_PCTYPE_NONF_UNICAST_IPV4_UDP) | \
-	BIT_ULL(I40E_FILTER_PCTYPE_NONF_MULTICAST_IPV4_UDP) | \
-	BIT_ULL(I40E_FILTER_PCTYPE_NONF_IPV6_TCP_SYN_NO_ACK) | \
-	BIT_ULL(I40E_FILTER_PCTYPE_NONF_UNICAST_IPV6_UDP) | \
-	BIT_ULL(I40E_FILTER_PCTYPE_NONF_MULTICAST_IPV6_UDP))
 
 static int
 i40e_pf_host_switch_queues(struct i40e_pf_vf *vf,
@@ -343,7 +321,7 @@ i40e_pf_host_process_cmd_get_vf_resource(struct i40e_pf_vf *vf, uint8_t *msg,
 		vf->request_caps = *(uint32_t *)msg;
 
 	/* enable all RSS by default,
-	 * doesn't support hena setting by virtchnl yet.
+	 * doesn't support hena setting by virtchnnl yet.
 	 */
 	if (vf->request_caps & VIRTCHNL_VF_OFFLOAD_RSS_PF) {
 		I40E_WRITE_REG(hw, I40E_VFQF_HENA1(0, vf->vf_idx),
@@ -355,10 +333,6 @@ i40e_pf_host_process_cmd_get_vf_resource(struct i40e_pf_vf *vf, uint8_t *msg,
 
 	vf_res->vf_cap_flags = vf->request_caps &
 				   I40E_VIRTCHNL_OFFLOAD_CAPS;
-
-	if (vf->request_caps & VIRTCHNL_VF_OFFLOAD_REQ_QUEUES)
-		vf_res->vf_cap_flags |= VIRTCHNL_VF_OFFLOAD_REQ_QUEUES;
-
 	/* For X722, it supports write back on ITR
 	 * without binding queue to interrupt vector.
 	 */
@@ -597,14 +571,14 @@ i40e_pf_config_irq_link_list(struct i40e_pf_vf *vf,
 	tempmap = vvm->rxq_map;
 	for (i = 0; i < sizeof(vvm->rxq_map) * BITS_PER_CHAR; i++) {
 		if (tempmap & 0x1)
-			linklistmap |= RTE_BIT64(2 * i);
+			linklistmap |= (1 << (2 * i));
 		tempmap >>= 1;
 	}
 
 	tempmap = vvm->txq_map;
 	for (i = 0; i < sizeof(vvm->txq_map) * BITS_PER_CHAR; i++) {
 		if (tempmap & 0x1)
-			linklistmap |= RTE_BIT64(2 * i + 1);
+			linklistmap |= (1 << (2 * i + 1));
 		tempmap >>= 1;
 	}
 
@@ -725,7 +699,7 @@ i40e_pf_host_process_cmd_config_irq_map(struct i40e_pf_vf *vf,
 		if ((map->rxq_map < qbit_max) && (map->txq_map < qbit_max)) {
 			i40e_pf_config_irq_link_list(vf, map);
 		} else {
-			/* configured queue size exceed limit */
+			/* configured queue size excceed limit */
 			ret = I40E_ERR_PARAM;
 			goto send_msg;
 		}
@@ -1207,24 +1181,24 @@ i40e_notify_vf_link_status(struct rte_eth_dev *dev, struct i40e_pf_vf *vf)
 	event.event_data.link_event.link_status =
 		dev->data->dev_link.link_status;
 
-	/* need to convert the RTE_ETH_SPEED_xxx into VIRTCHNL_LINK_SPEED_xxx */
+	/* need to convert the ETH_SPEED_xxx into VIRTCHNL_LINK_SPEED_xxx */
 	switch (dev->data->dev_link.link_speed) {
-	case RTE_ETH_SPEED_NUM_100M:
+	case ETH_SPEED_NUM_100M:
 		event.event_data.link_event.link_speed = VIRTCHNL_LINK_SPEED_100MB;
 		break;
-	case RTE_ETH_SPEED_NUM_1G:
+	case ETH_SPEED_NUM_1G:
 		event.event_data.link_event.link_speed = VIRTCHNL_LINK_SPEED_1GB;
 		break;
-	case RTE_ETH_SPEED_NUM_10G:
+	case ETH_SPEED_NUM_10G:
 		event.event_data.link_event.link_speed = VIRTCHNL_LINK_SPEED_10GB;
 		break;
-	case RTE_ETH_SPEED_NUM_20G:
+	case ETH_SPEED_NUM_20G:
 		event.event_data.link_event.link_speed = VIRTCHNL_LINK_SPEED_20GB;
 		break;
-	case RTE_ETH_SPEED_NUM_25G:
+	case ETH_SPEED_NUM_25G:
 		event.event_data.link_event.link_speed = VIRTCHNL_LINK_SPEED_25GB;
 		break;
-	case RTE_ETH_SPEED_NUM_40G:
+	case ETH_SPEED_NUM_40G:
 		event.event_data.link_event.link_speed = VIRTCHNL_LINK_SPEED_40GB;
 		break;
 	default:
@@ -1280,17 +1254,17 @@ i40e_pf_host_process_cmd_request_queues(struct i40e_pf_vf *vf, uint8_t *msg)
 		req_pairs = i40e_align_floor(req_pairs) << 1;
 
 	if (req_pairs == 0) {
-		PMD_DRV_LOG(ERR, "VF %d tried to request 0 queues. Ignoring.",
+		PMD_DRV_LOG(ERR, "VF %d tried to request 0 queues. Ignoring.\n",
 			    vf->vf_idx);
 	} else if (req_pairs > I40E_MAX_QP_NUM_PER_VF) {
 		PMD_DRV_LOG(ERR,
-			    "VF %d tried to request more than %d queues.",
+			    "VF %d tried to request more than %d queues.\n",
 			    vf->vf_idx,
 			    I40E_MAX_QP_NUM_PER_VF);
 		vfres->num_queue_pairs = I40E_MAX_QP_NUM_PER_VF;
 	} else if (req_pairs > cur_pairs + pf->qp_pool.num_free) {
 		PMD_DRV_LOG(ERR, "VF %d requested %d queues (rounded to %d) "
-			"but only %d available",
+			"but only %d available\n",
 			vf->vf_idx,
 			vfres->num_queue_pairs,
 			req_pairs,
@@ -1308,37 +1282,6 @@ i40e_pf_host_process_cmd_request_queues(struct i40e_pf_vf *vf, uint8_t *msg)
 
 	return i40e_pf_host_send_msg_to_vf(vf, VIRTCHNL_OP_REQUEST_QUEUES, 0,
 				(u8 *)vfres, sizeof(*vfres));
-}
-
-static void
-i40e_pf_host_process_cmd_get_rss_hena(struct i40e_pf_vf *vf)
-{
-	struct virtchnl_rss_hena vrh = {0};
-	struct i40e_pf *pf = vf->pf;
-
-	if (pf->adapter->hw.mac.type == I40E_MAC_X722)
-		vrh.hena = I40E_DEFAULT_RSS_HENA_EXPANDED;
-	else
-		vrh.hena = I40E_DEFAULT_RSS_HENA;
-
-	i40e_pf_host_send_msg_to_vf(vf, VIRTCHNL_OP_GET_RSS_HENA_CAPS,
-				    I40E_SUCCESS, (uint8_t *)&vrh, sizeof(vrh));
-}
-
-static void
-i40e_pf_host_process_cmd_set_rss_hena(struct i40e_pf_vf *vf, uint8_t *msg)
-{
-	struct virtchnl_rss_hena *vrh =
-		(struct virtchnl_rss_hena *)msg;
-	struct i40e_hw *hw = &vf->pf->adapter->hw;
-
-	i40e_write_rx_ctl(hw, I40E_VFQF_HENA1(0, vf->vf_idx),
-			  (uint32_t)vrh->hena);
-	i40e_write_rx_ctl(hw, I40E_VFQF_HENA1(1, vf->vf_idx),
-			  (uint32_t)(vrh->hena >> 32));
-
-	i40e_pf_host_send_msg_to_vf(vf, VIRTCHNL_OP_SET_RSS_HENA,
-				    I40E_SUCCESS, NULL, 0);
 }
 
 void
@@ -1511,14 +1454,6 @@ i40e_pf_host_handle_vf_msg(struct rte_eth_dev *dev,
 		PMD_DRV_LOG(INFO, "OP_REQUEST_QUEUES received");
 		i40e_pf_host_process_cmd_request_queues(vf, msg);
 		break;
-	case VIRTCHNL_OP_GET_RSS_HENA_CAPS:
-		PMD_DRV_LOG(INFO, "OP_GET_RSS_HENA_CAPS received");
-		i40e_pf_host_process_cmd_get_rss_hena(vf);
-		break;
-	case VIRTCHNL_OP_SET_RSS_HENA:
-		PMD_DRV_LOG(INFO, "OP_SET_RSS_HENA received");
-		i40e_pf_host_process_cmd_set_rss_hena(vf, msg);
-		break;
 
 	/* Don't add command supported below, which will
 	 * return an error code.
@@ -1550,7 +1485,7 @@ check:
 	if (first_cycle && cur_cycle < first_cycle +
 			(uint64_t)pf->vf_msg_cfg.period * rte_get_timer_hz()) {
 		PMD_DRV_LOG(WARNING, "VF %u too much messages(%u in %u"
-				" seconds), any new message from which"
+				" seconds),\n\tany new message from which"
 				" will be ignored during next %u seconds!",
 				vf_id, pf->vf_msg_cfg.max_msg,
 				(uint32_t)((cur_cycle - first_cycle +

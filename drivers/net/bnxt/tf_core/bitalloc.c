@@ -1,11 +1,12 @@
 /* SPDX-License-Identifier: BSD-3-Clause
- * Copyright(c) 2019-2023 Broadcom
+ * Copyright(c) 2019-2020 Broadcom
  * All rights reserved.
  */
 
 #include "bitalloc.h"
 
 #define BITALLOC_MAX_LEVELS 6
+
 
 /* Finds the last bit set plus 1, equivalent to gcc __builtin_fls */
 static int
@@ -64,7 +65,7 @@ ba_ffs(bitalloc_word_t v)
 }
 
 int
-ba_init(struct bitalloc *pool, int size, bool free)
+ba_init(struct bitalloc *pool, int size)
 {
 	bitalloc_word_t *mem = (bitalloc_word_t *)pool;
 	int       i;
@@ -100,11 +101,9 @@ ba_init(struct bitalloc *pool, int size, bool free)
 		pool->storage[offset++] = words[--lev];
 	}
 
-	/* Free the entire pool if it is required*/
-	if (free) {
-		for (i = 0; i < size; i++)
-			ba_free(pool, i);
-	}
+	/* Free the entire pool */
+	for (i = 0; i < size; i++)
+		ba_free(pool, i);
 
 	return 0;
 }

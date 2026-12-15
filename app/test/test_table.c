@@ -7,16 +7,6 @@
 #include <rte_string_fns.h>
 #include <string.h>
 #include "test.h"
-
-#ifdef RTE_EXEC_ENV_WINDOWS
-static int
-test_table(void)
-{
-	printf("table not supported on Windows, skipping test\n");
-	return TEST_SKIPPED;
-}
-#else
-
 #include "test_table.h"
 #include "test_table_pipeline.h"
 #include "test_table_ports.h"
@@ -204,6 +194,4 @@ end:
 	return ret;
 }
 
-#endif /* !RTE_EXEC_ENV_WINDOWS */
-
-REGISTER_FAST_TEST(table_autotest, true, true, test_table);
+REGISTER_TEST_COMMAND(table_autotest, test_table);

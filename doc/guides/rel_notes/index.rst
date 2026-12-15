@@ -8,19 +8,6 @@ Release Notes
     :maxdepth: 1
     :numbered:
 
-    release_24_11
-    release_24_07
-    release_24_03
-    release_23_11
-    release_23_07
-    release_23_03
-    release_22_11
-    release_22_07
-    release_22_03
-    release_21_11
-    release_21_08
-    release_21_05
-    release_21_02
     release_20_11
     release_20_08
     release_20_05

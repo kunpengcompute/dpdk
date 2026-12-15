@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: BSD-3-Clause
  *
- * Copyright(c) 2019-2021 Xilinx, Inc.
+ * Copyright(c) 2019-2020 Xilinx, Inc.
  * Copyright(c) 2009-2019 Solarflare Communications Inc.
  */
 
@@ -203,45 +203,6 @@ efx_loopback_type_name(
 #endif	/* EFSYS_OPT_NAMES */
 
 #endif	/* EFSYS_OPT_LOOPBACK */
-
-	__checkReturn	efx_rc_t
-efx_port_vlan_strip_set(
-	__in		efx_nic_t *enp,
-	__in		boolean_t enabled)
-{
-	efx_port_t *epp = &(enp->en_port);
-	efx_nic_cfg_t *encp = &(enp->en_nic_cfg);
-	uint32_t filter_count = 0;
-	efx_rc_t rc;
-
-	EFSYS_ASSERT3U(enp->en_magic, ==, EFX_NIC_MAGIC);
-
-	if (enabled && !encp->enc_rx_vlan_stripping_supported) {
-		rc = ENOTSUP;
-		goto fail1;
-	}
-
-	if ((rc = efx_filter_get_count(enp, &filter_count)) != 0)
-		goto fail2;
-
-	if (filter_count != 0) {
-		rc = EINVAL;
-		goto fail3;
-	}
-
-	epp->ep_vlan_strip = enabled;
-
-	return (0);
-
-fail3:
-	EFSYS_PROBE(fail3);
-fail2:
-	EFSYS_PROBE(fail2);
-fail1:
-	EFSYS_PROBE1(fail1, efx_rc_t, rc);
-
-	return (rc);
-}
 
 			void
 efx_port_fini(

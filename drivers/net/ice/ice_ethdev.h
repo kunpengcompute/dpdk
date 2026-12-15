@@ -5,27 +5,24 @@
 #ifndef _ICE_ETHDEV_H_
 #define _ICE_ETHDEV_H_
 
-#include <rte_compat.h>
 #include <rte_kvargs.h>
-#include <rte_time.h>
 
-#include <ethdev_driver.h>
-#include <rte_tm_driver.h>
+#include <rte_ethdev_driver.h>
 
 #include "base/ice_common.h"
 #include "base/ice_adminq_cmd.h"
 #include "base/ice_flow.h"
-#include "base/ice_sched.h"
+
+#define ICE_VLAN_TAG_SIZE        4
 
 #define ICE_ADMINQ_LEN               32
 #define ICE_SBIOQ_LEN                32
 #define ICE_MAILBOXQ_LEN             32
-#define ICE_SBQ_LEN                  64
 #define ICE_ADMINQ_BUF_SZ            4096
 #define ICE_SBIOQ_BUF_SZ             4096
 #define ICE_MAILBOXQ_BUF_SZ          4096
-/* Number of queues per TC should be one of 1, 2, 4, 8, 16, 32, 64, 128, 256 */
-#define ICE_MAX_Q_PER_TC         256
+/* Number of queues per TC should be one of 1, 2, 4, 8, 16, 32, 64 */
+#define ICE_MAX_Q_PER_TC         64
 #define ICE_NUM_DESC_DEFAULT     512
 #define ICE_BUF_SIZE_MIN         1024
 #define ICE_FRAME_SIZE_MAX       9728
@@ -51,10 +48,9 @@
 #define ICE_PKG_FILE_UPDATES "/lib/firmware/updates/intel/ice/ddp/ice.pkg"
 #define ICE_PKG_FILE_SEARCH_PATH_DEFAULT "/lib/firmware/intel/ice/ddp/"
 #define ICE_PKG_FILE_SEARCH_PATH_UPDATES "/lib/firmware/updates/intel/ice/ddp/"
-#define ICE_PKG_FILE_CUSTOMIZED_PATH "/sys/module/firmware_class/parameters/path"
 #define ICE_MAX_PKG_FILENAME_SIZE   256
 
-#define MAX_ACL_NORMAL_ENTRIES    256
+#define MAX_ACL_ENTRIES    512
 
 /**
  * vlan_id is a 12 bit number.
@@ -119,27 +115,26 @@
 		       ICE_FLAG_VF_MAC_BY_PF)
 
 #define ICE_RSS_OFFLOAD_ALL ( \
-	RTE_ETH_RSS_IPV4 | \
-	RTE_ETH_RSS_FRAG_IPV4 | \
-	RTE_ETH_RSS_NONFRAG_IPV4_TCP | \
-	RTE_ETH_RSS_NONFRAG_IPV4_UDP | \
-	RTE_ETH_RSS_NONFRAG_IPV4_SCTP | \
-	RTE_ETH_RSS_NONFRAG_IPV4_OTHER | \
-	RTE_ETH_RSS_IPV6 | \
-	RTE_ETH_RSS_FRAG_IPV6 | \
-	RTE_ETH_RSS_NONFRAG_IPV6_TCP | \
-	RTE_ETH_RSS_NONFRAG_IPV6_UDP | \
-	RTE_ETH_RSS_NONFRAG_IPV6_SCTP | \
-	RTE_ETH_RSS_NONFRAG_IPV6_OTHER | \
-	RTE_ETH_RSS_L2_PAYLOAD)
+	ETH_RSS_IPV4 | \
+	ETH_RSS_FRAG_IPV4 | \
+	ETH_RSS_NONFRAG_IPV4_TCP | \
+	ETH_RSS_NONFRAG_IPV4_UDP | \
+	ETH_RSS_NONFRAG_IPV4_SCTP | \
+	ETH_RSS_NONFRAG_IPV4_OTHER | \
+	ETH_RSS_IPV6 | \
+	ETH_RSS_FRAG_IPV6 | \
+	ETH_RSS_NONFRAG_IPV6_TCP | \
+	ETH_RSS_NONFRAG_IPV6_UDP | \
+	ETH_RSS_NONFRAG_IPV6_SCTP | \
+	ETH_RSS_NONFRAG_IPV6_OTHER | \
+	ETH_RSS_L2_PAYLOAD)
 
 /**
  * The overhead from MTU to max frame size.
  * Considering QinQ packet, the VLAN tag needs to be counted twice.
  */
 #define ICE_ETH_OVERHEAD \
-	(RTE_ETHER_HDR_LEN + RTE_ETHER_CRC_LEN + RTE_VLAN_HLEN * 2)
-#define ICE_ETH_MAX_LEN (RTE_ETHER_MTU + ICE_ETH_OVERHEAD)
+	(RTE_ETHER_HDR_LEN + RTE_ETHER_CRC_LEN + ICE_VLAN_TAG_SIZE * 2)
 
 #define ICE_RXTX_BYTES_HIGH(bytes) ((bytes) & ~ICE_40_BIT_MASK)
 #define ICE_RXTX_BYTES_LOW(bytes) ((bytes) & ICE_40_BIT_MASK)
@@ -147,48 +142,11 @@
 /* Max number of flexible descriptor rxdid */
 #define ICE_FLEX_DESC_RXDID_MAX_NUM 64
 
-#define ICE_I2C_EEPROM_DEV_ADDR		0xA0
-#define ICE_I2C_EEPROM_DEV_ADDR2	0xA2
-#define ICE_MODULE_TYPE_SFP		0x03
-#define ICE_MODULE_TYPE_QSFP_PLUS	0x0D
-#define ICE_MODULE_TYPE_QSFP28		0x11
-#define ICE_MODULE_SFF_ADDR_MODE	0x04
-#define ICE_MODULE_SFF_DIAG_CAPAB	0x40
-#define ICE_MODULE_REVISION_ADDR	0x01
-#define ICE_MODULE_SFF_8472_COMP	0x5E
-#define ICE_MODULE_SFF_8472_SWAP	0x5C
-#define ICE_MODULE_QSFP_MAX_LEN		640
-
-/* EEPROM Standards for plug in modules */
-#define ICE_MODULE_SFF_8079		0x1
-#define ICE_MODULE_SFF_8079_LEN		256
-#define ICE_MODULE_SFF_8472		0x2
-#define ICE_MODULE_SFF_8472_LEN		512
-#define ICE_MODULE_SFF_8636		0x3
-#define ICE_MODULE_SFF_8636_LEN		256
-#define ICE_MODULE_SFF_8636_MAX_LEN     640
-#define ICE_MODULE_SFF_8436		0x4
-#define ICE_MODULE_SFF_8436_LEN		256
-#define ICE_MODULE_SFF_8436_MAX_LEN     640
-
-
-/* Per-channel register definitions */
-#define GLTSYN_AUX_OUT(_chan, _idx)     (GLTSYN_AUX_OUT_0(_idx) + ((_chan) * 8))
-#define GLTSYN_CLKO(_chan, _idx)        (GLTSYN_CLKO_0(_idx) + ((_chan) * 8))
-#define GLTSYN_TGT_L(_chan, _idx)       (GLTSYN_TGT_L_0(_idx) + ((_chan) * 16))
-#define GLTSYN_TGT_H(_chan, _idx)       (GLTSYN_TGT_H_0(_idx) + ((_chan) * 16))
-
 /* DDP package type */
 enum ice_pkg_type {
 	ICE_PKG_TYPE_UNKNOWN,
 	ICE_PKG_TYPE_OS_DEFAULT,
 	ICE_PKG_TYPE_COMMS,
-};
-
-enum pps_type {
-	PPS_NONE,
-	PPS_PIN,
-	PPS_MAX,
 };
 
 struct ice_adapter;
@@ -208,19 +166,11 @@ struct ice_mac_filter {
 	struct ice_mac_filter_info mac_info;
 };
 
-struct ice_vlan {
-	uint16_t tpid;
-	uint16_t vid;
-};
-
-#define ICE_VLAN(tpid, vid) \
-	((struct ice_vlan){ tpid, vid })
-
 /**
  * VLAN filter structure
  */
 struct ice_vlan_filter_info {
-	struct ice_vlan vlan;
+	uint16_t vlan_id;
 };
 
 TAILQ_HEAD(ice_vlan_filter_list, ice_vlan_filter);
@@ -271,7 +221,7 @@ struct ice_vsi {
 	 * needs to add, HW needs to know the layout that VSIs are organized.
 	 * Besides that, VSI isan element and can't switch packets, which needs
 	 * to add new component VEB to perform switching. So, a new VSI needs
-	 * to specify the uplink VSI (Parent VSI) before created. The
+	 * to specify the the uplink VSI (Parent VSI) before created. The
 	 * uplink VSI will check whether it had a VEB to switch packets. If no,
 	 * it will try to create one. Then, uplink VSI will move the new VSI
 	 * into its' sib_vsi_list to manage all the downlink VSI.
@@ -342,15 +292,12 @@ struct ice_fdir_filter_conf {
 	struct ice_fdir_counter *counter; /* flow specific counter context */
 	struct rte_flow_action_count act_count;
 
-	uint64_t input_set_o; /* used for non-tunnel or tunnel outer fields */
-	uint64_t input_set_i; /* only for tunnel inner fields */
+	uint64_t input_set;
+	uint64_t outer_input_set; /* only for tunnel packets outer fields */
 	uint32_t mark_flag;
-
-	struct ice_parser_profile prof;
-	bool parser_ena;
-	u8 *pkt_buf;
-	u8 pkt_len;
 };
+
+#define ICE_MAX_FDIR_FILTER_NUM		(1024 * 16)
 
 struct ice_fdir_fltr_pattern {
 	enum ice_fltr_ptype flow_type;
@@ -452,47 +399,7 @@ struct ice_acl_conf {
 struct ice_acl_info {
 	struct ice_acl_conf conf;
 	struct rte_bitmap *slots;
-	uint64_t hw_entry_id[MAX_ACL_NORMAL_ENTRIES];
-};
-
-TAILQ_HEAD(ice_shaper_profile_list, ice_tm_shaper_profile);
-TAILQ_HEAD(ice_tm_node_list, ice_tm_node);
-
-#define ICE_TM_MAX_LAYERS ICE_SCHED_9_LAYERS
-
-struct ice_tm_shaper_profile {
-	TAILQ_ENTRY(ice_tm_shaper_profile) node;
-	uint32_t shaper_profile_id;
-	uint32_t reference_count;
-	struct rte_tm_shaper_params profile;
-};
-
-/* Struct to store Traffic Manager node configuration. */
-struct ice_tm_node {
-	TAILQ_ENTRY(ice_tm_node) node;
-	uint32_t id;
-	uint32_t priority;
-	uint32_t weight;
-	uint32_t level;
-	uint32_t reference_count;
-	struct ice_tm_node *parent;
-	struct ice_tm_node **children;
-	struct ice_tm_shaper_profile *shaper_profile;
-	struct rte_tm_node_params params;
-	struct ice_sched_node *sched_node;
-};
-
-/* Struct to store all the Traffic Manager configuration. */
-struct ice_tm_conf {
-	struct ice_shaper_profile_list shaper_profile_list;
-	struct ice_tm_node *root; /* root node - port */
-	uint8_t hidden_layers;    /* the number of hierarchy layers hidden from app */
-	bool committed;
-	bool clear_on_fail;
-};
-
-struct ice_mbuf_stats {
-	uint64_t tx_pkt_errors;
+	uint64_t hw_entry_id[MAX_ACL_ENTRIES];
 };
 
 struct ice_pf {
@@ -524,7 +431,6 @@ struct ice_pf {
 	uint16_t fdir_fltr_cnt[ICE_FLTR_PTYPE_MAX][ICE_FD_HW_SEG_MAX];
 	struct ice_hw_port_stats stats_offset;
 	struct ice_hw_port_stats stats;
-	struct ice_mbuf_stats mbuf_stats;
 	/* internal packet statistics, it should be excluded from the total */
 	struct ice_eth_stats internal_stats_offset;
 	struct ice_eth_stats internal_stats;
@@ -532,63 +438,27 @@ struct ice_pf {
 	bool adapter_stopped;
 	struct ice_flow_list flow_list;
 	rte_spinlock_t flow_ops_lock;
+	struct ice_parser_list rss_parser_list;
+	struct ice_parser_list perm_parser_list;
+	struct ice_parser_list dist_parser_list;
 	bool init_link_up;
 	uint64_t old_rx_bytes;
 	uint64_t old_tx_bytes;
 	uint64_t supported_rxdid; /* bitmap for supported RXDID */
 	uint64_t rss_hf;
-	struct ice_tm_conf tm_conf;
-	uint16_t outer_ethertype;
-	/* lock prevent race condition between lsc interrupt handler
-	 * and link status update during dev_start.
-	 */
-	rte_spinlock_t link_lock;
 };
 
 #define ICE_MAX_QUEUE_NUM  2048
-#define ICE_MAX_PIN_NUM   4
 
 /**
  * Cache devargs parse result.
  */
 struct ice_devargs {
-	int rx_low_latency;
 	int safe_mode_support;
 	uint8_t proto_xtr_dflt;
-	uint8_t default_mac_disable;
+	int pipe_mode_support;
 	uint8_t proto_xtr[ICE_MAX_QUEUE_NUM];
-	uint8_t pin_idx;
-	uint8_t pps_out_ena;
-	uint8_t ddp_load_sched;
-	uint8_t tm_exposed_levels;
-	int xtr_field_offs;
-	uint8_t xtr_flag_offs[PROTO_XTR_MAX];
-	/* Name of the field. */
-	char xtr_field_name[RTE_MBUF_DYN_NAMESIZE];
-	uint64_t mbuf_check;
-	const char *ddp_filename;
 };
-
-/**
- * Structure to store fdir fv entry.
- */
-struct ice_fdir_prof_info {
-	struct ice_parser_profile prof;
-	u64 fdir_actived_cnt;
-};
-
-/**
- * Structure to store rss fv entry.
- */
-struct ice_rss_prof_info {
-	struct ice_parser_profile prof;
-	bool symm;
-};
-
-#define ICE_MBUF_CHECK_F_TX_MBUF        (1ULL << 0)
-#define ICE_MBUF_CHECK_F_TX_SIZE        (1ULL << 1)
-#define ICE_MBUF_CHECK_F_TX_SEGMENT     (1ULL << 2)
-#define ICE_MBUF_CHECK_F_TX_OFFLOAD     (1ULL << 3)
 
 /**
  * Structure to store private data for each PF/VF instance.
@@ -596,38 +466,18 @@ struct ice_rss_prof_info {
 struct ice_adapter {
 	/* Common for both PF and VF */
 	struct ice_hw hw;
+	struct rte_eth_dev *eth_dev;
 	struct ice_pf pf;
 	bool rx_bulk_alloc_allowed;
 	bool rx_vec_allowed;
 	bool tx_vec_allowed;
 	bool tx_simple_allowed;
 	/* ptype mapping table */
-	alignas(RTE_CACHE_LINE_MIN_SIZE) uint32_t ptype_tbl[ICE_MAX_PKT_TYPE];
+	uint32_t ptype_tbl[ICE_MAX_PKT_TYPE] __rte_cache_min_aligned;
 	bool is_safe_mode;
 	struct ice_devargs devargs;
 	enum ice_pkg_type active_pkg_type; /* loaded ddp package type */
 	uint16_t fdir_ref_cnt;
-	/* For vector PMD */
-	eth_rx_burst_t tx_pkt_burst;
-	/* For PTP */
-	uint8_t ptp_tx_block;
-	uint8_t ptp_tx_index;
-	bool ptp_ena;
-	uint64_t time_hw;
-	struct ice_fdir_prof_info fdir_prof_info[ICE_MAX_PTGS];
-	struct ice_rss_prof_info rss_prof_info[ICE_MAX_PTGS];
-	/* True if DCF state of the associated PF is on */
-	RTE_ATOMIC(bool) dcf_state_on;
-	/* Set bit if the engine is disabled */
-	unsigned long disabled_engine_mask;
-	struct ice_parser *psr;
-#ifdef RTE_ARCH_X86
-	bool rx_use_avx2;
-	bool rx_use_avx512;
-	bool tx_use_avx2;
-	bool tx_use_avx512;
-	bool rx_vec_offload_support;
-#endif
 };
 
 struct ice_vsi_vlan_pvid_info {
@@ -661,18 +511,18 @@ struct ice_vsi_vlan_pvid_info {
 	(&(((struct ice_vsi *)vsi)->adapter->hw))
 #define ICE_VSI_TO_PF(vsi) \
 	(&(((struct ice_vsi *)vsi)->adapter->pf))
+#define ICE_VSI_TO_ETH_DEV(vsi) \
+	(((struct ice_vsi *)vsi)->adapter->eth_dev)
 
 /* ICE_PF_TO */
 #define ICE_PF_TO_HW(pf) \
-	(&((pf)->adapter->hw))
+	(&(((struct ice_pf *)pf)->adapter->hw))
 #define ICE_PF_TO_ADAPTER(pf) \
 	((struct ice_adapter *)(pf)->adapter)
 #define ICE_PF_TO_ETH_DEV(pf) \
 	(((struct ice_pf *)pf)->adapter->eth_dev)
 
-bool is_ice_supported(struct rte_eth_dev *dev);
-int
-ice_load_pkg(struct ice_adapter *adapter, bool use_dsn, uint64_t dsn);
+enum ice_pkg_type ice_load_pkg_type(struct ice_hw *hw);
 struct ice_vsi *
 ice_setup_vsi(struct ice_pf *pf, enum ice_vsi_type type);
 int
@@ -684,16 +534,13 @@ int ice_add_rss_cfg_wrap(struct ice_pf *pf, uint16_t vsi_id,
 			 struct ice_rss_hash_cfg *cfg);
 int ice_rem_rss_cfg_wrap(struct ice_pf *pf, uint16_t vsi_id,
 			 struct ice_rss_hash_cfg *cfg);
-void ice_tm_conf_init(struct rte_eth_dev *dev);
-void ice_tm_conf_uninit(struct rte_eth_dev *dev);
-extern const struct rte_tm_ops ice_tm_ops;
 
 static inline int
 ice_align_floor(int n)
 {
 	if (n == 0)
 		return 0;
-	return 1 << (sizeof(n) * CHAR_BIT - 1 - rte_clz32(n));
+	return 1 << (sizeof(n) * CHAR_BIT - 1 - __builtin_clz(n));
 }
 
 #define ICE_PHY_TYPE_SUPPORT_50G(phy_type) \
@@ -734,29 +581,5 @@ ice_align_floor(int n)
 	((phy_type) & ICE_PHY_TYPE_HIGH_100G_CAUI2) || \
 	((phy_type) & ICE_PHY_TYPE_HIGH_100G_AUI2_AOC_ACC) || \
 	((phy_type) & ICE_PHY_TYPE_HIGH_100G_AUI2))
-
-#define ICE_PHY_TYPE_SUPPORT_200G_HIGH(phy_type) \
-	(((phy_type) & ICE_PHY_TYPE_HIGH_200G_CR4_PAM4) || \
-	((phy_type) & ICE_PHY_TYPE_HIGH_200G_SR4) || \
-	((phy_type) & ICE_PHY_TYPE_HIGH_200G_FR4) || \
-	((phy_type) & ICE_PHY_TYPE_HIGH_200G_LR4) || \
-	((phy_type) & ICE_PHY_TYPE_HIGH_200G_DR4) || \
-	((phy_type) & ICE_PHY_TYPE_HIGH_200G_KR4_PAM4) || \
-	((phy_type) & ICE_PHY_TYPE_HIGH_200G_AUI4_AOC_ACC) || \
-	((phy_type) & ICE_PHY_TYPE_HIGH_200G_AUI4) || \
-	((phy_type) & ICE_PHY_TYPE_HIGH_200G_AUI8_AOC_ACC) || \
-	((phy_type) & ICE_PHY_TYPE_HIGH_200G_AUI8))
-
-__rte_experimental
-int rte_pmd_ice_dump_package(uint16_t port, uint8_t **buff, uint32_t *size);
-
-__rte_experimental
-int rte_pmd_ice_dump_switch(uint16_t port, uint8_t **buff, uint32_t *size);
-
-__rte_experimental
-int rte_pmd_ice_dump_txsched(uint16_t port, bool detail, FILE *stream);
-
-int
-ice_tm_setup_txq_node(struct ice_pf *pf, struct ice_hw *hw, uint16_t qid, uint32_t node_teid);
 
 #endif /* _ICE_ETHDEV_H_ */

@@ -41,33 +41,30 @@ cpt_mac_len_verify(struct rte_crypto_auth_xform *auth)
 	uint16_t mac_len = auth->digest_length;
 	int ret;
 
-	if ((auth->algo != RTE_CRYPTO_AUTH_NULL) && (mac_len == 0))
-		return -1;
-
 	switch (auth->algo) {
 	case RTE_CRYPTO_AUTH_MD5:
 	case RTE_CRYPTO_AUTH_MD5_HMAC:
-		ret = (mac_len <= 16) ? 0 : -1;
+		ret = (mac_len == 16) ? 0 : -1;
 		break;
 	case RTE_CRYPTO_AUTH_SHA1:
 	case RTE_CRYPTO_AUTH_SHA1_HMAC:
-		ret = (mac_len <= 20) ? 0 : -1;
+		ret = (mac_len == 20) ? 0 : -1;
 		break;
 	case RTE_CRYPTO_AUTH_SHA224:
 	case RTE_CRYPTO_AUTH_SHA224_HMAC:
-		ret = (mac_len <= 28) ? 0 : -1;
+		ret = (mac_len == 28) ? 0 : -1;
 		break;
 	case RTE_CRYPTO_AUTH_SHA256:
 	case RTE_CRYPTO_AUTH_SHA256_HMAC:
-		ret = (mac_len <= 32) ? 0 : -1;
+		ret = (mac_len == 32) ? 0 : -1;
 		break;
 	case RTE_CRYPTO_AUTH_SHA384:
 	case RTE_CRYPTO_AUTH_SHA384_HMAC:
-		ret = (mac_len <= 48) ? 0 : -1;
+		ret = (mac_len == 48) ? 0 : -1;
 		break;
 	case RTE_CRYPTO_AUTH_SHA512:
 	case RTE_CRYPTO_AUTH_SHA512_HMAC:
-		ret = (mac_len <= 64) ? 0 : -1;
+		ret = (mac_len == 64) ? 0 : -1;
 		break;
 	case RTE_CRYPTO_AUTH_NULL:
 		ret = 0;
@@ -249,7 +246,7 @@ cpt_fc_ciph_set_key(struct cpt_ctx *cpt_ctx, cipher_type_t type,
 	if (cpt_ctx->fc_type == FC_GEN) {
 		/*
 		 * We need to always say IV is from DPTR as user can
-		 * sometimes override IV per operation.
+		 * sometimes iverride IV per operation.
 		 */
 		fctx->enc.iv_source = CPT_FROM_DPTR;
 
@@ -397,26 +394,27 @@ fill_sg_comp_from_iov(sg_comp_t *list,
 	int32_t j;
 	uint32_t extra_len = extra_buf ? extra_buf->size : 0;
 	uint32_t size = *psize;
+	buf_ptr_t *bufs;
 
+	bufs = from->bufs;
 	for (j = 0; (j < from->buf_cnt) && size; j++) {
-		phys_addr_t dma_addr = from->bufs[j].dma_addr;
-		uint32_t buf_sz = from->bufs[j].size;
-		sg_comp_t *to = &list[i >> 2];
 		phys_addr_t e_dma_addr;
 		uint32_t e_len;
+		sg_comp_t *to = &list[i >> 2];
 
 		if (unlikely(from_offset)) {
-			if (from_offset >= buf_sz) {
-				from_offset -= buf_sz;
+			if (from_offset >= bufs[j].size) {
+				from_offset -= bufs[j].size;
 				continue;
 			}
-			e_dma_addr = dma_addr + from_offset;
-			e_len = (size > (buf_sz - from_offset)) ?
-				(buf_sz - from_offset) : size;
+			e_dma_addr = bufs[j].dma_addr + from_offset;
+			e_len = (size > (bufs[j].size - from_offset)) ?
+				(bufs[j].size - from_offset) : size;
 			from_offset = 0;
 		} else {
-			e_dma_addr = dma_addr;
-			e_len = (size > buf_sz) ? buf_sz : size;
+			e_dma_addr = bufs[j].dma_addr;
+			e_len = (size > bufs[j].size) ?
+				bufs[j].size : size;
 		}
 
 		to->u.s.len[i % 4] = rte_cpu_to_be_16(e_len);
@@ -526,7 +524,7 @@ cpt_digest_gen_prep(uint32_t flags,
 
 	/*GP op header */
 	vq_cmd_w0.s.opcode.minor = 0;
-	vq_cmd_w0.s.param2 = ((uint16_t)hash_type << 8) | mac_len;
+	vq_cmd_w0.s.param2 = ((uint16_t)hash_type << 8);
 	if (ctx->hmac) {
 		vq_cmd_w0.s.opcode.major = CPT_MAJOR_OP_HMAC | CPT_DMA_MODE;
 		vq_cmd_w0.s.param1 = key_len;
@@ -563,7 +561,8 @@ cpt_digest_gen_prep(uint32_t flags,
 	i = 0;
 
 	if (ctx->hmac) {
-		uint64_t k_dma = ctx->auth_key_iova;
+		uint64_t k_dma = params->ctx_buf.dma_addr +
+			offsetof(struct cpt_ctx, auth_key);
 		/* Key */
 		i = fill_sg_comp(gather_comp, i, k_dma,
 				 RTE_ALIGN_CEIL(key_len, 8));
@@ -753,9 +752,7 @@ cpt_enc_hmac_prep(uint32_t flags,
 
 	/* Encryption */
 	vq_cmd_w0.s.opcode.major = CPT_MAJOR_OP_FC;
-	vq_cmd_w0.s.opcode.minor = CPT_FC_MINOR_OP_ENCRYPT;
-	vq_cmd_w0.s.opcode.minor |= (cpt_ctx->auth_enc <<
-					CPT_HMAC_FIRST_BIT_POS);
+	vq_cmd_w0.s.opcode.minor = 0;
 
 	if (hash_type == GMAC_TYPE) {
 		encr_offset = 0;
@@ -781,9 +778,6 @@ cpt_enc_hmac_prep(uint32_t flags,
 		inputlen = enc_dlen;
 		outputlen = enc_dlen + mac_len;
 	}
-
-	if (cpt_ctx->auth_enc != 0)
-		outputlen = enc_dlen;
 
 	/* GP op header */
 	vq_cmd_w0.s.param1 = encr_data_len;
@@ -1002,16 +996,6 @@ cpt_enc_hmac_prep(uint32_t flags,
 		req->ist.ei2 = rptr_dma;
 	}
 
-	if (unlikely((encr_offset >> 16) ||
-		     (iv_offset >> 8) ||
-		     (auth_offset >> 8))) {
-		CPT_LOG_DP_ERR("Offset not supported");
-		CPT_LOG_DP_ERR("enc_offset: %d", encr_offset);
-		CPT_LOG_DP_ERR("iv_offset : %d", iv_offset);
-		CPT_LOG_DP_ERR("auth_offset: %d", auth_offset);
-		return;
-	}
-
 	/* 16 byte aligned cpt res address */
 	req->completion_addr = (uint64_t *)((uint8_t *)c_vaddr);
 	*req->completion_addr = COMPLETION_CODE_INIT;
@@ -1128,9 +1112,7 @@ cpt_dec_hmac_prep(uint32_t flags,
 
 	/* Decryption */
 	vq_cmd_w0.s.opcode.major = CPT_MAJOR_OP_FC;
-	vq_cmd_w0.s.opcode.minor = CPT_FC_MINOR_OP_DECRYPT;
-	vq_cmd_w0.s.opcode.minor |= (cpt_ctx->dec_auth <<
-					CPT_HMAC_FIRST_BIT_POS);
+	vq_cmd_w0.s.opcode.minor = 1;
 
 	if (hash_type == GMAC_TYPE) {
 		encr_offset = 0;
@@ -1147,9 +1129,6 @@ cpt_dec_hmac_prep(uint32_t flags,
 		inputlen = enc_dlen + mac_len;
 		outputlen = enc_dlen;
 	}
-
-	if (cpt_ctx->dec_auth != 0)
-		outputlen = inputlen = enc_dlen;
 
 	vq_cmd_w0.s.param1 = encr_data_len;
 	vq_cmd_w0.s.param2 = auth_data_len;
@@ -1195,16 +1174,6 @@ cpt_dec_hmac_prep(uint32_t flags,
 			dest[1] = src[1];
 		}
 
-		if (unlikely((encr_offset >> 16) ||
-			     (iv_offset >> 8) ||
-			     (auth_offset >> 8))) {
-			CPT_LOG_DP_ERR("Offset not supported");
-			CPT_LOG_DP_ERR("enc_offset: %d", encr_offset);
-			CPT_LOG_DP_ERR("iv_offset : %d", iv_offset);
-			CPT_LOG_DP_ERR("auth_offset: %d", auth_offset);
-			return;
-		}
-
 		*(uint64_t *)offset_vaddr =
 			rte_cpu_to_be_64(((uint64_t)encr_offset << 16) |
 				((uint64_t)iv_offset << 8) |
@@ -1234,16 +1203,6 @@ cpt_dec_hmac_prep(uint32_t flags,
 			uint64_t *src = fc_params->iv_buf;
 			dest[0] = src[0];
 			dest[1] = src[1];
-		}
-
-		if (unlikely((encr_offset >> 16) ||
-			     (iv_offset >> 8) ||
-			     (auth_offset >> 8))) {
-			CPT_LOG_DP_ERR("Offset not supported");
-			CPT_LOG_DP_ERR("enc_offset: %d", encr_offset);
-			CPT_LOG_DP_ERR("iv_offset : %d", iv_offset);
-			CPT_LOG_DP_ERR("auth_offset: %d", auth_offset);
-			return;
 		}
 
 		*(uint64_t *)offset_vaddr =
@@ -1521,14 +1480,6 @@ cpt_zuc_snow3g_enc_prep(uint32_t req_flags,
 
 		/* iv offset is 0 */
 		offset_ctrl = rte_cpu_to_be_64((uint64_t)encr_offset << 16);
-	}
-
-	if (unlikely((encr_offset >> 16) ||
-		     (auth_offset >> 8))) {
-		CPT_LOG_DP_ERR("Offset not supported");
-		CPT_LOG_DP_ERR("enc_offset: %d", encr_offset);
-		CPT_LOG_DP_ERR("auth_offset: %d", auth_offset);
-		return;
 	}
 
 	/* IV */
@@ -1973,12 +1924,6 @@ cpt_zuc_snow3g_dec_prep(uint32_t req_flags,
 		req->ist.ei2 = rptr_dma;
 	}
 
-	if (unlikely((encr_offset >> 16))) {
-		CPT_LOG_DP_ERR("Offset not supported");
-		CPT_LOG_DP_ERR("enc_offset: %d", encr_offset);
-		return;
-	}
-
 	/* 16 byte aligned cpt res address */
 	req->completion_addr = (uint64_t *)((uint8_t *)c_vaddr);
 	*req->completion_addr = COMPLETION_CODE_INIT;
@@ -2113,21 +2058,11 @@ cpt_kasumi_enc_prep(uint32_t req_flags,
 		outputlen = inputlen;
 		/* iv offset is 0 */
 		*offset_vaddr = rte_cpu_to_be_64((uint64_t)encr_offset << 16);
-		if (unlikely((encr_offset >> 16))) {
-			CPT_LOG_DP_ERR("Offset not supported");
-			CPT_LOG_DP_ERR("enc_offset: %d", encr_offset);
-			return;
-		}
 	} else {
 		inputlen = auth_offset + (RTE_ALIGN(auth_data_len, 8) / 8);
 		outputlen = mac_len;
 		/* iv offset is 0 */
 		*offset_vaddr = rte_cpu_to_be_64((uint64_t)auth_offset);
-		if (unlikely((auth_offset >> 8))) {
-			CPT_LOG_DP_ERR("Offset not supported");
-			CPT_LOG_DP_ERR("auth_offset: %d", auth_offset);
-			return;
-		}
 	}
 
 	i = fill_sg_comp(gather_comp, i, offset_dma, OFF_CTRL_LEN + iv_len);
@@ -2313,7 +2248,7 @@ cpt_kasumi_dec_prep(uint64_t d_offs,
 	/* consider iv len */
 	encr_offset += iv_len;
 
-	inputlen = encr_offset + (RTE_ALIGN(encr_data_len, 8) / 8);
+	inputlen = iv_len + (RTE_ALIGN(encr_data_len, 8) / 8);
 	outputlen = inputlen;
 
 	/* save space for offset ctrl & iv */
@@ -2340,11 +2275,6 @@ cpt_kasumi_dec_prep(uint64_t d_offs,
 
 	/* Offset control word followed by iv */
 	*offset_vaddr = rte_cpu_to_be_64((uint64_t)encr_offset << 16);
-	if (unlikely((encr_offset >> 16))) {
-		CPT_LOG_DP_ERR("Offset not supported");
-		CPT_LOG_DP_ERR("enc_offset: %d", encr_offset);
-		return;
-	}
 
 	i = fill_sg_comp(gather_comp, i, offset_dma, OFF_CTRL_LEN + iv_len);
 
@@ -2552,12 +2482,7 @@ cpt_fc_auth_set_key(struct cpt_ctx *cpt_ctx, auth_type_t type,
 
 	if (key_len) {
 		cpt_ctx->hmac = 1;
-
-		cpt_ctx->auth_key = rte_zmalloc(NULL, key_len, 8);
-		if (cpt_ctx->auth_key == NULL)
-			return -1;
-
-		cpt_ctx->auth_key_iova = rte_mem_virt2iova(cpt_ctx->auth_key);
+		memset(cpt_ctx->auth_key, 0, sizeof(cpt_ctx->auth_key));
 		memcpy(cpt_ctx->auth_key, key, key_len);
 		cpt_ctx->auth_key_len = key_len;
 		memset(fctx->hmac.ipad, 0, sizeof(fctx->hmac.ipad));
@@ -2589,7 +2514,7 @@ fill_sess_aead(struct rte_crypto_sym_xform *xform,
 		sess->cpt_op |= CPT_OP_CIPHER_DECRYPT;
 		sess->cpt_op |= CPT_OP_AUTH_VERIFY;
 	} else {
-		CPT_LOG_DP_ERR("Unknown aead operation");
+		CPT_LOG_DP_ERR("Unknown aead operation\n");
 		return -1;
 	}
 	switch (aead_form->algo) {
@@ -2641,7 +2566,6 @@ fill_sess_cipher(struct rte_crypto_sym_xform *xform,
 		 struct cpt_sess_misc *sess)
 {
 	struct rte_crypto_cipher_xform *c_form;
-	struct cpt_ctx *ctx = SESS_PRIV(sess);
 	cipher_type_t enc_type = 0; /* NULL Cipher type */
 	uint32_t cipher_key_len = 0;
 	uint8_t zsk_flag = 0, aes_ctr = 0, is_null = 0;
@@ -2650,15 +2574,10 @@ fill_sess_cipher(struct rte_crypto_sym_xform *xform,
 
 	if (c_form->op == RTE_CRYPTO_CIPHER_OP_ENCRYPT)
 		sess->cpt_op |= CPT_OP_CIPHER_ENCRYPT;
-	else if (c_form->op == RTE_CRYPTO_CIPHER_OP_DECRYPT) {
+	else if (c_form->op == RTE_CRYPTO_CIPHER_OP_DECRYPT)
 		sess->cpt_op |= CPT_OP_CIPHER_DECRYPT;
-		if (xform->next != NULL &&
-		    xform->next->type == RTE_CRYPTO_SYM_XFORM_AUTH) {
-			/* Perform decryption followed by auth verify */
-			ctx->dec_auth = 1;
-		}
-	} else {
-		CPT_LOG_DP_ERR("Unknown cipher operation");
+	else {
+		CPT_LOG_DP_ERR("Unknown cipher operation\n");
 		return -1;
 	}
 
@@ -2748,17 +2667,9 @@ static __rte_always_inline int
 fill_sess_auth(struct rte_crypto_sym_xform *xform,
 	       struct cpt_sess_misc *sess)
 {
-	struct cpt_ctx *ctx = SESS_PRIV(sess);
 	struct rte_crypto_auth_xform *a_form;
 	auth_type_t auth_type = 0; /* NULL Auth type */
 	uint8_t zsk_flag = 0, aes_gcm = 0, is_null = 0;
-
-	if (xform->next != NULL &&
-	    xform->next->type == RTE_CRYPTO_SYM_XFORM_CIPHER &&
-	    xform->next->cipher.op == RTE_CRYPTO_CIPHER_OP_ENCRYPT) {
-		/* Perform auth followed by encryption */
-		ctx->auth_enc = 1;
-	}
 
 	a_form = &xform->auth;
 
@@ -3037,7 +2948,7 @@ prepare_iov_from_pkt_inplace(struct rte_mbuf *pkt,
 		tailroom = rte_pktmbuf_tailroom(pkt);
 		if (likely((headroom >= 24) &&
 		    (tailroom >= 8))) {
-			/* In 83XX this is prerequisite for Direct mode */
+			/* In 83XX this is prerequivisit for Direct mode */
 			*flags |= SINGLE_BUF_HEADTAILROOM;
 		}
 		param->bufs[0].vaddr = seg_data;
@@ -3082,7 +2993,6 @@ fill_fc_params(struct rte_crypto_op *cop,
 {
 	uint32_t space = 0;
 	struct rte_crypto_sym_op *sym_op = cop->sym;
-	struct cpt_ctx *ctx = SESS_PRIV(sess_misc);
 	void *mdata = NULL;
 	uintptr_t *op;
 	uint32_t mc_hash_off;
@@ -3167,8 +3077,9 @@ fill_fc_params(struct rte_crypto_op *cop,
 				m = m_src;
 
 			/* hmac immediately following data is best case */
-			if (unlikely(rte_pktmbuf_mtod_offset(m, uint8_t *, mc_hash_off) !=
-				     (uint8_t *)sym_op->aead.digest.data)) {
+			if (unlikely(rte_pktmbuf_mtod(m, uint8_t *) +
+			    mc_hash_off !=
+			    (uint8_t *)sym_op->aead.digest.data)) {
 				flags |= VALID_MAC_BUF;
 				fc_params.mac_buf.size = sess_misc->mac_len;
 				fc_params.mac_buf.vaddr =
@@ -3209,9 +3120,9 @@ fill_fc_params(struct rte_crypto_op *cop,
 				m = m_src;
 
 			/* hmac immediately following data is best case */
-			if (!ctx->dec_auth && !ctx->auth_enc &&
-				 (unlikely(rte_pktmbuf_mtod_offset(m, uint8_t *, mc_hash_off) !=
-					   (uint8_t *)sym_op->auth.digest.data))) {
+			if (unlikely(rte_pktmbuf_mtod(m, uint8_t *) +
+			    mc_hash_off !=
+			     (uint8_t *)sym_op->auth.digest.data)) {
 				flags |= VALID_MAC_BUF;
 				fc_params.mac_buf.size =
 					sess_misc->mac_len;
@@ -3226,9 +3137,7 @@ fill_fc_params(struct rte_crypto_op *cop,
 	fc_params.ctx_buf.vaddr = SESS_PRIV(sess_misc);
 	fc_params.ctx_buf.dma_addr = sess_misc->ctx_dma_addr;
 
-	if (!ctx->dec_auth &&
-		  unlikely(sess_misc->is_null ||
-		  sess_misc->cpt_op == CPT_OP_DECODE))
+	if (unlikely(sess_misc->is_null || sess_misc->cpt_op == CPT_OP_DECODE))
 		inplace = 0;
 
 	if (likely(!m_dst && inplace)) {

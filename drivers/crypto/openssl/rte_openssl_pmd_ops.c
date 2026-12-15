@@ -6,15 +6,11 @@
 
 #include <rte_common.h>
 #include <rte_malloc.h>
-#include <cryptodev_pmd.h>
+#include <rte_cryptodev_pmd.h>
 
 #include "openssl_pmd_private.h"
 #include "compat.h"
-#if (OPENSSL_VERSION_NUMBER >= 0x30000000L)
-#include <openssl/provider.h>
-#include <openssl/core_names.h>
-#include <openssl/param_build.h>
-#endif
+
 
 static const struct rte_cryptodev_capabilities openssl_pmd_capabilities[] = {
 	{	/* MD5 HMAC */
@@ -394,26 +390,6 @@ static const struct rte_cryptodev_capabilities openssl_pmd_capabilities[] = {
 			}, }
 		}, }
 	},
-	{	/* AES CMAC (AUTH) */
-		.op = RTE_CRYPTO_OP_TYPE_SYMMETRIC,
-		{.sym = {
-			.xform_type = RTE_CRYPTO_SYM_XFORM_AUTH,
-			{.auth = {
-				.algo = RTE_CRYPTO_AUTH_AES_CMAC,
-				.block_size = 16,
-				.key_size = {
-					.min = 16,
-					.max = 32,
-					.increment = 8
-				},
-				.digest_size = {
-					.min = 4,
-					.max = 16,
-					.increment = 4
-				},
-			}, }
-		}, }
-	},
 	{	/* 3DES CBC */
 		.op = RTE_CRYPTO_OP_TYPE_SYMMETRIC,
 		{.sym = {
@@ -557,10 +533,10 @@ static const struct rte_cryptodev_capabilities openssl_pmd_capabilities[] = {
 			.xform_capa = {
 				.xform_type = RTE_CRYPTO_ASYM_XFORM_DH,
 				.op_types =
-				((1<<RTE_CRYPTO_ASYM_KE_PRIV_KEY_GENERATE) |
-				(1 << RTE_CRYPTO_ASYM_KE_PUB_KEY_GENERATE |
+				((1<<RTE_CRYPTO_ASYM_OP_PRIVATE_KEY_GENERATE) |
+				(1 << RTE_CRYPTO_ASYM_OP_PUBLIC_KEY_GENERATE |
 				(1 <<
-				RTE_CRYPTO_ASYM_KE_SHARED_SECRET_COMPUTE))),
+				RTE_CRYPTO_ASYM_OP_SHARED_SECRET_COMPUTE))),
 				{
 				.modlen = {
 				/* value 0 symbolizes no limit on min length */
@@ -591,52 +567,6 @@ static const struct rte_cryptodev_capabilities openssl_pmd_capabilities[] = {
 				}, }
 			}
 		},
-		}
-	},
-	{	/* ECFPM */
-		.op = RTE_CRYPTO_OP_TYPE_ASYMMETRIC,
-		{.asym = {
-			.xform_capa = {
-				.xform_type = RTE_CRYPTO_ASYM_XFORM_ECFPM,
-				.op_types = 0
-				}
-			}
-		}
-	},
-	{	/* SM2 */
-		.op = RTE_CRYPTO_OP_TYPE_ASYMMETRIC,
-		{.asym = {
-			.xform_capa = {
-				.xform_type = RTE_CRYPTO_ASYM_XFORM_SM2,
-				.op_types =
-				((1 << RTE_CRYPTO_ASYM_OP_SIGN) |
-				 (1 << RTE_CRYPTO_ASYM_OP_VERIFY) |
-				 (1 << RTE_CRYPTO_ASYM_OP_ENCRYPT) |
-				 (1 << RTE_CRYPTO_ASYM_OP_DECRYPT)),
-				.op_capa = {
-					[RTE_CRYPTO_ASYM_OP_ENCRYPT] = (1 << RTE_CRYPTO_SM2_RNG),
-					[RTE_CRYPTO_ASYM_OP_DECRYPT] = (1 << RTE_CRYPTO_SM2_RNG),
-					[RTE_CRYPTO_ASYM_OP_SIGN] = (1 << RTE_CRYPTO_SM2_RNG) |
-								    (1 << RTE_CRYPTO_SM2_PH),
-					[RTE_CRYPTO_ASYM_OP_VERIFY] = (1 << RTE_CRYPTO_SM2_RNG) |
-								      (1 << RTE_CRYPTO_SM2_PH)
-				},
-			},
-		}
-		}
-	},
-	{	/* EdDSA */
-		.op = RTE_CRYPTO_OP_TYPE_ASYMMETRIC,
-		{.asym = {
-			.xform_capa = {
-				.xform_type = RTE_CRYPTO_ASYM_XFORM_EDDSA,
-				.hash_algos = (1 << RTE_CRYPTO_AUTH_SHA512 |
-					       1 << RTE_CRYPTO_AUTH_SHAKE_256),
-				.op_types =
-				((1<<RTE_CRYPTO_ASYM_OP_SIGN) |
-				 (1 << RTE_CRYPTO_ASYM_OP_VERIFY)),
-			}
-		}
 		}
 	},
 
@@ -729,7 +659,8 @@ openssl_pmd_qp_release(struct rte_cryptodev *dev, uint16_t qp_id)
 	if (dev->data->queue_pairs[qp_id] != NULL) {
 		struct openssl_qp *qp = dev->data->queue_pairs[qp_id];
 
-		rte_ring_free(qp->processed_ops);
+		if (qp->processed_ops)
+			rte_ring_free(qp->processed_ops);
 
 		rte_free(dev->data->queue_pairs[qp_id]);
 		dev->data->queue_pairs[qp_id] = NULL;
@@ -810,48 +741,24 @@ openssl_pmd_qp_setup(struct rte_cryptodev *dev, uint16_t qp_id,
 		goto qp_setup_cleanup;
 
 	qp->sess_mp = qp_conf->mp_session;
+	qp->sess_mp_priv = qp_conf->mp_session_private;
 
 	memset(&qp->stats, 0, sizeof(qp->stats));
 
 	return 0;
 
 qp_setup_cleanup:
-	rte_free(qp);
+	if (qp)
+		rte_free(qp);
 
 	return -1;
 }
 
 /** Returns the size of the symmetric session structure */
 static unsigned
-openssl_pmd_sym_session_get_size(struct rte_cryptodev *dev)
+openssl_pmd_sym_session_get_size(struct rte_cryptodev *dev __rte_unused)
 {
-	/*
-	 * For 0 qps, return the max size of the session - this is necessary if
-	 * the user calls into this function to create the session mempool,
-	 * without first configuring the number of qps for the cryptodev.
-	 */
-	if (dev->data->nb_queue_pairs == 0) {
-		unsigned int max_nb_qps = ((struct openssl_private *)
-				dev->data->dev_private)->max_nb_qpairs;
-		return sizeof(struct openssl_session) +
-				(sizeof(struct evp_ctx_pair) * max_nb_qps);
-	}
-
-	/*
-	 * With only one queue pair, the thread safety of multiple context
-	 * copies is not necessary, so don't allocate extra memory for the
-	 * array.
-	 */
-	if (dev->data->nb_queue_pairs == 1)
-		return sizeof(struct openssl_session);
-
-	/*
-	 * Otherwise, the size of the flexible array member should be enough to
-	 * fit pointers to per-qp contexts. This is twice the number of queue
-	 * pairs, to allow for auth and cipher contexts.
-	 */
-	return sizeof(struct openssl_session) +
-		(sizeof(struct evp_ctx_pair) * dev->data->nb_queue_pairs);
+	return sizeof(struct openssl_session);
 }
 
 /** Returns the size of the asymmetric session structure */
@@ -863,11 +770,12 @@ openssl_pmd_asym_session_get_size(struct rte_cryptodev *dev __rte_unused)
 
 /** Configure the session from a crypto xform chain */
 static int
-openssl_pmd_sym_session_configure(struct rte_cryptodev *dev,
+openssl_pmd_sym_session_configure(struct rte_cryptodev *dev __rte_unused,
 		struct rte_crypto_sym_xform *xform,
-		struct rte_cryptodev_sym_session *sess)
+		struct rte_cryptodev_sym_session *sess,
+		struct rte_mempool *mempool)
 {
-	void *sess_private_data = CRYPTODEV_GET_SYM_SESS_PRIV(sess);
+	void *sess_private_data;
 	int ret;
 
 	if (unlikely(sess == NULL)) {
@@ -875,14 +783,23 @@ openssl_pmd_sym_session_configure(struct rte_cryptodev *dev,
 		return -EINVAL;
 	}
 
-	ret = openssl_set_session_parameters(sess_private_data, xform,
-			dev->data->nb_queue_pairs);
+	if (rte_mempool_get(mempool, &sess_private_data)) {
+		OPENSSL_LOG(ERR,
+			"Couldn't get object from session mempool");
+		return -ENOMEM;
+	}
+
+	ret = openssl_set_session_parameters(sess_private_data, xform);
 	if (ret != 0) {
 		OPENSSL_LOG(ERR, "failed configure session parameters");
 
 		/* Return session to mempool */
+		rte_mempool_put(mempool, sess_private_data);
 		return ret;
 	}
+
+	set_sym_session_private_data(sess, dev->driver_id,
+			sess_private_data);
 
 	return 0;
 }
@@ -891,13 +808,13 @@ static int openssl_set_asym_session_parameters(
 		struct openssl_asym_session *asym_session,
 		struct rte_crypto_asym_xform *xform)
 {
-	int ret = -1;
+	int ret = 0;
 
 	if ((xform->xform_type != RTE_CRYPTO_ASYM_XFORM_DH) &&
 		(xform->next != NULL)) {
 		OPENSSL_LOG(ERR, "chained xfrms are not supported on %s",
-			rte_cryptodev_asym_get_xform_string(xform->xform_type));
-		return ret;
+			rte_crypto_asym_xform_strings[xform->xform_type]);
+		return -1;
 	}
 
 	switch (xform->xform_type) {
@@ -918,114 +835,11 @@ static int openssl_set_asym_session_parameters(
 		if (!n || !e)
 			goto err_rsa;
 
-		asym_session->u.r.pad = xform->rsa.padding.type;
-#if (OPENSSL_VERSION_NUMBER >= 0x30000000L)
-		OSSL_PARAM_BLD * param_bld = OSSL_PARAM_BLD_new();
-		if (!param_bld) {
-			OPENSSL_LOG(ERR, "failed to allocate resources");
-			goto err_rsa;
-		}
-
-		if (!OSSL_PARAM_BLD_push_BN(param_bld, OSSL_PKEY_PARAM_RSA_N, n)
-			|| !OSSL_PARAM_BLD_push_BN(param_bld,
-					OSSL_PKEY_PARAM_RSA_E, e)) {
-			OSSL_PARAM_BLD_free(param_bld);
-			OPENSSL_LOG(ERR, "failed to allocate resources");
-			goto err_rsa;
-		}
-
-		if (xform->rsa.key_type == RTE_RSA_KEY_TYPE_EXP) {
-			d = BN_bin2bn(
-			(const unsigned char *)xform->rsa.d.data,
-			xform->rsa.d.length,
-			d);
-			if (!d) {
-				OSSL_PARAM_BLD_free(param_bld);
-				goto err_rsa;
-			}
-		} else {
-			p = BN_bin2bn((const unsigned char *)
-					xform->rsa.qt.p.data,
-					xform->rsa.qt.p.length,
-					p);
-			q = BN_bin2bn((const unsigned char *)
-					xform->rsa.qt.q.data,
-					xform->rsa.qt.q.length,
-					q);
-			dmp1 = BN_bin2bn((const unsigned char *)
-					xform->rsa.qt.dP.data,
-					xform->rsa.qt.dP.length,
-					dmp1);
-			dmq1 = BN_bin2bn((const unsigned char *)
-					xform->rsa.qt.dQ.data,
-					xform->rsa.qt.dQ.length,
-					dmq1);
-			iqmp = BN_bin2bn((const unsigned char *)
-					xform->rsa.qt.qInv.data,
-					xform->rsa.qt.qInv.length,
-					iqmp);
-
-			if (!p || !q || !dmp1 || !dmq1 || !iqmp) {
-				OSSL_PARAM_BLD_free(param_bld);
-				goto err_rsa;
-			}
-
-			if (!OSSL_PARAM_BLD_push_BN(param_bld,
-							OSSL_PKEY_PARAM_RSA_FACTOR1, p)
-				|| !OSSL_PARAM_BLD_push_BN(param_bld,
-							OSSL_PKEY_PARAM_RSA_FACTOR2, q)
-				|| !OSSL_PARAM_BLD_push_BN(param_bld,
-							OSSL_PKEY_PARAM_RSA_EXPONENT1, dmp1)
-				|| !OSSL_PARAM_BLD_push_BN(param_bld,
-							OSSL_PKEY_PARAM_RSA_EXPONENT2, dmq1)
-				|| !OSSL_PARAM_BLD_push_BN(param_bld,
-							OSSL_PKEY_PARAM_RSA_COEFFICIENT1, iqmp)) {
-				OSSL_PARAM_BLD_free(param_bld);
-				goto err_rsa;
-			}
-		}
-
-		if (!OSSL_PARAM_BLD_push_BN(param_bld, OSSL_PKEY_PARAM_RSA_N, n)
-			|| !OSSL_PARAM_BLD_push_BN(param_bld, OSSL_PKEY_PARAM_RSA_E, e)
-			|| !OSSL_PARAM_BLD_push_BN(param_bld,
-						OSSL_PKEY_PARAM_RSA_D, d)) {
-			OSSL_PARAM_BLD_free(param_bld);
-			goto err_rsa;
-		}
-
-		EVP_PKEY_CTX *key_ctx = EVP_PKEY_CTX_new_from_name(NULL, "RSA", NULL);
-		EVP_PKEY *pkey = NULL;
-		EVP_PKEY_CTX *rsa_ctx = NULL;
-		OSSL_PARAM *params = NULL;
-
-		params = OSSL_PARAM_BLD_to_param(param_bld);
-		if (!params) {
-			OSSL_PARAM_BLD_free(param_bld);
-			goto err_rsa;
-		}
-
-		if (key_ctx == NULL
-			|| EVP_PKEY_fromdata_init(key_ctx) <= 0
-			|| EVP_PKEY_fromdata(key_ctx, &pkey,
-				EVP_PKEY_KEYPAIR, params) <= 0) {
-			OSSL_PARAM_free(params);
-			goto err_rsa;
-		}
-
-		rsa_ctx = EVP_PKEY_CTX_new(pkey, NULL);
-		asym_session->xfrm_type = RTE_CRYPTO_ASYM_XFORM_RSA;
-		asym_session->u.r.ctx = rsa_ctx;
-		EVP_PKEY_free(pkey);
-		EVP_PKEY_CTX_free(key_ctx);
-		OSSL_PARAM_BLD_free(param_bld);
-		OSSL_PARAM_free(params);
-		ret = 0;
-#else
 		RSA *rsa = RSA_new();
 		if (rsa == NULL)
 			goto err_rsa;
 
-		if (xform->rsa.d.length > 0) {
+		if (xform->rsa.key_type == RTE_RSA_KEY_TYPE_EXP) {
 			d = BN_bin2bn(
 			(const unsigned char *)xform->rsa.d.data,
 			xform->rsa.d.length,
@@ -1034,9 +848,7 @@ static int openssl_set_asym_session_parameters(
 				RSA_free(rsa);
 				goto err_rsa;
 			}
-		}
-
-		if (xform->rsa.key_type == RTE_RSA_KEY_TYPE_QT) {
+		} else {
 			p = BN_bin2bn((const unsigned char *)
 					xform->rsa.qt.p.data,
 					xform->rsa.qt.p.length,
@@ -1065,14 +877,14 @@ static int openssl_set_asym_session_parameters(
 			ret = set_rsa_params(rsa, p, q);
 			if (ret) {
 				OPENSSL_LOG(ERR,
-					"failed to set rsa params");
+					"failed to set rsa params\n");
 				RSA_free(rsa);
 				goto err_rsa;
 			}
 			ret = set_rsa_crt_params(rsa, dmp1, dmq1, iqmp);
 			if (ret) {
 				OPENSSL_LOG(ERR,
-					"failed to set crt params");
+					"failed to set crt params\n");
 				RSA_free(rsa);
 				/*
 				 * set already populated params to NULL
@@ -1085,14 +897,13 @@ static int openssl_set_asym_session_parameters(
 
 		ret = set_rsa_keys(rsa, n, e, d);
 		if (ret) {
-			OPENSSL_LOG(ERR, "Failed to load rsa keys");
+			OPENSSL_LOG(ERR, "Failed to load rsa keys\n");
 			RSA_free(rsa);
-			return ret;
+			return -1;
 		}
 		asym_session->u.r.rsa = rsa;
 		asym_session->xfrm_type = RTE_CRYPTO_ASYM_XFORM_RSA;
 		break;
-#endif
 err_rsa:
 		BN_clear_free(n);
 		BN_clear_free(e);
@@ -1103,7 +914,7 @@ err_rsa:
 		BN_clear_free(dmq1);
 		BN_clear_free(iqmp);
 
-		return ret;
+		return -1;
 	}
 	case RTE_CRYPTO_ASYM_XFORM_MODEX:
 	{
@@ -1112,8 +923,8 @@ err_rsa:
 		BN_CTX *ctx = BN_CTX_new();
 		if (ctx == NULL) {
 			OPENSSL_LOG(ERR,
-				" failed to allocate resources");
-			return ret;
+				" failed to allocate resources\n");
+			return -1;
 		}
 		BN_CTX_start(ctx);
 		BIGNUM *mod = BN_CTX_get(ctx);
@@ -1121,7 +932,7 @@ err_rsa:
 		if (mod == NULL || exp == NULL) {
 			BN_CTX_end(ctx);
 			BN_CTX_free(ctx);
-			return ret;
+			return -1;
 		}
 
 		mod = BN_bin2bn((const unsigned char *)
@@ -1143,15 +954,15 @@ err_rsa:
 		BN_CTX *ctx = BN_CTX_new();
 		if (ctx == NULL) {
 			OPENSSL_LOG(ERR,
-				" failed to allocate resources");
-			return ret;
+				" failed to allocate resources\n");
+			return -1;
 		}
 		BN_CTX_start(ctx);
 		BIGNUM *mod = BN_CTX_get(ctx);
 		if (mod == NULL) {
 			BN_CTX_end(ctx);
 			BN_CTX_free(ctx);
-			return ret;
+			return -1;
 		}
 
 		mod = BN_bin2bn((const unsigned char *)
@@ -1165,59 +976,6 @@ err_rsa:
 	}
 	case RTE_CRYPTO_ASYM_XFORM_DH:
 	{
-		DH *dh = NULL;
-#if (OPENSSL_VERSION_NUMBER >= 0x30000000L)
-		BIGNUM **p = &asym_session->u.dh.p;
-		BIGNUM **g = &asym_session->u.dh.g;
-
-		*p = BN_bin2bn((const unsigned char *)
-				xform->dh.p.data,
-				xform->dh.p.length,
-				*p);
-		*g = BN_bin2bn((const unsigned char *)
-				xform->dh.g.data,
-				xform->dh.g.length,
-				*g);
-		if (!*p || !*g)
-			goto err_dh;
-
-		OSSL_PARAM_BLD *param_bld = NULL;
-		param_bld = OSSL_PARAM_BLD_new();
-		if (!param_bld) {
-			OPENSSL_LOG(ERR, "failed to allocate resources");
-			goto err_dh;
-		}
-		if ((!OSSL_PARAM_BLD_push_utf8_string(param_bld,
-					"group", "ffdhe2048", 0))
-			|| (!OSSL_PARAM_BLD_push_BN(param_bld,
-					OSSL_PKEY_PARAM_FFC_P, *p))
-			|| (!OSSL_PARAM_BLD_push_BN(param_bld,
-					OSSL_PKEY_PARAM_FFC_G, *g))) {
-			OSSL_PARAM_BLD_free(param_bld);
-			goto err_dh;
-		}
-
-		OSSL_PARAM_BLD *param_bld_peer = NULL;
-		param_bld_peer = OSSL_PARAM_BLD_new();
-		if (!param_bld_peer) {
-			OPENSSL_LOG(ERR, "failed to allocate resources");
-			OSSL_PARAM_BLD_free(param_bld);
-			goto err_dh;
-		}
-		if ((!OSSL_PARAM_BLD_push_utf8_string(param_bld_peer,
-					"group", "ffdhe2048", 0))
-			|| (!OSSL_PARAM_BLD_push_BN(param_bld_peer,
-					OSSL_PKEY_PARAM_FFC_P, *p))
-			|| (!OSSL_PARAM_BLD_push_BN(param_bld_peer,
-					OSSL_PKEY_PARAM_FFC_G, *g))) {
-			OSSL_PARAM_BLD_free(param_bld);
-			OSSL_PARAM_BLD_free(param_bld_peer);
-			goto err_dh;
-		}
-
-		asym_session->u.dh.param_bld = param_bld;
-		asym_session->u.dh.param_bld_peer = param_bld_peer;
-#else
 		BIGNUM *p = NULL;
 		BIGNUM *g = NULL;
 
@@ -1232,10 +990,10 @@ err_rsa:
 		if (!p || !g)
 			goto err_dh;
 
-		dh = DH_new();
+		DH *dh = DH_new();
 		if (dh == NULL) {
 			OPENSSL_LOG(ERR,
-				"failed to allocate resources");
+				"failed to allocate resources\n");
 			goto err_dh;
 		}
 		ret = set_dh_params(dh, p, g);
@@ -1243,76 +1001,45 @@ err_rsa:
 			DH_free(dh);
 			goto err_dh;
 		}
-#endif
+
+		/*
+		 * setup xfrom for
+		 * public key generate, or
+		 * DH Priv key generate, or both
+		 * public and private key generate
+		 */
+		asym_session->u.dh.key_op = (1 << xform->dh.type);
+
+		if (xform->dh.type ==
+			RTE_CRYPTO_ASYM_OP_PRIVATE_KEY_GENERATE) {
+			/* check if next is pubkey */
+			if ((xform->next != NULL) &&
+				(xform->next->xform_type ==
+				RTE_CRYPTO_ASYM_XFORM_DH) &&
+				(xform->next->dh.type ==
+				RTE_CRYPTO_ASYM_OP_PUBLIC_KEY_GENERATE)
+				) {
+				/*
+				 * setup op as pub/priv key
+				 * pair generationi
+				 */
+				asym_session->u.dh.key_op |=
+				(1 <<
+				RTE_CRYPTO_ASYM_OP_PUBLIC_KEY_GENERATE);
+			}
+		}
 		asym_session->u.dh.dh_key = dh;
 		asym_session->xfrm_type = RTE_CRYPTO_ASYM_XFORM_DH;
 		break;
 
 err_dh:
-		OPENSSL_LOG(ERR, " failed to set dh params");
-#if (OPENSSL_VERSION_NUMBER >= 0x30000000L)
-		BN_free(*p);
-		BN_free(*g);
-#else
+		OPENSSL_LOG(ERR, " failed to set dh params\n");
 		BN_free(p);
 		BN_free(g);
-#endif
 		return -1;
 	}
 	case RTE_CRYPTO_ASYM_XFORM_DSA:
 	{
-#if (OPENSSL_VERSION_NUMBER >= 0x30000000L)
-		BIGNUM **p = &asym_session->u.s.p;
-		BIGNUM **g = &asym_session->u.s.g;
-		BIGNUM **q = &asym_session->u.s.q;
-		BIGNUM **priv_key = &asym_session->u.s.priv_key;
-		BIGNUM *pub_key = NULL;
-		OSSL_PARAM_BLD *param_bld = NULL;
-
-		*p = BN_bin2bn((const unsigned char *)
-				xform->dsa.p.data,
-				xform->dsa.p.length,
-				*p);
-
-		*g = BN_bin2bn((const unsigned char *)
-				xform->dsa.g.data,
-				xform->dsa.g.length,
-				*g);
-
-		*q = BN_bin2bn((const unsigned char *)
-				xform->dsa.q.data,
-				xform->dsa.q.length,
-				*q);
-		if (!*p || !*q || !*g)
-			goto err_dsa;
-
-		*priv_key = BN_bin2bn((const unsigned char *)
-				xform->dsa.x.data,
-				xform->dsa.x.length,
-				*priv_key);
-		if (*priv_key == NULL)
-			goto err_dsa;
-
-		param_bld = OSSL_PARAM_BLD_new();
-		if (!param_bld) {
-			OPENSSL_LOG(ERR, "failed to allocate resources");
-			goto err_dsa;
-		}
-
-		if (!OSSL_PARAM_BLD_push_BN(param_bld, OSSL_PKEY_PARAM_FFC_P, *p)
-			|| !OSSL_PARAM_BLD_push_BN(param_bld, OSSL_PKEY_PARAM_FFC_G, *g)
-			|| !OSSL_PARAM_BLD_push_BN(param_bld, OSSL_PKEY_PARAM_FFC_Q, *q)
-			|| !OSSL_PARAM_BLD_push_BN(param_bld, OSSL_PKEY_PARAM_PRIV_KEY,
-			*priv_key)) {
-			OSSL_PARAM_BLD_free(param_bld);
-			OPENSSL_LOG(ERR, "failed to allocate resources");
-			goto err_dsa;
-		}
-		asym_session->xfrm_type = RTE_CRYPTO_ASYM_XFORM_DSA;
-		asym_session->u.s.param_bld = param_bld;
-
-		break;
-#else
 		BIGNUM *p = NULL, *g = NULL;
 		BIGNUM *q = NULL, *priv_key = NULL;
 		BIGNUM *pub_key = BN_new();
@@ -1345,14 +1072,14 @@ err_dh:
 		DSA *dsa = DSA_new();
 		if (dsa == NULL) {
 			OPENSSL_LOG(ERR,
-				" failed to allocate resources");
+				" failed to allocate resources\n");
 			goto err_dsa;
 		}
 
 		ret = set_dsa_params(dsa, p, q, g);
 		if (ret) {
 			DSA_free(dsa);
-			OPENSSL_LOG(ERR, "Failed to dsa params");
+			OPENSSL_LOG(ERR, "Failed to dsa params\n");
 			goto err_dsa;
 		}
 
@@ -1366,223 +1093,23 @@ err_dh:
 		ret = set_dsa_keys(dsa, pub_key, priv_key);
 		if (ret) {
 			DSA_free(dsa);
-			OPENSSL_LOG(ERR, "Failed to set keys");
-			goto err_dsa;
+			OPENSSL_LOG(ERR, "Failed to set keys\n");
+			return -1;
 		}
 		asym_session->u.s.dsa = dsa;
 		asym_session->xfrm_type = RTE_CRYPTO_ASYM_XFORM_DSA;
 		break;
-#endif
+
 err_dsa:
-#if (OPENSSL_VERSION_NUMBER >= 0x30000000L)
-		BN_free(*p);
-		BN_free(*q);
-		BN_free(*g);
-		BN_free(*priv_key);
-#else
 		BN_free(p);
 		BN_free(q);
 		BN_free(g);
 		BN_free(priv_key);
-#endif
 		BN_free(pub_key);
 		return -1;
 	}
-	case RTE_CRYPTO_ASYM_XFORM_ECFPM:
-	{
-#if (OPENSSL_VERSION_NUMBER >= 0x30000000L)
-		EC_GROUP *ecgrp = NULL;
-
-		asym_session->xfrm_type = xform->xform_type;
-
-		switch (xform->ec.curve_id) {
-		case RTE_CRYPTO_EC_GROUP_SECP192R1:
-			ecgrp = EC_GROUP_new_by_curve_name(NID_secp192k1);
-			break;
-		case RTE_CRYPTO_EC_GROUP_SECP224R1:
-			ecgrp = EC_GROUP_new_by_curve_name(NID_secp224r1);
-			break;
-		case RTE_CRYPTO_EC_GROUP_SECP256R1:
-			ecgrp = EC_GROUP_new_by_curve_name(NID_secp256k1);
-			break;
-		case RTE_CRYPTO_EC_GROUP_SECP384R1:
-			ecgrp = EC_GROUP_new_by_curve_name(NID_secp384r1);
-			break;
-		case RTE_CRYPTO_EC_GROUP_SECP521R1:
-			ecgrp = EC_GROUP_new_by_curve_name(NID_secp521r1);
-			break;
-		case RTE_CRYPTO_EC_GROUP_ED25519:
-			ecgrp = EC_GROUP_new_by_curve_name(NID_ED25519);
-			break;
-		case RTE_CRYPTO_EC_GROUP_ED448:
-			ecgrp = EC_GROUP_new_by_curve_name(NID_ED448);
-			break;
-		default:
-			break;
-		}
-
-		asym_session->u.ec.curve_id = xform->ec.curve_id;
-		asym_session->u.ec.group = ecgrp;
-		break;
-#else
-		OPENSSL_LOG(WARNING, "ECFPM unsupported for OpenSSL Version < 3.0");
-		return -ENOTSUP;
-#endif
-	}
-	case RTE_CRYPTO_ASYM_XFORM_SM2:
-	{
-#if (OPENSSL_VERSION_NUMBER >= 0x30000000L)
-#ifndef OPENSSL_NO_SM2
-		OSSL_PARAM_BLD *param_bld = NULL;
-		OSSL_PARAM *params = NULL;
-		BIGNUM *pkey_bn = NULL;
-		uint8_t pubkey[65];
-		size_t len = 0;
-		int ret = -1;
-
-		param_bld = OSSL_PARAM_BLD_new();
-		if (!param_bld) {
-			OPENSSL_LOG(ERR, "failed to allocate params");
-			goto err_sm2;
-		}
-
-		ret = OSSL_PARAM_BLD_push_utf8_string(param_bld,
-				OSSL_ASYM_CIPHER_PARAM_DIGEST, "SM3", 0);
-		if (!ret) {
-			OPENSSL_LOG(ERR, "failed to push params");
-			goto err_sm2;
-		}
-
-		ret = OSSL_PARAM_BLD_push_utf8_string(param_bld,
-				OSSL_PKEY_PARAM_GROUP_NAME, "SM2", 0);
-		if (!ret) {
-			OPENSSL_LOG(ERR, "failed to push params");
-			goto err_sm2;
-		}
-
-		pkey_bn = BN_bin2bn((const unsigned char *)xform->ec.pkey.data,
-							xform->ec.pkey.length, pkey_bn);
-
-		ret = OSSL_PARAM_BLD_push_BN(param_bld, OSSL_PKEY_PARAM_PRIV_KEY,
-									 pkey_bn);
-		if (!ret) {
-			OPENSSL_LOG(ERR, "failed to push params");
-			goto err_sm2;
-		}
-
-		if (xform->ec.q.x.length >= sizeof(pubkey) ||
-				xform->ec.q.y.length >=
-				sizeof(pubkey) - xform->ec.q.x.length) {
-			OPENSSL_LOG(ERR, "SM2 public key coordinates too large");
-			goto err_sm2;
-		}
-		memset(pubkey, 0, sizeof(pubkey));
-		pubkey[0] = 0x04;
-		len += 1;
-		memcpy(&pubkey[len], xform->ec.q.x.data, xform->ec.q.x.length);
-		len += xform->ec.q.x.length;
-		memcpy(&pubkey[len], xform->ec.q.y.data, xform->ec.q.y.length);
-		len += xform->ec.q.y.length;
-
-		ret = OSSL_PARAM_BLD_push_octet_string(param_bld,
-				OSSL_PKEY_PARAM_PUB_KEY, pubkey, len);
-		if (!ret) {
-			OPENSSL_LOG(ERR, "failed to push params");
-			goto err_sm2;
-		}
-
-		params = OSSL_PARAM_BLD_to_param(param_bld);
-		if (!params) {
-			OPENSSL_LOG(ERR, "failed to push params");
-			goto err_sm2;
-		}
-
-		asym_session->u.sm2.params = params;
-		OSSL_PARAM_BLD_free(param_bld);
-		BN_free(pkey_bn);
-
-		asym_session->xfrm_type = RTE_CRYPTO_ASYM_XFORM_SM2;
-		break;
-err_sm2:
-		if (param_bld)
-			OSSL_PARAM_BLD_free(param_bld);
-
-		if (asym_session->u.sm2.params)
-			OSSL_PARAM_free(asym_session->u.sm2.params);
-
-		BN_free(pkey_bn);
-		return -1;
-#else
-		OPENSSL_LOG(WARNING, "SM2 unsupported in current OpenSSL Version");
-		return -ENOTSUP;
-#endif
-#else
-		OPENSSL_LOG(WARNING, "SM2 unsupported for OpenSSL Version < 3.0");
-		return -ENOTSUP;
-#endif
-	}
-	case RTE_CRYPTO_ASYM_XFORM_EDDSA:
-	{
-#if (OPENSSL_VERSION_NUMBER >= 0x30300000L)
-		OSSL_PARAM_BLD *param_bld = NULL;
-		OSSL_PARAM *params = NULL;
-		int ret = -1;
-
-		asym_session->u.eddsa.curve_id = xform->ec.curve_id;
-
-		param_bld = OSSL_PARAM_BLD_new();
-		if (!param_bld) {
-			OPENSSL_LOG(ERR, "failed to allocate params");
-			goto err_eddsa;
-		}
-
-		ret = OSSL_PARAM_BLD_push_utf8_string(param_bld,
-			  OSSL_PKEY_PARAM_GROUP_NAME, "ED25519", sizeof("ED25519"));
-		if (!ret) {
-			OPENSSL_LOG(ERR, "failed to push params");
-			goto err_eddsa;
-		}
-
-		ret = OSSL_PARAM_BLD_push_octet_string(param_bld, OSSL_PKEY_PARAM_PRIV_KEY,
-				xform->ec.pkey.data, xform->ec.pkey.length);
-		if (!ret) {
-			OPENSSL_LOG(ERR, "failed to push params");
-			goto err_eddsa;
-		}
-
-		ret = OSSL_PARAM_BLD_push_octet_string(param_bld, OSSL_PKEY_PARAM_PUB_KEY,
-				xform->ec.q.x.data, xform->ec.q.x.length);
-		if (!ret) {
-			OPENSSL_LOG(ERR, "failed to push params");
-			goto err_eddsa;
-		}
-
-		params = OSSL_PARAM_BLD_to_param(param_bld);
-		if (!params) {
-			OPENSSL_LOG(ERR, "failed to push params");
-			goto err_eddsa;
-		}
-
-		asym_session->u.eddsa.params = params;
-		OSSL_PARAM_BLD_free(param_bld);
-
-		asym_session->xfrm_type = RTE_CRYPTO_ASYM_XFORM_EDDSA;
-		break;
-err_eddsa:
-		if (param_bld)
-			OSSL_PARAM_BLD_free(param_bld);
-
-		if (asym_session->u.eddsa.params)
-			OSSL_PARAM_free(asym_session->u.eddsa.params);
-
-		return -1;
-#else
-		OPENSSL_LOG(WARNING, "EdDSA unsupported for OpenSSL Version < 3.3");
-		return -ENOTSUP;
-#endif
-	}
 	default:
-		return ret;
+		return -1;
 	}
 
 	return 0;
@@ -1592,7 +1119,8 @@ err_eddsa:
 static int
 openssl_pmd_asym_session_configure(struct rte_cryptodev *dev __rte_unused,
 		struct rte_crypto_asym_xform *xform,
-		struct rte_cryptodev_asym_session *sess)
+		struct rte_cryptodev_asym_session *sess,
+		struct rte_mempool *mempool)
 {
 	void *asym_sess_private_data;
 	int ret;
@@ -1602,38 +1130,52 @@ openssl_pmd_asym_session_configure(struct rte_cryptodev *dev __rte_unused,
 		return -EINVAL;
 	}
 
-	asym_sess_private_data = sess->sess_private_data;
+	if (rte_mempool_get(mempool, &asym_sess_private_data)) {
+		CDEV_LOG_ERR(
+			"Couldn't get object from session mempool");
+		return -ENOMEM;
+	}
+
 	ret = openssl_set_asym_session_parameters(asym_sess_private_data,
 			xform);
 	if (ret != 0) {
 		OPENSSL_LOG(ERR, "failed configure session parameters");
+
+		/* Return session to mempool */
+		rte_mempool_put(mempool, asym_sess_private_data);
 		return ret;
 	}
+
+	set_asym_session_private_data(sess, dev->driver_id,
+			asym_sess_private_data);
 
 	return 0;
 }
 
 /** Clear the memory of session so it doesn't leave key material behind */
 static void
-openssl_pmd_sym_session_clear(struct rte_cryptodev *dev __rte_unused,
+openssl_pmd_sym_session_clear(struct rte_cryptodev *dev,
 		struct rte_cryptodev_sym_session *sess)
 {
-	void *sess_priv = CRYPTODEV_GET_SYM_SESS_PRIV(sess);
+	uint8_t index = dev->driver_id;
+	void *sess_priv = get_sym_session_private_data(sess, index);
 
 	/* Zero out the whole structure */
-	openssl_reset_session(sess_priv);
+	if (sess_priv) {
+		openssl_reset_session(sess_priv);
+		memset(sess_priv, 0, sizeof(struct openssl_session));
+		struct rte_mempool *sess_mp = rte_mempool_from_obj(sess_priv);
+		set_sym_session_private_data(sess, index, NULL);
+		rte_mempool_put(sess_mp, sess_priv);
+	}
 }
 
 static void openssl_reset_asym_session(struct openssl_asym_session *sess)
 {
 	switch (sess->xfrm_type) {
 	case RTE_CRYPTO_ASYM_XFORM_RSA:
-#if (OPENSSL_VERSION_NUMBER >= 0x30000000L)
-		EVP_PKEY_CTX_free(sess->u.r.ctx);
-#else
 		if (sess->u.r.rsa)
 			RSA_free(sess->u.r.rsa);
-#endif
 		break;
 	case RTE_CRYPTO_ASYM_XFORM_MODEX:
 		if (sess->u.e.ctx) {
@@ -1648,40 +1190,12 @@ static void openssl_reset_asym_session(struct openssl_asym_session *sess)
 		}
 		break;
 	case RTE_CRYPTO_ASYM_XFORM_DH:
-#if (OPENSSL_VERSION_NUMBER >= 0x30000000L)
-		OSSL_PARAM_BLD_free(sess->u.dh.param_bld);
-		OSSL_PARAM_BLD_free(sess->u.dh.param_bld_peer);
-		sess->u.dh.param_bld = NULL;
-		sess->u.dh.param_bld_peer = NULL;
-#else
 		if (sess->u.dh.dh_key)
 			DH_free(sess->u.dh.dh_key);
-#endif
-		BN_clear_free(sess->u.dh.p);
-		BN_clear_free(sess->u.dh.g);
 		break;
 	case RTE_CRYPTO_ASYM_XFORM_DSA:
-#if (OPENSSL_VERSION_NUMBER >= 0x30000000L)
-		OSSL_PARAM_BLD_free(sess->u.s.param_bld);
-		sess->u.s.param_bld = NULL;
-		BN_clear_free(sess->u.s.p);
-		BN_clear_free(sess->u.s.q);
-		BN_clear_free(sess->u.s.g);
-		BN_clear_free(sess->u.s.priv_key);
-#else
 		if (sess->u.s.dsa)
 			DSA_free(sess->u.s.dsa);
-#endif
-		break;
-	case RTE_CRYPTO_ASYM_XFORM_SM2:
-#if (OPENSSL_VERSION_NUMBER >= 0x30000000L)
-		OSSL_PARAM_free(sess->u.sm2.params);
-#endif
-		break;
-	case RTE_CRYPTO_ASYM_XFORM_EDDSA:
-#if (OPENSSL_VERSION_NUMBER >= 0x30300000L)
-		OSSL_PARAM_free(sess->u.eddsa.params);
-#endif
 		break;
 	default:
 		break;
@@ -1692,15 +1206,19 @@ static void openssl_reset_asym_session(struct openssl_asym_session *sess)
  * so it doesn't leave key material behind
  */
 static void
-openssl_pmd_asym_session_clear(struct rte_cryptodev *dev __rte_unused,
+openssl_pmd_asym_session_clear(struct rte_cryptodev *dev,
 		struct rte_cryptodev_asym_session *sess)
 {
-	void *sess_priv = sess->sess_private_data;
+	uint8_t index = dev->driver_id;
+	void *sess_priv = get_asym_session_private_data(sess, index);
 
 	/* Zero out the whole structure */
 	if (sess_priv) {
 		openssl_reset_asym_session(sess_priv);
 		memset(sess_priv, 0, sizeof(struct openssl_asym_session));
+		struct rte_mempool *sess_mp = rte_mempool_from_obj(sess_priv);
+		set_asym_session_private_data(sess, index, NULL);
+		rte_mempool_put(sess_mp, sess_priv);
 	}
 }
 

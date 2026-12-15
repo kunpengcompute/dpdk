@@ -2,15 +2,16 @@
  * Copyright (c) 2015-2018 Atomic Rules LLC
  */
 
-#include <stdlib.h>
+#include <getopt.h>
+#include <sys/time.h>
+#include <locale.h>
 #include <unistd.h>
-#include <sys/socket.h>
-#include <arpa/inet.h>
 
 #include <rte_string_fns.h>
+#include <rte_eal.h>
+
+#include <rte_ethdev_driver.h>
 #include <rte_malloc.h>
-#include <rte_byteorder.h>
-#include <rte_thread.h>
 
 #include "ark_pktgen.h"
 #include "ark_logs.h"
@@ -111,7 +112,7 @@ ark_pktgen_paused(ark_pkt_gen_t handle)
 	struct ark_pkt_gen_inst *inst = (struct ark_pkt_gen_inst *)handle;
 	uint32_t r = inst->regs->pkt_start_stop;
 
-	return (((r >> 24) & 1) == 1) || (((r >> 16) & 1) == 1)  || (r == 0);
+	return (((r >> 16) & 1) == 1);
 }
 
 void
@@ -358,11 +359,12 @@ static int32_t parse_ipv4_string(char const *ip_address);
 static int32_t
 parse_ipv4_string(char const *ip_address)
 {
-	struct in_addr addr;
+	unsigned int ip[4];
 
-	if (inet_pton(AF_INET, ip_address, &addr) != 1)
+	if (sscanf(ip_address, "%u.%u.%u.%u",
+		   &ip[0], &ip[1], &ip[2], &ip[3]) != 4)
 		return 0;
-	return rte_be_to_cpu_32(addr.s_addr);
+	return ip[3] + ip[2] * 0x100 + ip[1] * 0x10000ul + ip[0] * 0x1000000ul;
 }
 
 static void
@@ -467,19 +469,4 @@ ark_pktgen_setup(ark_pkt_gen_t handle)
 				options("port")->v.INT);
 		ark_pktgen_run(handle);
 	}
-}
-
-uint32_t
-ark_pktgen_delay_start(void *arg)
-{
-	struct ark_pkt_gen_inst *inst = (struct ark_pkt_gen_inst *)arg;
-
-	/* This function is used exclusively for regression testing, We
-	 * perform a blind sleep here to ensure that the external test
-	 * application has time to setup the test before we generate packets
-	 */
-	rte_thread_detach(rte_thread_self());
-	usleep(100000);
-	ark_pktgen_run(inst);
-	return 0;
 }

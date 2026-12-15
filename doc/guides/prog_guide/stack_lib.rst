@@ -75,12 +75,10 @@ compare-and-swap instruction to atomically update both the stack top pointer
 and a modification counter. The ABA problem can occur without a modification
 counter if, for example:
 
-#. Thread A reads head pointer X and stores the pointed-to list element.
-
-#. Other threads modify the list such that the head pointer is once again X,
+1. Thread A reads head pointer X and stores the pointed-to list element.
+2. Other threads modify the list such that the head pointer is once again X,
    but its pointed-to data is different than what thread A read.
-
-#. Thread A changes the head pointer with a compare-and-swap and succeeds.
+3. Thread A changes the head pointer with a compare-and-swap and succeeds.
 
 In this case thread A would not detect that the list had changed, and would
 both pop stale data and incorrect change the head pointer. By adding a

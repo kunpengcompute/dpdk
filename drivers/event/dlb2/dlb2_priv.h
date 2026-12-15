@@ -1,5 +1,5 @@
 /* SPDX-License-Identifier: BSD-3-Clause
- * Copyright(c) 2016-2022 Intel Corporation
+ * Copyright(c) 2016-2020 Intel Corporation
  */
 
 #ifndef _DLB2_PRIV_H_
@@ -22,95 +22,51 @@
 
 #define EVDEV_DLB2_NAME_PMD dlb2_event
 
-/* Default values for command line devargs */
-#define DLB2_POLL_INTERVAL_DEFAULT 1000
-#define DLB2_SW_CREDIT_QUANTA_DEFAULT 32 /* Default = Worker */
-#define DLB2_SW_CREDIT_P_QUANTA_DEFAULT 256 /* Producer */
-#define DLB2_SW_CREDIT_C_QUANTA_DEFAULT 256 /* Consumer */
-#define DLB2_DEPTH_THRESH_DEFAULT 256
-#define DLB2_MIN_CQ_DEPTH_OVERRIDE 32
-#define DLB2_MAX_CQ_DEPTH_OVERRIDE 1024
-#define DLB2_MAX_CQ_DEPTH_REORDER 128
-#define DLB2_MIN_ENQ_DEPTH_OVERRIDE 32
-#define DLB2_MAX_ENQ_DEPTH_OVERRIDE 1024
-
-
 /*  command line arg strings */
 #define NUMA_NODE_ARG "numa_node"
 #define DLB2_MAX_NUM_EVENTS "max_num_events"
 #define DLB2_NUM_DIR_CREDITS "num_dir_credits"
 #define DEV_ID_ARG "dev_id"
+#define DLB2_DEFER_SCHED_ARG "defer_sched"
 #define DLB2_QID_DEPTH_THRESH_ARG "qid_depth_thresh"
-#define DLB2_POLL_INTERVAL_ARG "poll_interval"
-#define DLB2_SW_CREDIT_QUANTA_ARG "sw_credit_quanta"
-#define DLB2_HW_CREDIT_QUANTA_ARG "hw_credit_quanta"
-#define DLB2_DEPTH_THRESH_ARG "default_depth_thresh"
-#define DLB2_VECTOR_OPTS_ENAB_ARG "vector_opts_enable"
-#define DLB2_MAX_CQ_DEPTH "max_cq_depth"
-#define DLB2_MAX_ENQ_DEPTH "max_enqueue_depth"
-#define DLB2_PORT_COS "port_cos"
-#define DLB2_COS_BW "cos_bw"
-#define DLB2_PRODUCER_COREMASK "producer_coremask"
-#define DLB2_DEFAULT_LDB_PORT_ALLOCATION_ARG "default_port_allocation"
-#define DLB2_ENABLE_CQ_WEIGHT_ARG "enable_cq_weight"
+#define DLB2_COS_ARG "cos"
 
 /* Begin HW related defines and structs */
 
-#define DLB2_HW_V2 0
-#define DLB2_HW_V2_5 1
 #define DLB2_MAX_NUM_DOMAINS 32
 #define DLB2_MAX_NUM_VFS 16
 #define DLB2_MAX_NUM_LDB_QUEUES 32
 #define DLB2_MAX_NUM_LDB_PORTS 64
-#define DLB2_MAX_NUM_DIR_PORTS_V2		DLB2_MAX_NUM_DIR_QUEUES_V2
-#define DLB2_MAX_NUM_DIR_PORTS_V2_5		DLB2_MAX_NUM_DIR_QUEUES_V2_5
-#define DLB2_MAX_NUM_DIR_PORTS(ver)		(ver == DLB2_HW_V2 ? \
-						 DLB2_MAX_NUM_DIR_PORTS_V2 : \
-						 DLB2_MAX_NUM_DIR_PORTS_V2_5)
-#define DLB2_MAX_NUM_DIR_QUEUES_V2		64 /* DIR == directed */
-#define DLB2_MAX_NUM_DIR_QUEUES_V2_5		96
-/* When needed for array sizing, the DLB 2.5 macro is used */
-#define DLB2_MAX_NUM_DIR_QUEUES(ver)		(ver == DLB2_HW_V2 ? \
-						 DLB2_MAX_NUM_DIR_QUEUES_V2 : \
-						 DLB2_MAX_NUM_DIR_QUEUES_V2_5)
+#define DLB2_MAX_NUM_DIR_PORTS 64
+#define DLB2_MAX_NUM_DIR_QUEUES 64
 #define DLB2_MAX_NUM_FLOWS (64 * 1024)
 #define DLB2_MAX_NUM_LDB_CREDITS (8 * 1024)
-#define DLB2_MAX_NUM_DIR_CREDITS(ver)		(ver == DLB2_HW_V2 ? 4096 : 0)
-#define DLB2_MAX_NUM_CREDITS(ver)		(ver == DLB2_HW_V2 ? \
-						 0 : DLB2_MAX_NUM_LDB_CREDITS)
+#define DLB2_MAX_NUM_DIR_CREDITS (2 * 1024)
 #define DLB2_MAX_NUM_LDB_CREDIT_POOLS 64
 #define DLB2_MAX_NUM_DIR_CREDIT_POOLS 64
 #define DLB2_MAX_NUM_HIST_LIST_ENTRIES 2048
+#define DLB2_MAX_NUM_AQOS_ENTRIES 2048
 #define DLB2_MAX_NUM_QIDS_PER_LDB_CQ 8
 #define DLB2_QID_PRIORITIES 8
 #define DLB2_MAX_DEVICE_PATH 32
 #define DLB2_MIN_DEQUEUE_TIMEOUT_NS 1
 /* Note: "- 1" here to support the timeout range check in eventdev_autotest */
 #define DLB2_MAX_DEQUEUE_TIMEOUT_NS (UINT32_MAX - 1)
-#define DLB2_SW_CREDIT_BATCH_SZ 32 /* Default - Worker */
-#define DLB2_SW_CREDIT_P_BATCH_SZ 256 /* Producer */
-#define DLB2_SW_CREDIT_C_BATCH_SZ 256 /* Consumer */
+#define DLB2_SW_CREDIT_BATCH_SZ 32
 #define DLB2_NUM_SN_GROUPS 2
 #define DLB2_MAX_LDB_SN_ALLOC 1024
 #define DLB2_MAX_QUEUE_DEPTH_THRESHOLD 8191
-#define DLB2_MAX_NUM_LDB_PORTS_PER_COS (DLB2_MAX_NUM_LDB_PORTS/DLB2_COS_NUM_VALS)
 
 /* 2048 total hist list entries and 64 total ldb ports, which
  * makes for 2048/64 == 32 hist list entries per port. However, CQ
  * depth must be a power of 2 and must also be >= HIST LIST entries.
  * As a result we just limit the maximum dequeue depth to 32.
  */
-#define DLB2_MAX_HL_ENTRIES 2048
 #define DLB2_MIN_CQ_DEPTH 1
-#define DLB2_DEFAULT_CQ_DEPTH 32
+#define DLB2_MAX_CQ_DEPTH 32
 #define DLB2_MIN_HARDWARE_CQ_DEPTH 8
 #define DLB2_NUM_HIST_LIST_ENTRIES_PER_LDB_PORT \
-	DLB2_DEFAULT_CQ_DEPTH
-
-#define DLB2_HW_DEVICE_FROM_PCI_ID(_pdev) \
-	(((_pdev->id.device_id == PCI_DEVICE_ID_INTEL_DLB2_5_PF) ||        \
-	  (_pdev->id.device_id == PCI_DEVICE_ID_INTEL_DLB2_5_VF))   ?   \
-		DLB2_HW_V2_5 : DLB2_HW_V2)
+	DLB2_MAX_CQ_DEPTH
 
 /*
  * Static per queue/port provisioning values
@@ -122,9 +78,11 @@
 				    DLB2_LDB_CQ_MAX_SIZE)
 #define PP_BASE(is_dir) ((is_dir) ? DLB2_DIR_PP_BASE : DLB2_LDB_PP_BASE)
 
+#define PAGE_SIZE (sysconf(_SC_PAGESIZE))
+
 #define DLB2_NUM_QES_PER_CACHE_LINE 4
 
-#define DLB2_MAX_ENQUEUE_DEPTH 32
+#define DLB2_MAX_ENQUEUE_DEPTH 64
 #define DLB2_MIN_ENQUEUE_DEPTH 4
 
 #define DLB2_NAME_SIZE 64
@@ -141,11 +99,6 @@
 #define EV_TO_DLB2_PRIO(x) ((x) >> 5)
 #define DLB2_TO_EV_PRIO(x) ((x) << 5)
 
-enum dlb2_hw_ver {
-	DLB2_HW_VER_2,
-	DLB2_HW_VER_2_5,
-};
-
 enum dlb2_hw_port_types {
 	DLB2_LDB_PORT,
 	DLB2_DIR_PORT,
@@ -157,8 +110,6 @@ enum dlb2_hw_queue_types {
 	DLB2_DIR_QUEUE,
 	DLB2_NUM_QUEUE_TYPES /* Must be last */
 };
-
-#define DLB2_COMBINED_POOL DLB2_LDB_QUEUE
 
 #define PORT_TYPE(p) ((p)->is_directed ? DLB2_DIR_PORT : DLB2_LDB_PORT)
 
@@ -178,15 +129,8 @@ struct dlb2_hw_rsrcs {
 	uint32_t num_ldb_queues;	/* Number of available ldb queues */
 	uint32_t num_ldb_ports;         /* Number of load balanced ports */
 	uint32_t num_dir_ports;         /* Number of directed ports */
-	union {
-		struct {
-			uint32_t num_ldb_credits; /* Number of ldb credits */
-			uint32_t num_dir_credits; /* Number of dir credits */
-		};
-		struct {
-			uint32_t num_credits; /* Number of combined credits */
-		};
-	};
+	uint32_t num_ldb_credits;       /* Number of load balanced credits */
+	uint32_t num_dir_credits;       /* Number of directed credits */
 	uint32_t reorder_window_size;   /* Size of reorder window */
 };
 
@@ -224,9 +168,9 @@ enum dlb2_enqueue_type {
 /* hw-specific format - do not change */
 
 struct dlb2_event_type {
-	uint16_t major:4;
-	uint16_t unused:4;
-	uint16_t sub:8;
+	uint8_t major:4;
+	uint8_t unused:4;
+	uint8_t sub;
 };
 
 union dlb2_opaque_data {
@@ -259,7 +203,7 @@ struct dlb2_enqueue_qe {
 	/* Word 4 */
 	uint16_t lock_id;
 	uint8_t meas_lat:1;
-	uint8_t weight:2; /* DLB 2.5 and above */
+	uint8_t rsvd1:2;
 	uint8_t no_dec:1;
 	uint8_t cmp_id:4;
 	union {
@@ -347,20 +291,12 @@ struct dlb2_port {
 	bool gen_bit;
 	uint16_t dir_credits;
 	uint32_t dequeue_depth;
-	enum rte_pmd_dlb2_token_pop_mode token_pop_mode;
+	enum dlb2_token_pop_mode token_pop_mode;
 	union dlb2_port_config cfg;
-	RTE_ATOMIC(uint32_t) *credit_pool[DLB2_NUM_QUEUE_TYPES];
-	union {
-		struct {
-			uint16_t cached_ldb_credits;
-			uint16_t ldb_credits;
-			uint16_t cached_dir_credits;
-		};
-		struct {
-			uint16_t cached_credits;
-			uint16_t credits;
-		};
-	};
+	uint32_t *credit_pool[DLB2_NUM_QUEUE_TYPES]; /* use __atomic builtins */
+	uint16_t cached_ldb_credits;
+	uint16_t ldb_credits;
+	uint16_t cached_dir_credits;
 	bool int_armed;
 	uint16_t owed_tokens;
 	int16_t issued_releases;
@@ -370,12 +306,6 @@ struct dlb2_port {
 	uint16_t cq_idx_unmasked;
 	uint16_t cq_depth_mask;
 	uint16_t gen_bit_shift;
-	uint64_t cq_rolling_mask; /*
-				   * rotate to always have right expected
-				   * gen bits
-				   */
-	uint64_t cq_rolling_mask_2;
-	void *cq_addr_cached; /* avoid multiple refs */
 	enum dlb2_port_state state;
 	enum dlb2_configuration_state config_state;
 	int num_mapped_qids;
@@ -385,26 +315,6 @@ struct dlb2_port {
 	struct dlb2_cq_pop_qe *consume_qe;
 	struct dlb2_eventdev *dlb2; /* back ptr */
 	struct dlb2_eventdev_port *ev_port; /* back ptr */
-	bool use_scalar; /* force usage of scalar code */
-	uint16_t hw_credit_quanta;
-	bool use_avx512;
-	bool is_producer; /* True if port is of type producer */
-	uint8_t reorder_id; /* id used for reordering events coming back into the scheduler */
-	bool reorder_en;
-	struct dlb2_reorder *order; /* For ordering enqueues */
-};
-
-struct dlb2_reorder {
-	/* a reorder buffer for events coming back in different order from dequeue
-	 * We use UINT8_MAX + 1 elements, but add on three no-ops to make movdirs easier at the end
-	 */
-	union {
-		__m128i m128;
-		struct dlb2_enqueue_qe qe;
-		uint64_t u64[2];
-	} enq_reorder[UINT8_MAX + 4];
-	/* id of the next entry in the reorder enqueue ring to send in */
-	uint8_t next_to_enqueue;
 };
 
 /* Per-process per-port mmio and memory pointers */
@@ -417,58 +327,39 @@ struct process_local_port_data {
 
 struct dlb2_eventdev;
 
-struct dlb2_port_low_level_io_functions {
-	void (*pp_enqueue_four)(void *qe4, void *pp_addr);
-};
-
 struct dlb2_config {
 	int configured;
 	int reserved;
-	union {
-		struct {
-			uint32_t num_ldb_credits;
-			uint32_t num_dir_credits;
-		};
-		struct {
-			uint32_t num_credits;
-		};
-	};
+	uint32_t num_ldb_credits;
+	uint32_t num_dir_credits;
 	struct dlb2_create_sched_domain_args resources;
 };
 
 enum dlb2_cos {
-	DLB2_COS_DEFAULT = 255,
+	DLB2_COS_DEFAULT = -1,
 	DLB2_COS_0 = 0,
 	DLB2_COS_1,
 	DLB2_COS_2,
-	DLB2_COS_3,
-	DLB2_COS_NUM_VALS
+	DLB2_COS_3
 };
 
-struct __rte_cache_aligned dlb2_hw_dev {
+struct dlb2_hw_dev {
 	struct dlb2_config cfg;
 	struct dlb2_hw_resource_info info;
 	void *pf_dev; /* opaque pointer to PF PMD dev (struct dlb2_dev) */
 	uint32_t domain_id;
+	enum dlb2_cos cos_id;
 	rte_spinlock_t resource_lock; /* for MP support */
-};
+} __rte_cache_aligned;
 
 /* End HW related defines and structs */
 
 /* Begin DLB2 PMD Eventdev related defines and structs */
 
-#define DLB2_MAX_NUM_QUEUES(ver)                                \
-	(DLB2_MAX_NUM_DIR_QUEUES(ver) + DLB2_MAX_NUM_LDB_QUEUES)
+#define DLB2_MAX_NUM_QUEUES \
+	(DLB2_MAX_NUM_DIR_QUEUES + DLB2_MAX_NUM_LDB_QUEUES)
 
-#define DLB2_MAX_NUM_PORTS(ver) \
-	(DLB2_MAX_NUM_DIR_PORTS(ver) + DLB2_MAX_NUM_LDB_PORTS)
-
-#define DLB2_MAX_NUM_DIR_QUEUES_V2_5 96
-#define DLB2_MAX_NUM_DIR_PORTS_V2_5 DLB2_MAX_NUM_DIR_QUEUES_V2_5
-#define DLB2_MAX_NUM_QUEUES_ALL \
-	(DLB2_MAX_NUM_DIR_QUEUES_V2_5 + DLB2_MAX_NUM_LDB_QUEUES)
-#define DLB2_MAX_NUM_PORTS_ALL \
-	(DLB2_MAX_NUM_DIR_PORTS_V2_5 + DLB2_MAX_NUM_LDB_PORTS)
+#define DLB2_MAX_NUM_PORTS (DLB2_MAX_NUM_DIR_PORTS + DLB2_MAX_NUM_LDB_PORTS)
 #define DLB2_MAX_INPUT_QUEUE_DEPTH 256
 
 /** Structure to hold the queue to port link establishment attributes */
@@ -488,15 +379,8 @@ struct dlb2_traffic_stats {
 	uint64_t tx_ok;
 	uint64_t total_polls;
 	uint64_t zero_polls;
-	union {
-		struct {
-			uint64_t tx_nospc_ldb_hw_credits;
-			uint64_t tx_nospc_dir_hw_credits;
-		};
-		struct {
-			uint64_t tx_nospc_hw_credits;
-		};
-	};
+	uint64_t tx_nospc_ldb_hw_credits;
+	uint64_t tx_nospc_dir_hw_credits;
 	uint64_t tx_nospc_inflight_max;
 	uint64_t tx_nospc_new_event_limit;
 	uint64_t tx_nospc_inflight_credits;
@@ -529,16 +413,16 @@ struct dlb2_port_stats {
 	uint64_t tx_invalid;
 	uint64_t rx_sched_cnt[DLB2_NUM_HW_SCHED_TYPES];
 	uint64_t rx_sched_invalid;
-	struct dlb2_queue_stats queue[DLB2_MAX_NUM_QUEUES_ALL];
+	struct dlb2_queue_stats queue[DLB2_MAX_NUM_QUEUES];
 };
 
-struct __rte_cache_aligned dlb2_eventdev_port {
+struct dlb2_eventdev_port {
 	struct dlb2_port qm_port; /* hw specific data structure */
 	struct rte_event_port_conf conf; /* user-supplied configuration */
 	uint16_t inflight_credits; /* num credits this port has right now */
 	uint16_t credit_update_quanta;
 	struct dlb2_eventdev *dlb2; /* backlink optimization */
-	alignas(RTE_CACHE_LINE_SIZE) struct dlb2_port_stats stats;
+	struct dlb2_port_stats stats __rte_cache_aligned;
 	struct dlb2_event_queue_link link[DLB2_MAX_NUM_QIDS_PER_LDB_CQ];
 	int num_links;
 	uint32_t id; /* port id */
@@ -547,23 +431,20 @@ struct __rte_cache_aligned dlb2_eventdev_port {
 	 */
 	uint16_t outstanding_releases;
 	uint16_t inflight_max; /* app requested max inflights for this port */
-	int enq_retries; /* Number of attempts before ret ENOSPC */
 	/* setup_done is set when the event port is setup */
 	bool setup_done;
 	/* enq_configured is set when the qm port is created */
 	bool enq_configured;
-	uint8_t implicit_release; /* release events before dequeuing */
-	uint32_t cq_weight; /* DLB2.5 and above ldb ports only */
-	int cos_id; /*ldb port class of service */
-};
+	uint8_t implicit_release; /* release events before dequeueing */
+}  __rte_cache_aligned;
 
 struct dlb2_queue {
 	uint32_t num_qid_inflights; /* User config */
 	uint32_t num_atm_inflights; /* User config */
 	enum dlb2_configuration_state config_state;
-	int  sched_type; /* LB queue only */
-	uint8_t id;
-	bool	 is_directed;
+	int sched_type; /* LB queue only */
+	uint32_t id;
+	bool is_directed;
 };
 
 struct dlb2_eventdev_queue {
@@ -583,16 +464,16 @@ enum dlb2_run_state {
 };
 
 struct dlb2_eventdev {
-	struct dlb2_eventdev_port ev_ports[DLB2_MAX_NUM_PORTS_ALL];
-	struct dlb2_eventdev_queue ev_queues[DLB2_MAX_NUM_QUEUES_ALL];
-	uint8_t qm_ldb_to_ev_queue_id[DLB2_MAX_NUM_QUEUES_ALL];
-	uint8_t qm_dir_to_ev_queue_id[DLB2_MAX_NUM_QUEUES_ALL];
+	struct dlb2_eventdev_port ev_ports[DLB2_MAX_NUM_PORTS];
+	struct dlb2_eventdev_queue ev_queues[DLB2_MAX_NUM_QUEUES];
+	uint8_t qm_ldb_to_ev_queue_id[DLB2_MAX_NUM_QUEUES];
+	uint8_t qm_dir_to_ev_queue_id[DLB2_MAX_NUM_QUEUES];
 	/* store num stats and offset of the stats for each queue */
-	uint16_t xstats_count_per_qid[DLB2_MAX_NUM_QUEUES_ALL];
-	uint16_t xstats_offset_for_qid[DLB2_MAX_NUM_QUEUES_ALL];
+	uint16_t xstats_count_per_qid[DLB2_MAX_NUM_QUEUES];
+	uint16_t xstats_offset_for_qid[DLB2_MAX_NUM_QUEUES];
 	/* store num stats and offset of the stats for each port */
-	uint16_t xstats_count_per_port[DLB2_MAX_NUM_PORTS_ALL];
-	uint16_t xstats_offset_for_port[DLB2_MAX_NUM_PORTS_ALL];
+	uint16_t xstats_count_per_port[DLB2_MAX_NUM_PORTS];
+	uint16_t xstats_offset_for_port[DLB2_MAX_NUM_PORTS];
 	struct dlb2_get_num_resources_args hw_rsrc_query_results;
 	uint32_t xstats_count_mode_queue;
 	struct dlb2_hw_dev qm_instance; /* strictly hw related */
@@ -602,24 +483,14 @@ struct dlb2_eventdev {
 	uint32_t xstats_count_mode_dev;
 	uint32_t xstats_count_mode_port;
 	uint32_t xstats_count;
-	RTE_ATOMIC(uint32_t) inflights;
+	uint32_t inflights; /* use __atomic builtins */
 	uint32_t new_event_limit;
 	int max_num_events_override;
 	int num_dir_credits_override;
-	bool vector_opts_enabled;
-	int max_cq_depth;
-	int max_enq_depth;
 	volatile enum dlb2_run_state run_state;
 	uint16_t num_dir_queues; /* total num of evdev dir queues requested */
-	union {
-		struct {
-			uint16_t num_dir_credits;
-			uint16_t num_ldb_credits;
-		};
-		struct {
-			uint16_t num_credits;
-		};
-	};
+	uint16_t num_dir_credits;
+	uint16_t num_ldb_credits;
 	uint16_t num_queues; /* total queues */
 	uint16_t num_ldb_queues; /* total num of evdev ldb queues requested */
 	uint16_t num_ports; /* total num of evdev ports requested */
@@ -627,42 +498,24 @@ struct dlb2_eventdev {
 	uint16_t num_dir_ports; /* total num of dir ports requested */
 	bool umwait_allowed;
 	bool global_dequeue_wait; /* Not using per dequeue wait if true */
+	bool defer_sched;
 	enum dlb2_cq_poll_modes poll_mode;
-	int poll_interval;
-	int sw_credit_quanta;
-	int hw_credit_quanta;
-	int default_depth_thresh;
 	uint8_t revision;
-	uint8_t version;
 	bool configured;
-	union {
-		struct {
-			uint16_t max_ldb_credits;
-			uint16_t max_dir_credits;
-			alignas(RTE_CACHE_LINE_SIZE) RTE_ATOMIC(uint32_t) ldb_credit_pool;
-			alignas(RTE_CACHE_LINE_SIZE) RTE_ATOMIC(uint32_t) dir_credit_pool;
-		};
-		struct {
-			uint16_t max_credits;
-			alignas(RTE_CACHE_LINE_SIZE) RTE_ATOMIC(uint32_t) credit_pool;
-		};
-	};
-	uint32_t cos_ports[DLB2_COS_NUM_VALS]; /* total ldb ports in each class */
-	uint32_t cos_bw[DLB2_COS_NUM_VALS]; /* bandwidth per cos domain */
-	bool enable_cq_weight;
+	uint16_t max_ldb_credits;
+	uint16_t max_dir_credits;
+
+	/* force hw credit pool counters into exclusive cache lines */
+
+	/* use __atomic builtins */ /* shared hw cred */
+	uint32_t ldb_credit_pool __rte_cache_aligned;
+	/* use __atomic builtins */ /* shared hw cred */
+	uint32_t dir_credit_pool __rte_cache_aligned;
 };
 
 /* used for collecting and passing around the dev args */
 struct dlb2_qid_depth_thresholds {
-	int val[DLB2_MAX_NUM_QUEUES_ALL];
-};
-
-struct dlb2_port_cos {
-	int cos_id[DLB2_MAX_NUM_PORTS_ALL];
-};
-
-struct dlb2_cos_bw {
-	int val[DLB2_COS_NUM_VALS];
+	int val[DLB2_MAX_NUM_QUEUES];
 };
 
 struct dlb2_devargs {
@@ -670,19 +523,9 @@ struct dlb2_devargs {
 	int max_num_events;
 	int num_dir_credits_override;
 	int dev_id;
+	int defer_sched;
 	struct dlb2_qid_depth_thresholds qid_depth_thresholds;
-	int poll_interval;
-	int sw_credit_quanta;
-	int hw_credit_quanta;
-	int default_depth_thresh;
-	bool vector_opts_enabled;
-	int max_cq_depth;
-	int max_enq_depth;
-	struct dlb2_port_cos port_cos;
-	struct dlb2_cos_bw cos_bw;
-	const char *producer_coremask;
-	bool default_ldb_port_allocation;
-	bool enable_cq_weight;
+	enum dlb2_cos cos_id;
 };
 
 /* End Eventdev related defines and structs */
@@ -697,20 +540,20 @@ void dlb2_xstats_uninit(struct dlb2_eventdev *dlb2);
 
 int dlb2_eventdev_xstats_get(const struct rte_eventdev *dev,
 		enum rte_event_dev_xstats_mode mode, uint8_t queue_port_id,
-		const uint64_t ids[], uint64_t values[], unsigned int n);
+		const unsigned int ids[], uint64_t values[], unsigned int n);
 
 int dlb2_eventdev_xstats_get_names(const struct rte_eventdev *dev,
 		enum rte_event_dev_xstats_mode mode, uint8_t queue_port_id,
 		struct rte_event_dev_xstats_name *xstat_names,
-		uint64_t *ids, unsigned int size);
+		unsigned int *ids, unsigned int size);
 
 uint64_t dlb2_eventdev_xstats_get_by_name(const struct rte_eventdev *dev,
-					  const char *name, uint64_t *id);
+					  const char *name, unsigned int *id);
 
 int dlb2_eventdev_xstats_reset(struct rte_eventdev *dev,
 		enum rte_event_dev_xstats_mode mode,
 		int16_t queue_port_id,
-		const uint64_t ids[],
+		const uint32_t ids[],
 		uint32_t nb_ids);
 
 int test_dlb2_eventdev(void);
@@ -727,17 +570,7 @@ uint32_t dlb2_get_queue_depth(struct dlb2_eventdev *dlb2,
 
 int dlb2_parse_params(const char *params,
 		      const char *name,
-		      struct dlb2_devargs *dlb2_args,
-		      uint8_t version);
-
-void dlb2_event_build_hcws(struct dlb2_port *qm_port,
-			   const struct rte_event ev[],
-			   int num,
-			   uint8_t *sched_type,
-			   uint8_t *queue_id);
-
-/* Extern functions */
-extern int rte_eal_parse_coremask(const char *coremask, int *cores);
+		      struct dlb2_devargs *dlb2_args);
 
 /* Extern globals */
 extern struct process_local_port_data dlb2_port[][DLB2_NUM_PORT_TYPES];

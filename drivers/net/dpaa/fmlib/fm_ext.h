@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: BSD-3-Clause
  * Copyright 2008-2012 Freescale Semiconductor Inc.
- * Copyright 2017-2024 NXP
+ * Copyright 2017-2020 NXP
  */
 
 #ifndef __FM_EXT_H
@@ -18,8 +18,9 @@
 /* #define FM_LIB_DBG */
 
 #if defined(FM_LIB_DBG)
-#define _fml_dbg(...) \
-	RTE_LOG_LINE_PREFIX(DEBUG, DPAA_PMD, "%s: ", __func__, __VA_ARGS__)
+	#define _fml_dbg(fmt, args...) \
+	rte_log(RTE_LOG_ ## level, dpaa_logtype_pmd, "fmlib:%s(): " fmt "\n", \
+			__func__, ##args)
 #else
 	#define _fml_dbg(arg...)
 #endif
@@ -27,8 +28,9 @@
 /*#define FM_IOCTL_DBG*/
 
 #if defined(FM_IOCTL_DBG)
-	#define _fm_ioctl_dbg(...) \
-	RTE_LOG_LINE_PREFIX(DEBUG, DPAA_PMD, "%s: ", __func__, __VA_ARGS__)
+	#define _fm_ioctl_dbg(fmt, args...) \
+	rte_log(RTE_LOG_ ## level, dpaa_logtype_pmd, "fmioc:%s(): " fmt "\n", \
+				__func__, ##args)
 #else
 	#define _fm_ioctl_dbg(arg...)
 #endif
@@ -174,7 +176,7 @@ typedef struct t_fm_prs_result {
 #define FM_FD_ERR_PRS_HDR_ERR	0x00000020
 		/**< Header error was identified during parsing */
 #define FM_FD_ERR_BLOCK_LIMIT_EXCEEDED  0x00000008
-			/**< Frame parsed beyond 256 first bytes */
+			/**< Frame parsed beyind 256 first bytes */
 
 #define FM_FD_TX_STATUS_ERR_MASK	(FM_FD_ERR_UNSUPPORTED_FORMAT   | \
 					FM_FD_ERR_LENGTH		| \

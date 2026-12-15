@@ -8,15 +8,14 @@
 #include <stdbool.h>
 #include <string.h>
 
-#include "mlx5_common_log.h"
-#include "mlx5_common_os.h"
+#include "mlx5_common_utils.h"
 #include "mlx5_malloc.h"
 
 struct mlx5_sys_mem {
 	uint32_t init:1; /* Memory allocator initialized. */
 	uint32_t enable:1; /* System memory select. */
 	uint32_t reserve:30; /* Reserve. */
-	RTE_ATOMIC(struct rte_memseg_list *) last_msl;
+	struct rte_memseg_list *last_msl;
 	/* last allocated rte memory memseg list. */
 #ifdef RTE_LIBRTE_MLX5_DEBUG
 	uint64_t malloc_sys;
@@ -58,7 +57,7 @@ static struct mlx5_sys_mem mlx5_sys_mem = {
  * Check if the address belongs to memory seg list.
  *
  * @param addr
- *   Memory address to be checked.
+ *   Memory address to be ckeced.
  * @param msl
  *   Memory seg list.
  *
@@ -93,14 +92,14 @@ mlx5_mem_update_msl(void *addr)
 	 * different with the cached msl.
 	 */
 	if (addr && !mlx5_mem_check_msl(addr,
-	    (struct rte_memseg_list *)rte_atomic_load_explicit
-	    (&mlx5_sys_mem.last_msl, rte_memory_order_relaxed))) {
-		rte_atomic_store_explicit(&mlx5_sys_mem.last_msl,
+	    (struct rte_memseg_list *)__atomic_load_n
+	    (&mlx5_sys_mem.last_msl, __ATOMIC_RELAXED))) {
+		__atomic_store_n(&mlx5_sys_mem.last_msl,
 			rte_mem_virt2memseg_list(addr),
-			rte_memory_order_relaxed);
+			__ATOMIC_RELAXED);
 #ifdef RTE_LIBRTE_MLX5_DEBUG
-		rte_atomic_fetch_add_explicit(&mlx5_sys_mem.msl_update, 1,
-				   rte_memory_order_relaxed);
+		__atomic_add_fetch(&mlx5_sys_mem.msl_update, 1,
+				   __ATOMIC_RELAXED);
 #endif
 	}
 }
@@ -109,7 +108,7 @@ mlx5_mem_update_msl(void *addr)
  * Check if the address belongs to rte memory.
  *
  * @param addr
- *   Memory address to be checked.
+ *   Memory address to be ckeced.
  *
  * @return
  *   True if it belongs, false otherwise.
@@ -122,11 +121,11 @@ mlx5_mem_is_rte(void *addr)
 	 * to check if the memory belongs to rte memory.
 	 */
 	if (!mlx5_mem_check_msl(addr, (struct rte_memseg_list *)
-	    rte_atomic_load_explicit(&mlx5_sys_mem.last_msl, rte_memory_order_relaxed))) {
+	    __atomic_load_n(&mlx5_sys_mem.last_msl, __ATOMIC_RELAXED))) {
 		if (!rte_mem_virt2memseg_list(addr))
 			return false;
 #ifdef RTE_LIBRTE_MLX5_DEBUG
-		rte_atomic_fetch_add_explicit(&mlx5_sys_mem.msl_miss, 1, rte_memory_order_relaxed);
+		__atomic_add_fetch(&mlx5_sys_mem.msl_miss, 1, __ATOMIC_RELAXED);
 #endif
 	}
 	return true;
@@ -149,11 +148,14 @@ static void *
 mlx5_alloc_align(size_t size, unsigned int align, unsigned int zero)
 {
 	void *buf;
+	int ret;
 
-	buf = mlx5_os_malloc(align, size);
-	if (!buf) {
-		DRV_LOG(ERR, "Couldn't allocate buf size=%zu align=%u.",
-			size, align);
+	ret = posix_memalign(&buf, align, size);
+	if (ret) {
+		DRV_LOG(ERR,
+			"Couldn't allocate buf size=%zu align=%u. Err=%d\n",
+			size, align, ret);
+
 		return NULL;
 	}
 	if (zero)
@@ -185,8 +187,8 @@ mlx5_malloc(uint32_t flags, size_t size, unsigned int align, int socket)
 		mlx5_mem_update_msl(addr);
 #ifdef RTE_LIBRTE_MLX5_DEBUG
 		if (addr)
-			rte_atomic_fetch_add_explicit(&mlx5_sys_mem.malloc_rte, 1,
-					   rte_memory_order_relaxed);
+			__atomic_add_fetch(&mlx5_sys_mem.malloc_rte, 1,
+					   __ATOMIC_RELAXED);
 #endif
 		return addr;
 	}
@@ -199,8 +201,8 @@ mlx5_malloc(uint32_t flags, size_t size, unsigned int align, int socket)
 		addr = malloc(size);
 #ifdef RTE_LIBRTE_MLX5_DEBUG
 	if (addr)
-		rte_atomic_fetch_add_explicit(&mlx5_sys_mem.malloc_sys, 1,
-				   rte_memory_order_relaxed);
+		__atomic_add_fetch(&mlx5_sys_mem.malloc_sys, 1,
+				   __ATOMIC_RELAXED);
 #endif
 	return addr;
 }
@@ -233,8 +235,8 @@ mlx5_realloc(void *addr, uint32_t flags, size_t size, unsigned int align,
 		mlx5_mem_update_msl(new_addr);
 #ifdef RTE_LIBRTE_MLX5_DEBUG
 		if (new_addr)
-			rte_atomic_fetch_add_explicit(&mlx5_sys_mem.realloc_rte, 1,
-					   rte_memory_order_relaxed);
+			__atomic_add_fetch(&mlx5_sys_mem.realloc_rte, 1,
+					   __ATOMIC_RELAXED);
 #endif
 		return new_addr;
 	}
@@ -246,8 +248,8 @@ mlx5_realloc(void *addr, uint32_t flags, size_t size, unsigned int align,
 	new_addr = realloc(addr, size);
 #ifdef RTE_LIBRTE_MLX5_DEBUG
 	if (new_addr)
-		rte_atomic_fetch_add_explicit(&mlx5_sys_mem.realloc_sys, 1,
-				   rte_memory_order_relaxed);
+		__atomic_add_fetch(&mlx5_sys_mem.realloc_sys, 1,
+				   __ATOMIC_RELAXED);
 #endif
 	return new_addr;
 }
@@ -259,14 +261,14 @@ mlx5_free(void *addr)
 		return;
 	if (!mlx5_mem_is_rte(addr)) {
 #ifdef RTE_LIBRTE_MLX5_DEBUG
-		rte_atomic_fetch_add_explicit(&mlx5_sys_mem.free_sys, 1,
-				   rte_memory_order_relaxed);
+		__atomic_add_fetch(&mlx5_sys_mem.free_sys, 1,
+				   __ATOMIC_RELAXED);
 #endif
-		mlx5_os_free(addr);
+		free(addr);
 	} else {
 #ifdef RTE_LIBRTE_MLX5_DEBUG
-		rte_atomic_fetch_add_explicit(&mlx5_sys_mem.free_rte, 1,
-				   rte_memory_order_relaxed);
+		__atomic_add_fetch(&mlx5_sys_mem.free_rte, 1,
+				   __ATOMIC_RELAXED);
 #endif
 		rte_free(addr);
 	}
@@ -280,14 +282,14 @@ mlx5_memory_stat_dump(void)
 		" free:%"PRIi64"\nRTE memory malloc:%"PRIi64","
 		" realloc:%"PRIi64", free:%"PRIi64"\nMSL miss:%"PRIi64","
 		" update:%"PRIi64"",
-		rte_atomic_load_explicit(&mlx5_sys_mem.malloc_sys, rte_memory_order_relaxed),
-		rte_atomic_load_explicit(&mlx5_sys_mem.realloc_sys, rte_memory_order_relaxed),
-		rte_atomic_load_explicit(&mlx5_sys_mem.free_sys, rte_memory_order_relaxed),
-		rte_atomic_load_explicit(&mlx5_sys_mem.malloc_rte, rte_memory_order_relaxed),
-		rte_atomic_load_explicit(&mlx5_sys_mem.realloc_rte, rte_memory_order_relaxed),
-		rte_atomic_load_explicit(&mlx5_sys_mem.free_rte, rte_memory_order_relaxed),
-		rte_atomic_load_explicit(&mlx5_sys_mem.msl_miss, rte_memory_order_relaxed),
-		rte_atomic_load_explicit(&mlx5_sys_mem.msl_update, rte_memory_order_relaxed));
+		__atomic_load_n(&mlx5_sys_mem.malloc_sys, __ATOMIC_RELAXED),
+		__atomic_load_n(&mlx5_sys_mem.realloc_sys, __ATOMIC_RELAXED),
+		__atomic_load_n(&mlx5_sys_mem.free_sys, __ATOMIC_RELAXED),
+		__atomic_load_n(&mlx5_sys_mem.malloc_rte, __ATOMIC_RELAXED),
+		__atomic_load_n(&mlx5_sys_mem.realloc_rte, __ATOMIC_RELAXED),
+		__atomic_load_n(&mlx5_sys_mem.free_rte, __ATOMIC_RELAXED),
+		__atomic_load_n(&mlx5_sys_mem.msl_miss, __ATOMIC_RELAXED),
+		__atomic_load_n(&mlx5_sys_mem.msl_update, __ATOMIC_RELAXED));
 #endif
 }
 

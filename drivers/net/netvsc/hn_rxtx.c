@@ -25,9 +25,9 @@
 #include <rte_errno.h>
 #include <rte_memory.h>
 #include <rte_eal.h>
-#include <dev_driver.h>
+#include <rte_dev.h>
 #include <rte_net.h>
-#include <bus_vmbus_driver.h>
+#include <rte_bus_vmbus.h>
 #include <rte_spinlock.h>
 
 #include "hn_logs.h"
@@ -110,18 +110,30 @@ hn_update_packet_stats(struct hn_stats *stats, const struct rte_mbuf *m)
 	uint32_t s = m->pkt_len;
 	const struct rte_ether_addr *ea;
 
-	if (s >= 1024)
-		stats->size_bins[6 + (s > 1518)]++;
-	else if (s <= 64)
-		stats->size_bins[s >> 6]++;
-	else
-		stats->size_bins[32UL - rte_clz32(s) - 5]++;
+	if (s == 64) {
+		stats->size_bins[1]++;
+	} else if (s > 64 && s < 1024) {
+		uint32_t bin;
+
+		/* count zeros, and offset into correct bin */
+		bin = (sizeof(s) * 8) - __builtin_clz(s) - 5;
+		stats->size_bins[bin]++;
+	} else {
+		if (s < 64)
+			stats->size_bins[0]++;
+		else if (s < 1519)
+			stats->size_bins[6]++;
+		else
+			stats->size_bins[7]++;
+	}
 
 	ea = rte_pktmbuf_mtod(m, const struct rte_ether_addr *);
-	RTE_BUILD_BUG_ON(offsetof(struct hn_stats, broadcast) !=
-			offsetof(struct hn_stats, multicast) + sizeof(uint64_t));
-	if (unlikely(rte_is_multicast_ether_addr(ea)))
-		(&stats->multicast)[rte_is_broadcast_ether_addr(ea)]++;
+	if (rte_is_multicast_ether_addr(ea)) {
+		if (rte_is_broadcast_ether_addr(ea))
+			stats->broadcast++;
+		else
+			stats->multicast++;
+	}
 }
 
 static inline unsigned int hn_rndis_pktlen(const struct rndis_packet_msg *pkt)
@@ -222,17 +234,6 @@ static void hn_reset_txagg(struct hn_tx_queue *txq)
 	txq->agg_prevpkt = NULL;
 }
 
-static void
-hn_rx_queue_free_common(struct hn_rx_queue *rxq)
-{
-	if (!rxq)
-		return;
-
-	rte_free(rxq->rxbuf_info);
-	rte_free(rxq->event_buf);
-	rte_free(rxq);
-}
-
 int
 hn_dev_tx_queue_setup(struct rte_eth_dev *dev,
 		      uint16_t queue_idx, uint16_t nb_desc,
@@ -242,7 +243,6 @@ hn_dev_tx_queue_setup(struct rte_eth_dev *dev,
 {
 	struct hn_data *hv = dev->data->dev_private;
 	struct hn_tx_queue *txq;
-	struct hn_rx_queue *rxq = NULL;
 	char name[RTE_MEMPOOL_NAMESIZE];
 	uint32_t tx_free_thresh;
 	int err = -ENOMEM;
@@ -257,7 +257,7 @@ hn_dev_tx_queue_setup(struct rte_eth_dev *dev,
 	if (tx_free_thresh + 3 >= nb_desc) {
 		PMD_INIT_LOG(ERR,
 			     "tx_free_thresh must be less than the number of TX entries minus 3(%u)."
-			     " (tx_free_thresh=%u port=%u queue=%u)",
+			     " (tx_free_thresh=%u port=%u queue=%u)\n",
 			     nb_desc - 3,
 			     tx_free_thresh, dev->data->port_id, queue_idx);
 		return -EINVAL;
@@ -301,27 +301,6 @@ hn_dev_tx_queue_setup(struct rte_eth_dev *dev,
 		goto error;
 	}
 
-	/*
-	 * If there are more Tx queues than Rx queues, allocate rx_queues
-	 * with event buffer so that Tx completion messages can still be
-	 * received
-	 */
-	if (queue_idx >= dev->data->nb_rx_queues) {
-		rxq = hn_rx_queue_alloc(hv, queue_idx, socket_id);
-
-		if (!rxq) {
-			err = -ENOMEM;
-			goto error;
-		}
-
-		/*
-		 * Don't allocate mbuf pool or rx ring.  RSS is always configured
-		 * to ensure packets aren't received by this Rx queue.
-		 */
-		rxq->mb_pool = NULL;
-		rxq->rx_ring = NULL;
-	}
-
 	txq->agg_szmax  = RTE_MIN(hv->chim_szmax, hv->rndis_agg_size);
 	txq->agg_pktmax = hv->rndis_agg_pkts;
 	txq->agg_align  = hv->rndis_agg_align;
@@ -332,15 +311,13 @@ hn_dev_tx_queue_setup(struct rte_eth_dev *dev,
 				     socket_id, tx_conf);
 	if (err == 0) {
 		dev->data->tx_queues[queue_idx] = txq;
-		if (rxq != NULL)
-			dev->data->rx_queues[queue_idx] = rxq;
 		return 0;
 	}
 
 error:
-	rte_mempool_free(txq->txdesc_pool);
+	if (txq->txdesc_pool)
+		rte_mempool_free(txq->txdesc_pool);
 	rte_memzone_free(txq->tx_rndis_mz);
-	hn_rx_queue_free_common(rxq);
 	rte_free(txq);
 	return err;
 }
@@ -379,22 +356,17 @@ static void hn_txd_put(struct hn_tx_queue *txq, struct hn_txdesc *txd)
 }
 
 void
-hn_dev_tx_queue_release(struct rte_eth_dev *dev, uint16_t qid)
+hn_dev_tx_queue_release(void *arg)
 {
-	struct hn_tx_queue *txq = dev->data->tx_queues[qid];
+	struct hn_tx_queue *txq = arg;
 
 	PMD_INIT_FUNC_TRACE();
 
 	if (!txq)
 		return;
-	/*
-	 * Free any Rx queues allocated for a Tx queue without a corresponding
-	 * Rx queue
-	 */
-	if (qid >= dev->data->nb_rx_queues)
-		hn_rx_queue_free_common(dev->data->rx_queues[qid]);
 
-	rte_mempool_free(txq->txdesc_pool);
+	if (txq->txdesc_pool)
+		rte_mempool_free(txq->txdesc_pool);
 
 	rte_memzone_free(txq->tx_rndis_mz);
 	rte_free(txq);
@@ -582,12 +554,10 @@ static void hn_rxpkt(struct hn_rx_queue *rxq, struct hn_rx_bufinfo *rxb,
 		     const struct hn_rxinfo *info)
 {
 	struct hn_data *hv = rxq->hv;
-	struct rte_mbuf *m = NULL;
+	struct rte_mbuf *m;
 	bool use_extbuf = false;
 
-	if (likely(rxq->mb_pool != NULL))
-		m = rte_pktmbuf_alloc(rxq->mb_pool);
-
+	m = rte_pktmbuf_alloc(rxq->mb_pool);
 	if (unlikely(!m)) {
 		struct rte_eth_dev *dev =
 			&rte_eth_devices[rxq->port_id];
@@ -608,11 +578,11 @@ static void hn_rxpkt(struct hn_rx_queue *rxq, struct hn_rx_bufinfo *rxb,
 		rte_iova_t iova;
 
 		/*
-		 * Build an external mbuf that points to receive area.
+		 * Build an external mbuf that points to recveive area.
 		 * Use refcount to handle multiple packets in same
 		 * receive buffer section.
 		 */
-		rxbuf = hv->rxbuf_res.addr;
+		rxbuf = hv->rxbuf_res->addr;
 		iova = rte_mem_virt2iova(rxbuf) + RTE_PTR_DIFF(data, rxbuf);
 		shinfo = &rxb->shinfo;
 
@@ -644,10 +614,8 @@ static void hn_rxpkt(struct hn_rx_queue *rxq, struct hn_rx_bufinfo *rxb,
 					   RTE_PTYPE_L4_MASK);
 
 	if (info->vlan_info != HN_NDIS_VLAN_INFO_INVALID) {
-		m->vlan_tci = RTE_VLAN_TCI_MAKE(NDIS_VLAN_INFO_ID(info->vlan_info),
-						NDIS_VLAN_INFO_PRI(info->vlan_info),
-						NDIS_VLAN_INFO_CFI(info->vlan_info));
-		m->ol_flags |= RTE_MBUF_F_RX_VLAN_STRIPPED | RTE_MBUF_F_RX_VLAN;
+		m->vlan_tci = info->vlan_info;
+		m->ol_flags |= PKT_RX_VLAN_STRIPPED | PKT_RX_VLAN;
 
 		/* NDIS always strips tag, put it back if necessary */
 		if (!hv->vlan_strip && rte_vlan_insert(&m)) {
@@ -662,18 +630,18 @@ static void hn_rxpkt(struct hn_rx_queue *rxq, struct hn_rx_bufinfo *rxb,
 
 	if (info->csum_info != HN_NDIS_RXCSUM_INFO_INVALID) {
 		if (info->csum_info & NDIS_RXCSUM_INFO_IPCS_OK)
-			m->ol_flags |= RTE_MBUF_F_RX_IP_CKSUM_GOOD;
+			m->ol_flags |= PKT_RX_IP_CKSUM_GOOD;
 
 		if (info->csum_info & (NDIS_RXCSUM_INFO_UDPCS_OK
 				       | NDIS_RXCSUM_INFO_TCPCS_OK))
-			m->ol_flags |= RTE_MBUF_F_RX_L4_CKSUM_GOOD;
+			m->ol_flags |= PKT_RX_L4_CKSUM_GOOD;
 		else if (info->csum_info & (NDIS_RXCSUM_INFO_TCPCS_FAILED
 					    | NDIS_RXCSUM_INFO_UDPCS_FAILED))
-			m->ol_flags |= RTE_MBUF_F_RX_L4_CKSUM_BAD;
+			m->ol_flags |= PKT_RX_L4_CKSUM_BAD;
 	}
 
 	if (info->hash_info != HN_NDIS_HASH_INFO_INVALID) {
-		m->ol_flags |= RTE_MBUF_F_RX_RSS_HASH;
+		m->ol_flags |= PKT_RX_RSS_HASH;
 		m->hash.rss = info->hash_value;
 	}
 
@@ -797,8 +765,8 @@ hn_nvs_handle_rxbuf(struct rte_eth_dev *dev,
 {
 	const struct vmbus_chanpkt_rxbuf *pkt;
 	const struct hn_nvs_hdr *nvs_hdr = buf;
-	uint32_t rxbuf_sz = hv->rxbuf_res.len;
-	char *rxbuf = hv->rxbuf_res.addr;
+	uint32_t rxbuf_sz = hv->rxbuf_res->len;
+	char *rxbuf = hv->rxbuf_res->addr;
 	unsigned int i, hlen, count;
 	struct hn_rx_bufinfo *rxb;
 
@@ -934,7 +902,7 @@ struct hn_rx_queue *hn_rx_queue_alloc(struct hn_data *hv,
 
 		if (!rxq->rxbuf_info) {
 			PMD_DRV_LOG(ERR,
-				"Could not allocate rxbuf info for queue %d",
+				"Could not allocate rxbuf info for queue %d\n",
 				queue_id);
 			rte_free(rxq->event_buf);
 			rte_free(rxq);
@@ -974,15 +942,7 @@ hn_dev_rx_queue_setup(struct rte_eth_dev *dev,
 	if (queue_idx == 0) {
 		rxq = hv->primary;
 	} else {
-		/*
-		 * If the number of Tx queues was previously greater than the
-		 * number of Rx queues, we may already have allocated an rxq.
-		 */
-		if (!dev->data->rx_queues[queue_idx])
-			rxq = hn_rx_queue_alloc(hv, queue_idx, socket_id);
-		else
-			rxq = dev->data->rx_queues[queue_idx];
-
+		rxq = hn_rx_queue_alloc(hv, queue_idx, socket_id);
 		if (!rxq)
 			return -ENOMEM;
 	}
@@ -1015,10 +975,9 @@ hn_dev_rx_queue_setup(struct rte_eth_dev *dev,
 
 fail:
 	rte_ring_free(rxq->rx_ring);
-	/* Only free rxq if it was created in this function. */
-	if (!dev->data->rx_queues[queue_idx])
-		hn_rx_queue_free_common(rxq);
-
+	rte_free(rxq->rxbuf_info);
+	rte_free(rxq->event_buf);
+	rte_free(rxq);
 	return error;
 }
 
@@ -1039,13 +998,15 @@ hn_rx_queue_free(struct hn_rx_queue *rxq, bool keep_primary)
 	if (keep_primary && rxq == rxq->hv->primary)
 		return;
 
-	hn_rx_queue_free_common(rxq);
+	rte_free(rxq->rxbuf_info);
+	rte_free(rxq->event_buf);
+	rte_free(rxq);
 }
 
 void
-hn_dev_rx_queue_release(struct rte_eth_dev *dev, uint16_t qid)
+hn_dev_rx_queue_release(void *arg)
 {
-	struct hn_rx_queue *rxq = dev->data->rx_queues[qid];
+	struct hn_rx_queue *rxq = arg;
 
 	PMD_INIT_FUNC_TRACE();
 
@@ -1057,9 +1018,9 @@ hn_dev_rx_queue_release(struct rte_eth_dev *dev, uint16_t qid)
  * For this device that means how many packets are pending in the ring.
  */
 uint32_t
-hn_dev_rx_queue_count(void *rx_queue)
+hn_dev_rx_queue_count(struct rte_eth_dev *dev, uint16_t queue_id)
 {
-	struct hn_rx_queue *rxq = rx_queue;
+	struct hn_rx_queue *rxq = dev->data->rx_queues[queue_id];
 
 	return rte_ring_count(rxq->rx_ring);
 }
@@ -1070,7 +1031,7 @@ hn_dev_rx_queue_count(void *rx_queue)
  * returns:
  *  - -EINVAL               - offset outside of ring
  *  - RTE_ETH_RX_DESC_AVAIL - no data available yet
- *  - RTE_ETH_RX_DESC_DONE  - data is waiting in staging ring
+ *  - RTE_ETH_RX_DESC_DONE  - data is waiting in stagin ring
  */
 int hn_dev_rx_queue_status(void *arg, uint16_t offset)
 {
@@ -1305,7 +1266,7 @@ hn_try_txagg(struct hn_data *hv, struct hn_tx_queue *txq,
 	if (txd->chim_index == NVS_CHIM_IDX_INVALID)
 		return NULL;
 
-	chim = (uint8_t *)hv->chim_res.addr
+	chim = (uint8_t *)hv->chim_res->addr
 			+ txd->chim_index * hv->chim_szmax;
 
 	txq->agg_txd = txd;
@@ -1370,48 +1331,41 @@ static void hn_encap(struct rndis_packet_msg *pkt,
 					  NDIS_PKTINFO_TYPE_HASHVAL);
 	*pi_data = queue_id;
 
-	if (m->ol_flags & RTE_MBUF_F_TX_VLAN) {
+	if (m->ol_flags & PKT_TX_VLAN_PKT) {
 		pi_data = hn_rndis_pktinfo_append(pkt, NDIS_VLAN_INFO_SIZE,
 						  NDIS_PKTINFO_TYPE_VLAN);
-		*pi_data = NDIS_VLAN_INFO_MAKE(RTE_VLAN_TCI_ID(m->vlan_tci),
-					       RTE_VLAN_TCI_PRI(m->vlan_tci),
-					       RTE_VLAN_TCI_DEI(m->vlan_tci));
+		*pi_data = m->vlan_tci;
 	}
 
-	if (m->ol_flags & RTE_MBUF_F_TX_TCP_SEG) {
+	if (m->ol_flags & PKT_TX_TCP_SEG) {
 		pi_data = hn_rndis_pktinfo_append(pkt, NDIS_LSO2_INFO_SIZE,
 						  NDIS_PKTINFO_TYPE_LSO);
 
-		if (m->ol_flags & RTE_MBUF_F_TX_IPV6) {
+		if (m->ol_flags & PKT_TX_IPV6) {
 			*pi_data = NDIS_LSO2_INFO_MAKEIPV6(hlen,
 							   m->tso_segsz);
 		} else {
 			*pi_data = NDIS_LSO2_INFO_MAKEIPV4(hlen,
 							   m->tso_segsz);
 		}
-	} else if ((m->ol_flags & RTE_MBUF_F_TX_L4_MASK) ==
-			RTE_MBUF_F_TX_TCP_CKSUM ||
-		   (m->ol_flags & RTE_MBUF_F_TX_L4_MASK) ==
-			RTE_MBUF_F_TX_UDP_CKSUM ||
-		   (m->ol_flags & RTE_MBUF_F_TX_IP_CKSUM)) {
+	} else if (m->ol_flags &
+		   (PKT_TX_TCP_CKSUM | PKT_TX_UDP_CKSUM | PKT_TX_IP_CKSUM)) {
 		pi_data = hn_rndis_pktinfo_append(pkt, NDIS_TXCSUM_INFO_SIZE,
 						  NDIS_PKTINFO_TYPE_CSUM);
 		*pi_data = 0;
 
-		if (m->ol_flags & RTE_MBUF_F_TX_IPV6)
+		if (m->ol_flags & PKT_TX_IPV6)
 			*pi_data |= NDIS_TXCSUM_INFO_IPV6;
-		if (m->ol_flags & RTE_MBUF_F_TX_IPV4) {
+		if (m->ol_flags & PKT_TX_IPV4) {
 			*pi_data |= NDIS_TXCSUM_INFO_IPV4;
 
-			if (m->ol_flags & RTE_MBUF_F_TX_IP_CKSUM)
+			if (m->ol_flags & PKT_TX_IP_CKSUM)
 				*pi_data |= NDIS_TXCSUM_INFO_IPCS;
 		}
 
-		if ((m->ol_flags & RTE_MBUF_F_TX_L4_MASK) ==
-				RTE_MBUF_F_TX_TCP_CKSUM)
+		if (m->ol_flags & PKT_TX_TCP_CKSUM)
 			*pi_data |= NDIS_TXCSUM_INFO_MKTCPCS(hlen);
-		else if ((m->ol_flags & RTE_MBUF_F_TX_L4_MASK) ==
-				RTE_MBUF_F_TX_UDP_CKSUM)
+		else if (m->ol_flags & PKT_TX_UDP_CKSUM)
 			*pi_data |= NDIS_TXCSUM_INFO_MKUDPCS(hlen);
 	}
 
@@ -1431,10 +1385,9 @@ static unsigned int hn_get_slots(const struct rte_mbuf *m)
 
 	while (m) {
 		unsigned int size = rte_pktmbuf_data_len(m);
-		unsigned int offs = rte_mbuf_data_iova(m) & HYPERV_PAGE_MASK;
+		unsigned int offs = rte_mbuf_data_iova(m) & PAGE_MASK;
 
-		slots += (offs + size + HYPERV_PAGE_SIZE - 1) /
-				HYPERV_PAGE_SIZE;
+		slots += (offs + size + PAGE_SIZE - 1) / PAGE_SIZE;
 		m = m->next;
 	}
 
@@ -1449,13 +1402,12 @@ static unsigned int hn_fill_sg(struct vmbus_gpa *sg,
 
 	while (m) {
 		rte_iova_t addr = rte_mbuf_data_iova(m);
-		unsigned int page = addr / HYPERV_PAGE_SIZE;
-		unsigned int offset = addr & HYPERV_PAGE_MASK;
+		unsigned int page = addr / PAGE_SIZE;
+		unsigned int offset = addr & PAGE_MASK;
 		unsigned int len = rte_pktmbuf_data_len(m);
 
 		while (len > 0) {
-			unsigned int bytes = RTE_MIN(len,
-					HYPERV_PAGE_SIZE - offset);
+			unsigned int bytes = RTE_MIN(len, PAGE_SIZE - offset);
 
 			sg[segs].page = page;
 			sg[segs].ofs = offset;
@@ -1498,8 +1450,8 @@ static int hn_xmit_sg(struct hn_tx_queue *txq,
 	addr = txq->tx_rndis_iova +
 		((char *)txd->rndis_pkt - (char *)txq->tx_rndis);
 
-	sg[0].page = addr / HYPERV_PAGE_SIZE;
-	sg[0].ofs = addr & HYPERV_PAGE_MASK;
+	sg[0].page = addr / PAGE_SIZE;
+	sg[0].ofs = addr & PAGE_MASK;
 	sg[0].len = RNDIS_PACKET_MSG_OFFSET_ABS(hn_rndis_pktlen(txd->rndis_pkt));
 	segs = 1;
 
@@ -1542,12 +1494,10 @@ hn_xmit_pkts(void *ptxq, struct rte_mbuf **tx_pkts, uint16_t nb_pkts)
 	/* Transmit over VF if present and up */
 	rte_rwlock_read_lock(&hv->vf_lock);
 	vf_dev = hn_get_vf_dev(hv);
-	if (hv->vf_ctx.vf_vsc_switched && vf_dev &&
-	    vf_dev->data->dev_started) {
+	if (vf_dev && vf_dev->data->dev_started) {
 		void *sub_q = vf_dev->data->tx_queues[queue_id];
 
-		nb_tx = (*vf_dev->tx_pkt_burst)
-				(sub_q, tx_pkts, nb_pkts);
+		nb_tx = (*vf_dev->tx_pkt_burst)(sub_q, tx_pkts, nb_pkts);
 		rte_rwlock_read_unlock(&hv->vf_lock);
 		return nb_tx;
 	}
@@ -1555,31 +1505,13 @@ hn_xmit_pkts(void *ptxq, struct rte_mbuf **tx_pkts, uint16_t nb_pkts)
 
 	for (nb_tx = 0; nb_tx < nb_pkts; nb_tx++) {
 		struct rte_mbuf *m = tx_pkts[nb_tx];
+		uint32_t pkt_size = m->pkt_len + HN_RNDIS_PKT_LEN;
 		struct rndis_packet_msg *pkt;
 		struct hn_txdesc *txd;
-		uint32_t pkt_size;
 
 		txd = hn_txd_get(txq);
 		if (txd == NULL)
 			break;
-
-		if (!(m->ol_flags & RTE_MBUF_F_TX_VLAN)) {
-			struct rte_ether_hdr *eh =
-				rte_pktmbuf_mtod(m, struct rte_ether_hdr *);
-			struct rte_vlan_hdr *vh;
-
-			/* Force TX vlan offloading for 801.2Q packet */
-			if (eh->ether_type == rte_cpu_to_be_16(RTE_ETHER_TYPE_VLAN)) {
-				vh = (struct rte_vlan_hdr *)(eh + 1);
-				m->ol_flags |= RTE_MBUF_F_TX_VLAN;
-				m->vlan_tci = rte_be_to_cpu_16(vh->vlan_tci);
-
-				/* Copy ether header over */
-				memmove(rte_pktmbuf_adj(m, sizeof(struct rte_vlan_hdr)),
-					eh, 2 * RTE_ETHER_ADDR_LEN);
-			}
-		}
-		pkt_size = m->pkt_len + HN_RNDIS_PKT_LEN;
 
 		/* For small packets aggregate them in chimney buffer */
 		if (m->pkt_len <= hv->tx_copybreak &&
@@ -1684,13 +1616,11 @@ hn_recv_pkts(void *prxq, struct rte_mbuf **rx_pkts, uint16_t nb_pkts)
 	/* If VF is available, check that as well */
 	rte_rwlock_read_lock(&hv->vf_lock);
 	vf_dev = hn_get_vf_dev(hv);
-	if (hv->vf_ctx.vf_vsc_switched && vf_dev &&
-	    vf_dev->data->dev_started)
+	if (vf_dev && vf_dev->data->dev_started)
 		nb_rcv += hn_recv_vf(vf_dev->data->port_id, rxq,
-				     rx_pkts + nb_rcv,
-				     nb_pkts - nb_rcv);
-	rte_rwlock_read_unlock(&hv->vf_lock);
+				     rx_pkts + nb_rcv, nb_pkts - nb_rcv);
 
+	rte_rwlock_read_unlock(&hv->vf_lock);
 	return nb_rcv;
 }
 
@@ -1708,7 +1638,7 @@ hn_dev_free_queues(struct rte_eth_dev *dev)
 	dev->data->nb_rx_queues = 0;
 
 	for (i = 0; i < dev->data->nb_tx_queues; i++) {
-		hn_dev_tx_queue_release(dev, i);
+		hn_dev_tx_queue_release(dev->data->tx_queues[i]);
 		dev->data->tx_queues[i] = NULL;
 	}
 	dev->data->nb_tx_queues = 0;

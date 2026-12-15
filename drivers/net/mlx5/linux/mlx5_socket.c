@@ -21,10 +21,9 @@
 /* PMD socket service for tools. */
 
 #define MLX5_SOCKET_PATH "/var/tmp/dpdk_net_mlx5_%d"
-#define MLX5_ALL_PORT_IDS 0xffff
 
-int server_socket = -1; /* Unix socket for primary process. */
-struct rte_intr_handle *server_intr_handle; /* Interrupt handler. */
+int server_socket; /* Unix socket for primary process. */
+struct rte_intr_handle server_intr_handle; /* Interrupt handler. */
 
 /**
  * Handle server pmd socket interrupts.
@@ -35,11 +34,10 @@ mlx5_pmd_socket_handle(void *cb __rte_unused)
 	int conn_sock;
 	int ret;
 	struct cmsghdr *cmsg = NULL;
-	uint32_t data[MLX5_SENDMSG_MAX / sizeof(uint32_t)];
-	struct rte_flow *flow_ptr = NULL;
-	uint8_t  buf[CMSG_SPACE(sizeof(int))] = { 0 };
+	int data;
+	char buf[CMSG_SPACE(sizeof(int))] = { 0 };
 	struct iovec io = {
-		.iov_base = data,
+		.iov_base = &data,
 		.iov_len = sizeof(data),
 	};
 	struct msghdr msg = {
@@ -48,16 +46,11 @@ mlx5_pmd_socket_handle(void *cb __rte_unused)
 		.msg_control = buf,
 		.msg_controllen = sizeof(buf),
 	};
-
-	uint32_t port_id;
+	uint16_t port_id;
 	int fd;
 	FILE *file = NULL;
 	struct rte_eth_dev *dev;
-	struct rte_flow_error err;
-	struct mlx5_flow_dump_req  *dump_req;
-	struct mlx5_flow_dump_ack  *dump_ack;
 
-	memset(data, 0, sizeof(data));
 	/* Accept the connection from the client. */
 	conn_sock = accept(server_socket, NULL, NULL);
 	if (conn_sock < 0) {
@@ -65,12 +58,11 @@ mlx5_pmd_socket_handle(void *cb __rte_unused)
 		return;
 	}
 	ret = recvmsg(conn_sock, &msg, MSG_WAITALL);
-	if (ret != sizeof(struct mlx5_flow_dump_req)) {
+	if (ret < 0) {
 		DRV_LOG(WARNING, "wrong message received: %s",
 			strerror(errno));
 		goto error;
 	}
-
 	/* Receive file descriptor. */
 	cmsg = CMSG_FIRSTHDR(&msg);
 	if (cmsg == NULL || cmsg->cmsg_type != SCM_RIGHTS ||
@@ -89,50 +81,22 @@ mlx5_pmd_socket_handle(void *cb __rte_unused)
 		DRV_LOG(WARNING, "wrong port number message");
 		goto error;
 	}
-
-	dump_req = (struct mlx5_flow_dump_req *)msg.msg_iov->iov_base;
-	if (dump_req) {
-		port_id = dump_req->port_id;
-		flow_ptr = (struct rte_flow *)((uintptr_t)dump_req->flow_id);
-	} else {
-		DRV_LOG(WARNING, "Invalid message");
+	memcpy(&port_id, msg.msg_iov->iov_base, sizeof(port_id));
+	if (!rte_eth_dev_is_valid_port(port_id)) {
+		DRV_LOG(WARNING, "Invalid port %u", port_id);
 		goto error;
 	}
-
-	if (port_id == MLX5_ALL_PORT_IDS) {
-		/* Dump all port ids */
-		if (flow_ptr) {
-			DRV_LOG(WARNING, "Flow ptr unsupported with given port id");
-			goto error;
-		}
-
-		MLX5_ETH_FOREACH_DEV(port_id, NULL) {
-			dev = &rte_eth_devices[port_id];
-			ret = mlx5_flow_dev_dump(dev, NULL, file, &err);
-			if (ret)
-				break;
-		}
-	} else {
-		/* Dump single port id */
-		if (!rte_eth_dev_is_valid_port(port_id)) {
-			DRV_LOG(WARNING, "Invalid port %u", port_id);
-			goto error;
-		}
-
-		/* Dump flow */
-		dev = &rte_eth_devices[port_id];
-		ret = mlx5_flow_dev_dump(dev, flow_ptr, file, &err);
-	}
-
+	/* Dump flow. */
+	dev = &rte_eth_devices[port_id];
+	ret = mlx5_flow_dev_dump(dev, file, NULL);
 	/* Set-up the ancillary data and reply. */
 	msg.msg_controllen = 0;
 	msg.msg_control = NULL;
 	msg.msg_iovlen = 1;
 	msg.msg_iov = &io;
-	dump_ack = (struct mlx5_flow_dump_ack *)data;
-	dump_ack->rc = -ret;
-	io.iov_len = sizeof(struct mlx5_flow_dump_ack);
-	io.iov_base = dump_ack;
+	data = -ret;
+	io.iov_len = sizeof(data);
+	io.iov_base = &data;
 	do {
 		ret = sendmsg(conn_sock, &msg, 0);
 	} while (ret < 0 && errno == EINTR);
@@ -147,7 +111,43 @@ error:
 }
 
 /**
- * Initialise the socket to communicate with external tools.
+ * Install interrupt handler.
+ *
+ * @param dev
+ *   Pointer to Ethernet device.
+ * @return
+ *   0 on success, a negative errno value otherwise.
+ */
+static int
+mlx5_pmd_interrupt_handler_install(void)
+{
+	MLX5_ASSERT(server_socket);
+	server_intr_handle.fd = server_socket;
+	server_intr_handle.type = RTE_INTR_HANDLE_EXT;
+	return rte_intr_callback_register(&server_intr_handle,
+					  mlx5_pmd_socket_handle, NULL);
+}
+
+/**
+ * Uninstall interrupt handler.
+ */
+static void
+mlx5_pmd_interrupt_handler_uninstall(void)
+{
+	if (server_socket) {
+		mlx5_intr_callback_unregister(&server_intr_handle,
+					      mlx5_pmd_socket_handle,
+					      NULL);
+	}
+	server_intr_handle.fd = 0;
+	server_intr_handle.type = RTE_INTR_HANDLE_UNKNOWN;
+}
+
+/**
+ * Initialise the socket to communicate with the secondary process
+ *
+ * @param[in] dev
+ *   Pointer to Ethernet device.
  *
  * @return
  *   0 on success, a negative value otherwise.
@@ -162,8 +162,12 @@ mlx5_pmd_socket_init(void)
 	int flags;
 
 	MLX5_ASSERT(rte_eal_process_type() == RTE_PROC_PRIMARY);
-	if (server_socket != -1)
+	if (server_socket)
 		return 0;
+	/*
+	 * Initialize the socket to communicate with the secondary
+	 * process.
+	 */
 	ret = socket(AF_UNIX, SOCK_STREAM, 0);
 	if (ret < 0) {
 		DRV_LOG(WARNING, "Failed to open mlx5 socket: %s",
@@ -173,10 +177,10 @@ mlx5_pmd_socket_init(void)
 	server_socket = ret;
 	flags = fcntl(server_socket, F_GETFL, 0);
 	if (flags == -1)
-		goto close;
+		goto error;
 	ret = fcntl(server_socket, F_SETFL, flags | O_NONBLOCK);
 	if (ret < 0)
-		goto close;
+		goto error;
 	snprintf(sun.sun_path, sizeof(sun.sun_path), MLX5_SOCKET_PATH,
 		 getpid());
 	remove(sun.sun_path);
@@ -184,29 +188,25 @@ mlx5_pmd_socket_init(void)
 	if (ret < 0) {
 		DRV_LOG(WARNING,
 			"cannot bind mlx5 socket: %s", strerror(errno));
-		goto remove;
+		goto close;
 	}
 	ret = listen(server_socket, 0);
 	if (ret < 0) {
 		DRV_LOG(WARNING, "cannot listen on mlx5 socket: %s",
 			strerror(errno));
-		goto remove;
+		goto close;
 	}
-	server_intr_handle = mlx5_os_interrupt_handler_create
-		(RTE_INTR_INSTANCE_F_PRIVATE, false,
-		 server_socket, mlx5_pmd_socket_handle, NULL);
-	if (server_intr_handle == NULL) {
+	if (mlx5_pmd_interrupt_handler_install()) {
 		DRV_LOG(WARNING, "cannot register interrupt handler for mlx5 socket: %s",
 			strerror(errno));
-		goto remove;
+		goto close;
 	}
 	return 0;
-remove:
-	remove(sun.sun_path);
 close:
-	claim_zero(close(server_socket));
-	server_socket = -1;
+	remove(sun.sun_path);
 error:
+	claim_zero(close(server_socket));
+	server_socket = 0;
 	DRV_LOG(ERR, "Cannot initialize socket: %s", strerror(errno));
 	return -errno;
 }
@@ -214,15 +214,13 @@ error:
 /**
  * Un-Initialize the pmd socket
  */
-void
-mlx5_pmd_socket_uninit(void)
+RTE_FINI(mlx5_pmd_socket_uninit)
 {
-	if (server_socket == -1)
+	if (!server_socket)
 		return;
-	mlx5_os_interrupt_handler_destroy(server_intr_handle,
-					  mlx5_pmd_socket_handle, NULL);
+	mlx5_pmd_interrupt_handler_uninstall();
 	claim_zero(close(server_socket));
-	server_socket = -1;
+	server_socket = 0;
 	MKSTR(path, MLX5_SOCKET_PATH, getpid());
 	claim_zero(remove(path));
 }

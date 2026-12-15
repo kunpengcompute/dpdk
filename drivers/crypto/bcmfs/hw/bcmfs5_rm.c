@@ -404,7 +404,7 @@ bcmfs5_enqueue_single_request_qp(struct bcmfs_qp *qp, void *op)
 		return -ERANGE;
 	}
 
-	reqid = pos + rte_ctz64(slab);
+	reqid = pos + __builtin_ctzll(slab);
 	rte_bitmap_clear(qp->ctx_bmp, reqid);
 	qp->ctx_pool[reqid] = (unsigned long)msg;
 
@@ -441,7 +441,7 @@ static void bcmfs5_write_doorbell(struct bcmfs_qp *qp)
 {
 	struct bcmfs_queue *txq = &qp->tx_q;
 
-	/* sync in before ringing the door-bell */
+	/* sync in bfeore ringing the door-bell */
 	rte_wmb();
 
 	FS_MMIO_WRITE32(txq->descs_inflight,

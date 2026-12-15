@@ -63,7 +63,7 @@
 #define _CMD_VTYPE(cmd)          (((cmd) >> _CMD_VTYPESHIFT) & _CMD_VTYPEMASK)
 #define _CMD_N(cmd)              (((cmd) >> _CMD_NSHIFT) & _CMD_NMASK)
 
-#define ARRAY_SIZE(x) RTE_DIM(x)
+#define ARRAY_SIZE(x) (sizeof(x) / sizeof((x)[0]))
 
 enum vnic_devcmd_cmd {
 	CMD_NONE                = _CMDC(_CMD_DIR_NONE, _CMD_VTYPE_NONE, 0),
@@ -628,38 +628,6 @@ enum vnic_devcmd_cmd {
 	 * initialized to 0 to allow for better driver forward compatibility.
 	 */
 	CMD_FLOW_MANAGER_OP = _CMDC(_CMD_DIR_RW, _CMD_VTYPE_ENET, 88),
-
-	/*
-	 * Set extended CQ field in MREGS of RQ (or all RQs)
-	 * for given vNIC
-	 * in: (u64) a0 = RQ selection (VNIC_RQ_ALL for all RQs)
-	 *     (u32) a1 = CQ entry size
-	 *	   VNIC_RQ_CQ_ENTRY_SIZE_16 --> 16 bytes
-	 *	   VNIC_RQ_CQ_ENTRY_SIZE_32 --> 32 bytes
-	 *	   VNIC_RQ_CQ_ENTRY_SIZE_64 --> 64 bytes
-	 *
-	 * Capability query:
-	 * out: (u32) a0 = errno, 0:valid cmd
-	 *	(u32) a1 = value consisting of supported entries
-	 *	   bit 0: 16 bytes
-	 *	   bit 1: 32 bytes
-	 *	   bit 2: 64 bytes
-	 */
-	CMD_CQ_ENTRY_SIZE_SET = _CMDC(_CMD_DIR_WRITE, _CMD_VTYPE_ENET, 90),
-
-	/*
-	 * enable/disable wq/rq queue pair of qp_type on a PF/VF.
-	 * in: (u32) a0 = wq/rq qp_type
-	 * in: (u32) a0 = enable(1)/disable(0)
-	 */
-	CMD_QP_TYPE_SET = _CMDC(_CMD_DIR_WRITE, _CMD_VTYPE_ENET, 97),
-
-	/*
-	 * SRIOV vic stats get
-	 * in: (u64) a0 = host buffer addr for stats dump
-	 * in  (u32) a1 = length of the buffer
-	 */
-	CMD_SRIOV_STATS_GET = _CMDC(_CMD_DIR_WRITE, _CMD_VTYPE_ENET, 98),
 };
 
 /* Modes for exchanging advanced filter capabilities. The modes supported by
@@ -779,7 +747,7 @@ struct vnic_devcmd_notify {
 struct vnic_devcmd_provinfo {
 	uint8_t oui[3];
 	uint8_t type;
-	uint8_t data[];
+	uint8_t data[0];
 };
 
 /*
@@ -1011,7 +979,7 @@ enum {
 struct filter_tlv {
 	uint32_t type;
 	uint32_t length;
-	uint32_t val[];
+	uint32_t val[0];
 };
 
 /* Data for CMD_ADD_FILTER is 2 TLV and filter + action structs */
@@ -1194,53 +1162,5 @@ typedef enum {
 	GRPINTR_DISABLE,
 	GRPINTR_UPD_VECT,
 } grpintr_subcmd_t;
-
-/*
- * Defines and Capabilities for CMD_CQ_ENTRY_SIZE_SET
- */
-#define VNIC_RQ_ALL			(~0ULL)
-
-#define VNIC_RQ_CQ_ENTRY_SIZE_16	0
-#define VNIC_RQ_CQ_ENTRY_SIZE_32	1
-#define VNIC_RQ_CQ_ENTRY_SIZE_64	2
-
-#define VNIC_RQ_CQ_ENTRY_SIZE_16_CAPABLE	(1 << VNIC_RQ_CQ_ENTRY_SIZE_16)
-#define VNIC_RQ_CQ_ENTRY_SIZE_32_CAPABLE	(1 << VNIC_RQ_CQ_ENTRY_SIZE_32)
-#define VNIC_RQ_CQ_ENTRY_SIZE_64_CAPABLE	(1 << VNIC_RQ_CQ_ENTRY_SIZE_64)
-
-/* CMD_QP_TYPE_SET */
-#define QP_TYPE_ADMIN   0
-
-struct vnic_sriov_stats {
-	uint32_t ver;
-	uint8_t sriov_vlan_membership_cap;   /* sriov support vlan-membership */
-	uint8_t sriov_vlan_membership_enabled; /* Default is disabled (0) */
-	uint8_t sriov_rss_vf_full_cap;	     /* sriov VFs support full rss */
-	uint8_t sriov_host_rx_stats;	     /* host does rx stats */
-
-	/* IGx/EGx classifier TCAM
-	 */
-	uint32_t ig_classifier0_tcam_cfg;    /* IG0 TCAM config entries */
-	uint32_t ig_classifier0_tcam_free;   /* IG0 TCAM free count */
-	uint32_t eg_classifier0_tcam_cfg;    /* EG0 TCAM config entries */
-	uint32_t eg_classifier0_tcam_free;   /* EG0 TCAM free count */
-
-	uint32_t ig_classifier1_tcam_cfg;    /* IG1 TCAM config entries */
-	uint32_t ig_classifier1_tcam_free;   /* IG1 TCAM free count */
-	uint32_t eg_classifier1_tcam_cfg;    /* EG1 TCAM config entries */
-	uint32_t eg_classifier1_tcam_free;   /* EG1 TCAM free count */
-
-	/* IGx/EGx flow table entries
-	 */
-	uint32_t sriov_ig_flow_table_cfg;    /* sriov IG FTE config */
-	uint32_t sriov_ig_flow_table_free;   /* sriov IG FTE free */
-	uint32_t sriov_eg_flow_table_cfg;    /* sriov EG FTE config */
-	uint32_t sriov_eg_flow_table_free;   /* sriov EG FTE free */
-
-	uint8_t admin_qp_ready[32];	     /* admin_qp ready bits (256) */
-	uint16_t vf_index;		     /* VF index or SRIOV_PF_IDX */
-	uint16_t reserved1;
-	uint32_t reserved2[256 - 23];
-};
 
 #endif /* _VNIC_DEVCMD_H_ */

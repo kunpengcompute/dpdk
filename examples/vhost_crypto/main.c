@@ -42,16 +42,17 @@ struct lcore_option {
 	uint16_t qid;
 };
 
-struct __rte_cache_aligned vhost_crypto_info {
+struct vhost_crypto_info {
 	int vids[MAX_NB_SOCKETS];
 	uint32_t nb_vids;
 	struct rte_mempool *sess_pool;
+	struct rte_mempool *sess_priv_pool;
 	struct rte_mempool *cop_pool;
 	uint8_t cid;
 	uint32_t qid;
 	uint32_t nb_inflight_ops;
 	volatile uint32_t initialized[MAX_NB_SOCKETS];
-};
+} __rte_cache_aligned;
 
 struct vhost_crypto_options {
 	struct lcore_option los[MAX_NB_WORKER_CORES];
@@ -61,16 +62,10 @@ struct vhost_crypto_options {
 	uint32_t guest_polling;
 } options;
 
-enum {
-#define OPT_CONFIG          "config"
-	OPT_CONFIG_NUM = 256,
-#define OPT_SOCKET_FILE     "socket-file"
-	OPT_SOCKET_FILE_NUM,
-#define OPT_ZERO_COPY       "zero-copy"
-	OPT_ZERO_COPY_NUM,
-#define OPT_POLLING         "guest-polling"
-	OPT_POLLING_NUM,
-};
+#define CONFIG_KEYWORD		"config"
+#define SOCKET_FILE_KEYWORD	"socket-file"
+#define ZERO_COPY_KEYWORD	"zero-copy"
+#define POLLING_KEYWORD		"guest-polling"
 
 #define NB_SOCKET_FIELDS	(2)
 
@@ -203,8 +198,8 @@ vhost_crypto_usage(const char *prgname)
 		"  --%s (lcore,cdev_id,queue_id)[,(lcore,cdev_id,queue_id)]\n"
 		"  --%s: zero copy\n"
 		"  --%s: guest polling\n",
-		prgname, OPT_SOCKET_FILE, OPT_CONFIG,
-		OPT_ZERO_COPY, OPT_POLLING);
+		prgname, SOCKET_FILE_KEYWORD, CONFIG_KEYWORD,
+		ZERO_COPY_KEYWORD, POLLING_KEYWORD);
 }
 
 static int
@@ -215,56 +210,48 @@ vhost_crypto_parse_args(int argc, char **argv)
 	char **argvopt;
 	int option_index;
 	struct option lgopts[] = {
-		{OPT_SOCKET_FILE, required_argument,
-				NULL, OPT_SOCKET_FILE_NUM},
-		{OPT_CONFIG, required_argument,
-				NULL, OPT_CONFIG_NUM},
-		{OPT_ZERO_COPY, no_argument,
-				NULL, OPT_ZERO_COPY_NUM},
-		{OPT_POLLING, no_argument,
-				NULL, OPT_POLLING_NUM},
-		{NULL, 0, 0, 0}
+			{SOCKET_FILE_KEYWORD, required_argument, 0, 0},
+			{CONFIG_KEYWORD, required_argument, 0, 0},
+			{ZERO_COPY_KEYWORD, no_argument, 0, 0},
+			{POLLING_KEYWORD, no_argument, 0, 0},
+			{NULL, 0, 0, 0}
 	};
 
 	argvopt = argv;
 
-	while ((opt = getopt_long(argc, argvopt, "",
+	while ((opt = getopt_long(argc, argvopt, "s:",
 				  lgopts, &option_index)) != EOF) {
 
-		if (opt == '?') {
-			vhost_crypto_usage(prgname);
-			return -1;
-		}
-
 		switch (opt) {
-		case OPT_SOCKET_FILE_NUM:
-			ret = parse_socket_arg(optarg);
-			if (ret < 0) {
+		case 0:
+			if (strcmp(lgopts[option_index].name,
+					SOCKET_FILE_KEYWORD) == 0) {
+				ret = parse_socket_arg(optarg);
+				if (ret < 0) {
+					vhost_crypto_usage(prgname);
+					return ret;
+				}
+			} else if (strcmp(lgopts[option_index].name,
+					CONFIG_KEYWORD) == 0) {
+				ret = parse_config(optarg);
+				if (ret < 0) {
+					vhost_crypto_usage(prgname);
+					return ret;
+				}
+			} else if (strcmp(lgopts[option_index].name,
+					ZERO_COPY_KEYWORD) == 0) {
+				options.zero_copy =
+					RTE_VHOST_CRYPTO_ZERO_COPY_ENABLE;
+			} else if (strcmp(lgopts[option_index].name,
+					POLLING_KEYWORD) == 0) {
+				options.guest_polling = 1;
+			} else {
 				vhost_crypto_usage(prgname);
-				return ret;
+				return -EINVAL;
 			}
 			break;
-
-		case OPT_CONFIG_NUM:
-			ret = parse_config(optarg);
-			if (ret < 0) {
-				vhost_crypto_usage(prgname);
-				return ret;
-			}
-			break;
-
-		case OPT_ZERO_COPY_NUM:
-			options.zero_copy =
-				RTE_VHOST_CRYPTO_ZERO_COPY_ENABLE;
-			break;
-
-		case OPT_POLLING_NUM:
-			options.guest_polling = 1;
-			break;
-
 		default:
-			vhost_crypto_usage(prgname);
-			return -EINVAL;
+			return -1;
 		}
 	}
 
@@ -303,6 +290,7 @@ new_device(int vid)
 	}
 
 	ret = rte_vhost_crypto_create(vid, info->cid, info->sess_pool,
+			info->sess_priv_pool,
 			rte_lcore_to_socket_id(options.los[i].lcore_id));
 	if (ret) {
 		RTE_LOG(ERR, USER1, "Cannot create vhost crypto\n");
@@ -361,9 +349,9 @@ destroy_device(int vid)
 	RTE_LOG(INFO, USER1, "Vhost Crypto Device %i Removed\n", vid);
 }
 
-static const struct rte_vhost_device_ops virtio_crypto_device_ops = {
-	.new_connection =  new_device,
-	.destroy_connection = destroy_device,
+static const struct vhost_device_ops virtio_crypto_device_ops = {
+	.new_device =  new_device,
+	.destroy_device = destroy_device,
 };
 
 static int
@@ -456,6 +444,7 @@ free_resource(void)
 
 		rte_mempool_free(info->cop_pool);
 		rte_mempool_free(info->sess_pool);
+		rte_mempool_free(info->sess_priv_pool);
 
 		for (j = 0; j < lo->nb_sockets; j++) {
 			rte_vhost_driver_unregister(lo->socket_files[i]);
@@ -466,9 +455,6 @@ free_resource(void)
 	}
 
 	memset(&options, 0, sizeof(options));
-
-	/* clean up the EAL */
-	rte_eal_cleanup();
 }
 
 int
@@ -541,12 +527,16 @@ main(int argc, char *argv[])
 
 		snprintf(name, 127, "SESS_POOL_%u", lo->lcore_id);
 		info->sess_pool = rte_cryptodev_sym_session_pool_create(name,
-				SESSION_MAP_ENTRIES,
-				rte_cryptodev_sym_get_private_session_size(
-				info->cid), 0, 0,
+				SESSION_MAP_ENTRIES, 0, 0, 0,
 				rte_lcore_to_socket_id(lo->lcore_id));
 
-		if (!info->sess_pool) {
+		snprintf(name, 127, "SESS_POOL_PRIV_%u", lo->lcore_id);
+		info->sess_priv_pool = rte_mempool_create(name,
+				SESSION_MAP_ENTRIES,
+				rte_cryptodev_sym_get_private_session_size(
+				info->cid), 64, 0, NULL, NULL, NULL, NULL,
+				rte_lcore_to_socket_id(lo->lcore_id), 0);
+		if (!info->sess_priv_pool || !info->sess_pool) {
 			RTE_LOG(ERR, USER1, "Failed to create mempool");
 			goto error_exit;
 		}
@@ -567,6 +557,7 @@ main(int argc, char *argv[])
 
 		qp_conf.nb_descriptors = NB_CRYPTO_DESCRIPTORS;
 		qp_conf.mp_session = info->sess_pool;
+		qp_conf.mp_session_private = info->sess_priv_pool;
 
 		for (j = 0; j < dev_info.max_nb_queue_pairs; j++) {
 			ret = rte_cryptodev_queue_pair_setup(info->cid, j,

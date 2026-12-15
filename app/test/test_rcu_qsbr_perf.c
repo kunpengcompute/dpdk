@@ -25,15 +25,13 @@ static uint32_t *keys;
 static uint32_t *hash_data[TOTAL_ENTRY];
 static volatile uint8_t writer_done;
 static volatile uint8_t all_registered;
-static volatile RTE_ATOMIC(uint32_t) thr_id;
+static volatile uint32_t thr_id;
 
 static struct rte_rcu_qsbr *t[RTE_MAX_LCORE];
 static struct rte_hash *h;
 static char hash_name[8];
-static RTE_ATOMIC(uint64_t) updates;
-static RTE_ATOMIC(uint64_t) checks;
-static RTE_ATOMIC(uint64_t) update_cycles;
-static RTE_ATOMIC(uint64_t) check_cycles;
+static rte_atomic64_t updates, checks;
+static rte_atomic64_t update_cycles, check_cycles;
 
 /* Scale down results to 1000 operations to support lower
  * granularity clocks.
@@ -46,7 +44,7 @@ alloc_thread_id(void)
 {
 	uint32_t tmp_thr_id;
 
-	tmp_thr_id = rte_atomic_fetch_add_explicit(&thr_id, 1, rte_memory_order_relaxed);
+	tmp_thr_id = __atomic_fetch_add(&thr_id, 1, __ATOMIC_RELAXED);
 	if (tmp_thr_id >= RTE_MAX_LCORE)
 		printf("Invalid thread id %u\n", tmp_thr_id);
 
@@ -83,8 +81,8 @@ test_rcu_qsbr_reader_perf(void *arg)
 	}
 
 	cycles = rte_rdtsc_precise() - begin;
-	rte_atomic_fetch_add_explicit(&update_cycles, cycles, rte_memory_order_relaxed);
-	rte_atomic_fetch_add_explicit(&updates, loop_cnt, rte_memory_order_relaxed);
+	rte_atomic64_add(&update_cycles, cycles);
+	rte_atomic64_add(&updates, loop_cnt);
 
 	/* Make the thread offline */
 	rte_rcu_qsbr_thread_offline(t[0], thread_id);
@@ -115,8 +113,8 @@ test_rcu_qsbr_writer_perf(void *arg)
 	} while (loop_cnt < 20000000);
 
 	cycles = rte_rdtsc_precise() - begin;
-	rte_atomic_fetch_add_explicit(&check_cycles, cycles, rte_memory_order_relaxed);
-	rte_atomic_fetch_add_explicit(&checks, loop_cnt, rte_memory_order_relaxed);
+	rte_atomic64_add(&check_cycles, cycles);
+	rte_atomic64_add(&checks, loop_cnt);
 	return 0;
 }
 
@@ -132,15 +130,15 @@ test_rcu_qsbr_perf(void)
 
 	writer_done = 0;
 
-	rte_atomic_store_explicit(&updates, 0, rte_memory_order_relaxed);
-	rte_atomic_store_explicit(&update_cycles, 0, rte_memory_order_relaxed);
-	rte_atomic_store_explicit(&checks, 0, rte_memory_order_relaxed);
-	rte_atomic_store_explicit(&check_cycles, 0, rte_memory_order_relaxed);
+	rte_atomic64_clear(&updates);
+	rte_atomic64_clear(&update_cycles);
+	rte_atomic64_clear(&checks);
+	rte_atomic64_clear(&check_cycles);
 
 	printf("\nPerf Test: %d Readers/1 Writer('wait' in qsbr_check == true)\n",
 		num_cores - 1);
 
-	rte_atomic_store_explicit(&thr_id, 0, rte_memory_order_seq_cst);
+	__atomic_store_n(&thr_id, 0, __ATOMIC_SEQ_CST);
 
 	if (all_registered == 1)
 		tmp_num_cores = num_cores - 1;
@@ -170,16 +168,15 @@ test_rcu_qsbr_perf(void)
 	rte_eal_mp_wait_lcore();
 
 	printf("Total quiescent state updates = %"PRIi64"\n",
-		rte_atomic_load_explicit(&updates, rte_memory_order_relaxed));
+		rte_atomic64_read(&updates));
 	printf("Cycles per %d quiescent state updates: %"PRIi64"\n",
 		RCU_SCALE_DOWN,
-		rte_atomic_load_explicit(&update_cycles, rte_memory_order_relaxed) /
-		(rte_atomic_load_explicit(&updates, rte_memory_order_relaxed) / RCU_SCALE_DOWN));
-	printf("Total RCU checks = %"PRIi64"\n", rte_atomic_load_explicit(&checks,
-			rte_memory_order_relaxed));
+		rte_atomic64_read(&update_cycles) /
+		(rte_atomic64_read(&updates) / RCU_SCALE_DOWN));
+	printf("Total RCU checks = %"PRIi64"\n", rte_atomic64_read(&checks));
 	printf("Cycles per %d checks: %"PRIi64"\n", RCU_SCALE_DOWN,
-		rte_atomic_load_explicit(&check_cycles, rte_memory_order_relaxed) /
-		(rte_atomic_load_explicit(&checks, rte_memory_order_relaxed) / RCU_SCALE_DOWN));
+		rte_atomic64_read(&check_cycles) /
+		(rte_atomic64_read(&checks) / RCU_SCALE_DOWN));
 
 	rte_free(t[0]);
 
@@ -196,10 +193,10 @@ test_rcu_qsbr_rperf(void)
 	size_t sz;
 	unsigned int i, tmp_num_cores;
 
-	rte_atomic_store_explicit(&updates, 0, rte_memory_order_relaxed);
-	rte_atomic_store_explicit(&update_cycles, 0, rte_memory_order_relaxed);
+	rte_atomic64_clear(&updates);
+	rte_atomic64_clear(&update_cycles);
 
-	rte_atomic_store_explicit(&thr_id, 0, rte_memory_order_seq_cst);
+	__atomic_store_n(&thr_id, 0, __ATOMIC_SEQ_CST);
 
 	printf("\nPerf Test: %d Readers\n", num_cores);
 
@@ -223,11 +220,11 @@ test_rcu_qsbr_rperf(void)
 	rte_eal_mp_wait_lcore();
 
 	printf("Total quiescent state updates = %"PRIi64"\n",
-		rte_atomic_load_explicit(&updates, rte_memory_order_relaxed));
+		rte_atomic64_read(&updates));
 	printf("Cycles per %d quiescent state updates: %"PRIi64"\n",
 		RCU_SCALE_DOWN,
-		rte_atomic_load_explicit(&update_cycles, rte_memory_order_relaxed) /
-		(rte_atomic_load_explicit(&updates, rte_memory_order_relaxed) / RCU_SCALE_DOWN));
+		rte_atomic64_read(&update_cycles) /
+		(rte_atomic64_read(&updates) / RCU_SCALE_DOWN));
 
 	rte_free(t[0]);
 
@@ -244,10 +241,10 @@ test_rcu_qsbr_wperf(void)
 	size_t sz;
 	unsigned int i;
 
-	rte_atomic_store_explicit(&checks, 0, rte_memory_order_relaxed);
-	rte_atomic_store_explicit(&check_cycles, 0, rte_memory_order_relaxed);
+	rte_atomic64_clear(&checks);
+	rte_atomic64_clear(&check_cycles);
 
-	rte_atomic_store_explicit(&thr_id, 0, rte_memory_order_seq_cst);
+	__atomic_store_n(&thr_id, 0, __ATOMIC_SEQ_CST);
 
 	printf("\nPerf test: %d Writers ('wait' in qsbr_check == false)\n",
 		num_cores);
@@ -269,11 +266,10 @@ test_rcu_qsbr_wperf(void)
 	/* Wait until all readers have exited */
 	rte_eal_mp_wait_lcore();
 
-	printf("Total RCU checks = %"PRIi64"\n", rte_atomic_load_explicit(&checks,
-			rte_memory_order_relaxed));
+	printf("Total RCU checks = %"PRIi64"\n", rte_atomic64_read(&checks));
 	printf("Cycles per %d checks: %"PRIi64"\n", RCU_SCALE_DOWN,
-		rte_atomic_load_explicit(&check_cycles, rte_memory_order_relaxed) /
-		(rte_atomic_load_explicit(&checks, rte_memory_order_relaxed) / RCU_SCALE_DOWN));
+		rte_atomic64_read(&check_cycles) /
+		(rte_atomic64_read(&checks) / RCU_SCALE_DOWN));
 
 	rte_free(t[0]);
 
@@ -321,8 +317,8 @@ test_rcu_qsbr_hash_reader(void *arg)
 	} while (!writer_done);
 
 	cycles = rte_rdtsc_precise() - begin;
-	rte_atomic_fetch_add_explicit(&update_cycles, cycles, rte_memory_order_relaxed);
-	rte_atomic_fetch_add_explicit(&updates, loop_cnt, rte_memory_order_relaxed);
+	rte_atomic64_add(&update_cycles, cycles);
+	rte_atomic64_add(&updates, loop_cnt);
 
 	rte_rcu_qsbr_thread_unregister(temp, thread_id);
 
@@ -393,12 +389,12 @@ test_rcu_qsbr_sw_sv_1qs(void)
 
 	writer_done = 0;
 
-	rte_atomic_store_explicit(&updates, 0, rte_memory_order_relaxed);
-	rte_atomic_store_explicit(&update_cycles, 0, rte_memory_order_relaxed);
-	rte_atomic_store_explicit(&checks, 0, rte_memory_order_relaxed);
-	rte_atomic_store_explicit(&check_cycles, 0, rte_memory_order_relaxed);
+	rte_atomic64_clear(&updates);
+	rte_atomic64_clear(&update_cycles);
+	rte_atomic64_clear(&checks);
+	rte_atomic64_clear(&check_cycles);
 
-	rte_atomic_store_explicit(&thr_id, 0, rte_memory_order_seq_cst);
+	__atomic_store_n(&thr_id, 0, __ATOMIC_SEQ_CST);
 
 	printf("\nPerf test: 1 writer, %d readers, 1 QSBR variable, 1 QSBR Query, Blocking QSBR Check\n", num_cores);
 
@@ -457,8 +453,8 @@ test_rcu_qsbr_sw_sv_1qs(void)
 	}
 
 	cycles = rte_rdtsc_precise() - begin;
-	rte_atomic_fetch_add_explicit(&check_cycles, cycles, rte_memory_order_relaxed);
-	rte_atomic_fetch_add_explicit(&checks, i, rte_memory_order_relaxed);
+	rte_atomic64_add(&check_cycles, cycles);
+	rte_atomic64_add(&checks, i);
 
 	writer_done = 1;
 
@@ -471,12 +467,12 @@ test_rcu_qsbr_sw_sv_1qs(void)
 
 	printf("Following numbers include calls to rte_hash functions\n");
 	printf("Cycles per 1 quiescent state update(online/update/offline): %"PRIi64"\n",
-		rte_atomic_load_explicit(&update_cycles, rte_memory_order_relaxed) /
-		rte_atomic_load_explicit(&updates, rte_memory_order_relaxed));
+		rte_atomic64_read(&update_cycles) /
+		rte_atomic64_read(&updates));
 
 	printf("Cycles per 1 check(start, check): %"PRIi64"\n\n",
-		rte_atomic_load_explicit(&check_cycles, rte_memory_order_relaxed) /
-		rte_atomic_load_explicit(&checks, rte_memory_order_relaxed));
+		rte_atomic64_read(&check_cycles) /
+		rte_atomic64_read(&checks));
 
 	rte_free(t[0]);
 
@@ -515,7 +511,7 @@ test_rcu_qsbr_sw_sv_1qs_non_blocking(void)
 
 	printf("Perf test: 1 writer, %d readers, 1 QSBR variable, 1 QSBR Query, Non-Blocking QSBR check\n", num_cores);
 
-	rte_atomic_store_explicit(&thr_id, 0, rte_memory_order_relaxed);
+	__atomic_store_n(&thr_id, 0, __ATOMIC_SEQ_CST);
 
 	if (all_registered == 1)
 		tmp_num_cores = num_cores;
@@ -574,8 +570,8 @@ test_rcu_qsbr_sw_sv_1qs_non_blocking(void)
 	}
 
 	cycles = rte_rdtsc_precise() - begin;
-	rte_atomic_fetch_add_explicit(&check_cycles, cycles, rte_memory_order_relaxed);
-	rte_atomic_fetch_add_explicit(&checks, i, rte_memory_order_relaxed);
+	rte_atomic64_add(&check_cycles, cycles);
+	rte_atomic64_add(&checks, i);
 
 	writer_done = 1;
 	/* Wait and check return value from reader threads */
@@ -587,12 +583,12 @@ test_rcu_qsbr_sw_sv_1qs_non_blocking(void)
 
 	printf("Following numbers include calls to rte_hash functions\n");
 	printf("Cycles per 1 quiescent state update(online/update/offline): %"PRIi64"\n",
-		rte_atomic_load_explicit(&update_cycles, rte_memory_order_relaxed) /
-		rte_atomic_load_explicit(&updates, rte_memory_order_relaxed));
+		rte_atomic64_read(&update_cycles) /
+		rte_atomic64_read(&updates));
 
 	printf("Cycles per 1 check(start, check): %"PRIi64"\n\n",
-		rte_atomic_load_explicit(&check_cycles, rte_memory_order_relaxed) /
-		rte_atomic_load_explicit(&checks, rte_memory_order_relaxed));
+		rte_atomic64_read(&check_cycles) /
+		rte_atomic64_read(&checks));
 
 	rte_free(t[0]);
 
@@ -618,18 +614,15 @@ test_rcu_qsbr_main(void)
 {
 	uint16_t core_id;
 
-	if (RTE_EXEC_ENV_IS_WINDOWS)
-		return TEST_SKIPPED;
-
 	if (rte_lcore_count() < 3) {
 		printf("Not enough cores for rcu_qsbr_perf_autotest, expecting at least 3\n");
 		return TEST_SKIPPED;
 	}
 
-	rte_atomic_store_explicit(&updates, 0, rte_memory_order_relaxed);
-	rte_atomic_store_explicit(&update_cycles, 0, rte_memory_order_relaxed);
-	rte_atomic_store_explicit(&checks, 0, rte_memory_order_relaxed);
-	rte_atomic_store_explicit(&check_cycles, 0, rte_memory_order_relaxed);
+	rte_atomic64_init(&updates);
+	rte_atomic64_init(&update_cycles);
+	rte_atomic64_init(&checks);
+	rte_atomic64_init(&check_cycles);
 
 	num_cores = 0;
 	RTE_LCORE_FOREACH_WORKER(core_id) {
@@ -694,4 +687,4 @@ test_fail:
 	return -1;
 }
 
-REGISTER_PERF_TEST(rcu_qsbr_perf_autotest, test_rcu_qsbr_main);
+REGISTER_TEST_COMMAND(rcu_qsbr_perf_autotest, test_rcu_qsbr_main);

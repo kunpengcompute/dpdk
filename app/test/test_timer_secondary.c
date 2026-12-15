@@ -9,28 +9,16 @@
 #include <rte_lcore.h>
 #include <rte_debug.h>
 #include <rte_memzone.h>
+#include <rte_atomic.h>
 #include <rte_timer.h>
 #include <rte_cycles.h>
 #include <rte_mempool.h>
-#include <rte_pause.h>
 #include <rte_random.h>
-#include <rte_stdatomic.h>
 
 #include "test.h"
-
-#ifndef RTE_EXEC_ENV_LINUX
-int
-test_timer_secondary(void)
-{
-	printf("timer_secondary only supported on Linux, skipping test\n");
-	return TEST_SKIPPED;
-}
-#else
-
 #include "process.h"
 
-#define NUM_TIMERS_MAX		(1 << 20) /* ~1M timers */
-#define NUM_TIMERS_MIN		(1 << 14) /* 16K minimum */
+#define NUM_TIMERS		(1 << 20) /* ~1M timers */
 #define NUM_LCORES_NEEDED	3
 #define TEST_INFO_MZ_NAME	"test_timer_info_mz"
 #define MSECPERSEC		1E3
@@ -41,14 +29,13 @@ struct test_info {
 	unsigned int main_lcore;
 	unsigned int mgr_lcore;
 	unsigned int sec_lcore;
-	unsigned int num_timers;
 	uint32_t timer_data_id;
-	RTE_ATOMIC(unsigned int) expected_count;
-	RTE_ATOMIC(unsigned int) expired_count;
+	volatile int expected_count;
+	volatile int expired_count;
 	struct rte_mempool *tim_mempool;
-	struct rte_timer *expired_timers[NUM_TIMERS_MAX];
+	struct rte_timer *expired_timers[NUM_TIMERS];
 	int expired_timers_idx;
-	RTE_ATOMIC(int) exit_flag;
+	volatile int exit_flag;
 };
 
 static int
@@ -82,8 +69,7 @@ handle_expired_timer(struct rte_timer *tim)
 {
 	struct test_info *test_info = tim->arg;
 
-	rte_atomic_fetch_add_explicit(&test_info->expired_count, 1,
-				      rte_memory_order_relaxed);
+	test_info->expired_count++;
 	test_info->expired_timers[test_info->expired_timers_idx++] = tim;
 }
 
@@ -95,8 +81,7 @@ timer_manage_loop(void *arg)
 	uint64_t prev_tsc = 0, cur_tsc, diff_tsc;
 	struct test_info *test_info = arg;
 
-	while (!rte_atomic_load_explicit(&test_info->exit_flag,
-				       rte_memory_order_acquire)) {
+	while (!test_info->exit_flag) {
 		cur_tsc = rte_rdtsc();
 		diff_tsc = cur_tsc - prev_tsc;
 
@@ -140,14 +125,12 @@ test_timer_secondary(void)
 
 		mz = rte_memzone_reserve(TEST_INFO_MZ_NAME, sizeof(*test_info),
 					 SOCKET_ID_ANY, 0);
-		TEST_ASSERT_NOT_NULL(mz, "Couldn't allocate memory for "
-				     "test data");
 		test_info = mz->addr;
-
-		test_info->num_timers = test_scale_iterations(NUM_TIMERS_MAX, NUM_TIMERS_MIN);
+		TEST_ASSERT_NOT_NULL(test_info, "Couldn't allocate memory for "
+				     "test data");
 
 		test_info->tim_mempool = rte_mempool_create("test_timer_mp",
-				test_info->num_timers, sizeof(struct rte_timer), 0, 0,
+				NUM_TIMERS, sizeof(struct rte_timer), 0, 0,
 				NULL, NULL, NULL, NULL, rte_socket_id(), 0);
 
 		ret = rte_timer_data_alloc(&test_info->timer_data_id);
@@ -168,38 +151,32 @@ test_timer_secondary(void)
 		TEST_ASSERT_SUCCESS(ret, "Failed to launch timer manage loop");
 
 		ret = timer_secondary_spawn_wait(*sec_lcorep);
-		/* must set exit flag even on error case, so check ret later */
+		TEST_ASSERT_SUCCESS(ret, "Secondary process execution failed");
 
 		rte_delay_ms(2000);
-		rte_atomic_store_explicit(&test_info->exit_flag, 1,
-					  rte_memory_order_release);
 
-		TEST_ASSERT_SUCCESS(ret, "Secondary process execution failed");
+		test_info->exit_flag = 1;
 		rte_eal_wait_lcore(*mgr_lcorep);
 
 #ifdef RTE_LIBRTE_TIMER_DEBUG
 		rte_timer_alt_dump_stats(test_info->timer_data_id, stdout);
 #endif
 
-		return rte_atomic_load_explicit(&test_info->expected_count,
-					       rte_memory_order_relaxed) ==
-		       rte_atomic_load_explicit(&test_info->expired_count,
-					       rte_memory_order_relaxed) ?
+		return test_info->expected_count == test_info->expired_count ?
 			TEST_SUCCESS : TEST_FAILED;
 
 	} else if (proc_type == RTE_PROC_SECONDARY) {
 		uint64_t ticks, timeout_ms;
 		struct rte_timer *tim;
-		unsigned int i;
+		int i;
 
 		mz = rte_memzone_lookup(TEST_INFO_MZ_NAME);
-		TEST_ASSERT_NOT_NULL(mz, "Couldn't lookup memzone for "
-				     "test info");
 		test_info = mz->addr;
+		TEST_ASSERT_NOT_NULL(test_info, "Couldn't lookup memzone for "
+				     "test info");
 
-		for (i = 0; i < test_info->num_timers; i++) {
-			ret = rte_mempool_get(test_info->tim_mempool, (void **)&tim);
-			TEST_ASSERT_SUCCESS(ret, "Couldn't get timer from mempool");
+		for (i = 0; i < NUM_TIMERS; i++) {
+			rte_mempool_get(test_info->tim_mempool, (void **)&tim);
 
 			rte_timer_init(tim);
 
@@ -214,8 +191,7 @@ test_timer_secondary(void)
 			if (ret < 0)
 				return TEST_FAILED;
 
-			rte_atomic_fetch_add_explicit(&test_info->expected_count,
-						     1, rte_memory_order_relaxed);
+			test_info->expected_count++;
 
 			/* randomly leave timer running or stop it */
 			if (rte_rand() & 1)
@@ -224,8 +200,7 @@ test_timer_secondary(void)
 			ret = rte_timer_alt_stop(test_info->timer_data_id,
 						 tim);
 			if (ret == 0) {
-				rte_atomic_fetch_sub_explicit(&test_info->expected_count,
-							     1, rte_memory_order_relaxed);
+				test_info->expected_count--;
 				rte_mempool_put(test_info->tim_mempool,
 						(void *)tim);
 			}
@@ -237,7 +212,5 @@ test_timer_secondary(void)
 
 	return TEST_FAILED;
 }
-
-#endif /* !RTE_EXEC_ENV_WINDOWS */
 
 REGISTER_TEST_COMMAND(timer_secondary_autotest, test_timer_secondary);

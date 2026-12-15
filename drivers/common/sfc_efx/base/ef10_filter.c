@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: BSD-3-Clause
  *
- * Copyright(c) 2019-2021 Xilinx, Inc.
+ * Copyright(c) 2019-2020 Xilinx, Inc.
  * Copyright(c) 2007-2019 Solarflare Communications Inc.
  */
 
@@ -171,8 +171,6 @@ efx_mcdi_filter_op_add(
 	EFX_MCDI_DECLARE_BUF(payload, MC_CMD_FILTER_OP_V3_IN_LEN,
 		MC_CMD_FILTER_OP_EXT_OUT_LEN);
 	efx_filter_match_flags_t match_flags;
-	efx_port_t *epp = &(enp->en_port);
-	uint32_t port_id;
 	efx_rc_t rc;
 
 	req.emr_cmd = MC_CMD_FILTER_OP;
@@ -182,11 +180,10 @@ efx_mcdi_filter_op_add(
 	req.emr_out_length = MC_CMD_FILTER_OP_EXT_OUT_LEN;
 
 	/*
-	 * Remove EFX match flags that do not correspond
+	 * Remove match flag for encapsulated filters that does not correspond
 	 * to the MCDI match flags
 	 */
 	match_flags = spec->efs_match_flags & ~EFX_FILTER_MATCH_ENCAP_TYPE;
-	match_flags &= ~EFX_FILTER_MATCH_MPORT;
 
 	switch (filter_op) {
 	case MC_CMD_FILTER_OP_IN_OP_REPLACE:
@@ -205,12 +202,7 @@ efx_mcdi_filter_op_add(
 		goto fail1;
 	}
 
-	if (spec->efs_match_flags & EFX_FILTER_MATCH_MPORT)
-		port_id = spec->efs_ingress_mport;
-	else
-		port_id = enp->en_vport_id;
-
-	MCDI_IN_SET_DWORD(req, FILTER_OP_EXT_IN_PORT_ID, port_id);
+	MCDI_IN_SET_DWORD(req, FILTER_OP_EXT_IN_PORT_ID, enp->en_vport_id);
 	MCDI_IN_SET_DWORD(req, FILTER_OP_EXT_IN_MATCH_FIELDS,
 	    match_flags);
 	if (spec->efs_dmaq_id == EFX_FILTER_SPEC_RX_DMAQ_ID_DROP) {
@@ -330,18 +322,13 @@ efx_mcdi_filter_op_add(
 		goto fail3;
 	}
 	if (spec->efs_flags & EFX_FILTER_FLAG_ACTION_MARK) {
-		MCDI_IN_SET_DWORD_FIELD(req, FILTER_OP_V3_IN_MATCH_ACTION_FLAGS,
-		    FILTER_OP_V3_IN_MATCH_SET_MARK, 1);
+		MCDI_IN_SET_DWORD(req, FILTER_OP_V3_IN_MATCH_ACTION,
+		    MC_CMD_FILTER_OP_V3_IN_MATCH_ACTION_MARK);
 		MCDI_IN_SET_DWORD(req, FILTER_OP_V3_IN_MATCH_MARK_VALUE,
 		    spec->efs_mark);
 	} else if (spec->efs_flags & EFX_FILTER_FLAG_ACTION_FLAG) {
-		MCDI_IN_SET_DWORD_FIELD(req, FILTER_OP_V3_IN_MATCH_ACTION_FLAGS,
-		    FILTER_OP_V3_IN_MATCH_SET_FLAG, 1);
-	}
-
-	if (epp->ep_vlan_strip) {
-		MCDI_IN_SET_DWORD_FIELD(req, FILTER_OP_V3_IN_MATCH_ACTION_FLAGS,
-		    FILTER_OP_V3_IN_MATCH_STRIP_VLAN, 1);
+		MCDI_IN_SET_DWORD(req, FILTER_OP_V3_IN_MATCH_ACTION,
+		    MC_CMD_FILTER_OP_V3_IN_MATCH_ACTION_FLAG);
 	}
 
 	efx_mcdi_execute(enp, &req);
@@ -1238,25 +1225,20 @@ efx_mcdi_get_parser_disp_info(
 		goto fail1;
 	}
 
-	if (req.emr_out_length_used < MC_CMD_GET_PARSER_DISP_INFO_OUT_LENMIN) {
-		rc = EMSGSIZE;
-		goto fail2;
-	}
-
 	matches_count = MCDI_OUT_DWORD(req,
 	    GET_PARSER_DISP_INFO_OUT_NUM_SUPPORTED_MATCHES);
 
 	if (req.emr_out_length_used <
 	    MC_CMD_GET_PARSER_DISP_INFO_OUT_LEN(matches_count)) {
 		rc = EMSGSIZE;
-		goto fail3;
+		goto fail2;
 	}
 
 	*list_lengthp = matches_count;
 
 	if (buffer_length < matches_count) {
 		rc = ENOSPC;
-		goto fail4;
+		goto fail3;
 	}
 
 	/*
@@ -1276,8 +1258,6 @@ efx_mcdi_get_parser_disp_info(
 
 	return (0);
 
-fail4:
-	EFSYS_PROBE(fail4);
 fail3:
 	EFSYS_PROBE(fail3);
 fail2:
@@ -2117,26 +2097,6 @@ fail1:
 	}
 
 	return (rc);
-}
-
-	__checkReturn	efx_rc_t
-ef10_filter_get_count(
-	__in	efx_nic_t *enp,
-	__out	uint32_t *countp)
-{
-	ef10_filter_table_t *table = enp->en_filter.ef_ef10_filter_table;
-	uint32_t filter_count;
-
-	EFSYS_ASSERT(EFX_FAMILY_IS_EF100(enp) || EFX_FAMILY_IS_EF10(enp));
-	EFSYS_ASSERT(countp != NULL);
-
-	filter_count = table->eft_unicst_filter_count +
-			table->eft_mulcst_filter_count +
-			table->eft_encap_filter_count;
-
-	*countp = filter_count;
-
-	return (0);
 }
 
 		void

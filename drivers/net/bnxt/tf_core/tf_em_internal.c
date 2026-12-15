@@ -1,5 +1,5 @@
 /* SPDX-License-Identifier: BSD-3-Clause
- * Copyright(c) 2019-2024 Broadcom
+ * Copyright(c) 2019-2020 Broadcom
  * All rights reserved.
  */
 
@@ -7,6 +7,7 @@
 #include <rte_common.h>
 #include <rte_errno.h>
 #include <rte_log.h>
+
 #include "tf_core.h"
 #include "tf_util.h"
 #include "tf_common.h"
@@ -17,12 +18,129 @@
 
 #include "bnxt.h"
 
+/**
+ * EM DBs.
+ */
+static void *em_db[TF_DIR_MAX];
+
 #define TF_EM_DB_EM_REC 0
+
+/**
+ * Init flag, set on bind and cleared on unbind
+ */
+static uint8_t init;
+
 
 /**
  * EM Pool
  */
-#include "dpool.h"
+static struct stack em_pool[TF_DIR_MAX];
+
+/**
+ * Create EM Tbl pool of memory indexes.
+ *
+ * [in] dir
+ *   direction
+ * [in] num_entries
+ *   number of entries to write
+ * [in] start
+ *   starting offset
+ *
+ * Return:
+ *  0       - Success, entry allocated - no search support
+ *  -ENOMEM -EINVAL -EOPNOTSUPP
+ *          - Failure, entry not allocated, out of resources
+ */
+static int
+tf_create_em_pool(enum tf_dir dir,
+		  uint32_t num_entries,
+		  uint32_t start)
+{
+	struct tfp_calloc_parms parms;
+	uint32_t i, j;
+	int rc = 0;
+	struct stack *pool = &em_pool[dir];
+
+	/* Assumes that num_entries has been checked before we get here */
+	parms.nitems = num_entries / TF_SESSION_EM_ENTRY_SIZE;
+	parms.size = sizeof(uint32_t);
+	parms.alignment = 0;
+
+	rc = tfp_calloc(&parms);
+
+	if (rc) {
+		TFP_DRV_LOG(ERR,
+			    "%s, EM pool allocation failure %s\n",
+			    tf_dir_2_str(dir),
+			    strerror(-rc));
+		return rc;
+	}
+
+	/* Create empty stack
+	 */
+	rc = stack_init(num_entries / TF_SESSION_EM_ENTRY_SIZE,
+			(uint32_t *)parms.mem_va,
+			pool);
+
+	if (rc) {
+		TFP_DRV_LOG(ERR,
+			    "%s, EM pool stack init failure %s\n",
+			    tf_dir_2_str(dir),
+			    strerror(-rc));
+		goto cleanup;
+	}
+
+	/* Fill pool with indexes
+	 */
+	j = start + num_entries - TF_SESSION_EM_ENTRY_SIZE;
+
+	for (i = 0; i < (num_entries / TF_SESSION_EM_ENTRY_SIZE); i++) {
+		rc = stack_push(pool, j);
+		if (rc) {
+			TFP_DRV_LOG(ERR,
+				    "%s, EM pool stack push failure %s\n",
+				    tf_dir_2_str(dir),
+				    strerror(-rc));
+			goto cleanup;
+		}
+
+		j -= TF_SESSION_EM_ENTRY_SIZE;
+	}
+
+	if (!stack_is_full(pool)) {
+		rc = -EINVAL;
+		TFP_DRV_LOG(ERR,
+			    "%s, EM pool stack failure %s\n",
+			    tf_dir_2_str(dir),
+			    strerror(-rc));
+		goto cleanup;
+	}
+
+	return 0;
+cleanup:
+	tfp_free((void *)parms.mem_va);
+	return rc;
+}
+
+/**
+ * Create EM Tbl pool of memory indexes.
+ *
+ * [in] dir
+ *   direction
+ *
+ * Return:
+ */
+static void
+tf_free_em_pool(enum tf_dir dir)
+{
+	struct stack *pool = &em_pool[dir];
+	uint32_t *ptr;
+
+	ptr = stack_items(pool);
+
+	if (ptr != NULL)
+		tfp_free(ptr);
+}
 
 /**
  * Insert EM internal entry API
@@ -39,27 +157,16 @@ tf_em_insert_int_entry(struct tf *tfp,
 	uint16_t rptr_index = 0;
 	uint8_t rptr_entry = 0;
 	uint8_t num_of_entries = 0;
-	struct tf_session *tfs;
-	struct dpool *pool;
+	struct stack *pool = &em_pool[parms->dir];
 	uint32_t index;
 
-	/* Retrieve the session information */
-	rc = tf_session_get_session(tfp, &tfs);
-	if (rc) {
-		TFP_DRV_LOG(ERR,
-			    "%s: Failed to lookup session, rc:%s\n",
-			    tf_dir_2_str(parms->dir),
-			    strerror(-rc));
-		return rc;
-	}
+	rc = stack_pop(pool, &index);
 
-	pool = (struct dpool *)tfs->em_pool[parms->dir];
-	index = dpool_alloc(pool, TF_SESSION_EM_ENTRY_SIZE, 0);
-	if (index == DP_INVALID_INDEX) {
-		PMD_DRV_LOG_LINE(ERR,
-			    "%s, EM entry index allocation failed",
+	if (rc) {
+		PMD_DRV_LOG(ERR,
+			    "%s, EM entry index allocation failed\n",
 			    tf_dir_2_str(parms->dir));
-		return -1;
+		return rc;
 	}
 
 	rptr_index = index;
@@ -70,9 +177,18 @@ tf_em_insert_int_entry(struct tf *tfp,
 					     &num_of_entries);
 	if (rc) {
 		/* Free the allocated index before returning */
-		dpool_free(pool, index);
+		stack_push(pool, index);
 		return -1;
 	}
+
+	PMD_DRV_LOG
+		  (DEBUG,
+		   "%s, Internal entry @ Index:%d rptr_index:0x%x rptr_entry:0x%x num_of_entries:%d\n",
+		   tf_dir_2_str(parms->dir),
+		   index,
+		   rptr_index,
+		   rptr_entry,
+		   num_of_entries);
 
 	TF_SET_GFID(gfid,
 		    ((rptr_index << TF_EM_INTERNAL_INDEX_SHIFT) |
@@ -87,12 +203,13 @@ tf_em_insert_int_entry(struct tf *tfp,
 	TF_SET_FIELDS_IN_FLOW_HANDLE(parms->flow_handle,
 				     (uint32_t)num_of_entries,
 				     0,
-				     TF_FLAGS_FLOW_HANDLE_INTERNAL,
+				     0,
 				     rptr_index,
 				     rptr_entry,
 				     0);
 	return 0;
 }
+
 
 /** Delete EM internal entry API
  *
@@ -105,72 +222,13 @@ tf_em_delete_int_entry(struct tf *tfp,
 		       struct tf_delete_em_entry_parms *parms)
 {
 	int rc = 0;
-	struct tf_session *tfs;
-	struct dpool *pool;
-	/* Retrieve the session information */
-	rc = tf_session_get_session(tfp, &tfs);
-	if (rc) {
-		TFP_DRV_LOG(ERR,
-			    "%s: Failed to lookup session, rc:%s\n",
-			    tf_dir_2_str(parms->dir),
-			    strerror(-rc));
-		return rc;
-	}
+	struct stack *pool = &em_pool[parms->dir];
 
 	rc = tf_msg_delete_em_entry(tfp, parms);
 
 	/* Return resource to pool */
-	if (rc == 0) {
-		pool = (struct dpool *)tfs->em_pool[parms->dir];
-		dpool_free(pool, parms->index);
-	}
-
-	return rc;
-}
-
-static int
-tf_em_move_callback(void *user_data,
-		    uint64_t entry_data,
-		    uint32_t new_index)
-{
-	int rc;
-	struct tf *tfp = (struct tf *)user_data;
-	struct tf_move_em_entry_parms parms;
-	struct tf_dev_info     *dev;
-	struct tf_session      *tfs;
-
-	memset(&parms, 0, sizeof(parms));
-
-	parms.tbl_scope_id = 0;
-	parms.flow_handle  = entry_data;
-	parms.new_index    = new_index;
-	TF_GET_DIR_FROM_FLOW_ID(entry_data, parms.dir);
-	parms.mem          = TF_MEM_INTERNAL;
-
-	/* Retrieve the session information */
-	rc = tf_session_get_session(tfp, &tfs);
-	if (rc) {
-		TFP_DRV_LOG(ERR,
-			    "%s: Failed to lookup session, rc:%s\n",
-			    tf_dir_2_str(parms.dir),
-			    strerror(-rc));
-		return rc;
-	}
-
-	/* Retrieve the device information */
-	rc = tf_session_get_device(tfs, &dev);
-	if (rc) {
-		TFP_DRV_LOG(ERR,
-			    "%s: Failed to lookup device, rc:%s\n",
-			    tf_dir_2_str(parms.dir),
-			    strerror(-rc));
-		return rc;
-	}
-
-	if (dev->ops->tf_dev_move_int_em_entry != NULL)
-		rc = dev->ops->tf_dev_move_int_em_entry(tfp, &parms);
-	else
-		rc = -EOPNOTSUPP;
+	if (rc == 0)
+		stack_push(pool, parms->index);
 
 	return rc;
 }
@@ -180,38 +238,21 @@ tf_em_int_bind(struct tf *tfp,
 	       struct tf_em_cfg_parms *parms)
 {
 	int rc;
-	int db_rc[TF_DIR_MAX] = { 0 };
 	int i;
 	struct tf_rm_create_db_parms db_cfg = { 0 };
+	uint8_t db_exists = 0;
 	struct tf_rm_get_alloc_info_parms iparms;
 	struct tf_rm_alloc_info info;
-	struct em_rm_db *em_db;
-	struct tfp_calloc_parms cparms;
-	struct tf_session *tfs;
 
 	TF_CHECK_PARMS2(tfp, parms);
 
-	/* Retrieve the session information */
-	rc = tf_session_get_session_internal(tfp, &tfs);
-	if (rc)
-		return rc;
-
-	memset(&db_cfg, 0, sizeof(db_cfg));
-	cparms.nitems = 1;
-	cparms.size = sizeof(struct em_rm_db);
-	cparms.alignment = 0;
-	if (tfp_calloc(&cparms) != 0) {
-		TFP_DRV_LOG(ERR, "em_rm_db alloc error %s\n",
-			    strerror(ENOMEM));
-		return -ENOMEM;
+	if (init) {
+		TFP_DRV_LOG(ERR,
+			    "EM Int DB already initialized\n");
+		return -EINVAL;
 	}
 
-	em_db = cparms.mem_va;
-	for (i = 0; i < TF_DIR_MAX; i++)
-		em_db->em_db[i] = NULL;
-	tf_session_set_db(tfp, TF_MODULE_TYPE_EM, em_db);
-
-	db_cfg.module = TF_MODULE_TYPE_EM;
+	db_cfg.type = TF_DEVICE_MODULE_TYPE_EM;
 	db_cfg.num_elements = parms->num_elements;
 	db_cfg.cfg = parms->cfg;
 
@@ -237,78 +278,42 @@ tf_em_int_bind(struct tf *tfp,
 			return rc;
 		}
 
-		db_cfg.rm_db = (void *)&em_db->em_db[i];
-		if (tf_session_is_shared_session(tfs) &&
-			(!tf_session_is_shared_session_creator(tfs)))
-			db_rc[i] = tf_rm_create_db_no_reservation(tfp, &db_cfg);
-		else
-			db_rc[i] = tf_rm_create_db(tfp, &db_cfg);
-	}
-
-	/* No db created */
-	if (db_rc[TF_DIR_RX] && db_rc[TF_DIR_TX]) {
-		TFP_DRV_LOG(ERR, "EM Int DB creation failed\n");
-		return db_rc[TF_DIR_RX];
-	}
-
-	if (!tf_session_is_shared_session(tfs)) {
-		for (i = 0; i < TF_DIR_MAX; i++) {
-			iparms.rm_db = em_db->em_db[i];
-			iparms.subtype = TF_EM_DB_EM_REC;
-			iparms.info = &info;
-
-			rc = tf_rm_get_info(&iparms);
-			if (rc) {
-				TFP_DRV_LOG(ERR,
-					    "%s: EM DB get info failed\n",
-					    tf_dir_2_str(i));
-				return rc;
-			}
-
-			/*
-			 * Allocate stack pool
-			 */
-			cparms.nitems = 1;
-			cparms.size = sizeof(struct dpool);
-			cparms.alignment = 0;
-
-			rc = tfp_calloc(&cparms);
-
-			if (rc) {
-				TFP_DRV_LOG(ERR,
-					 "%s, EM stack allocation failure %s\n",
-					 tf_dir_2_str(i),
-					 strerror(-rc));
-				return rc;
-			}
-
-			tfs->em_pool[i] = (struct dpool *)cparms.mem_va;
-
-			rc = dpool_init(tfs->em_pool[i],
-					iparms.info->entry.start,
-					iparms.info->entry.stride,
-					7,
-					(void *)tfp,
-					tf_em_move_callback);
-			/* Logging handled in tf_create_em_pool */
-			if (rc)
-				return rc;
-
-#ifdef TF_FLOW_SCALE_QUERY
-			/* Initialize the usage state buffer for EM */
-			tf_em_usage_init(tfp,
-					 i,
-					 iparms.info->entry.stride);
-#endif /* TF_FLOW_SCALE_QUERY */
-		}
-
+		db_cfg.rm_db = &em_db[i];
+		rc = tf_rm_create_db(tfp, &db_cfg);
 		if (rc) {
 			TFP_DRV_LOG(ERR,
-				    "%s: EM pool init failed\n",
+				    "%s: EM Int DB creation failed\n",
+				    tf_dir_2_str(i));
+
+			return rc;
+		}
+		db_exists = 1;
+	}
+
+	if (db_exists)
+		init = 1;
+
+	for (i = 0; i < TF_DIR_MAX; i++) {
+		iparms.rm_db = em_db[i];
+		iparms.db_index = TF_EM_DB_EM_REC;
+		iparms.info = &info;
+
+		rc = tf_rm_get_info(&iparms);
+		if (rc) {
+			TFP_DRV_LOG(ERR,
+				    "%s: EM DB get info failed\n",
 				    tf_dir_2_str(i));
 			return rc;
 		}
+
+		rc = tf_create_em_pool(i,
+				       iparms.info->entry.stride,
+				       iparms.info->entry.start);
+		/* Logging handled in tf_create_em_pool */
+		if (rc)
+			return rc;
 	}
+
 
 	return 0;
 }
@@ -319,80 +324,32 @@ tf_em_int_unbind(struct tf *tfp)
 	int rc;
 	int i;
 	struct tf_rm_free_db_parms fparms = { 0 };
-	struct em_rm_db *em_db;
-	void *em_db_ptr = NULL;
-	struct tf_session *tfs;
 
 	TF_CHECK_PARMS1(tfp);
 
-	/* Retrieve the session information */
-	rc = tf_session_get_session_internal(tfp, &tfs);
-	if (rc)
-		return rc;
-
-	if (!tf_session_is_shared_session(tfs)) {
-		for (i = 0; i < TF_DIR_MAX; i++) {
-			if (tfs->em_pool[i] == NULL)
-				continue;
-			dpool_free_all(tfs->em_pool[i]);
-		}
-	}
-
-	rc = tf_session_get_db(tfp, TF_MODULE_TYPE_EM, &em_db_ptr);
-	if (rc)
+	/* Bail if nothing has been initialized */
+	if (!init) {
+		TFP_DRV_LOG(INFO,
+			    "No EM Int DBs created\n");
 		return 0;
+	}
 
-	em_db = (struct em_rm_db *)em_db_ptr;
+	for (i = 0; i < TF_DIR_MAX; i++)
+		tf_free_em_pool(i);
+
 	for (i = 0; i < TF_DIR_MAX; i++) {
-		if (em_db->em_db[i] == NULL)
-			continue;
 		fparms.dir = i;
-		fparms.rm_db = em_db->em_db[i];
-		rc = tf_rm_free_db(tfp, &fparms);
-		if (rc)
-			return rc;
+		fparms.rm_db = em_db[i];
+		if (em_db[i] != NULL) {
+			rc = tf_rm_free_db(tfp, &fparms);
+			if (rc)
+				return rc;
+		}
 
-		em_db->em_db[i] = NULL;
+		em_db[i] = NULL;
 	}
 
-	return 0;
-}
-
-int
-tf_em_get_resc_info(struct tf *tfp,
-		    struct tf_em_resource_info *em)
-{
-	int rc;
-	int d;
-	struct tf_resource_info *dinfo;
-	struct tf_rm_get_alloc_info_parms ainfo;
-	void *em_db_ptr = NULL;
-	struct em_rm_db *em_db;
-
-	TF_CHECK_PARMS2(tfp, em);
-
-	rc = tf_session_get_db(tfp, TF_MODULE_TYPE_EM, &em_db_ptr);
-	if (rc == -ENOMEM)
-		return 0;  /* db does not exist */
-	else if (rc)
-		return rc; /* db error */
-
-	em_db = (struct em_rm_db *)em_db_ptr;
-
-	/* check if reserved resource for EM is multiple of num_slices */
-	for (d = 0; d < TF_DIR_MAX; d++) {
-		ainfo.rm_db = em_db->em_db[d];
-		dinfo = em[d].info;
-
-		if (!ainfo.rm_db)
-			continue;
-
-		ainfo.info = (struct tf_rm_alloc_info *)dinfo;
-		ainfo.subtype = 0;
-		rc = tf_rm_get_all_info(&ainfo, TF_EM_TBL_TYPE_MAX);
-		if (rc && rc != -ENOTSUP)
-			return rc;
-	}
+	init = 0;
 
 	return 0;
 }

@@ -3,7 +3,6 @@
  */
 
 #include <stdio.h>
-#include <stdlib.h>
 #include <inttypes.h>
 #include <math.h>
 
@@ -26,7 +25,6 @@
 
 #define MAX_QUEUES RTE_MAX_LCORE
 #define TEST_REPETITIONS 100
-#define TIME_OUT_POLL 1e9
 #define WAIT_OFFLOAD_US 1000
 
 #ifdef RTE_BASEBAND_FPGA_LTE_FEC
@@ -52,10 +50,11 @@
 #define DL_5G_BANDWIDTH 3
 #define UL_5G_LOAD_BALANCE 128
 #define DL_5G_LOAD_BALANCE 128
+#define FLR_5G_TIMEOUT 610
 #endif
 
-#ifdef RTE_BASEBAND_ACC
-#include <rte_acc_cfg.h>
+#ifdef RTE_BASEBAND_ACC100
+#include <rte_acc100_cfg.h>
 #define ACC100PF_DRIVER_NAME   ("intel_acc100_pf")
 #define ACC100VF_DRIVER_NAME   ("intel_acc100_vf")
 #define ACC100_QMGR_NUM_AQS 16
@@ -64,14 +63,6 @@
 #define ACC100_QMGR_INVALID_IDX -1
 #define ACC100_QMGR_RR 1
 #define ACC100_QOS_GBR 0
-#define VRBPF_DRIVER_NAME   ("intel_vran_boost_pf")
-#define VRBVF_DRIVER_NAME   ("intel_vran_boost_vf")
-#define VRB_QMGR_NUM_AQS 16
-#define VRB_QMGR_NUM_QGS 2
-#define VRB_QMGR_AQ_DEPTH 5
-#define VRB_QMGR_INVALID_IDX -1
-#define VRB_QMGR_RR 1
-#define VRB_QOS_GBR 0
 #endif
 
 #define OPS_CACHE_SIZE 256U
@@ -79,12 +70,13 @@
 
 #define SYNC_WAIT 0
 #define SYNC_START 1
+#define INVALID_OPAQUE -1
 
 #define INVALID_QUEUE_ID -1
 /* Increment for next code block in external HARQ memory */
 #define HARQ_INCR 32768
 /* Headroom for filler LLRs insertion in HARQ buffer */
-#define FILLER_HEADROOM 2048
+#define FILLER_HEADROOM 1024
 /* Constants from K0 computation from 3GPP 38.212 Table 5.4.2.1-2 */
 #define N_ZC_1 66 /* N = 66 Zc for BG 1 */
 #define N_ZC_2 50 /* N = 50 Zc for BG 2 */
@@ -94,10 +86,7 @@
 #define K0_2_2 25 /* K0 fraction numerator for rv 2 and BG 2 */
 #define K0_3_1 56 /* K0 fraction numerator for rv 3 and BG 1 */
 #define K0_3_2 43 /* K0 fraction numerator for rv 3 and BG 2 */
-#define NUM_SC_PER_RB (12) /* Number of subcarriers in a RB in 3GPP. */
-#define BITS_PER_LLR  (8)  /* Number of bits in a LLR. */
 
-#define HARQ_MEM_TOLERANCE 256
 static struct test_bbdev_vector test_vector;
 
 /* Switch between PMD and Interrupt for throughput TC */
@@ -108,10 +97,6 @@ static int ldpc_llr_decimals;
 static int ldpc_llr_size;
 /* Keep track of the LDPC decoder device capability flag */
 static uint32_t ldpc_cap_flags;
-/* FFT window width predefined on device and on vector. */
-static int fft_window_width_dev;
-
-bool dump_ops = true;
 
 /* Represents tested active devices */
 static struct active_device {
@@ -144,13 +129,11 @@ struct test_op_params {
 	struct rte_mempool *mp;
 	struct rte_bbdev_dec_op *ref_dec_op;
 	struct rte_bbdev_enc_op *ref_enc_op;
-	struct rte_bbdev_fft_op *ref_fft_op;
-	struct rte_bbdev_mldts_op *ref_mldts_op;
 	uint16_t burst_sz;
 	uint16_t num_to_process;
 	uint16_t num_lcores;
 	int vector_mask;
-	RTE_ATOMIC(uint16_t) sync;
+	rte_atomic16_t sync;
 	struct test_buffers q_bufs[RTE_MAX_NUMA_NODES][MAX_QUEUES];
 };
 
@@ -165,16 +148,15 @@ struct thread_params {
 	uint8_t iter_count;
 	double iter_average;
 	double bler;
-	RTE_ATOMIC(uint16_t) nb_dequeued;
-	RTE_ATOMIC(int16_t) processing_status;
-	RTE_ATOMIC(uint16_t) burst_sz;
+	rte_atomic16_t nb_dequeued;
+	rte_atomic16_t processing_status;
+	rte_atomic16_t burst_sz;
 	struct test_op_params *op_params;
 	struct rte_bbdev_dec_op *dec_ops[MAX_BURST];
 	struct rte_bbdev_enc_op *enc_ops[MAX_BURST];
-	struct rte_bbdev_fft_op *fft_ops[MAX_BURST];
-	struct rte_bbdev_mldts_op *mldts_ops[MAX_BURST];
 };
 
+#ifdef RTE_BBDEV_OFFLOAD_COST
 /* Stores time statistics */
 struct test_time_stats {
 	/* Stores software enqueue total working time */
@@ -196,18 +178,10 @@ struct test_time_stats {
 	/* Stores maximum value of dequeue working time */
 	uint64_t deq_max_time;
 };
+#endif
 
 typedef int (test_case_function)(struct active_device *ad,
 		struct test_op_params *op_params);
-
-/* Get device status before timeout exit */
-static inline void
-timeout_exit(uint8_t dev_id)
-{
-	struct rte_bbdev_info info;
-	rte_bbdev_info_get(dev_id, &info);
-	printf("Device Status %s\n", rte_bbdev_device_status_str(info.drv.device_status));
-}
 
 static inline void
 mbuf_reset(struct rte_mbuf *m)
@@ -253,45 +227,6 @@ clear_soft_out_cap(uint32_t *op_flags)
 	*op_flags &= ~RTE_BBDEV_TURBO_NEG_LLR_1_BIT_SOFT_OUT;
 }
 
-/* This API is to convert all the test vector op data entries
- * to big endian format. It is used when the device supports
- * the input in the big endian format.
- */
-static inline void
-convert_op_data_to_be(void)
-{
-	struct op_data_entries *op;
-	enum op_data_type type;
-	uint8_t nb_segs, *rem_data, temp;
-	uint32_t *data, len;
-	int complete, rem, i, j;
-
-	for (type = DATA_INPUT; type < DATA_NUM_TYPES; ++type) {
-		nb_segs = test_vector.entries[type].nb_segments;
-		op = &test_vector.entries[type];
-
-		/* Invert byte endianness for all the segments */
-		for (i = 0; i < nb_segs; ++i) {
-			len = op->segments[i].length;
-			data = op->segments[i].addr;
-
-			/* Swap complete u32 bytes */
-			complete = len / 4;
-			for (j = 0; j < complete; j++)
-				data[j] = rte_bswap32(data[j]);
-
-			/* Swap any remaining bytes */
-			rem = len % 4;
-			rem_data = (uint8_t *)&data[j];
-			for (j = 0; j < rem/2; j++) {
-				temp = rem_data[j];
-				rem_data[j] = rem_data[rem - j - 1];
-				rem_data[rem - j - 1] = temp;
-			}
-		}
-	}
-}
-
 static int
 check_dev_cap(const struct rte_bbdev_info *dev_info)
 {
@@ -299,7 +234,6 @@ check_dev_cap(const struct rte_bbdev_info *dev_info)
 	unsigned int nb_inputs, nb_soft_outputs, nb_hard_outputs,
 		nb_harq_inputs, nb_harq_outputs;
 	const struct rte_bbdev_op_cap *op_cap = dev_info->drv.capabilities;
-	uint8_t dev_data_endianness = dev_info->drv.data_endianness;
 
 	nb_inputs = test_vector.entries[DATA_INPUT].nb_segments;
 	nb_soft_outputs = test_vector.entries[DATA_SOFT_OUTPUT].nb_segments;
@@ -310,9 +244,6 @@ check_dev_cap(const struct rte_bbdev_info *dev_info)
 	for (i = 0; op_cap->type != RTE_BBDEV_OP_NONE; ++i, ++op_cap) {
 		if (op_cap->type != test_vector.op_type)
 			continue;
-
-		if (dev_data_endianness == RTE_BIG_ENDIAN)
-			convert_op_data_to_be();
 
 		if (op_cap->type == RTE_BBDEV_OP_TURBO_DEC) {
 			const struct rte_bbdev_op_cap_turbo_dec *cap =
@@ -441,14 +372,14 @@ check_dev_cap(const struct rte_bbdev_info *dev_info)
 			if (nb_harq_inputs > cap->num_buffers_hard_out) {
 				printf(
 					"Too many HARQ inputs defined: %u, max: %u\n",
-					nb_harq_inputs,
+					nb_hard_outputs,
 					cap->num_buffers_hard_out);
 				return TEST_FAILED;
 			}
 			if (nb_harq_outputs > cap->num_buffers_hard_out) {
 				printf(
 					"Too many HARQ outputs defined: %u, max: %u\n",
-					nb_harq_outputs,
+					nb_hard_outputs,
 					cap->num_buffers_hard_out);
 				return TEST_FAILED;
 			}
@@ -464,31 +395,6 @@ check_dev_cap(const struct rte_bbdev_info *dev_info)
 				RTE_BBDEV_LDPC_INTERNAL_HARQ_MEMORY_LOOPBACK
 					))) {
 				printf("Skip loop-back with interrupt\n");
-				return TEST_FAILED;
-			}
-			return TEST_SUCCESS;
-		} else if (op_cap->type == RTE_BBDEV_OP_FFT) {
-			const struct rte_bbdev_op_cap_fft *cap = &op_cap->cap.fft;
-
-			if (!flags_match(test_vector.fft.op_flags, cap->capability_flags)) {
-				printf("Flag Mismatch\n");
-				return TEST_FAILED;
-			}
-			if (nb_inputs > cap->num_buffers_src) {
-				printf("Too many inputs defined: %u, max: %u\n",
-					nb_inputs, cap->num_buffers_src);
-				return TEST_FAILED;
-			}
-			return TEST_SUCCESS;
-		} else if (op_cap->type == RTE_BBDEV_OP_MLDTS) {
-			const struct rte_bbdev_op_cap_mld *cap = &op_cap->cap.mld;
-			if (!flags_match(test_vector.mldts.op_flags, cap->capability_flags)) {
-				printf("Flag Mismatch\n");
-				return TEST_FAILED;
-			}
-			if (nb_inputs > cap->num_buffers_src) {
-				printf("Too many inputs defined: %u, max: %u\n",
-					nb_inputs, cap->num_buffers_src);
 				return TEST_FAILED;
 			}
 			return TEST_SUCCESS;
@@ -741,14 +647,17 @@ add_bbdev_dev(uint8_t dev_id, struct rte_bbdev_info *info,
 			conf.vf_dl_queues_number[i] = VF_DL_5G_QUEUE_VALUE;
 		}
 
-		/* UL bandwidth. Needed only for Vista Creek 5GNR schedule algorithm */
+		/* UL bandwidth. Needed for schedule algorithm */
 		conf.ul_bandwidth = UL_5G_BANDWIDTH;
-		/* DL bandwidth. Needed only for Vista Creek 5GNR schedule algorithm  */
+		/* DL bandwidth */
 		conf.dl_bandwidth = DL_5G_BANDWIDTH;
 
 		/* UL & DL load Balance Factor to 64 */
 		conf.ul_load_balance = UL_5G_LOAD_BALANCE;
 		conf.dl_load_balance = DL_5G_LOAD_BALANCE;
+
+		/**< FLR timeout value */
+		conf.flr_time_out = FLR_5G_TIMEOUT;
 
 		/* setup FPGA PF with configuration information */
 		ret = rte_fpga_5gnr_fec_configure(info->dev_name, &conf);
@@ -757,21 +666,21 @@ add_bbdev_dev(uint8_t dev_id, struct rte_bbdev_info *info,
 				info->dev_name);
 	}
 #endif
-#ifdef RTE_BASEBAND_ACC
+#ifdef RTE_BASEBAND_ACC100
 	if ((get_init_device() == true) &&
-			(!strcmp(info->drv.driver_name, ACC100PF_DRIVER_NAME))) {
-		struct rte_acc_conf conf;
+		(!strcmp(info->drv.driver_name, ACC100PF_DRIVER_NAME))) {
+		struct rte_acc100_conf conf;
 		unsigned int i;
 
-		printf("Configure ACC100 FEC device %s with default values\n",
+		printf("Configure ACC100 FEC Driver %s with default values\n",
 				info->drv.driver_name);
 
 		/* clear default configuration before initialization */
-		memset(&conf, 0, sizeof(struct rte_acc_conf));
+		memset(&conf, 0, sizeof(struct rte_acc100_conf));
 
 		/* Always set in PF mode for built-in configuration */
 		conf.pf_mode_en = true;
-		for (i = 0; i < RTE_ACC_NUM_VFS; ++i) {
+		for (i = 0; i < RTE_ACC100_NUM_VFS; ++i) {
 			conf.arb_dl_4g[i].gbr_threshold1 = ACC100_QOS_GBR;
 			conf.arb_dl_4g[i].gbr_threshold1 = ACC100_QOS_GBR;
 			conf.arb_dl_4g[i].round_robin_weight = ACC100_QMGR_RR;
@@ -808,92 +717,14 @@ add_bbdev_dev(uint8_t dev_id, struct rte_bbdev_info *info,
 		conf.q_dl_5g.aq_depth_log2 = ACC100_QMGR_AQ_DEPTH;
 
 		/* setup PF with configuration information */
-		ret = rte_acc_configure(info->dev_name, &conf);
+		ret = rte_acc100_configure(info->dev_name, &conf);
 		TEST_ASSERT_SUCCESS(ret,
 				"Failed to configure ACC100 PF for bbdev %s",
-				info->dev_name);
-	}
-	if ((get_init_device() == true) &&
-		(!strcmp(info->drv.driver_name, VRBPF_DRIVER_NAME))) {
-		struct rte_acc_conf conf;
-		unsigned int i;
-
-		printf("Configure Driver %s with default values\n",
-				info->drv.driver_name);
-
-		/* clear default configuration before initialization */
-		memset(&conf, 0, sizeof(struct rte_acc_conf));
-
-		/* Always set in PF mode for built-in configuration */
-		conf.pf_mode_en = true;
-		for (i = 0; i < RTE_ACC_NUM_VFS; ++i) {
-			conf.arb_dl_4g[i].gbr_threshold1 = VRB_QOS_GBR;
-			conf.arb_dl_4g[i].gbr_threshold1 = VRB_QOS_GBR;
-			conf.arb_dl_4g[i].round_robin_weight = VRB_QMGR_RR;
-			conf.arb_ul_4g[i].gbr_threshold1 = VRB_QOS_GBR;
-			conf.arb_ul_4g[i].gbr_threshold1 = VRB_QOS_GBR;
-			conf.arb_ul_4g[i].round_robin_weight = VRB_QMGR_RR;
-			conf.arb_dl_5g[i].gbr_threshold1 = VRB_QOS_GBR;
-			conf.arb_dl_5g[i].gbr_threshold1 = VRB_QOS_GBR;
-			conf.arb_dl_5g[i].round_robin_weight = VRB_QMGR_RR;
-			conf.arb_ul_5g[i].gbr_threshold1 = VRB_QOS_GBR;
-			conf.arb_ul_5g[i].gbr_threshold1 = VRB_QOS_GBR;
-			conf.arb_ul_5g[i].round_robin_weight = VRB_QMGR_RR;
-			conf.arb_fft[i].gbr_threshold1 = VRB_QOS_GBR;
-			conf.arb_fft[i].gbr_threshold1 = VRB_QOS_GBR;
-			conf.arb_fft[i].round_robin_weight = VRB_QMGR_RR;
-			conf.arb_mld[i].gbr_threshold1 = VRB_QOS_GBR;
-			conf.arb_mld[i].gbr_threshold1 = VRB_QOS_GBR;
-			conf.arb_mld[i].round_robin_weight = VRB_QMGR_RR;
-		}
-
-		conf.input_pos_llr_1_bit = true;
-		conf.output_pos_llr_1_bit = true;
-		conf.num_vf_bundles = 1; /**< Number of VF bundles to setup */
-
-		conf.q_ul_4g.num_qgroups = VRB_QMGR_NUM_QGS;
-		conf.q_ul_4g.first_qgroup_index = VRB_QMGR_INVALID_IDX;
-		conf.q_ul_4g.num_aqs_per_groups = VRB_QMGR_NUM_AQS;
-		conf.q_ul_4g.aq_depth_log2 = VRB_QMGR_AQ_DEPTH;
-		conf.q_dl_4g.num_qgroups = VRB_QMGR_NUM_QGS;
-		conf.q_dl_4g.first_qgroup_index = VRB_QMGR_INVALID_IDX;
-		conf.q_dl_4g.num_aqs_per_groups = VRB_QMGR_NUM_AQS;
-		conf.q_dl_4g.aq_depth_log2 = VRB_QMGR_AQ_DEPTH;
-		conf.q_ul_5g.num_qgroups = VRB_QMGR_NUM_QGS;
-		conf.q_ul_5g.first_qgroup_index = VRB_QMGR_INVALID_IDX;
-		conf.q_ul_5g.num_aqs_per_groups = VRB_QMGR_NUM_AQS;
-		conf.q_ul_5g.aq_depth_log2 = VRB_QMGR_AQ_DEPTH;
-		conf.q_dl_5g.num_qgroups = VRB_QMGR_NUM_QGS;
-		conf.q_dl_5g.first_qgroup_index = VRB_QMGR_INVALID_IDX;
-		conf.q_dl_5g.num_aqs_per_groups = VRB_QMGR_NUM_AQS;
-		conf.q_dl_5g.aq_depth_log2 = VRB_QMGR_AQ_DEPTH;
-		conf.q_fft.num_qgroups = VRB_QMGR_NUM_QGS;
-		conf.q_fft.first_qgroup_index = VRB_QMGR_INVALID_IDX;
-		conf.q_fft.num_aqs_per_groups = VRB_QMGR_NUM_AQS;
-		conf.q_fft.aq_depth_log2 = VRB_QMGR_AQ_DEPTH;
-		conf.q_mld.num_qgroups = VRB_QMGR_NUM_QGS;
-		conf.q_mld.first_qgroup_index = VRB_QMGR_INVALID_IDX;
-		conf.q_mld.num_aqs_per_groups = VRB_QMGR_NUM_AQS;
-		conf.q_mld.aq_depth_log2 = VRB_QMGR_AQ_DEPTH;
-
-		/* setup PF with configuration information */
-		ret = rte_acc_configure(info->dev_name, &conf);
-		TEST_ASSERT_SUCCESS(ret,
-				"Failed to configure PF for bbdev %s",
 				info->dev_name);
 	}
 #endif
 	/* Let's refresh this now this is configured */
 	rte_bbdev_info_get(dev_id, info);
-	if (info->drv.device_status == RTE_BBDEV_DEV_FATAL_ERR)
-		printf("Device Status %s\n", rte_bbdev_device_status_str(info->drv.device_status));
-	if (info->drv.fft_window_width != NULL)
-		fft_window_width_dev = info->drv.fft_window_width[0];
-	else
-		fft_window_width_dev = 0;
-	if (fft_window_width_dev != 0)
-		printf("  FFT Window0 width %d\n", fft_window_width_dev);
-
 	nb_queues = RTE_MIN(rte_lcore_count(), info->drv.max_num_queues);
 	nb_queues = RTE_MIN(nb_queues, (unsigned int) MAX_QUEUES);
 
@@ -929,23 +760,19 @@ add_bbdev_dev(uint8_t dev_id, struct rte_bbdev_info *info,
 					"Allocated all queues (id=%u) at prio%u on dev%u\n",
 					queue_id, qconf.priority, dev_id);
 			qconf.priority++;
-			ret = rte_bbdev_queue_configure(ad->dev_id, queue_id, &qconf);
+			ret = rte_bbdev_queue_configure(ad->dev_id, queue_id,
+					&qconf);
 		}
 		if (ret != 0) {
-			printf("All queues on dev %u allocated: %u\n", dev_id, queue_id);
-			break;
-		}
-		ret = rte_bbdev_queue_start(ad->dev_id, queue_id);
-		if (ret != 0) {
-			printf("Failed to start queue on dev %u q_id: %u\n", dev_id, queue_id);
+			printf("All queues on dev %u allocated: %u\n",
+					dev_id, queue_id);
 			break;
 		}
 		ad->queue_ids[queue_id] = queue_id;
 	}
 	TEST_ASSERT(queue_id != 0,
-			"ERROR Failed to configure any queues on dev %u\n"
-			"\tthe device may not support the related operation capability\n"
-			"\tor the device may not have been configured yet", dev_id);
+			"ERROR Failed to configure any queues on dev %u",
+			dev_id);
 	ad->nb_queues = queue_id;
 
 	set_avail_op(ad, op_type);
@@ -1082,15 +909,13 @@ ut_setup(void)
 static void
 ut_teardown(void)
 {
-	uint8_t i, dev_id, ret;
+	uint8_t i, dev_id;
 	struct rte_bbdev_stats stats;
 
 	for (i = 0; i < nb_active_devs; i++) {
 		dev_id = active_devs[i].dev_id;
 		/* read stats and print */
-		ret = rte_bbdev_stats_get(dev_id, &stats);
-		if (ret != 0)
-			printf("Failed to get stats on bbdev %u\n", dev_id);
+		rte_bbdev_stats_get(dev_id, &stats);
 		/* Stop the device */
 		rte_bbdev_stop(dev_id);
 	}
@@ -1115,11 +940,13 @@ init_op_data_objs(struct rte_bbdev_op_data *bufs,
 				op_type, n * ref_entries->nb_segments,
 				mbuf_pool->size);
 
-		if ((seg->length + RTE_PKTMBUF_HEADROOM) > RTE_BBDEV_LDPC_E_MAX_MBUF) {
+		if (seg->length > RTE_BBDEV_LDPC_E_MAX_MBUF) {
 			/*
 			 * Special case when DPDK mbuf cannot handle
 			 * the required input size
 			 */
+			printf("Warning: Larger input size than DPDK mbuf %d\n",
+					seg->length);
 			large_input = true;
 		}
 		bufs[i].data = m_head;
@@ -1127,15 +954,12 @@ init_op_data_objs(struct rte_bbdev_op_data *bufs,
 		bufs[i].length = 0;
 
 		if ((op_type == DATA_INPUT) || (op_type == DATA_HARQ_INPUT)) {
-			if (large_input) {
+			if ((op_type == DATA_INPUT) && large_input) {
 				/* Allocate a fake overused mbuf */
 				data = rte_malloc(NULL, seg->length, 0);
-				TEST_ASSERT_NOT_NULL(data,
-					"rte malloc failed with %u bytes",
-					seg->length);
 				memcpy(data, seg->addr, seg->length);
 				m_head->buf_addr = data;
-				rte_mbuf_iova_set(m_head, rte_malloc_virt2iova(data));
+				m_head->buf_iova = rte_malloc_virt2iova(data);
 				m_head->data_off = 0;
 				m_head->data_len = seg->length;
 			} else {
@@ -1181,36 +1005,22 @@ init_op_data_objs(struct rte_bbdev_op_data *bufs,
 						op_type);
 			}
 		} else {
-			if (((op_type == DATA_HARD_OUTPUT) || (op_type == DATA_SOFT_OUTPUT))
-					&& ((seg->length + RTE_PKTMBUF_HEADROOM)
-					> RTE_BBDEV_LDPC_E_MAX_MBUF)) {
-				/* Allocate a fake overused mbuf + margin */
-				data = rte_malloc(NULL, seg->length + 1024, 0);
-				TEST_ASSERT_NOT_NULL(data,
-					"rte malloc failed with %u bytes",
-					seg->length + 1024);
-				m_head->buf_addr = data;
-				rte_mbuf_iova_set(m_head, rte_malloc_virt2iova(data));
-				m_head->data_off = 0;
-				m_head->data_len = seg->length;
-			} else {
-				/* allocate chained-mbuf for output buffer */
-				for (j = 1; j < ref_entries->nb_segments; ++j) {
-					struct rte_mbuf *m_tail =
+
+			/* allocate chained-mbuf for output buffer */
+			for (j = 1; j < ref_entries->nb_segments; ++j) {
+				struct rte_mbuf *m_tail =
 						rte_pktmbuf_alloc(mbuf_pool);
-					TEST_ASSERT_NOT_NULL(m_tail,
+				TEST_ASSERT_NOT_NULL(m_tail,
 						"Not enough mbufs in %d data type mbuf pool (needed %u, available %u)",
 						op_type,
 						n * ref_entries->nb_segments,
 						mbuf_pool->size);
 
-					ret = rte_pktmbuf_chain(m_head, m_tail);
-					TEST_ASSERT_SUCCESS(ret,
+				ret = rte_pktmbuf_chain(m_head, m_tail);
+				TEST_ASSERT_SUCCESS(ret,
 						"Couldn't chain mbufs from %d data type mbuf pool",
 						op_type);
-				}
 			}
-			bufs[i].length += seg->length;
 		}
 	}
 
@@ -1396,7 +1206,6 @@ fill_queue_buffers(struct test_op_params *op_params,
 				RTE_BBDEV_LDPC_LLR_COMPRESSION;
 		bool harq_comp = op_params->ref_dec_op->ldpc_dec.op_flags &
 				RTE_BBDEV_LDPC_HARQ_6BIT_COMPRESSION;
-
 		ldpc_llr_decimals = capabilities->cap.ldpc_dec.llr_decimals;
 		ldpc_llr_size = capabilities->cap.ldpc_dec.llr_size;
 		ldpc_cap_flags = capabilities->cap.ldpc_dec.capability_flags;
@@ -1449,7 +1258,7 @@ copy_reference_dec_op(struct rte_bbdev_dec_op **ops, unsigned int n,
 	struct rte_bbdev_op_turbo_dec *turbo_dec = &ref_op->turbo_dec;
 
 	for (i = 0; i < n; ++i) {
-		if (turbo_dec->code_block_mode == RTE_BBDEV_TRANSPORT_BLOCK) {
+		if (turbo_dec->code_block_mode == 0) {
 			ops[i]->turbo_dec.tb_params.ea =
 					turbo_dec->tb_params.ea;
 			ops[i]->turbo_dec.tb_params.eb =
@@ -1497,7 +1306,7 @@ copy_reference_enc_op(struct rte_bbdev_enc_op **ops, unsigned int n,
 	unsigned int i;
 	struct rte_bbdev_op_turbo_enc *turbo_enc = &ref_op->turbo_enc;
 	for (i = 0; i < n; ++i) {
-		if (turbo_enc->code_block_mode == RTE_BBDEV_TRANSPORT_BLOCK) {
+		if (turbo_enc->code_block_mode == 0) {
 			ops[i]->turbo_enc.tb_params.ea =
 					turbo_enc->tb_params.ea;
 			ops[i]->turbo_enc.tb_params.eb =
@@ -1570,13 +1379,12 @@ maxstar(double A, double B)
 static void
 gen_qm8_llr(int8_t *llrs, uint32_t i, double N0, double llr_max)
 {
-#define QM 8
-#define QAM 256
-
+	int qm = 8;
+	int qam = 256;
 	int m, k;
-	double I, Q, p0, p1, llr_, b[QM], log_syml_prob[QAM];
+	double I, Q, p0, p1, llr_, b[qm], log_syml_prob[qam];
 	/* 5.1.4 of TS38.211 */
-	const double symbols_I[QAM] = {
+	const double symbols_I[256] = {
 			5, 5, 7, 7, 5, 5, 7, 7, 3, 3, 1, 1, 3, 3, 1, 1, 5,
 			5, 7, 7, 5, 5, 7, 7, 3, 3, 1, 1, 3, 3, 1, 1, 11,
 			11, 9, 9, 11, 11, 9, 9, 13, 13, 15, 15, 13, 13,
@@ -1597,7 +1405,7 @@ gen_qm8_llr(int8_t *llrs, uint32_t i, double N0, double llr_max)
 			-9, -9, -11, -11, -9, -9, -13, -13, -15, -15, -13,
 			-13, -15, -15, -11, -11, -9, -9, -11, -11, -9, -9,
 			-13, -13, -15, -15, -13, -13, -15, -15};
-	const double symbols_Q[QAM] = {
+	const double symbols_Q[256] = {
 			5, 7, 5, 7, 3, 1, 3, 1, 5, 7, 5, 7, 3, 1, 3, 1, 11,
 			9, 11, 9, 13, 15, 13, 15, 11, 9, 11, 9, 13, 15, 13,
 			15, 5, 7, 5, 7, 3, 1, 3, 1, 5, 7, 5, 7, 3, 1, 3, 1,
@@ -1620,8 +1428,8 @@ gen_qm8_llr(int8_t *llrs, uint32_t i, double N0, double llr_max)
 			-13, -15, -11, -9, -11, -9, -13, -15, -13, -15};
 	/* Average constellation point energy */
 	N0 *= 170.0;
-	for (k = 0; k < QM; k++)
-		b[k] = llrs[QM * i + k] < 0 ? 1.0 : 0.0;
+	for (k = 0; k < qm; k++)
+		b[k] = llrs[qm * i + k] < 0 ? 1.0 : 0.0;
 	/* 5.1.4 of TS38.211 */
 	I = (1 - 2 * b[0]) * (8 - (1 - 2 * b[2]) *
 			(4 - (1 - 2 * b[4]) * (2 - (1 - 2 * b[6]))));
@@ -1634,16 +1442,16 @@ gen_qm8_llr(int8_t *llrs, uint32_t i, double N0, double llr_max)
 	 * Calculate the log of the probability that each of
 	 * the constellation points was transmitted
 	 */
-	for (m = 0; m < QAM; m++)
+	for (m = 0; m < qam; m++)
 		log_syml_prob[m] = -(pow(I - symbols_I[m], 2.0)
 				+ pow(Q - symbols_Q[m], 2.0)) / N0;
 	/* Calculate an LLR for each of the k_64QAM bits in the set */
-	for (k = 0; k < QM; k++) {
+	for (k = 0; k < qm; k++) {
 		p0 = -999999;
 		p1 = -999999;
 		/* For each constellation point */
-		for (m = 0; m < QAM; m++) {
-			if ((m >> (QM - k - 1)) & 1)
+		for (m = 0; m < qam; m++) {
+			if ((m >> (qm - k - 1)) & 1)
 				p1 = maxstar(p1, log_syml_prob[m]);
 			else
 				p0 = maxstar(p0, log_syml_prob[m]);
@@ -1656,10 +1464,8 @@ gen_qm8_llr(int8_t *llrs, uint32_t i, double N0, double llr_max)
 			llr_ = llr_max;
 		if (llr_ < -llr_max)
 			llr_ = -llr_max;
-		llrs[QM * i + k] = (int8_t) llr_;
+		llrs[qm * i + k] = (int8_t) llr_;
 	}
-#undef QM
-#undef QAM
 }
 
 
@@ -1670,19 +1476,18 @@ gen_qm8_llr(int8_t *llrs, uint32_t i, double N0, double llr_max)
 static void
 gen_qm6_llr(int8_t *llrs, uint32_t i, double N0, double llr_max)
 {
-#define QM 6
-#define QAM 64
-
+	int qm = 6;
+	int qam = 64;
 	int m, k;
-	double I, Q, p0, p1, llr_, b[QM], log_syml_prob[QAM];
+	double I, Q, p0, p1, llr_, b[qm], log_syml_prob[qam];
 	/* 5.1.4 of TS38.211 */
-	const double symbols_I[QAM] = {
+	const double symbols_I[64] = {
 			3, 3, 1, 1, 3, 3, 1, 1, 5, 5, 7, 7, 5, 5, 7, 7,
 			3, 3, 1, 1, 3, 3, 1, 1, 5, 5, 7, 7, 5, 5, 7, 7,
 			-3, -3, -1, -1, -3, -3, -1, -1, -5, -5, -7, -7,
 			-5, -5, -7, -7, -3, -3, -1, -1, -3, -3, -1, -1,
 			-5, -5, -7, -7, -5, -5, -7, -7};
-	const double symbols_Q[QAM] = {
+	const double symbols_Q[64] = {
 			3, 1, 3, 1, 5, 7, 5, 7, 3, 1, 3, 1, 5, 7, 5, 7,
 			-3, -1, -3, -1, -5, -7, -5, -7, -3, -1, -3, -1,
 			-5, -7, -5, -7, 3, 1, 3, 1, 5, 7, 5, 7, 3, 1, 3, 1,
@@ -1690,8 +1495,8 @@ gen_qm6_llr(int8_t *llrs, uint32_t i, double N0, double llr_max)
 			-3, -1, -3, -1, -5, -7, -5, -7};
 	/* Average constellation point energy */
 	N0 *= 42.0;
-	for (k = 0; k < QM; k++)
-		b[k] = llrs[QM * i + k] < 0 ? 1.0 : 0.0;
+	for (k = 0; k < qm; k++)
+		b[k] = llrs[qm * i + k] < 0 ? 1.0 : 0.0;
 	/* 5.1.4 of TS38.211 */
 	I = (1 - 2 * b[0])*(4 - (1 - 2 * b[2]) * (2 - (1 - 2 * b[4])));
 	Q = (1 - 2 * b[1])*(4 - (1 - 2 * b[3]) * (2 - (1 - 2 * b[5])));
@@ -1702,16 +1507,16 @@ gen_qm6_llr(int8_t *llrs, uint32_t i, double N0, double llr_max)
 	 * Calculate the log of the probability that each of
 	 * the constellation points was transmitted
 	 */
-	for (m = 0; m < QAM; m++)
+	for (m = 0; m < qam; m++)
 		log_syml_prob[m] = -(pow(I - symbols_I[m], 2.0)
 				+ pow(Q - symbols_Q[m], 2.0)) / N0;
 	/* Calculate an LLR for each of the k_64QAM bits in the set */
-	for (k = 0; k < QM; k++) {
+	for (k = 0; k < qm; k++) {
 		p0 = -999999;
 		p1 = -999999;
 		/* For each constellation point */
-		for (m = 0; m < QAM; m++) {
-			if ((m >> (QM - k - 1)) & 1)
+		for (m = 0; m < qam; m++) {
+			if ((m >> (qm - k - 1)) & 1)
 				p1 = maxstar(p1, log_syml_prob[m]);
 			else
 				p0 = maxstar(p0, log_syml_prob[m]);
@@ -1724,10 +1529,8 @@ gen_qm6_llr(int8_t *llrs, uint32_t i, double N0, double llr_max)
 			llr_ = llr_max;
 		if (llr_ < -llr_max)
 			llr_ = -llr_max;
-		llrs[QM * i + k] = (int8_t) llr_;
+		llrs[qm * i + k] = (int8_t) llr_;
 	}
-#undef QM
-#undef QAM
 }
 
 /*
@@ -1737,20 +1540,19 @@ gen_qm6_llr(int8_t *llrs, uint32_t i, double N0, double llr_max)
 static void
 gen_qm4_llr(int8_t *llrs, uint32_t i, double N0, double llr_max)
 {
-#define QM 4
-#define QAM 16
-
+	int qm = 4;
+	int qam = 16;
 	int m, k;
-	double I, Q, p0, p1, llr_, b[QM], log_syml_prob[QAM];
+	double I, Q, p0, p1, llr_, b[qm], log_syml_prob[qam];
 	/* 5.1.4 of TS38.211 */
-	const double symbols_I[QAM] = {1, 1, 3, 3, 1, 1, 3, 3,
+	const double symbols_I[16] = {1, 1, 3, 3, 1, 1, 3, 3,
 			-1, -1, -3, -3, -1, -1, -3, -3};
-	const double symbols_Q[QAM] = {1, 3, 1, 3, -1, -3, -1, -3,
+	const double symbols_Q[16] = {1, 3, 1, 3, -1, -3, -1, -3,
 			1, 3, 1, 3, -1, -3, -1, -3};
 	/* Average constellation point energy */
 	N0 *= 10.0;
-	for (k = 0; k < QM; k++)
-		b[k] = llrs[QM * i + k] < 0 ? 1.0 : 0.0;
+	for (k = 0; k < qm; k++)
+		b[k] = llrs[qm * i + k] < 0 ? 1.0 : 0.0;
 	/* 5.1.4 of TS38.211 */
 	I = (1 - 2 * b[0]) * (2 - (1 - 2 * b[2]));
 	Q = (1 - 2 * b[1]) * (2 - (1 - 2 * b[3]));
@@ -1761,16 +1563,16 @@ gen_qm4_llr(int8_t *llrs, uint32_t i, double N0, double llr_max)
 	 * Calculate the log of the probability that each of
 	 * the constellation points was transmitted
 	 */
-	for (m = 0; m < QAM; m++)
+	for (m = 0; m < qam; m++)
 		log_syml_prob[m] = -(pow(I - symbols_I[m], 2.0)
 				+ pow(Q - symbols_Q[m], 2.0)) / N0;
 	/* Calculate an LLR for each of the k_64QAM bits in the set */
-	for (k = 0; k < QM; k++) {
+	for (k = 0; k < qm; k++) {
 		p0 = -999999;
 		p1 = -999999;
 		/* For each constellation point */
-		for (m = 0; m < QAM; m++) {
-			if ((m >> (QM - k - 1)) & 1)
+		for (m = 0; m < qam; m++) {
+			if ((m >> (qm - k - 1)) & 1)
 				p1 = maxstar(p1, log_syml_prob[m]);
 			else
 				p0 = maxstar(p0, log_syml_prob[m]);
@@ -1783,10 +1585,8 @@ gen_qm4_llr(int8_t *llrs, uint32_t i, double N0, double llr_max)
 			llr_ = llr_max;
 		if (llr_ < -llr_max)
 			llr_ = -llr_max;
-		llrs[QM * i + k] = (int8_t) llr_;
+		llrs[qm * i + k] = (int8_t) llr_;
 	}
-#undef QM
-#undef QAM
 }
 
 static void
@@ -1804,30 +1604,6 @@ gen_qm2_llr(int8_t *llrs, uint32_t j, double N0, double llr_max)
 	b1 = ((llrs[j] > 0 ? 2.0 : -2.0)
 			+ coeff * n) / N0;
 	b = b1 * (1 << ldpc_llr_decimals);
-	b = round(b);
-	if (b > llr_max)
-		b = llr_max;
-	if (b < -llr_max)
-		b = -llr_max;
-	llrs[j] = (int8_t) b;
-}
-
-/* Simple LLR generation assuming AWGN and QPSK */
-static void
-gen_turbo_llr(int8_t *llrs, uint32_t j, double N0, double llr_max)
-{
-	double b, b1, n;
-	double coeff = 2.0 * sqrt(N0);
-
-	/* Ignore in vectors null LLRs not to be saturated */
-	if (llrs[j] == 0)
-		return;
-
-	/* Note don't change sign here */
-	n = randn(j % 2);
-	b1 = ((llrs[j] > 0 ? 2.0 : -2.0)
-			+ coeff * n) / N0;
-	b = b1 * (1 << 4);
 	b = round(b);
 	if (b > llr_max)
 		b = llr_max;
@@ -1871,33 +1647,6 @@ generate_llr_input(uint16_t n, struct rte_bbdev_op_data *inputs,
 	}
 }
 
-/* Generate LLR for turbo decoder for a given SNR */
-static void
-generate_turbo_llr_input(uint16_t n, struct rte_bbdev_op_data *inputs,
-		struct rte_bbdev_dec_op *ref_op)
-{
-	struct rte_mbuf *m;
-	uint32_t i, j, range;
-	double N0, llr_max;
-
-	llr_max = 127;
-	range = ref_op->turbo_dec.input.length;
-	N0 = 1.0 / pow(10.0, get_snr() / 10.0);
-
-	if (range > inputs[0].data->data_len) {
-		printf("Warning: Limiting LLR generation to first segment (%d from %d)\n",
-				inputs[0].data->data_len, range);
-		range = inputs[0].data->data_len;
-	}
-
-	for (i = 0; i < n; ++i) {
-		m = inputs[i].data;
-		int8_t *llrs = rte_pktmbuf_mtod_offset(m, int8_t *, 0);
-		for (j = 0; j < range; ++j)
-			gen_turbo_llr(llrs, j, N0, llr_max);
-	}
-}
-
 static void
 copy_reference_ldpc_dec_op(struct rte_bbdev_dec_op **ops, unsigned int n,
 		unsigned int start_idx,
@@ -1912,7 +1661,7 @@ copy_reference_ldpc_dec_op(struct rte_bbdev_dec_op **ops, unsigned int n,
 	struct rte_bbdev_op_ldpc_dec *ldpc_dec = &ref_op->ldpc_dec;
 
 	for (i = 0; i < n; ++i) {
-		if (ldpc_dec->code_block_mode == RTE_BBDEV_TRANSPORT_BLOCK) {
+		if (ldpc_dec->code_block_mode == 0) {
 			ops[i]->ldpc_dec.tb_params.ea =
 					ldpc_dec->tb_params.ea;
 			ops[i]->ldpc_dec.tb_params.eb =
@@ -1934,7 +1683,6 @@ copy_reference_ldpc_dec_op(struct rte_bbdev_dec_op **ops, unsigned int n,
 		ops[i]->ldpc_dec.n_cb = ldpc_dec->n_cb;
 		ops[i]->ldpc_dec.iter_max = ldpc_dec->iter_max;
 		ops[i]->ldpc_dec.rv_index = ldpc_dec->rv_index;
-		ops[i]->ldpc_dec.k0 = ldpc_dec->k0;
 		ops[i]->ldpc_dec.op_flags = ldpc_dec->op_flags;
 		ops[i]->ldpc_dec.code_block_mode = ldpc_dec->code_block_mode;
 
@@ -1967,7 +1715,7 @@ copy_reference_ldpc_enc_op(struct rte_bbdev_enc_op **ops, unsigned int n,
 	unsigned int i;
 	struct rte_bbdev_op_ldpc_enc *ldpc_enc = &ref_op->ldpc_enc;
 	for (i = 0; i < n; ++i) {
-		if (ldpc_enc->code_block_mode == RTE_BBDEV_TRANSPORT_BLOCK) {
+		if (ldpc_enc->code_block_mode == 0) {
 			ops[i]->ldpc_enc.tb_params.ea = ldpc_enc->tb_params.ea;
 			ops[i]->ldpc_enc.tb_params.eb = ldpc_enc->tb_params.eb;
 			ops[i]->ldpc_enc.tb_params.cab =
@@ -1987,74 +1735,6 @@ copy_reference_ldpc_enc_op(struct rte_bbdev_enc_op **ops, unsigned int n,
 		ops[i]->ldpc_enc.code_block_mode = ldpc_enc->code_block_mode;
 		ops[i]->ldpc_enc.output = outputs[start_idx + i];
 		ops[i]->ldpc_enc.input = inputs[start_idx + i];
-	}
-}
-
-static void
-copy_reference_fft_op(struct rte_bbdev_fft_op **ops, unsigned int n,
-		unsigned int start_idx, struct rte_bbdev_op_data *inputs,
-		struct rte_bbdev_op_data *outputs, struct rte_bbdev_op_data *pwrouts,
-		struct rte_bbdev_op_data *win_inputs, struct rte_bbdev_fft_op *ref_op)
-{
-	unsigned int i, j;
-	struct rte_bbdev_op_fft *fft = &ref_op->fft;
-	for (i = 0; i < n; i++) {
-		ops[i]->fft.input_sequence_size = fft->input_sequence_size;
-		ops[i]->fft.input_leading_padding = fft->input_leading_padding;
-		ops[i]->fft.output_sequence_size = fft->output_sequence_size;
-		ops[i]->fft.output_leading_depadding =
-				fft->output_leading_depadding;
-		for (j = 0; j < RTE_BBDEV_MAX_CS_2; j++)
-			ops[i]->fft.window_index[j] = fft->window_index[j];
-		for (j = 0; j < RTE_BBDEV_MAX_CS; j++) {
-			ops[i]->fft.cs_theta_0[j] = fft->cs_theta_0[j];
-			ops[i]->fft.cs_theta_d[j] = fft->cs_theta_d[j];
-			ops[i]->fft.time_offset[j] = fft->time_offset[j];
-		}
-		ops[i]->fft.cs_bitmap = fft->cs_bitmap;
-		ops[i]->fft.num_antennas_log2 = fft->num_antennas_log2;
-		ops[i]->fft.idft_log2 = fft->idft_log2;
-		ops[i]->fft.dft_log2 = fft->dft_log2;
-		ops[i]->fft.cs_time_adjustment = fft->cs_time_adjustment;
-		ops[i]->fft.idft_shift = fft->idft_shift;
-		ops[i]->fft.dft_shift = fft->dft_shift;
-		ops[i]->fft.ncs_reciprocal = fft->ncs_reciprocal;
-		ops[i]->fft.power_shift = fft->power_shift;
-		ops[i]->fft.fp16_exp_adjust = fft->fp16_exp_adjust;
-		ops[i]->fft.output_depadded_size = fft->output_depadded_size;
-		ops[i]->fft.freq_resample_mode = fft->freq_resample_mode;
-		ops[i]->fft.base_output = outputs[start_idx + i];
-		ops[i]->fft.base_input = inputs[start_idx + i];
-		if (win_inputs != NULL)
-			ops[i]->fft.dewindowing_input = win_inputs[start_idx + i];
-		if (pwrouts != NULL)
-			ops[i]->fft.power_meas_output = pwrouts[start_idx + i];
-		ops[i]->fft.op_flags = fft->op_flags;
-	}
-}
-
-static void
-copy_reference_mldts_op(struct rte_bbdev_mldts_op **ops, unsigned int n,
-		unsigned int start_idx,
-		struct rte_bbdev_op_data *q_inputs,
-		struct rte_bbdev_op_data *r_inputs,
-		struct rte_bbdev_op_data *outputs,
-		struct rte_bbdev_mldts_op *ref_op)
-{
-	unsigned int i, j;
-	struct rte_bbdev_op_mldts *mldts = &ref_op->mldts;
-	for (i = 0; i < n; i++) {
-		ops[i]->mldts.c_rep = mldts->c_rep;
-		ops[i]->mldts.num_layers = mldts->num_layers;
-		ops[i]->mldts.num_rbs = mldts->num_rbs;
-		ops[i]->mldts.op_flags = mldts->op_flags;
-		for (j = 0; j < RTE_BBDEV_MAX_MLD_LAYERS; j++)
-			ops[i]->mldts.q_m[j] = mldts->q_m[j];
-		ops[i]->mldts.r_rep = mldts->r_rep;
-		ops[i]->mldts.c_rep = mldts->c_rep;
-		ops[i]->mldts.r_input = r_inputs[start_idx + i];
-		ops[i]->mldts.qhy_input = q_inputs[start_idx + i];
-		ops[i]->mldts.output = outputs[start_idx + i];
 	}
 }
 
@@ -2096,39 +1776,10 @@ check_enc_status_and_ordering(struct rte_bbdev_enc_op *op,
 			"op_status (%d) != expected_status (%d)",
 			op->status, expected_status);
 
-	TEST_ASSERT((void *)(uintptr_t)order_idx == op->opaque_data,
-			"Ordering error, expected %p, got %p",
-			(void *)(uintptr_t)order_idx, op->opaque_data);
-
-	return TEST_SUCCESS;
-}
-
-static int
-check_fft_status_and_ordering(struct rte_bbdev_fft_op *op,
-		unsigned int order_idx, const int expected_status)
-{
-	TEST_ASSERT(op->status == expected_status,
-			"op_status (%d) != expected_status (%d)",
-			op->status, expected_status);
-
-	TEST_ASSERT((void *)(uintptr_t)order_idx == op->opaque_data,
-			"Ordering error, expected %p, got %p",
-			(void *)(uintptr_t)order_idx, op->opaque_data);
-
-	return TEST_SUCCESS;
-}
-
-static int
-check_mldts_status_and_ordering(struct rte_bbdev_mldts_op *op,
-		unsigned int order_idx, const int expected_status)
-{
-	TEST_ASSERT(op->status == expected_status,
-			"op_status (%d) != expected_status (%d)",
-			op->status, expected_status);
-
-	TEST_ASSERT((void *)(uintptr_t)order_idx == op->opaque_data,
-			"Ordering error, expected %p, got %p",
-			(void *)(uintptr_t)order_idx, op->opaque_data);
+	if (op->opaque_data != (void *)(uintptr_t)INVALID_OPAQUE)
+		TEST_ASSERT((void *)(uintptr_t)order_idx == op->opaque_data,
+				"Ordering error, expected %p, got %p",
+				(void *)(uintptr_t)order_idx, op->opaque_data);
 
 	return TEST_SUCCESS;
 }
@@ -2141,7 +1792,6 @@ validate_op_chain(struct rte_bbdev_op_data *op,
 	struct rte_mbuf *m = op->data;
 	uint8_t nb_dst_segments = orig_op->nb_segments;
 	uint32_t total_data_size = 0;
-	bool ignore_mbuf = false; /* ignore mbuf limitations */
 
 	TEST_ASSERT(nb_dst_segments == m->nb_segs,
 			"Number of segments differ in original (%u) and filled (%u) op",
@@ -2154,26 +1804,21 @@ validate_op_chain(struct rte_bbdev_op_data *op,
 		uint16_t data_len = rte_pktmbuf_data_len(m) - offset;
 		total_data_size += orig_op->segments[i].length;
 
-		if ((orig_op->segments[i].length + RTE_PKTMBUF_HEADROOM)
-				> RTE_BBDEV_LDPC_E_MAX_MBUF)
-			ignore_mbuf = true;
-		if (!ignore_mbuf)
-			TEST_ASSERT(orig_op->segments[i].length == data_len,
-					"Length of segment differ in original (%u) and filled (%u) op",
-					orig_op->segments[i].length, data_len);
+		TEST_ASSERT(orig_op->segments[i].length == data_len,
+				"Length of segment differ in original (%u) and filled (%u) op",
+				orig_op->segments[i].length, data_len);
 		TEST_ASSERT_BUFFERS_ARE_EQUAL(orig_op->segments[i].addr,
 				rte_pktmbuf_mtod_offset(m, uint32_t *, offset),
-				orig_op->segments[i].length,
+				data_len,
 				"Output buffers (CB=%u) are not equal", i);
 		m = m->next;
 	}
 
 	/* Validate total mbuf pkt length */
 	uint32_t pkt_len = rte_pktmbuf_pkt_len(op->data) - op->offset;
-	if (!ignore_mbuf)
-		TEST_ASSERT(total_data_size == pkt_len,
-				"Length of data differ in original (%u) and filled (%u) op",
-				total_data_size, pkt_len);
+	TEST_ASSERT(total_data_size == pkt_len,
+			"Length of data differ in original (%u) and filled (%u) op",
+			total_data_size, pkt_len);
 
 	return TEST_SUCCESS;
 }
@@ -2183,10 +1828,8 @@ validate_op_chain(struct rte_bbdev_op_data *op,
  * As per definition in 3GPP 38.212 Table 5.4.2.1-2
  */
 static inline uint16_t
-get_k0(uint16_t n_cb, uint16_t z_c, uint8_t bg, uint8_t rv_index, uint16_t k0)
+get_k0(uint16_t n_cb, uint16_t z_c, uint8_t bg, uint8_t rv_index)
 {
-	if (k0 > 0)
-		return k0;
 	if (rv_index == 0)
 		return 0;
 	uint16_t n = (bg == 1 ? N_ZC_1 : N_ZC_2) * z_c;
@@ -2216,7 +1859,7 @@ compute_harq_len(struct rte_bbdev_op_ldpc_dec *ops_ld)
 {
 	uint16_t k0 = 0;
 	uint8_t max_rv = (ops_ld->rv_index == 1) ? 3 : ops_ld->rv_index;
-	k0 = get_k0(ops_ld->n_cb, ops_ld->z_c, ops_ld->basegraph, max_rv, ops_ld->k0);
+	k0 = get_k0(ops_ld->n_cb, ops_ld->z_c, ops_ld->basegraph, max_rv);
 	/* Compute RM out size and number of rows */
 	uint16_t parity_offset = (ops_ld->basegraph == 1 ? 20 : 8)
 			* ops_ld->z_c - ops_ld->n_filler;
@@ -2258,17 +1901,12 @@ validate_op_harq_chain(struct rte_bbdev_op_data *op,
 		uint16_t data_len = rte_pktmbuf_data_len(m) - offset;
 		total_data_size += orig_op->segments[i].length;
 
-		TEST_ASSERT(orig_op->segments[i].length < (uint32_t)(data_len + HARQ_MEM_TOLERANCE),
+		TEST_ASSERT(orig_op->segments[i].length <
+				(uint32_t)(data_len + 64),
 				"Length of segment differ in original (%u) and filled (%u) op",
 				orig_op->segments[i].length, data_len);
 		harq_orig = (int8_t *) orig_op->segments[i].addr;
 		harq_out = rte_pktmbuf_mtod_offset(m, int8_t *, offset);
-
-		/* Cannot compare HARQ output data for such cases */
-		if ((ldpc_llr_decimals > 1) && ((ops_ld->op_flags & RTE_BBDEV_LDPC_LLR_COMPRESSION)
-				|| (ops_ld->op_flags & RTE_BBDEV_LDPC_HARQ_6BIT_COMPRESSION)
-				|| (ops_ld->op_flags & RTE_BBDEV_LDPC_HARQ_4BIT_COMPRESSION)))
-			break;
 
 		if (!(ldpc_cap_flags &
 				RTE_BBDEV_LDPC_INTERNAL_HARQ_MEMORY_FILLERS
@@ -2284,9 +1922,9 @@ validate_op_harq_chain(struct rte_bbdev_op_data *op,
 					ops_ld->n_filler;
 			if (data_len > deRmOutSize)
 				data_len = deRmOutSize;
+			if (data_len > orig_op->segments[i].length)
+				data_len = orig_op->segments[i].length;
 		}
-		if (data_len > orig_op->segments[i].length)
-			data_len = orig_op->segments[i].length;
 		/*
 		 * HARQ output can have minor differences
 		 * due to integer representation and related scaling
@@ -2327,11 +1965,9 @@ validate_op_harq_chain(struct rte_bbdev_op_data *op,
 				if ((error > 8 && (abs_harq_origin <
 						(llr_max - 16))) ||
 						(error > 16)) {
-					/*
 					printf("HARQ mismatch %d: exp %d act %d => %d\n",
 							j, harq_orig[j],
 							harq_out[jj], error);
-					*/
 					byte_error++;
 					cum_error += error;
 				}
@@ -2347,67 +1983,16 @@ validate_op_harq_chain(struct rte_bbdev_op_data *op,
 
 	/* Validate total mbuf pkt length */
 	uint32_t pkt_len = rte_pktmbuf_pkt_len(op->data) - op->offset;
-	TEST_ASSERT(total_data_size < pkt_len + HARQ_MEM_TOLERANCE,
+	TEST_ASSERT(total_data_size < pkt_len + 64,
 			"Length of data differ in original (%u) and filled (%u) op",
 			total_data_size, pkt_len);
 
 	return TEST_SUCCESS;
 }
 
-
-static inline int
-validate_op_so_chain(struct rte_bbdev_op_data *op,
-		struct op_data_entries *orig_op)
-{
-	struct rte_mbuf *m = op->data;
-	uint8_t i, nb_dst_segments = orig_op->nb_segments;
-	uint32_t j, jj;
-	int8_t *so_orig, *so_out;
-	uint32_t byte_error = 0, error, margin_error = 0;
-
-	TEST_ASSERT(nb_dst_segments == m->nb_segs,
-			"Number of segments differ in original (%u) and filled (%u) op",
-			nb_dst_segments, m->nb_segs);
-
-	/* Validate each mbuf segment length. */
-	for (i = 0; i < nb_dst_segments; ++i) {
-		/* Apply offset to the first mbuf segment. */
-		uint16_t offset = (i == 0) ? op->offset : 0;
-		uint16_t data_len = rte_pktmbuf_data_len(m) - offset;
-
-		TEST_ASSERT(orig_op->segments[i].length == data_len,
-				"Length of segment differ in original (%u) and filled (%u) op",
-				orig_op->segments[i].length, data_len);
-		so_orig = (int8_t *) orig_op->segments[i].addr;
-		so_out = rte_pktmbuf_mtod_offset(m, int8_t *, offset);
-		margin_error += data_len / 8; /* Allow for few % errors. */
-
-		/* SO output can have minor differences due to algorithm variations. */
-		for (j = 0, jj = 0; j < data_len; j++, jj++) {
-			if (so_orig[j] != so_out[jj]) {
-				error = (so_orig[j] > so_out[jj]) ? so_orig[j] - so_out[jj] :
-						so_out[jj] - so_orig[j];
-				/* Residual quantization error. */
-				if (error > 32) {
-					printf("Warning: Soft mismatch %d: exp %d act %d => %d\n",
-							j, so_orig[j], so_out[jj], error);
-					byte_error++;
-				}
-			}
-		}
-		m = m->next;
-	}
-
-	if (byte_error > margin_error)
-		TEST_ASSERT(byte_error <= 1, "Soft output mismatch (%d) %d",
-				byte_error, margin_error);
-
-	return TEST_SUCCESS;
-}
-
 static int
 validate_dec_op(struct rte_bbdev_dec_op **ops, const uint16_t n,
-		struct rte_bbdev_dec_op *ref_op)
+		struct rte_bbdev_dec_op *ref_op, const int vector_mask)
 {
 	unsigned int i;
 	int ret;
@@ -2418,12 +2003,17 @@ validate_dec_op(struct rte_bbdev_dec_op **ops, const uint16_t n,
 	struct rte_bbdev_op_turbo_dec *ops_td;
 	struct rte_bbdev_op_data *hard_output;
 	struct rte_bbdev_op_data *soft_output;
+	struct rte_bbdev_op_turbo_dec *ref_td = &ref_op->turbo_dec;
 
 	for (i = 0; i < n; ++i) {
 		ops_td = &ops[i]->turbo_dec;
 		hard_output = &ops_td->hard_output;
 		soft_output = &ops_td->soft_output;
 
+		if (vector_mask & TEST_BBDEV_VF_EXPECTED_ITER_COUNT)
+			TEST_ASSERT(ops_td->iter_count <= ref_td->iter_count,
+					"Returned iter_count (%d) > expected iter_count (%d)",
+					ops_td->iter_count, ref_td->iter_count);
 		ret = check_dec_status_and_ordering(ops[i], i, ref_op->status);
 		TEST_ASSERT_SUCCESS(ret,
 				"Checking status and ordering for decoder failed");
@@ -2434,7 +2024,7 @@ validate_dec_op(struct rte_bbdev_dec_op **ops, const uint16_t n,
 				i);
 
 		if (ref_op->turbo_dec.op_flags & RTE_BBDEV_TURBO_SOFT_OUTPUT)
-			TEST_ASSERT_SUCCESS(validate_op_so_chain(soft_output,
+			TEST_ASSERT_SUCCESS(validate_op_chain(soft_output,
 					soft_data_orig),
 					"Soft output buffers (CB=%u) are not equal",
 					i);
@@ -2466,30 +2056,6 @@ validate_ldpc_bler(struct rte_bbdev_dec_op **ops, const uint16_t n)
 	}
 	return errors;
 }
-
-/* Check Number of code blocks errors */
-static int
-validate_turbo_bler(struct rte_bbdev_dec_op **ops, const uint16_t n)
-{
-	unsigned int i;
-	struct op_data_entries *hard_data_orig = &test_vector.entries[DATA_HARD_OUTPUT];
-	struct rte_bbdev_op_turbo_dec *ops_td;
-	struct rte_bbdev_op_data *hard_output;
-	int errors = 0;
-	struct rte_mbuf *m;
-
-	for (i = 0; i < n; ++i) {
-		ops_td = &ops[i]->turbo_dec;
-		hard_output = &ops_td->hard_output;
-		m = hard_output->data;
-		if (memcmp(rte_pktmbuf_mtod_offset(m, uint32_t *, 0),
-				hard_data_orig->segments[0].addr,
-				hard_data_orig->segments[0].length))
-			errors++;
-	}
-	return errors;
-}
-
 
 static int
 validate_ldpc_dec_op(struct rte_bbdev_dec_op **ops, const uint16_t n,
@@ -2537,7 +2103,7 @@ validate_ldpc_dec_op(struct rte_bbdev_dec_op **ops, const uint16_t n,
 					i);
 
 		if (ref_op->ldpc_dec.op_flags & RTE_BBDEV_LDPC_SOFT_OUT_ENABLE)
-			TEST_ASSERT_SUCCESS(validate_op_so_chain(soft_output,
+			TEST_ASSERT_SUCCESS(validate_op_chain(soft_output,
 					soft_data_orig),
 					"Soft output buffers (CB=%u) are not equal",
 					i);
@@ -2607,207 +2173,6 @@ validate_ldpc_enc_op(struct rte_bbdev_enc_op **ops, const uint16_t n,
 	return TEST_SUCCESS;
 }
 
-static inline int
-validate_op_fft_chain(struct rte_bbdev_op_data *op, struct op_data_entries *orig_op,
-		bool skip_validate_output)
-{
-	struct rte_mbuf *m = op->data;
-	uint8_t i, nb_dst_segments = orig_op->nb_segments;
-	int16_t delt, abs_delt, thres_hold = 4;
-	uint32_t j, data_len_iq, error_num;
-	int16_t *ref_out, *op_out;
-
-	TEST_ASSERT(nb_dst_segments == m->nb_segs,
-			"Number of segments differ in original (%u) and filled (%u) op fft",
-			nb_dst_segments, m->nb_segs);
-
-	/* Due to size limitation of mbuf, FFT doesn't use real mbuf. */
-	for (i = 0; i < nb_dst_segments; ++i) {
-		uint16_t offset = (i == 0) ? op->offset : 0;
-		uint32_t data_len = op->length;
-
-		TEST_ASSERT(orig_op->segments[i].length == data_len,
-				"Length of segment differ in original (%u) and filled (%u) op fft",
-				orig_op->segments[i].length, data_len);
-		/* Divided by 2 to get the number of 16bits data. */
-		data_len_iq = data_len >> 1;
-		ref_out = (int16_t *)(orig_op->segments[i].addr);
-		op_out = rte_pktmbuf_mtod_offset(m, int16_t *, offset);
-		error_num = 0;
-		for (j = 0; j < data_len_iq; j++) {
-			delt = ref_out[j] - op_out[j];
-			abs_delt = delt > 0 ? delt : -delt;
-			error_num += (abs_delt > thres_hold ? 1 : 0);
-		}
-		if ((error_num > 0) && !skip_validate_output) {
-			rte_memdump(stdout, "Buffer A", ref_out, data_len);
-			rte_memdump(stdout, "Buffer B", op_out, data_len);
-			TEST_ASSERT(error_num == 0,
-				"FFT Output are not matched total (%u) errors (%u)",
-				data_len_iq, error_num);
-		}
-
-		m = m->next;
-	}
-
-	return TEST_SUCCESS;
-}
-
-static inline int
-validate_op_fft_meas_chain(struct rte_bbdev_op_data *op, struct op_data_entries *orig_op,
-		bool skip_validate_output)
-{
-	struct rte_mbuf *m = op->data;
-	uint8_t i, nb_dst_segments = orig_op->nb_segments;
-	double thres_hold = 1.0;
-	uint32_t j, data_len_iq, error_num;
-	int32_t *ref_out, *op_out;
-	double estSNR, refSNR, delt, abs_delt;
-
-	TEST_ASSERT(nb_dst_segments == m->nb_segs,
-			"Number of segments differ in original (%u) and filled (%u) op fft",
-			nb_dst_segments, m->nb_segs);
-
-	/* Due to size limitation of mbuf, FFT doesn't use real mbuf. */
-	for (i = 0; i < nb_dst_segments; ++i) {
-		uint16_t offset = (i == 0) ? op->offset : 0;
-		uint32_t data_len = op->length;
-
-		TEST_ASSERT(orig_op->segments[i].length == data_len,
-				"Length of segment differ in original (%u) and filled (%u) op fft",
-				orig_op->segments[i].length, data_len);
-
-		/* Divided by 4 to get the number of 32 bits data. */
-		data_len_iq = data_len >> 2;
-		ref_out = (int32_t *)(orig_op->segments[i].addr);
-		op_out = rte_pktmbuf_mtod_offset(m, int32_t *, offset);
-		error_num = 0;
-		for (j = 0; j < data_len_iq; j++) {
-			estSNR = 10*log10(op_out[j]);
-			refSNR = 10*log10(ref_out[j]);
-			delt = refSNR - estSNR;
-			abs_delt = delt > 0 ? delt : -delt;
-			error_num += (abs_delt > thres_hold ? 1 : 0);
-		}
-		if ((error_num > 0) && !skip_validate_output) {
-			rte_memdump(stdout, "Buffer A", ref_out, data_len);
-			rte_memdump(stdout, "Buffer B", op_out, data_len);
-			TEST_ASSERT(error_num == 0,
-				"FFT Output are not matched total (%u) errors (%u)",
-				data_len_iq, error_num);
-		}
-
-		m = m->next;
-	}
-
-	return TEST_SUCCESS;
-}
-
-static inline int
-validate_op_mldts_chain(struct rte_bbdev_op_data *op,
-		struct op_data_entries *orig_op)
-{
-	uint8_t i;
-	struct rte_mbuf *m = op->data;
-	uint8_t nb_dst_segments = orig_op->nb_segments;
-	/*the result is not bit exact*/
-	int16_t thres_hold = 3;
-	int16_t delt, abs_delt;
-	uint32_t j, data_len_iq;
-	uint32_t error_num;
-	int8_t *ref_out;
-	int8_t *op_out;
-
-	TEST_ASSERT(nb_dst_segments == m->nb_segs,
-			"Number of segments differ in original (%u) and filled (%u) op mldts",
-			nb_dst_segments, m->nb_segs);
-
-	/* Due to size limitation of mbuf, MLDTS doesn't use real mbuf. */
-	for (i = 0; i < nb_dst_segments; ++i) {
-		uint16_t offset = (i == 0) ? op->offset : 0;
-		uint32_t data_len = op->length;
-
-		TEST_ASSERT(orig_op->segments[i].length == data_len,
-				"Length of segment differ in original (%u) and filled (%u) op mldts",
-				orig_op->segments[i].length, data_len);
-		data_len_iq = data_len;
-		ref_out = (int8_t *)(orig_op->segments[i].addr);
-		op_out = rte_pktmbuf_mtod_offset(m, int8_t *, offset);
-		error_num = 0;
-		for (j = 0; j < data_len_iq; j++) {
-
-			delt = ref_out[j] - op_out[j];
-			abs_delt = delt > 0 ? delt : -delt;
-			error_num += (abs_delt > thres_hold ? 1 : 0);
-			if (error_num > 0)
-				printf("MLD Error %d: Exp %x %d Actual %x %d Diff %d\n",
-						j, ref_out[j], ref_out[j], op_out[j], op_out[j],
-						delt);
-		}
-		TEST_ASSERT(error_num == 0,
-			"MLDTS Output are not matched total (%u) errors (%u)",
-			data_len_iq, error_num);
-
-		m = m->next;
-	}
-
-	return TEST_SUCCESS;
-}
-
-static int
-validate_fft_op(struct rte_bbdev_fft_op **ops, const uint16_t n,
-		struct rte_bbdev_fft_op *ref_op)
-{
-	unsigned int i;
-	int ret;
-	struct op_data_entries *fft_data_orig = &test_vector.entries[DATA_HARD_OUTPUT];
-	struct op_data_entries *fft_pwr_orig = &test_vector.entries[DATA_SOFT_OUTPUT];
-	bool skip_validate_output = false;
-
-	if ((test_vector.fft_window_width_vec > 0) &&
-			(test_vector.fft_window_width_vec != fft_window_width_dev)) {
-		printf("The vector FFT width doesn't match with device - skip %d %d\n",
-				test_vector.fft_window_width_vec, fft_window_width_dev);
-		skip_validate_output = true;
-	}
-
-	for (i = 0; i < n; ++i) {
-		ret = check_fft_status_and_ordering(ops[i], i, ref_op->status);
-		TEST_ASSERT_SUCCESS(ret, "Checking status and ordering for FFT failed");
-		TEST_ASSERT_SUCCESS(validate_op_fft_chain(
-				&ops[i]->fft.base_output, fft_data_orig, skip_validate_output),
-				"FFT Output buffers (op=%u) are not matched", i);
-		if (check_bit(ops[i]->fft.op_flags, RTE_BBDEV_FFT_POWER_MEAS))
-			TEST_ASSERT_SUCCESS(validate_op_fft_meas_chain(
-				&ops[i]->fft.power_meas_output, fft_pwr_orig, skip_validate_output),
-				"FFT Power Output buffers (op=%u) are not matched", i);
-	}
-
-	return TEST_SUCCESS;
-}
-
-static int
-validate_mldts_op(struct rte_bbdev_mldts_op **ops, const uint16_t n,
-		struct rte_bbdev_mldts_op *ref_op)
-{
-	unsigned int i;
-	int ret;
-	struct op_data_entries *mldts_data_orig =
-			&test_vector.entries[DATA_HARD_OUTPUT];
-	for (i = 0; i < n; ++i) {
-		ret = check_mldts_status_and_ordering(ops[i], i, ref_op->status);
-		TEST_ASSERT_SUCCESS(ret,
-				"Checking status and ordering for MLDTS failed");
-		TEST_ASSERT_SUCCESS(validate_op_mldts_chain(
-				&ops[i]->mldts.output,
-				mldts_data_orig),
-				"MLDTS Output buffers (op=%u) are not matched",
-				i);
-	}
-
-	return TEST_SUCCESS;
-}
-
 static void
 create_reference_dec_op(struct rte_bbdev_dec_op *op)
 {
@@ -2841,33 +2206,6 @@ create_reference_ldpc_dec_op(struct rte_bbdev_dec_op *op)
 	}
 }
 
-static void
-create_reference_fft_op(struct rte_bbdev_fft_op *op)
-{
-	unsigned int i;
-	struct op_data_entries *entry;
-	op->fft = test_vector.fft;
-	entry = &test_vector.entries[DATA_INPUT];
-	for (i = 0; i < entry->nb_segments; ++i)
-		op->fft.base_input.length += entry->segments[i].length;
-	entry = &test_vector.entries[DATA_HARQ_INPUT];
-	for (i = 0; i < entry->nb_segments; ++i)
-		op->fft.dewindowing_input.length += entry->segments[i].length;
-}
-
-static void
-create_reference_mldts_op(struct rte_bbdev_mldts_op *op)
-{
-	unsigned int i;
-	struct op_data_entries *entry;
-	op->mldts = test_vector.mldts;
-	entry = &test_vector.entries[DATA_INPUT];
-	for (i = 0; i < entry->nb_segments; ++i)
-		op->mldts.qhy_input.length += entry->segments[i].length;
-	entry = &test_vector.entries[DATA_HARQ_INPUT];
-	for (i = 0; i < entry->nb_segments; ++i)
-		op->mldts.r_input.length += entry->segments[i].length;
-}
 
 static void
 create_reference_enc_op(struct rte_bbdev_enc_op *op)
@@ -2901,7 +2239,7 @@ calc_dec_TB_size(struct rte_bbdev_dec_op *op)
 	uint8_t i;
 	uint32_t c, r, tb_size = 0;
 
-	if (op->turbo_dec.code_block_mode == RTE_BBDEV_CODE_BLOCK) {
+	if (op->turbo_dec.code_block_mode) {
 		tb_size = op->turbo_dec.tb_params.k_neg;
 	} else {
 		c = op->turbo_dec.tb_params.c;
@@ -2917,16 +2255,19 @@ calc_dec_TB_size(struct rte_bbdev_dec_op *op)
 static uint32_t
 calc_ldpc_dec_TB_size(struct rte_bbdev_dec_op *op)
 {
-	uint8_t num_cbs = 0;
-	uint32_t tb_size = 0;
+	uint8_t i;
+	uint32_t c, r, tb_size = 0;
 	uint16_t sys_cols = (op->ldpc_dec.basegraph == 1) ? 22 : 10;
 
-	if (op->ldpc_dec.code_block_mode == RTE_BBDEV_CODE_BLOCK)
-		num_cbs = 1;
-	else
-		num_cbs = op->ldpc_dec.tb_params.c - op->ldpc_dec.tb_params.r;
-
-	tb_size = (sys_cols * op->ldpc_dec.z_c - op->ldpc_dec.n_filler) * num_cbs;
+	if (op->ldpc_dec.code_block_mode) {
+		tb_size = sys_cols * op->ldpc_dec.z_c - op->ldpc_dec.n_filler;
+	} else {
+		c = op->ldpc_dec.tb_params.c;
+		r = op->ldpc_dec.tb_params.r;
+		for (i = 0; i < c-r; i++)
+			tb_size += sys_cols * op->ldpc_dec.z_c
+					- op->ldpc_dec.n_filler;
+	}
 	return tb_size;
 }
 
@@ -2936,7 +2277,7 @@ calc_enc_TB_size(struct rte_bbdev_enc_op *op)
 	uint8_t i;
 	uint32_t c, r, tb_size = 0;
 
-	if (op->turbo_enc.code_block_mode == RTE_BBDEV_CODE_BLOCK) {
+	if (op->turbo_enc.code_block_mode) {
 		tb_size = op->turbo_enc.tb_params.k_neg;
 	} else {
 		c = op->turbo_enc.tb_params.c;
@@ -2952,44 +2293,22 @@ calc_enc_TB_size(struct rte_bbdev_enc_op *op)
 static uint32_t
 calc_ldpc_enc_TB_size(struct rte_bbdev_enc_op *op)
 {
-	uint8_t num_cbs = 0;
-	uint32_t tb_size = 0;
+	uint8_t i;
+	uint32_t c, r, tb_size = 0;
 	uint16_t sys_cols = (op->ldpc_enc.basegraph == 1) ? 22 : 10;
 
-	if (op->ldpc_enc.code_block_mode == RTE_BBDEV_CODE_BLOCK)
-		num_cbs = 1;
-	else
-		num_cbs = op->ldpc_enc.tb_params.c - op->ldpc_enc.tb_params.r;
-
-	tb_size = (sys_cols * op->ldpc_enc.z_c - op->ldpc_enc.n_filler) * num_cbs;
+	if (op->turbo_enc.code_block_mode) {
+		tb_size = sys_cols * op->ldpc_enc.z_c - op->ldpc_enc.n_filler;
+	} else {
+		c = op->turbo_enc.tb_params.c;
+		r = op->turbo_enc.tb_params.r;
+		for (i = 0; i < c-r; i++)
+			tb_size += sys_cols * op->ldpc_enc.z_c
+					- op->ldpc_enc.n_filler;
+	}
 	return tb_size;
 }
 
-static uint32_t
-calc_fft_size(struct rte_bbdev_fft_op *op)
-{
-	uint32_t output_size;
-	int num_cs = 0, i;
-	for (i = 0; i < 12; i++)
-		if (check_bit(op->fft.cs_bitmap, 1 << i))
-			num_cs++;
-	output_size = (num_cs * op->fft.output_sequence_size * 4) << op->fft.num_antennas_log2;
-	return output_size;
-}
-
-static uint32_t
-calc_mldts_size(struct rte_bbdev_mldts_op *op)
-{
-	uint32_t output_size = 0;
-	uint16_t i;
-
-	for (i = 0; i < op->mldts.num_layers; i++)
-		output_size += op->mldts.q_m[i];
-
-	output_size *= NUM_SC_PER_RB * BITS_PER_LLR * op->mldts.num_rbs * (op->mldts.c_rep + 1);
-
-	return output_size;
-}
 
 static int
 init_test_op_params(struct test_op_params *op_params,
@@ -3002,12 +2321,6 @@ init_test_op_params(struct test_op_params *op_params,
 			op_type == RTE_BBDEV_OP_LDPC_DEC)
 		ret = rte_bbdev_dec_op_alloc_bulk(ops_mp,
 				&op_params->ref_dec_op, 1);
-	else if (op_type == RTE_BBDEV_OP_FFT)
-		ret = rte_bbdev_fft_op_alloc_bulk(ops_mp,
-				&op_params->ref_fft_op, 1);
-	else if (op_type == RTE_BBDEV_OP_MLDTS)
-		ret = rte_bbdev_mldts_op_alloc_bulk(ops_mp,
-				&op_params->ref_mldts_op, 1);
 	else
 		ret = rte_bbdev_enc_op_alloc_bulk(ops_mp,
 				&op_params->ref_enc_op, 1);
@@ -3025,10 +2338,6 @@ init_test_op_params(struct test_op_params *op_params,
 	else if (op_type == RTE_BBDEV_OP_TURBO_ENC
 			|| op_type == RTE_BBDEV_OP_LDPC_ENC)
 		op_params->ref_enc_op->status = expected_status;
-	else if (op_type == RTE_BBDEV_OP_FFT)
-		op_params->ref_fft_op->status = expected_status;
-	else if (op_type == RTE_BBDEV_OP_MLDTS)
-		op_params->ref_mldts_op->status = expected_status;
 	return 0;
 }
 
@@ -3077,13 +2386,13 @@ run_test_case_on_device(test_case_function *test_case_func, uint8_t dev_id,
 
 	/* Find capabilities */
 	const struct rte_bbdev_op_cap *cap = info.drv.capabilities;
-	do {
+	for (i = 0; i < RTE_BBDEV_OP_TYPE_COUNT; i++) {
 		if (cap->type == test_vector.op_type) {
 			capabilities = cap;
 			break;
 		}
 		cap++;
-	} while (cap->type != RTE_BBDEV_OP_NONE);
+	}
 	TEST_ASSERT_NOT_NULL(capabilities,
 			"Couldn't find capabilities");
 
@@ -3095,10 +2404,6 @@ run_test_case_on_device(test_case_function *test_case_func, uint8_t dev_id,
 		create_reference_ldpc_enc_op(op_params->ref_enc_op);
 	else if (test_vector.op_type == RTE_BBDEV_OP_LDPC_DEC)
 		create_reference_ldpc_dec_op(op_params->ref_dec_op);
-	else if (test_vector.op_type == RTE_BBDEV_OP_FFT)
-		create_reference_fft_op(op_params->ref_fft_op);
-	else if (test_vector.op_type == RTE_BBDEV_OP_MLDTS)
-		create_reference_mldts_op(op_params->ref_mldts_op);
 
 	for (i = 0; i < ad->nb_queues; ++i) {
 		f_ret = fill_queue_buffers(op_params,
@@ -3119,20 +2424,6 @@ run_test_case_on_device(test_case_function *test_case_func, uint8_t dev_id,
 
 	/* Run test case function */
 	t_ret = test_case_func(ad, op_params);
-
-	if (dump_ops) {
-		/* Dump queue information in local file. */
-		static FILE *fd;
-		fd = fopen("./dump_bbdev_queue_ops.txt", "w");
-		if (fd == NULL) {
-			printf("Open dump file error.\n");
-			return -1;
-		}
-		rte_bbdev_queue_ops_dump(ad->dev_id, ad->queue_ids[i], fd);
-		fclose(fd);
-		/* Run it once only. */
-		dump_ops = false;
-	}
 
 	/* Free active device resources and return */
 	free_buffers(ad, op_params);
@@ -3300,64 +2591,46 @@ dequeue_event_callback(uint16_t dev_id,
 	}
 
 	if (unlikely(event != RTE_BBDEV_EVENT_DEQUEUE)) {
-		rte_atomic_store_explicit(&tp->processing_status, TEST_FAILED,
-				rte_memory_order_relaxed);
+		rte_atomic16_set(&tp->processing_status, TEST_FAILED);
 		printf(
 			"Dequeue interrupt handler called for incorrect event!\n");
 		return;
 	}
 
-	burst_sz = rte_atomic_load_explicit(&tp->burst_sz, rte_memory_order_relaxed);
+	burst_sz = rte_atomic16_read(&tp->burst_sz);
 	num_ops = tp->op_params->num_to_process;
 
 	if (test_vector.op_type == RTE_BBDEV_OP_TURBO_DEC)
 		deq = rte_bbdev_dequeue_dec_ops(dev_id, queue_id,
 				&tp->dec_ops[
-					rte_atomic_load_explicit(&tp->nb_dequeued,
-							rte_memory_order_relaxed)],
+					rte_atomic16_read(&tp->nb_dequeued)],
 				burst_sz);
 	else if (test_vector.op_type == RTE_BBDEV_OP_LDPC_DEC)
 		deq = rte_bbdev_dequeue_ldpc_dec_ops(dev_id, queue_id,
 				&tp->dec_ops[
-					rte_atomic_load_explicit(&tp->nb_dequeued,
-							rte_memory_order_relaxed)],
+					rte_atomic16_read(&tp->nb_dequeued)],
 				burst_sz);
 	else if (test_vector.op_type == RTE_BBDEV_OP_LDPC_ENC)
 		deq = rte_bbdev_dequeue_ldpc_enc_ops(dev_id, queue_id,
 				&tp->enc_ops[
-					rte_atomic_load_explicit(&tp->nb_dequeued,
-							rte_memory_order_relaxed)],
-				burst_sz);
-	else if (test_vector.op_type == RTE_BBDEV_OP_FFT)
-		deq = rte_bbdev_dequeue_fft_ops(dev_id, queue_id,
-				&tp->fft_ops[
-					rte_atomic_load_explicit(&tp->nb_dequeued,
-							rte_memory_order_relaxed)],
-				burst_sz);
-	else if (test_vector.op_type == RTE_BBDEV_OP_MLDTS)
-		deq = rte_bbdev_dequeue_mldts_ops(dev_id, queue_id,
-				&tp->mldts_ops[
-					rte_atomic_load_explicit(&tp->nb_dequeued,
-							rte_memory_order_relaxed)],
+					rte_atomic16_read(&tp->nb_dequeued)],
 				burst_sz);
 	else /*RTE_BBDEV_OP_TURBO_ENC*/
 		deq = rte_bbdev_dequeue_enc_ops(dev_id, queue_id,
 				&tp->enc_ops[
-					rte_atomic_load_explicit(&tp->nb_dequeued,
-							rte_memory_order_relaxed)],
+					rte_atomic16_read(&tp->nb_dequeued)],
 				burst_sz);
 
 	if (deq < burst_sz) {
 		printf(
 			"After receiving the interrupt all operations should be dequeued. Expected: %u, got: %u\n",
 			burst_sz, deq);
-		rte_atomic_store_explicit(&tp->processing_status, TEST_FAILED,
-				rte_memory_order_relaxed);
+		rte_atomic16_set(&tp->processing_status, TEST_FAILED);
 		return;
 	}
 
-	if (rte_atomic_load_explicit(&tp->nb_dequeued, rte_memory_order_relaxed) + deq < num_ops) {
-		rte_atomic_fetch_add_explicit(&tp->nb_dequeued, deq, rte_memory_order_relaxed);
+	if (rte_atomic16_read(&tp->nb_dequeued) + deq < num_ops) {
+		rte_atomic16_add(&tp->nb_dequeued, deq);
 		return;
 	}
 
@@ -3369,7 +2642,8 @@ dequeue_event_callback(uint16_t dev_id,
 
 	if (test_vector.op_type == RTE_BBDEV_OP_TURBO_DEC) {
 		struct rte_bbdev_dec_op *ref_op = tp->op_params->ref_dec_op;
-		ret = validate_dec_op(tp->dec_ops, num_ops, ref_op);
+		ret = validate_dec_op(tp->dec_ops, num_ops, ref_op,
+				tp->op_params->vector_mask);
 		/* get the max of iter_count for all dequeued ops */
 		for (i = 0; i < num_ops; ++i)
 			tp->iter_count = RTE_MAX(
@@ -3384,14 +2658,6 @@ dequeue_event_callback(uint16_t dev_id,
 		struct rte_bbdev_enc_op *ref_op = tp->op_params->ref_enc_op;
 		ret = validate_ldpc_enc_op(tp->enc_ops, num_ops, ref_op);
 		rte_bbdev_enc_op_free_bulk(tp->enc_ops, deq);
-	} else if (test_vector.op_type == RTE_BBDEV_OP_FFT) {
-		struct rte_bbdev_fft_op *ref_op = tp->op_params->ref_fft_op;
-		ret = validate_fft_op(tp->fft_ops, num_ops, ref_op);
-		rte_bbdev_fft_op_free_bulk(tp->fft_ops, deq);
-	} else if (test_vector.op_type == RTE_BBDEV_OP_MLDTS) {
-		struct rte_bbdev_mldts_op *ref_op = tp->op_params->ref_mldts_op;
-		ret = validate_mldts_op(tp->mldts_ops, num_ops, ref_op);
-		rte_bbdev_mldts_op_free_bulk(tp->mldts_ops, deq);
 	} else if (test_vector.op_type == RTE_BBDEV_OP_LDPC_DEC) {
 		struct rte_bbdev_dec_op *ref_op = tp->op_params->ref_dec_op;
 		ret = validate_ldpc_dec_op(tp->dec_ops, num_ops, ref_op,
@@ -3401,8 +2667,7 @@ dequeue_event_callback(uint16_t dev_id,
 
 	if (ret) {
 		printf("Buffers validation failed\n");
-		rte_atomic_store_explicit(&tp->processing_status, TEST_FAILED,
-				rte_memory_order_relaxed);
+		rte_atomic16_set(&tp->processing_status, TEST_FAILED);
 	}
 
 	switch (test_vector.op_type) {
@@ -3415,12 +2680,6 @@ dequeue_event_callback(uint16_t dev_id,
 	case RTE_BBDEV_OP_LDPC_DEC:
 		tb_len_bits = calc_ldpc_dec_TB_size(tp->op_params->ref_dec_op);
 		break;
-	case RTE_BBDEV_OP_FFT:
-		tb_len_bits = calc_fft_size(tp->op_params->ref_fft_op);
-		break;
-	case RTE_BBDEV_OP_MLDTS:
-		tb_len_bits = calc_mldts_size(tp->op_params->ref_mldts_op);
-		break;
 	case RTE_BBDEV_OP_LDPC_ENC:
 		tb_len_bits = calc_ldpc_enc_TB_size(tp->op_params->ref_enc_op);
 		break;
@@ -3429,8 +2688,7 @@ dequeue_event_callback(uint16_t dev_id,
 		break;
 	default:
 		printf("Unknown op type: %d\n", test_vector.op_type);
-		rte_atomic_store_explicit(&tp->processing_status, TEST_FAILED,
-				rte_memory_order_relaxed);
+		rte_atomic16_set(&tp->processing_status, TEST_FAILED);
 		return;
 	}
 
@@ -3439,7 +2697,7 @@ dequeue_event_callback(uint16_t dev_id,
 	tp->mbps += (((double)(num_ops * tb_len_bits)) / 1000000.0) /
 			((double)total_time / (double)rte_get_tsc_hz());
 
-	rte_atomic_fetch_add_explicit(&tp->nb_dequeued, deq, rte_memory_order_relaxed);
+	rte_atomic16_add(&tp->nb_dequeued, deq);
 }
 
 static int
@@ -3450,7 +2708,7 @@ throughput_intr_lcore_ldpc_dec(void *arg)
 	const uint16_t queue_id = tp->queue_id;
 	const uint16_t burst_sz = tp->op_params->burst_sz;
 	const uint16_t num_to_process = tp->op_params->num_to_process;
-	struct rte_bbdev_dec_op **ops = alloca(sizeof(struct rte_bbdev_dec_op *) * num_to_process);
+	struct rte_bbdev_dec_op *ops[num_to_process];
 	struct test_buffers *bufs = NULL;
 	struct rte_bbdev_info info;
 	int ret, i, j;
@@ -3477,18 +2735,16 @@ throughput_intr_lcore_ldpc_dec(void *arg)
 
 	bufs = &tp->op_params->q_bufs[GET_SOCKET(info.socket_id)][queue_id];
 
-	rte_atomic_store_explicit(&tp->processing_status, 0, rte_memory_order_relaxed);
-	rte_atomic_store_explicit(&tp->nb_dequeued, 0, rte_memory_order_relaxed);
+	rte_atomic16_clear(&tp->processing_status);
+	rte_atomic16_clear(&tp->nb_dequeued);
 
-	rte_wait_until_equal_16((uint16_t *)(uintptr_t)&tp->op_params->sync, SYNC_START,
-			rte_memory_order_relaxed);
+	while (rte_atomic16_read(&tp->op_params->sync) == SYNC_WAIT)
+		rte_pause();
 
 	ret = rte_bbdev_dec_op_alloc_bulk(tp->op_params->mp, ops,
 				num_to_process);
 	TEST_ASSERT_SUCCESS(ret, "Allocation failed for %d ops",
 			num_to_process);
-	ref_op->ldpc_dec.iter_max = get_iter_max();
-
 	if (test_vector.op_type != RTE_BBDEV_OP_NONE)
 		copy_reference_ldpc_dec_op(ops, num_to_process, 0, bufs->inputs,
 				bufs->hard_outputs, bufs->soft_outputs,
@@ -3501,11 +2757,11 @@ throughput_intr_lcore_ldpc_dec(void *arg)
 	for (j = 0; j < TEST_REPETITIONS; ++j) {
 		for (i = 0; i < num_to_process; ++i) {
 			if (!loopback)
-				mbuf_reset(ops[i]->ldpc_dec.hard_output.data);
+				rte_pktmbuf_reset(
+					ops[i]->ldpc_dec.hard_output.data);
 			if (hc_out || loopback)
-				mbuf_reset(ops[i]->ldpc_dec.harq_combined_output.data);
-			if (ops[i]->ldpc_dec.soft_output.data != NULL)
-				mbuf_reset(ops[i]->ldpc_dec.soft_output.data);
+				mbuf_reset(
+				ops[i]->ldpc_dec.harq_combined_output.data);
 		}
 
 		tp->start_time = rte_rdtsc_precise();
@@ -3514,16 +2770,6 @@ throughput_intr_lcore_ldpc_dec(void *arg)
 
 			if (unlikely(num_to_process - enqueued < num_to_enq))
 				num_to_enq = num_to_process - enqueued;
-
-			/* Write to thread burst_sz current number of enqueued
-			 * descriptors. It ensures that proper number of
-			 * descriptors will be dequeued in callback
-			 * function - needed for last batch in case where
-			 * the number of operations is not a multiple of
-			 * burst size.
-			 */
-			rte_atomic_store_explicit(&tp->burst_sz, num_to_enq,
-					rte_memory_order_relaxed);
 
 			enq = 0;
 			do {
@@ -3534,19 +2780,25 @@ throughput_intr_lcore_ldpc_dec(void *arg)
 			} while (unlikely(num_to_enq != enq));
 			enqueued += enq;
 
+			/* Write to thread burst_sz current number of enqueued
+			 * descriptors. It ensures that proper number of
+			 * descriptors will be dequeued in callback
+			 * function - needed for last batch in case where
+			 * the number of operations is not a multiple of
+			 * burst size.
+			 */
+			rte_atomic16_set(&tp->burst_sz, num_to_enq);
+
 			/* Wait until processing of previous batch is
 			 * completed
 			 */
-			rte_wait_until_equal_16((uint16_t *)(uintptr_t)&tp->nb_dequeued, enqueued,
-					rte_memory_order_relaxed);
+			while (rte_atomic16_read(&tp->nb_dequeued) !=
+					(int16_t) enqueued)
+				rte_pause();
 		}
 		if (j != TEST_REPETITIONS - 1)
-			rte_atomic_store_explicit(&tp->nb_dequeued, 0, rte_memory_order_relaxed);
+			rte_atomic16_clear(&tp->nb_dequeued);
 	}
-
-	TEST_ASSERT_SUCCESS(rte_bbdev_queue_intr_disable(tp->dev_id, queue_id),
-			"Failed to disable interrupts for dev: %u, queue_id: %u",
-			tp->dev_id, queue_id);
 
 	return TEST_SUCCESS;
 }
@@ -3559,10 +2811,9 @@ throughput_intr_lcore_dec(void *arg)
 	const uint16_t queue_id = tp->queue_id;
 	const uint16_t burst_sz = tp->op_params->burst_sz;
 	const uint16_t num_to_process = tp->op_params->num_to_process;
-	struct rte_bbdev_dec_op **ops = alloca(sizeof(struct rte_bbdev_dec_op *) * num_to_process);
+	struct rte_bbdev_dec_op *ops[num_to_process];
 	struct test_buffers *bufs = NULL;
 	struct rte_bbdev_info info;
-	struct rte_bbdev_dec_op *ref_op = tp->op_params->ref_dec_op;
 	int ret, i, j;
 	uint16_t num_to_enq, enq;
 
@@ -3581,31 +2832,28 @@ throughput_intr_lcore_dec(void *arg)
 
 	bufs = &tp->op_params->q_bufs[GET_SOCKET(info.socket_id)][queue_id];
 
-	rte_atomic_store_explicit(&tp->processing_status, 0, rte_memory_order_relaxed);
-	rte_atomic_store_explicit(&tp->nb_dequeued, 0, rte_memory_order_relaxed);
+	rte_atomic16_clear(&tp->processing_status);
+	rte_atomic16_clear(&tp->nb_dequeued);
 
-	rte_wait_until_equal_16((uint16_t *)(uintptr_t)&tp->op_params->sync, SYNC_START,
-			rte_memory_order_relaxed);
+	while (rte_atomic16_read(&tp->op_params->sync) == SYNC_WAIT)
+		rte_pause();
 
 	ret = rte_bbdev_dec_op_alloc_bulk(tp->op_params->mp, ops,
 				num_to_process);
-	TEST_ASSERT_SUCCESS(ret, "Allocation failed for %d ops", num_to_process);
-	ref_op->turbo_dec.iter_max = get_iter_max();
+	TEST_ASSERT_SUCCESS(ret, "Allocation failed for %d ops",
+			num_to_process);
 	if (test_vector.op_type != RTE_BBDEV_OP_NONE)
 		copy_reference_dec_op(ops, num_to_process, 0, bufs->inputs,
 				bufs->hard_outputs, bufs->soft_outputs,
 				tp->op_params->ref_dec_op);
 
-	/* Set counter to validate the ordering. */
+	/* Set counter to validate the ordering */
 	for (j = 0; j < num_to_process; ++j)
 		ops[j]->opaque_data = (void *)(uintptr_t)j;
 
 	for (j = 0; j < TEST_REPETITIONS; ++j) {
-		for (i = 0; i < num_to_process; ++i) {
-			mbuf_reset(ops[i]->turbo_dec.hard_output.data);
-			if (ops[i]->turbo_dec.soft_output.data != NULL)
-				mbuf_reset(ops[i]->turbo_dec.soft_output.data);
-		}
+		for (i = 0; i < num_to_process; ++i)
+			rte_pktmbuf_reset(ops[i]->turbo_dec.hard_output.data);
 
 		tp->start_time = rte_rdtsc_precise();
 		for (enqueued = 0; enqueued < num_to_process;) {
@@ -3613,16 +2861,6 @@ throughput_intr_lcore_dec(void *arg)
 
 			if (unlikely(num_to_process - enqueued < num_to_enq))
 				num_to_enq = num_to_process - enqueued;
-
-			/* Write to thread burst_sz current number of enqueued
-			 * descriptors. It ensures that proper number of
-			 * descriptors will be dequeued in callback
-			 * function - needed for last batch in case where
-			 * the number of operations is not a multiple of
-			 * burst size.
-			 */
-			rte_atomic_store_explicit(&tp->burst_sz, num_to_enq,
-					rte_memory_order_relaxed);
 
 			enq = 0;
 			do {
@@ -3632,19 +2870,25 @@ throughput_intr_lcore_dec(void *arg)
 			} while (unlikely(num_to_enq != enq));
 			enqueued += enq;
 
+			/* Write to thread burst_sz current number of enqueued
+			 * descriptors. It ensures that proper number of
+			 * descriptors will be dequeued in callback
+			 * function - needed for last batch in case where
+			 * the number of operations is not a multiple of
+			 * burst size.
+			 */
+			rte_atomic16_set(&tp->burst_sz, num_to_enq);
+
 			/* Wait until processing of previous batch is
 			 * completed
 			 */
-			rte_wait_until_equal_16((uint16_t *)(uintptr_t)&tp->nb_dequeued, enqueued,
-					rte_memory_order_relaxed);
+			while (rte_atomic16_read(&tp->nb_dequeued) !=
+					(int16_t) enqueued)
+				rte_pause();
 		}
 		if (j != TEST_REPETITIONS - 1)
-			rte_atomic_store_explicit(&tp->nb_dequeued, 0, rte_memory_order_relaxed);
+			rte_atomic16_clear(&tp->nb_dequeued);
 	}
-
-	TEST_ASSERT_SUCCESS(rte_bbdev_queue_intr_disable(tp->dev_id, queue_id),
-			"Failed to disable interrupts for dev: %u, queue_id: %u",
-			tp->dev_id, queue_id);
 
 	return TEST_SUCCESS;
 }
@@ -3657,7 +2901,7 @@ throughput_intr_lcore_enc(void *arg)
 	const uint16_t queue_id = tp->queue_id;
 	const uint16_t burst_sz = tp->op_params->burst_sz;
 	const uint16_t num_to_process = tp->op_params->num_to_process;
-	struct rte_bbdev_enc_op **ops = alloca(sizeof(struct rte_bbdev_enc_op *) * num_to_process);
+	struct rte_bbdev_enc_op *ops[num_to_process];
 	struct test_buffers *bufs = NULL;
 	struct rte_bbdev_info info;
 	int ret, i, j;
@@ -3678,11 +2922,11 @@ throughput_intr_lcore_enc(void *arg)
 
 	bufs = &tp->op_params->q_bufs[GET_SOCKET(info.socket_id)][queue_id];
 
-	rte_atomic_store_explicit(&tp->processing_status, 0, rte_memory_order_relaxed);
-	rte_atomic_store_explicit(&tp->nb_dequeued, 0, rte_memory_order_relaxed);
+	rte_atomic16_clear(&tp->processing_status);
+	rte_atomic16_clear(&tp->nb_dequeued);
 
-	rte_wait_until_equal_16((uint16_t *)(uintptr_t)&tp->op_params->sync, SYNC_START,
-			rte_memory_order_relaxed);
+	while (rte_atomic16_read(&tp->op_params->sync) == SYNC_WAIT)
+		rte_pause();
 
 	ret = rte_bbdev_enc_op_alloc_bulk(tp->op_params->mp, ops,
 			num_to_process);
@@ -3698,7 +2942,7 @@ throughput_intr_lcore_enc(void *arg)
 
 	for (j = 0; j < TEST_REPETITIONS; ++j) {
 		for (i = 0; i < num_to_process; ++i)
-			mbuf_reset(ops[i]->turbo_enc.output.data);
+			rte_pktmbuf_reset(ops[i]->turbo_enc.output.data);
 
 		tp->start_time = rte_rdtsc_precise();
 		for (enqueued = 0; enqueued < num_to_process;) {
@@ -3706,16 +2950,6 @@ throughput_intr_lcore_enc(void *arg)
 
 			if (unlikely(num_to_process - enqueued < num_to_enq))
 				num_to_enq = num_to_process - enqueued;
-
-			/* Write to thread burst_sz current number of enqueued
-			 * descriptors. It ensures that proper number of
-			 * descriptors will be dequeued in callback
-			 * function - needed for last batch in case where
-			 * the number of operations is not a multiple of
-			 * burst size.
-			 */
-			rte_atomic_store_explicit(&tp->burst_sz, num_to_enq,
-					rte_memory_order_relaxed);
 
 			enq = 0;
 			do {
@@ -3725,19 +2959,25 @@ throughput_intr_lcore_enc(void *arg)
 			} while (unlikely(enq != num_to_enq));
 			enqueued += enq;
 
+			/* Write to thread burst_sz current number of enqueued
+			 * descriptors. It ensures that proper number of
+			 * descriptors will be dequeued in callback
+			 * function - needed for last batch in case where
+			 * the number of operations is not a multiple of
+			 * burst size.
+			 */
+			rte_atomic16_set(&tp->burst_sz, num_to_enq);
+
 			/* Wait until processing of previous batch is
 			 * completed
 			 */
-			rte_wait_until_equal_16((uint16_t *)(uintptr_t)&tp->nb_dequeued, enqueued,
-					rte_memory_order_relaxed);
+			while (rte_atomic16_read(&tp->nb_dequeued) !=
+					(int16_t) enqueued)
+				rte_pause();
 		}
 		if (j != TEST_REPETITIONS - 1)
-			rte_atomic_store_explicit(&tp->nb_dequeued, 0, rte_memory_order_relaxed);
+			rte_atomic16_clear(&tp->nb_dequeued);
 	}
-
-	TEST_ASSERT_SUCCESS(rte_bbdev_queue_intr_disable(tp->dev_id, queue_id),
-			"Failed to disable interrupts for dev: %u, queue_id: %u",
-			tp->dev_id, queue_id);
 
 	return TEST_SUCCESS;
 }
@@ -3751,7 +2991,7 @@ throughput_intr_lcore_ldpc_enc(void *arg)
 	const uint16_t queue_id = tp->queue_id;
 	const uint16_t burst_sz = tp->op_params->burst_sz;
 	const uint16_t num_to_process = tp->op_params->num_to_process;
-	struct rte_bbdev_enc_op **ops = alloca(sizeof(struct rte_bbdev_enc_op *) * num_to_process);
+	struct rte_bbdev_enc_op *ops[num_to_process];
 	struct test_buffers *bufs = NULL;
 	struct rte_bbdev_info info;
 	int ret, i, j;
@@ -3772,11 +3012,11 @@ throughput_intr_lcore_ldpc_enc(void *arg)
 
 	bufs = &tp->op_params->q_bufs[GET_SOCKET(info.socket_id)][queue_id];
 
-	rte_atomic_store_explicit(&tp->processing_status, 0, rte_memory_order_relaxed);
-	rte_atomic_store_explicit(&tp->nb_dequeued, 0, rte_memory_order_relaxed);
+	rte_atomic16_clear(&tp->processing_status);
+	rte_atomic16_clear(&tp->nb_dequeued);
 
-	rte_wait_until_equal_16((uint16_t *)(uintptr_t)&tp->op_params->sync, SYNC_START,
-			rte_memory_order_relaxed);
+	while (rte_atomic16_read(&tp->op_params->sync) == SYNC_WAIT)
+		rte_pause();
 
 	ret = rte_bbdev_enc_op_alloc_bulk(tp->op_params->mp, ops,
 			num_to_process);
@@ -3793,7 +3033,7 @@ throughput_intr_lcore_ldpc_enc(void *arg)
 
 	for (j = 0; j < TEST_REPETITIONS; ++j) {
 		for (i = 0; i < num_to_process; ++i)
-			mbuf_reset(ops[i]->turbo_enc.output.data);
+			rte_pktmbuf_reset(ops[i]->turbo_enc.output.data);
 
 		tp->start_time = rte_rdtsc_precise();
 		for (enqueued = 0; enqueued < num_to_process;) {
@@ -3801,16 +3041,6 @@ throughput_intr_lcore_ldpc_enc(void *arg)
 
 			if (unlikely(num_to_process - enqueued < num_to_enq))
 				num_to_enq = num_to_process - enqueued;
-
-			/* Write to thread burst_sz current number of enqueued
-			 * descriptors. It ensures that proper number of
-			 * descriptors will be dequeued in callback
-			 * function - needed for last batch in case where
-			 * the number of operations is not a multiple of
-			 * burst size.
-			 */
-			rte_atomic_store_explicit(&tp->burst_sz, num_to_enq,
-					rte_memory_order_relaxed);
 
 			enq = 0;
 			do {
@@ -3821,83 +3051,6 @@ throughput_intr_lcore_ldpc_enc(void *arg)
 			} while (unlikely(enq != num_to_enq));
 			enqueued += enq;
 
-			/* Wait until processing of previous batch is
-			 * completed
-			 */
-			rte_wait_until_equal_16((uint16_t *)(uintptr_t)&tp->nb_dequeued, enqueued,
-					rte_memory_order_relaxed);
-		}
-		if (j != TEST_REPETITIONS - 1)
-			rte_atomic_store_explicit(&tp->nb_dequeued, 0, rte_memory_order_relaxed);
-	}
-
-	TEST_ASSERT_SUCCESS(rte_bbdev_queue_intr_disable(tp->dev_id, queue_id),
-			"Failed to disable interrupts for dev: %u, queue_id: %u",
-			tp->dev_id, queue_id);
-
-	return TEST_SUCCESS;
-}
-
-
-static int
-throughput_intr_lcore_fft(void *arg)
-{
-	struct thread_params *tp = arg;
-	unsigned int enqueued;
-	const uint16_t queue_id = tp->queue_id;
-	const uint16_t burst_sz = tp->op_params->burst_sz;
-	const uint16_t num_to_process = tp->op_params->num_to_process;
-	struct rte_bbdev_fft_op **ops = alloca(sizeof(struct rte_bbdev_fft_op *) * num_to_process);
-	struct test_buffers *bufs = NULL;
-	struct rte_bbdev_info info;
-	int ret, i, j;
-	uint16_t num_to_enq, enq;
-
-	TEST_ASSERT_SUCCESS((burst_sz > MAX_BURST),
-			"BURST_SIZE should be <= %u", MAX_BURST);
-
-	TEST_ASSERT_SUCCESS(rte_bbdev_queue_intr_enable(tp->dev_id, queue_id),
-			"Failed to enable interrupts for dev: %u, queue_id: %u",
-			tp->dev_id, queue_id);
-
-	rte_bbdev_info_get(tp->dev_id, &info);
-
-	TEST_ASSERT_SUCCESS((num_to_process > info.drv.queue_size_lim),
-			"NUM_OPS cannot exceed %u for this device",
-			info.drv.queue_size_lim);
-
-	bufs = &tp->op_params->q_bufs[GET_SOCKET(info.socket_id)][queue_id];
-
-	rte_atomic_store_explicit(&tp->processing_status, 0, rte_memory_order_relaxed);
-	rte_atomic_store_explicit(&tp->nb_dequeued, 0, rte_memory_order_relaxed);
-
-	rte_wait_until_equal_16((uint16_t *)(uintptr_t)&tp->op_params->sync, SYNC_START,
-			rte_memory_order_relaxed);
-
-	ret = rte_bbdev_fft_op_alloc_bulk(tp->op_params->mp, ops,
-			num_to_process);
-	TEST_ASSERT_SUCCESS(ret, "Allocation failed for %d ops",
-			num_to_process);
-	if (test_vector.op_type != RTE_BBDEV_OP_NONE)
-		copy_reference_fft_op(ops, num_to_process, 0, bufs->inputs,
-				bufs->hard_outputs, bufs->soft_outputs, bufs->harq_inputs,
-				tp->op_params->ref_fft_op);
-
-	/* Set counter to validate the ordering */
-	for (j = 0; j < num_to_process; ++j)
-		ops[j]->opaque_data = (void *)(uintptr_t)j;
-
-	for (j = 0; j < TEST_REPETITIONS; ++j) {
-		for (i = 0; i < num_to_process; ++i)
-			mbuf_reset(ops[i]->fft.base_output.data);
-
-		tp->start_time = rte_rdtsc_precise();
-		for (enqueued = 0; enqueued < num_to_process;) {
-			num_to_enq = burst_sz;
-
-			if (unlikely(num_to_process - enqueued < num_to_enq))
-				num_to_enq = num_to_process - enqueued;
-
 			/* Write to thread burst_sz current number of enqueued
 			 * descriptors. It ensures that proper number of
 			 * descriptors will be dequeued in callback
@@ -3905,120 +3058,18 @@ throughput_intr_lcore_fft(void *arg)
 			 * the number of operations is not a multiple of
 			 * burst size.
 			 */
-			rte_atomic_store_explicit(&tp->burst_sz, num_to_enq,
-					rte_memory_order_relaxed);
-
-			enq = 0;
-			do {
-				enq += rte_bbdev_enqueue_fft_ops(tp->dev_id,
-						queue_id, &ops[enqueued],
-						num_to_enq);
-			} while (unlikely(enq != num_to_enq));
-			enqueued += enq;
+			rte_atomic16_set(&tp->burst_sz, num_to_enq);
 
 			/* Wait until processing of previous batch is
 			 * completed
 			 */
-			rte_wait_until_equal_16((uint16_t *)(uintptr_t)&tp->nb_dequeued, enqueued,
-					rte_memory_order_relaxed);
+			while (rte_atomic16_read(&tp->nb_dequeued) !=
+					(int16_t) enqueued)
+				rte_pause();
 		}
 		if (j != TEST_REPETITIONS - 1)
-			rte_atomic_store_explicit(&tp->nb_dequeued, 0, rte_memory_order_relaxed);
+			rte_atomic16_clear(&tp->nb_dequeued);
 	}
-
-	TEST_ASSERT_SUCCESS(rte_bbdev_queue_intr_disable(tp->dev_id, queue_id),
-			"Failed to disable interrupts for dev: %u, queue_id: %u",
-			tp->dev_id, queue_id);
-
-	return TEST_SUCCESS;
-}
-
-static int
-throughput_intr_lcore_mldts(void *arg)
-{
-	struct thread_params *tp = arg;
-	unsigned int enqueued;
-	const uint16_t queue_id = tp->queue_id;
-	const uint16_t burst_sz = tp->op_params->burst_sz;
-	const uint16_t num_to_process = tp->op_params->num_to_process;
-	struct rte_bbdev_mldts_op **ops =
-			alloca(sizeof(struct rte_bbdev_mldts_op *) * num_to_process);
-	struct test_buffers *bufs = NULL;
-	struct rte_bbdev_info info;
-	int ret, i, j;
-	uint16_t num_to_enq, enq;
-
-	TEST_ASSERT_SUCCESS((burst_sz > MAX_BURST), "BURST_SIZE should be <= %u", MAX_BURST);
-
-	TEST_ASSERT_SUCCESS(rte_bbdev_queue_intr_enable(tp->dev_id, queue_id),
-			"Failed to enable interrupts for dev: %u, queue_id: %u",
-			tp->dev_id, queue_id);
-
-	rte_bbdev_info_get(tp->dev_id, &info);
-
-	TEST_ASSERT_SUCCESS((num_to_process > info.drv.queue_size_lim),
-			"NUM_OPS cannot exceed %u for this device",
-			info.drv.queue_size_lim);
-
-	bufs = &tp->op_params->q_bufs[GET_SOCKET(info.socket_id)][queue_id];
-
-	rte_atomic_store_explicit(&tp->processing_status, 0, rte_memory_order_relaxed);
-	rte_atomic_store_explicit(&tp->nb_dequeued, 0, rte_memory_order_relaxed);
-
-	rte_wait_until_equal_16((uint16_t *)(uintptr_t)&tp->op_params->sync, SYNC_START,
-			rte_memory_order_relaxed);
-
-	ret = rte_bbdev_mldts_op_alloc_bulk(tp->op_params->mp, ops, num_to_process);
-	TEST_ASSERT_SUCCESS(ret, "Allocation failed for %d ops", num_to_process);
-	if (test_vector.op_type != RTE_BBDEV_OP_NONE)
-		copy_reference_mldts_op(ops, num_to_process, 0, bufs->inputs, bufs->harq_inputs,
-				bufs->hard_outputs, tp->op_params->ref_mldts_op);
-
-	/* Set counter to validate the ordering */
-	for (j = 0; j < num_to_process; ++j)
-		ops[j]->opaque_data = (void *)(uintptr_t)j;
-
-	for (j = 0; j < TEST_REPETITIONS; ++j) {
-		for (i = 0; i < num_to_process; ++i)
-			mbuf_reset(ops[i]->mldts.output.data);
-
-		tp->start_time = rte_rdtsc_precise();
-		for (enqueued = 0; enqueued < num_to_process;) {
-			num_to_enq = burst_sz;
-
-			if (unlikely(num_to_process - enqueued < num_to_enq))
-				num_to_enq = num_to_process - enqueued;
-
-			/* Write to thread burst_sz current number of enqueued
-			 * descriptors. It ensures that proper number of
-			 * descriptors will be dequeued in callback
-			 * function - needed for last batch in case where
-			 * the number of operations is not a multiple of
-			 * burst size.
-			 */
-			rte_atomic_store_explicit(&tp->burst_sz, num_to_enq,
-					rte_memory_order_relaxed);
-
-			enq = 0;
-			do {
-				enq += rte_bbdev_enqueue_mldts_ops(tp->dev_id,
-						queue_id, &ops[enqueued], num_to_enq);
-			} while (unlikely(enq != num_to_enq));
-			enqueued += enq;
-
-			/* Wait until processing of previous batch is
-			 * completed
-			 */
-			rte_wait_until_equal_16((uint16_t *)(uintptr_t)&tp->nb_dequeued, enqueued,
-					rte_memory_order_relaxed);
-		}
-		if (j != TEST_REPETITIONS - 1)
-			rte_atomic_store_explicit(&tp->nb_dequeued, 0, rte_memory_order_relaxed);
-	}
-
-	TEST_ASSERT_SUCCESS(rte_bbdev_queue_intr_disable(tp->dev_id, queue_id),
-			"Failed to disable interrupts for dev: %u, queue_id: %u",
-			tp->dev_id, queue_id);
 
 	return TEST_SUCCESS;
 }
@@ -4032,14 +3083,13 @@ throughput_pmd_lcore_dec(void *arg)
 	const uint16_t queue_id = tp->queue_id;
 	const uint16_t burst_sz = tp->op_params->burst_sz;
 	const uint16_t num_ops = tp->op_params->num_to_process;
-	struct rte_bbdev_dec_op **ops_enq = alloca(sizeof(struct rte_bbdev_dec_op *) * num_ops);
-	struct rte_bbdev_dec_op **ops_deq = alloca(sizeof(struct rte_bbdev_dec_op *) * num_ops);
+	struct rte_bbdev_dec_op *ops_enq[num_ops];
+	struct rte_bbdev_dec_op *ops_deq[num_ops];
 	struct rte_bbdev_dec_op *ref_op = tp->op_params->ref_dec_op;
 	struct test_buffers *bufs = NULL;
 	int i, j, ret;
 	struct rte_bbdev_info info;
 	uint16_t num_to_enq;
-	bool so_enable;
 
 	TEST_ASSERT_SUCCESS((burst_sz > MAX_BURST),
 			"BURST_SIZE should be <= %u", MAX_BURST);
@@ -4052,29 +3102,24 @@ throughput_pmd_lcore_dec(void *arg)
 
 	bufs = &tp->op_params->q_bufs[GET_SOCKET(info.socket_id)][queue_id];
 
-	rte_wait_until_equal_16((uint16_t *)(uintptr_t)&tp->op_params->sync, SYNC_START,
-			rte_memory_order_relaxed);
+	while (rte_atomic16_read(&tp->op_params->sync) == SYNC_WAIT)
+		rte_pause();
 
 	ret = rte_bbdev_dec_op_alloc_bulk(tp->op_params->mp, ops_enq, num_ops);
 	TEST_ASSERT_SUCCESS(ret, "Allocation failed for %d ops", num_ops);
-	ref_op->turbo_dec.iter_max = get_iter_max();
+
 	if (test_vector.op_type != RTE_BBDEV_OP_NONE)
 		copy_reference_dec_op(ops_enq, num_ops, 0, bufs->inputs,
 				bufs->hard_outputs, bufs->soft_outputs, ref_op);
-
-	so_enable = check_bit(ops_enq[0]->turbo_dec.op_flags, RTE_BBDEV_TURBO_SOFT_OUTPUT);
 
 	/* Set counter to validate the ordering */
 	for (j = 0; j < num_ops; ++j)
 		ops_enq[j]->opaque_data = (void *)(uintptr_t)j;
 
 	for (i = 0; i < TEST_REPETITIONS; ++i) {
-		uint32_t time_out = 0;
+
 		for (j = 0; j < num_ops; ++j)
 			mbuf_reset(ops_enq[j]->turbo_dec.hard_output.data);
-		if (so_enable)
-			for (j = 0; j < num_ops; ++j)
-				mbuf_reset(ops_enq[j]->turbo_dec.soft_output.data);
 
 		start_time = rte_rdtsc_precise();
 
@@ -4089,23 +3134,12 @@ throughput_pmd_lcore_dec(void *arg)
 
 			deq += rte_bbdev_dequeue_dec_ops(tp->dev_id,
 					queue_id, &ops_deq[deq], enq - deq);
-			time_out++;
-			if (time_out >= TIME_OUT_POLL) {
-				timeout_exit(tp->dev_id);
-				TEST_ASSERT_SUCCESS(TEST_FAILED, "Enqueue timeout!");
-			}
 		}
 
 		/* dequeue the remaining */
-		time_out = 0;
 		while (deq < enq) {
 			deq += rte_bbdev_dequeue_dec_ops(tp->dev_id,
 					queue_id, &ops_deq[deq], enq - deq);
-			time_out++;
-			if (time_out >= TIME_OUT_POLL) {
-				timeout_exit(tp->dev_id);
-				TEST_ASSERT_SUCCESS(TEST_FAILED, "Dequeue timeout!");
-			}
 		}
 
 		total_time += rte_rdtsc_precise() - start_time;
@@ -4119,7 +3153,8 @@ throughput_pmd_lcore_dec(void *arg)
 	}
 
 	if (test_vector.op_type != RTE_BBDEV_OP_NONE) {
-		ret = validate_dec_op(ops_deq, num_ops, ref_op);
+		ret = validate_dec_op(ops_deq, num_ops, ref_op,
+				tp->op_params->vector_mask);
 		TEST_ASSERT_SUCCESS(ret, "Validation failed!");
 	}
 
@@ -4145,8 +3180,8 @@ bler_pmd_lcore_ldpc_dec(void *arg)
 	const uint16_t queue_id = tp->queue_id;
 	const uint16_t burst_sz = tp->op_params->burst_sz;
 	const uint16_t num_ops = tp->op_params->num_to_process;
-	struct rte_bbdev_dec_op **ops_enq = alloca(sizeof(struct rte_bbdev_dec_op *) * num_ops);
-	struct rte_bbdev_dec_op **ops_deq = alloca(sizeof(struct rte_bbdev_dec_op *) * num_ops);
+	struct rte_bbdev_dec_op *ops_enq[num_ops];
+	struct rte_bbdev_dec_op *ops_deq[num_ops];
 	struct rte_bbdev_dec_op *ref_op = tp->op_params->ref_dec_op;
 	struct test_buffers *bufs = NULL;
 	int i, j, ret;
@@ -4162,7 +3197,6 @@ bler_pmd_lcore_ldpc_dec(void *arg)
 
 	TEST_ASSERT_SUCCESS((burst_sz > MAX_BURST),
 			"BURST_SIZE should be <= %u", MAX_BURST);
-	TEST_ASSERT_SUCCESS((num_ops == 0), "NUM_OPS must be greater than 0");
 
 	rte_bbdev_info_get(tp->dev_id, &info);
 
@@ -4172,17 +3206,19 @@ bler_pmd_lcore_ldpc_dec(void *arg)
 
 	bufs = &tp->op_params->q_bufs[GET_SOCKET(info.socket_id)][queue_id];
 
-	rte_wait_until_equal_16((uint16_t *)(uintptr_t)&tp->op_params->sync, SYNC_START,
-			rte_memory_order_relaxed);
+	while (rte_atomic16_read(&tp->op_params->sync) == SYNC_WAIT)
+		rte_pause();
 
 	ret = rte_bbdev_dec_op_alloc_bulk(tp->op_params->mp, ops_enq, num_ops);
 	TEST_ASSERT_SUCCESS(ret, "Allocation failed for %d ops", num_ops);
 
 	/* For BLER tests we need to enable early termination */
-	if (!check_bit(ref_op->ldpc_dec.op_flags, RTE_BBDEV_LDPC_ITERATION_STOP_ENABLE))
-		ref_op->ldpc_dec.op_flags += RTE_BBDEV_LDPC_ITERATION_STOP_ENABLE;
-
+	if (!check_bit(ref_op->ldpc_dec.op_flags,
+			RTE_BBDEV_LDPC_ITERATION_STOP_ENABLE))
+		ref_op->ldpc_dec.op_flags +=
+				RTE_BBDEV_LDPC_ITERATION_STOP_ENABLE;
 	ref_op->ldpc_dec.iter_max = get_iter_max();
+	ref_op->ldpc_dec.iter_count = ref_op->ldpc_dec.iter_max;
 
 	if (test_vector.op_type != RTE_BBDEV_OP_NONE)
 		copy_reference_ldpc_dec_op(ops_enq, num_ops, 0, bufs->inputs,
@@ -4195,14 +3231,13 @@ bler_pmd_lcore_ldpc_dec(void *arg)
 		ops_enq[j]->opaque_data = (void *)(uintptr_t)j;
 
 	for (i = 0; i < 1; ++i) { /* Could add more iterations */
-		uint32_t time_out = 0;
 		for (j = 0; j < num_ops; ++j) {
 			if (!loopback)
-				mbuf_reset(ops_enq[j]->ldpc_dec.hard_output.data);
+				mbuf_reset(
+				ops_enq[j]->ldpc_dec.hard_output.data);
 			if (hc_out || loopback)
-				mbuf_reset(ops_enq[j]->ldpc_dec.harq_combined_output.data);
-			if (ops_enq[j]->ldpc_dec.soft_output.data != NULL)
-				mbuf_reset(ops_enq[j]->ldpc_dec.soft_output.data);
+				mbuf_reset(
+				ops_enq[j]->ldpc_dec.harq_combined_output.data);
 		}
 		if (extDdr)
 			preload_harq_ddr(tp->dev_id, queue_id, ops_enq,
@@ -4220,23 +3255,12 @@ bler_pmd_lcore_ldpc_dec(void *arg)
 
 			deq += rte_bbdev_dequeue_ldpc_dec_ops(tp->dev_id,
 					queue_id, &ops_deq[deq], enq - deq);
-			time_out++;
-			if (time_out >= TIME_OUT_POLL) {
-				timeout_exit(tp->dev_id);
-				TEST_ASSERT_SUCCESS(TEST_FAILED, "Enqueue timeout!");
-			}
 		}
 
 		/* dequeue the remaining */
-		time_out = 0;
 		while (deq < enq) {
 			deq += rte_bbdev_dequeue_ldpc_dec_ops(tp->dev_id,
 					queue_id, &ops_deq[deq], enq - deq);
-			time_out++;
-			if (time_out >= TIME_OUT_POLL) {
-				timeout_exit(tp->dev_id);
-				TEST_ASSERT_SUCCESS(TEST_FAILED, "Dequeue timeout!");
-			}
 		}
 
 		total_time += rte_rdtsc_precise() - start_time;
@@ -4278,126 +3302,6 @@ bler_pmd_lcore_ldpc_dec(void *arg)
 	return TEST_SUCCESS;
 }
 
-
-static int
-bler_pmd_lcore_turbo_dec(void *arg)
-{
-	struct thread_params *tp = arg;
-	uint16_t enq, deq;
-	uint64_t total_time = 0, start_time;
-	const uint16_t queue_id = tp->queue_id;
-	const uint16_t burst_sz = tp->op_params->burst_sz;
-	const uint16_t num_ops = tp->op_params->num_to_process;
-	struct rte_bbdev_dec_op **ops_enq = alloca(sizeof(struct rte_bbdev_dec_op *) * num_ops);
-	struct rte_bbdev_dec_op **ops_deq = alloca(sizeof(struct rte_bbdev_dec_op *) * num_ops);
-	struct rte_bbdev_dec_op *ref_op = tp->op_params->ref_dec_op;
-	struct test_buffers *bufs = NULL;
-	int i, j, ret;
-	struct rte_bbdev_info info;
-	uint16_t num_to_enq;
-
-	TEST_ASSERT_SUCCESS((burst_sz > MAX_BURST),
-			"BURST_SIZE should be <= %u", MAX_BURST);
-	TEST_ASSERT_SUCCESS((num_ops == 0), "NUM_OPS must be greater than 0");
-
-	rte_bbdev_info_get(tp->dev_id, &info);
-
-	TEST_ASSERT_SUCCESS((num_ops > info.drv.queue_size_lim),
-			"NUM_OPS cannot exceed %u for this device",
-			info.drv.queue_size_lim);
-
-	bufs = &tp->op_params->q_bufs[GET_SOCKET(info.socket_id)][queue_id];
-
-	rte_wait_until_equal_16((uint16_t *)(uintptr_t)&tp->op_params->sync, SYNC_START,
-			rte_memory_order_relaxed);
-
-	ret = rte_bbdev_dec_op_alloc_bulk(tp->op_params->mp, ops_enq, num_ops);
-	TEST_ASSERT_SUCCESS(ret, "Allocation failed for %d ops", num_ops);
-
-	/* For BLER tests we need to enable early termination */
-	if (!check_bit(ref_op->turbo_dec.op_flags, RTE_BBDEV_TURBO_EARLY_TERMINATION))
-		ref_op->turbo_dec.op_flags += RTE_BBDEV_TURBO_EARLY_TERMINATION;
-
-	ref_op->turbo_dec.iter_max = get_iter_max();
-
-	if (test_vector.op_type != RTE_BBDEV_OP_NONE)
-		copy_reference_dec_op(ops_enq, num_ops, 0, bufs->inputs,
-				bufs->hard_outputs, bufs->soft_outputs,
-				ref_op);
-	generate_turbo_llr_input(num_ops, bufs->inputs, ref_op);
-
-	/* Set counter to validate the ordering */
-	for (j = 0; j < num_ops; ++j)
-		ops_enq[j]->opaque_data = (void *)(uintptr_t)j;
-
-	for (i = 0; i < 1; ++i) { /* Could add more iterations */
-		uint32_t time_out = 0;
-		for (j = 0; j < num_ops; ++j) {
-			mbuf_reset(
-			ops_enq[j]->turbo_dec.hard_output.data);
-		}
-
-		start_time = rte_rdtsc_precise();
-
-		for (enq = 0, deq = 0; enq < num_ops;) {
-			num_to_enq = burst_sz;
-
-			if (unlikely(num_ops - enq < num_to_enq))
-				num_to_enq = num_ops - enq;
-
-			enq += rte_bbdev_enqueue_dec_ops(tp->dev_id,
-					queue_id, &ops_enq[enq], num_to_enq);
-
-			deq += rte_bbdev_dequeue_dec_ops(tp->dev_id,
-					queue_id, &ops_deq[deq], enq - deq);
-			time_out++;
-			if (time_out >= TIME_OUT_POLL) {
-				timeout_exit(tp->dev_id);
-				TEST_ASSERT_SUCCESS(TEST_FAILED, "Enqueue timeout!");
-			}
-		}
-
-		/* dequeue the remaining */
-		time_out = 0;
-		while (deq < enq) {
-			deq += rte_bbdev_dequeue_dec_ops(tp->dev_id,
-					queue_id, &ops_deq[deq], enq - deq);
-			time_out++;
-			if (time_out >= TIME_OUT_POLL) {
-				timeout_exit(tp->dev_id);
-				TEST_ASSERT_SUCCESS(TEST_FAILED, "Dequeue timeout!");
-			}
-		}
-
-		total_time += rte_rdtsc_precise() - start_time;
-	}
-
-	tp->iter_count = 0;
-	tp->iter_average = 0;
-	/* get the max of iter_count for all dequeued ops */
-	for (i = 0; i < num_ops; ++i) {
-		tp->iter_count = RTE_MAX(ops_enq[i]->turbo_dec.iter_count,
-				tp->iter_count);
-		tp->iter_average += (double) ops_enq[i]->turbo_dec.iter_count;
-	}
-
-	tp->iter_average /= num_ops;
-	tp->bler = (double) validate_turbo_bler(ops_deq, num_ops) / num_ops;
-
-	rte_bbdev_dec_op_free_bulk(ops_enq, num_ops);
-
-	double tb_len_bits = calc_dec_TB_size(ref_op);
-	tp->ops_per_sec = ((double)num_ops * 1) /
-			((double)total_time / (double)rte_get_tsc_hz());
-	tp->mbps = (((double)(num_ops * 1 * tb_len_bits)) /
-			1000000.0) / ((double)total_time /
-			(double)rte_get_tsc_hz());
-	printf("TBS %.0f Time %.0f\n", tb_len_bits, 1000000.0 *
-			((double)total_time / (double)rte_get_tsc_hz()));
-
-	return TEST_SUCCESS;
-}
-
 static int
 throughput_pmd_lcore_ldpc_dec(void *arg)
 {
@@ -4407,8 +3311,8 @@ throughput_pmd_lcore_ldpc_dec(void *arg)
 	const uint16_t queue_id = tp->queue_id;
 	const uint16_t burst_sz = tp->op_params->burst_sz;
 	const uint16_t num_ops = tp->op_params->num_to_process;
-	struct rte_bbdev_dec_op **ops_enq = alloca(sizeof(struct rte_bbdev_dec_op *) * num_ops);
-	struct rte_bbdev_dec_op **ops_deq = alloca(sizeof(struct rte_bbdev_dec_op *) * num_ops);
+	struct rte_bbdev_dec_op *ops_enq[num_ops];
+	struct rte_bbdev_dec_op *ops_deq[num_ops];
 	struct rte_bbdev_dec_op *ref_op = tp->op_params->ref_dec_op;
 	struct test_buffers *bufs = NULL;
 	int i, j, ret;
@@ -4432,18 +3336,18 @@ throughput_pmd_lcore_ldpc_dec(void *arg)
 
 	bufs = &tp->op_params->q_bufs[GET_SOCKET(info.socket_id)][queue_id];
 
-	rte_wait_until_equal_16((uint16_t *)(uintptr_t)&tp->op_params->sync, SYNC_START,
-			rte_memory_order_relaxed);
+	while (rte_atomic16_read(&tp->op_params->sync) == SYNC_WAIT)
+		rte_pause();
 
 	ret = rte_bbdev_dec_op_alloc_bulk(tp->op_params->mp, ops_enq, num_ops);
 	TEST_ASSERT_SUCCESS(ret, "Allocation failed for %d ops", num_ops);
 
 	/* For throughput tests we need to disable early termination */
-	if (check_bit(ref_op->ldpc_dec.op_flags, RTE_BBDEV_LDPC_ITERATION_STOP_ENABLE))
-		ref_op->ldpc_dec.op_flags -= RTE_BBDEV_LDPC_ITERATION_STOP_ENABLE;
-
+	if (check_bit(ref_op->ldpc_dec.op_flags,
+			RTE_BBDEV_LDPC_ITERATION_STOP_ENABLE))
+		ref_op->ldpc_dec.op_flags -=
+				RTE_BBDEV_LDPC_ITERATION_STOP_ENABLE;
 	ref_op->ldpc_dec.iter_max = get_iter_max();
-	/* Since ET is disabled, the expected iter_count is iter_max */
 	ref_op->ldpc_dec.iter_count = ref_op->ldpc_dec.iter_max;
 
 	if (test_vector.op_type != RTE_BBDEV_OP_NONE)
@@ -4456,14 +3360,13 @@ throughput_pmd_lcore_ldpc_dec(void *arg)
 		ops_enq[j]->opaque_data = (void *)(uintptr_t)j;
 
 	for (i = 0; i < TEST_REPETITIONS; ++i) {
-		uint32_t time_out = 0;
 		for (j = 0; j < num_ops; ++j) {
 			if (!loopback)
-				mbuf_reset(ops_enq[j]->ldpc_dec.hard_output.data);
+				mbuf_reset(
+				ops_enq[j]->ldpc_dec.hard_output.data);
 			if (hc_out || loopback)
-				mbuf_reset(ops_enq[j]->ldpc_dec.harq_combined_output.data);
-			if (ops_enq[j]->ldpc_dec.soft_output.data != NULL)
-				mbuf_reset(ops_enq[j]->ldpc_dec.soft_output.data);
+				mbuf_reset(
+				ops_enq[j]->ldpc_dec.harq_combined_output.data);
 		}
 		if (extDdr)
 			preload_harq_ddr(tp->dev_id, queue_id, ops_enq,
@@ -4481,23 +3384,12 @@ throughput_pmd_lcore_ldpc_dec(void *arg)
 
 			deq += rte_bbdev_dequeue_ldpc_dec_ops(tp->dev_id,
 					queue_id, &ops_deq[deq], enq - deq);
-			time_out++;
-			if (time_out >= TIME_OUT_POLL) {
-				timeout_exit(tp->dev_id);
-				TEST_ASSERT_SUCCESS(TEST_FAILED, "Enqueue timeout!");
-			}
 		}
 
 		/* dequeue the remaining */
-		time_out = 0;
 		while (deq < enq) {
 			deq += rte_bbdev_dequeue_ldpc_dec_ops(tp->dev_id,
 					queue_id, &ops_deq[deq], enq - deq);
-			time_out++;
-			if (time_out >= TIME_OUT_POLL) {
-				timeout_exit(tp->dev_id);
-				TEST_ASSERT_SUCCESS(TEST_FAILED, "Dequeue timeout!");
-			}
 		}
 
 		total_time += rte_rdtsc_precise() - start_time;
@@ -4520,9 +3412,6 @@ throughput_pmd_lcore_ldpc_dec(void *arg)
 		TEST_ASSERT_SUCCESS(ret, "Validation failed!");
 	}
 
-	ret = rte_bbdev_queue_stop(tp->dev_id, queue_id);
-	if (ret != 0)
-		printf("Failed to stop queue on dev %u q_id: %u\n", tp->dev_id, queue_id);
 	rte_bbdev_dec_op_free_bulk(ops_enq, num_ops);
 
 	double tb_len_bits = calc_ldpc_dec_TB_size(ref_op);
@@ -4545,8 +3434,8 @@ throughput_pmd_lcore_enc(void *arg)
 	const uint16_t queue_id = tp->queue_id;
 	const uint16_t burst_sz = tp->op_params->burst_sz;
 	const uint16_t num_ops = tp->op_params->num_to_process;
-	struct rte_bbdev_enc_op **ops_enq = alloca(sizeof(struct rte_bbdev_enc_op *) * num_ops);
-	struct rte_bbdev_enc_op **ops_deq = alloca(sizeof(struct rte_bbdev_enc_op *) * num_ops);
+	struct rte_bbdev_enc_op *ops_enq[num_ops];
+	struct rte_bbdev_enc_op *ops_deq[num_ops];
 	struct rte_bbdev_enc_op *ref_op = tp->op_params->ref_enc_op;
 	struct test_buffers *bufs = NULL;
 	int i, j, ret;
@@ -4564,8 +3453,8 @@ throughput_pmd_lcore_enc(void *arg)
 
 	bufs = &tp->op_params->q_bufs[GET_SOCKET(info.socket_id)][queue_id];
 
-	rte_wait_until_equal_16((uint16_t *)(uintptr_t)&tp->op_params->sync, SYNC_START,
-			rte_memory_order_relaxed);
+	while (rte_atomic16_read(&tp->op_params->sync) == SYNC_WAIT)
+		rte_pause();
 
 	ret = rte_bbdev_enc_op_alloc_bulk(tp->op_params->mp, ops_enq,
 			num_ops);
@@ -4580,7 +3469,7 @@ throughput_pmd_lcore_enc(void *arg)
 		ops_enq[j]->opaque_data = (void *)(uintptr_t)j;
 
 	for (i = 0; i < TEST_REPETITIONS; ++i) {
-		uint32_t time_out = 0;
+
 		if (test_vector.op_type != RTE_BBDEV_OP_NONE)
 			for (j = 0; j < num_ops; ++j)
 				mbuf_reset(ops_enq[j]->turbo_enc.output.data);
@@ -4598,23 +3487,12 @@ throughput_pmd_lcore_enc(void *arg)
 
 			deq += rte_bbdev_dequeue_enc_ops(tp->dev_id,
 					queue_id, &ops_deq[deq], enq - deq);
-			time_out++;
-			if (time_out >= TIME_OUT_POLL) {
-				timeout_exit(tp->dev_id);
-				TEST_ASSERT_SUCCESS(TEST_FAILED, "Enqueue timeout!");
-			}
 		}
 
 		/* dequeue the remaining */
-		time_out = 0;
 		while (deq < enq) {
 			deq += rte_bbdev_dequeue_enc_ops(tp->dev_id,
 					queue_id, &ops_deq[deq], enq - deq);
-			time_out++;
-			if (time_out >= TIME_OUT_POLL) {
-				timeout_exit(tp->dev_id);
-				TEST_ASSERT_SUCCESS(TEST_FAILED, "Dequeue timeout!");
-			}
 		}
 
 		total_time += rte_rdtsc_precise() - start_time;
@@ -4647,8 +3525,8 @@ throughput_pmd_lcore_ldpc_enc(void *arg)
 	const uint16_t queue_id = tp->queue_id;
 	const uint16_t burst_sz = tp->op_params->burst_sz;
 	const uint16_t num_ops = tp->op_params->num_to_process;
-	struct rte_bbdev_enc_op **ops_enq = alloca(sizeof(struct rte_bbdev_enc_op *) * num_ops);
-	struct rte_bbdev_enc_op **ops_deq = alloca(sizeof(struct rte_bbdev_enc_op *) * num_ops);
+	struct rte_bbdev_enc_op *ops_enq[num_ops];
+	struct rte_bbdev_enc_op *ops_deq[num_ops];
 	struct rte_bbdev_enc_op *ref_op = tp->op_params->ref_enc_op;
 	struct test_buffers *bufs = NULL;
 	int i, j, ret;
@@ -4666,8 +3544,8 @@ throughput_pmd_lcore_ldpc_enc(void *arg)
 
 	bufs = &tp->op_params->q_bufs[GET_SOCKET(info.socket_id)][queue_id];
 
-	rte_wait_until_equal_16((uint16_t *)(uintptr_t)&tp->op_params->sync, SYNC_START,
-			rte_memory_order_relaxed);
+	while (rte_atomic16_read(&tp->op_params->sync) == SYNC_WAIT)
+		rte_pause();
 
 	ret = rte_bbdev_enc_op_alloc_bulk(tp->op_params->mp, ops_enq,
 			num_ops);
@@ -4682,7 +3560,7 @@ throughput_pmd_lcore_ldpc_enc(void *arg)
 		ops_enq[j]->opaque_data = (void *)(uintptr_t)j;
 
 	for (i = 0; i < TEST_REPETITIONS; ++i) {
-		uint32_t time_out = 0;
+
 		if (test_vector.op_type != RTE_BBDEV_OP_NONE)
 			for (j = 0; j < num_ops; ++j)
 				mbuf_reset(ops_enq[j]->turbo_enc.output.data);
@@ -4700,23 +3578,12 @@ throughput_pmd_lcore_ldpc_enc(void *arg)
 
 			deq += rte_bbdev_dequeue_ldpc_enc_ops(tp->dev_id,
 					queue_id, &ops_deq[deq], enq - deq);
-			time_out++;
-			if (time_out >= TIME_OUT_POLL) {
-				timeout_exit(tp->dev_id);
-				TEST_ASSERT_SUCCESS(TEST_FAILED, "Enqueue timeout!");
-			}
 		}
 
 		/* dequeue the remaining */
-		time_out = 0;
 		while (deq < enq) {
 			deq += rte_bbdev_dequeue_ldpc_enc_ops(tp->dev_id,
 					queue_id, &ops_deq[deq], enq - deq);
-			time_out++;
-			if (time_out >= TIME_OUT_POLL) {
-				timeout_exit(tp->dev_id);
-				TEST_ASSERT_SUCCESS(TEST_FAILED, "Dequeue timeout!");
-			}
 		}
 
 		total_time += rte_rdtsc_precise() - start_time;
@@ -4735,205 +3602,6 @@ throughput_pmd_lcore_ldpc_enc(void *arg)
 			((double)total_time / (double)rte_get_tsc_hz());
 	tp->mbps = (((double)(num_ops * TEST_REPETITIONS * tb_len_bits))
 			/ 1000000.0) / ((double)total_time /
-			(double)rte_get_tsc_hz());
-
-	return TEST_SUCCESS;
-}
-
-static int
-throughput_pmd_lcore_fft(void *arg)
-{
-	struct thread_params *tp = arg;
-	uint16_t enq, deq;
-	uint64_t total_time = 0, start_time;
-	const uint16_t queue_id = tp->queue_id;
-	const uint16_t burst_sz = tp->op_params->burst_sz;
-	const uint16_t num_ops = tp->op_params->num_to_process;
-	struct rte_bbdev_fft_op **ops_enq = alloca(sizeof(struct rte_bbdev_fft_op *) * num_ops);
-	struct rte_bbdev_fft_op **ops_deq = alloca(sizeof(struct rte_bbdev_fft_op *) * num_ops);
-	struct rte_bbdev_fft_op *ref_op = tp->op_params->ref_fft_op;
-	struct test_buffers *bufs = NULL;
-	int i, j, ret;
-	struct rte_bbdev_info info;
-	uint16_t num_to_enq;
-
-	TEST_ASSERT_SUCCESS((burst_sz > MAX_BURST),
-			"BURST_SIZE should be <= %u", MAX_BURST);
-
-	rte_bbdev_info_get(tp->dev_id, &info);
-
-	TEST_ASSERT_SUCCESS((num_ops > info.drv.queue_size_lim),
-			"NUM_OPS cannot exceed %u for this device",
-			info.drv.queue_size_lim);
-
-	bufs = &tp->op_params->q_bufs[GET_SOCKET(info.socket_id)][queue_id];
-
-	rte_wait_until_equal_16((uint16_t *)(uintptr_t)&tp->op_params->sync, SYNC_START,
-			rte_memory_order_relaxed);
-
-	ret = rte_bbdev_fft_op_alloc_bulk(tp->op_params->mp, ops_enq, num_ops);
-	TEST_ASSERT_SUCCESS(ret, "Allocation failed for %d ops", num_ops);
-
-	if (test_vector.op_type != RTE_BBDEV_OP_NONE)
-		copy_reference_fft_op(ops_enq, num_ops, 0, bufs->inputs,
-				bufs->hard_outputs, bufs->soft_outputs, bufs->harq_inputs, ref_op);
-
-	/* Set counter to validate the ordering */
-	for (j = 0; j < num_ops; ++j)
-		ops_enq[j]->opaque_data = (void *)(uintptr_t)j;
-
-	for (i = 0; i < TEST_REPETITIONS; ++i) {
-		uint32_t time_out = 0;
-		for (j = 0; j < num_ops; ++j)
-			mbuf_reset(ops_enq[j]->fft.base_output.data);
-
-		start_time = rte_rdtsc_precise();
-
-		for (enq = 0, deq = 0; enq < num_ops;) {
-			num_to_enq = burst_sz;
-
-			if (unlikely(num_ops - enq < num_to_enq))
-				num_to_enq = num_ops - enq;
-
-			enq += rte_bbdev_enqueue_fft_ops(tp->dev_id,
-					queue_id, &ops_enq[enq], num_to_enq);
-
-			deq += rte_bbdev_dequeue_fft_ops(tp->dev_id,
-					queue_id, &ops_deq[deq], enq - deq);
-			time_out++;
-			if (time_out >= TIME_OUT_POLL) {
-				timeout_exit(tp->dev_id);
-				TEST_ASSERT_SUCCESS(TEST_FAILED, "Enqueue timeout!");
-			}
-		}
-
-		/* dequeue the remaining */
-		time_out = 0;
-		while (deq < enq) {
-			deq += rte_bbdev_dequeue_fft_ops(tp->dev_id,
-					queue_id, &ops_deq[deq], enq - deq);
-			time_out++;
-			if (time_out >= TIME_OUT_POLL) {
-				timeout_exit(tp->dev_id);
-				TEST_ASSERT_SUCCESS(TEST_FAILED, "Dequeue timeout!");
-			}
-		}
-
-		total_time += rte_rdtsc_precise() - start_time;
-	}
-
-	if (test_vector.op_type != RTE_BBDEV_OP_NONE) {
-		ret = validate_fft_op(ops_deq, num_ops, ref_op);
-		TEST_ASSERT_SUCCESS(ret, "Validation failed!");
-	}
-
-	rte_bbdev_fft_op_free_bulk(ops_enq, num_ops);
-
-	double tb_len_bits = calc_fft_size(ref_op);
-
-	tp->ops_per_sec = ((double)num_ops * TEST_REPETITIONS) /
-			((double)total_time / (double)rte_get_tsc_hz());
-	tp->mbps = (((double)(num_ops * TEST_REPETITIONS * tb_len_bits)) /
-			1000000.0) / ((double)total_time /
-			(double)rte_get_tsc_hz());
-
-	return TEST_SUCCESS;
-}
-
-static int
-throughput_pmd_lcore_mldts(void *arg)
-{
-	struct thread_params *tp = arg;
-	uint16_t enq, deq;
-	uint64_t total_time = 0, start_time;
-	const uint16_t queue_id = tp->queue_id;
-	const uint16_t burst_sz = tp->op_params->burst_sz;
-	const uint16_t num_ops = tp->op_params->num_to_process;
-	struct rte_bbdev_mldts_op **ops_enq = alloca(sizeof(struct rte_bbdev_mldts_op *) * num_ops);
-	struct rte_bbdev_mldts_op **ops_deq = alloca(sizeof(struct rte_bbdev_mldts_op *) * num_ops);
-	struct rte_bbdev_mldts_op *ref_op = tp->op_params->ref_mldts_op;
-	struct test_buffers *bufs = NULL;
-	int i, j, ret;
-	struct rte_bbdev_info info;
-	uint16_t num_to_enq;
-
-	TEST_ASSERT_SUCCESS((burst_sz > MAX_BURST), "BURST_SIZE should be <= %u", MAX_BURST);
-
-	rte_bbdev_info_get(tp->dev_id, &info);
-
-	TEST_ASSERT_SUCCESS((num_ops > info.drv.queue_size_lim),
-			"NUM_OPS cannot exceed %u for this device",
-			info.drv.queue_size_lim);
-
-	bufs = &tp->op_params->q_bufs[GET_SOCKET(info.socket_id)][queue_id];
-
-	rte_wait_until_equal_16((uint16_t *)(uintptr_t)&tp->op_params->sync, SYNC_START,
-			rte_memory_order_relaxed);
-
-	ret = rte_bbdev_mldts_op_alloc_bulk(tp->op_params->mp, ops_enq, num_ops);
-	TEST_ASSERT_SUCCESS(ret, "Allocation failed for %d ops", num_ops);
-
-	if (test_vector.op_type != RTE_BBDEV_OP_NONE)
-		copy_reference_mldts_op(ops_enq, num_ops, 0, bufs->inputs, bufs->harq_inputs,
-				bufs->hard_outputs, ref_op);
-
-	/* Set counter to validate the ordering */
-	for (j = 0; j < num_ops; ++j)
-		ops_enq[j]->opaque_data = (void *)(uintptr_t)j;
-
-	for (i = 0; i < TEST_REPETITIONS; ++i) {
-		uint32_t time_out = 0;
-		for (j = 0; j < num_ops; ++j)
-			mbuf_reset(ops_enq[j]->mldts.output.data);
-
-		start_time = rte_rdtsc_precise();
-
-		for (enq = 0, deq = 0; enq < num_ops;) {
-			num_to_enq = burst_sz;
-
-			if (unlikely(num_ops - enq < num_to_enq))
-				num_to_enq = num_ops - enq;
-
-			enq += rte_bbdev_enqueue_mldts_ops(tp->dev_id,
-					queue_id, &ops_enq[enq], num_to_enq);
-
-			deq += rte_bbdev_dequeue_mldts_ops(tp->dev_id,
-					queue_id, &ops_deq[deq], enq - deq);
-			time_out++;
-			if (time_out >= TIME_OUT_POLL) {
-				timeout_exit(tp->dev_id);
-				TEST_ASSERT_SUCCESS(TEST_FAILED, "Enqueue timeout!");
-			}
-		}
-
-		/* dequeue the remaining */
-		time_out = 0;
-		while (deq < enq) {
-			deq += rte_bbdev_dequeue_mldts_ops(tp->dev_id,
-					queue_id, &ops_deq[deq], enq - deq);
-			time_out++;
-			if (time_out >= TIME_OUT_POLL) {
-				timeout_exit(tp->dev_id);
-				TEST_ASSERT_SUCCESS(TEST_FAILED, "Dequeue timeout!");
-			}
-		}
-
-		total_time += rte_rdtsc_precise() - start_time;
-	}
-
-	if (test_vector.op_type != RTE_BBDEV_OP_NONE) {
-		ret = validate_mldts_op(ops_deq, num_ops, ref_op);
-		TEST_ASSERT_SUCCESS(ret, "Validation failed!");
-	}
-
-	rte_bbdev_mldts_op_free_bulk(ops_enq, num_ops);
-
-	double tb_len_bits = calc_mldts_size(ref_op);
-
-	tp->ops_per_sec = ((double)num_ops * TEST_REPETITIONS) /
-			((double)total_time / (double)rte_get_tsc_hz());
-	tp->mbps = (((double)(num_ops * TEST_REPETITIONS * tb_len_bits)) /
-			1000000.0) / ((double)total_time /
 			(double)rte_get_tsc_hz());
 
 	return TEST_SUCCESS;
@@ -5005,7 +3673,7 @@ print_dec_bler(struct thread_params *t_params, unsigned int used_cores)
 	total_bler /= used_cores;
 	total_iter /= used_cores;
 
-	printf("SNR %.2f BLER %.1f %% - Iterations %.1f %d - Tp %.3f Mbps %s\n",
+	printf("SNR %.2f BLER %.1f %% - Iterations %.1f %d - Tp %.1f Mbps %s\n",
 			snr, total_bler * 100, total_iter, get_iter_max(),
 			total_mbps, get_vector_filename());
 }
@@ -5057,14 +3725,10 @@ bler_test(struct active_device *ad,
 			&& !check_bit(test_vector.ldpc_dec.op_flags,
 			RTE_BBDEV_LDPC_LLR_COMPRESSION))
 		bler_function = bler_pmd_lcore_ldpc_dec;
-	else if ((test_vector.op_type == RTE_BBDEV_OP_TURBO_DEC) &&
-			!check_bit(test_vector.turbo_dec.op_flags,
-			RTE_BBDEV_TURBO_SOFT_OUTPUT))
-		bler_function = bler_pmd_lcore_turbo_dec;
 	else
 		return TEST_SKIPPED;
 
-	rte_atomic_store_explicit(&op_params->sync, SYNC_WAIT, rte_memory_order_relaxed);
+	rte_atomic16_set(&op_params->sync, SYNC_WAIT);
 
 	/* Main core is set at first entry */
 	t_params[0].dev_id = ad->dev_id;
@@ -5087,7 +3751,7 @@ bler_test(struct active_device *ad,
 				&t_params[used_cores++], lcore_id);
 	}
 
-	rte_atomic_store_explicit(&op_params->sync, SYNC_START, rte_memory_order_relaxed);
+	rte_atomic16_set(&op_params->sync, SYNC_START);
 	ret = bler_function(&t_params[0]);
 
 	/* Main core is always used */
@@ -5158,10 +3822,6 @@ throughput_test(struct active_device *ad,
 			throughput_function = throughput_intr_lcore_enc;
 		else if (test_vector.op_type == RTE_BBDEV_OP_LDPC_ENC)
 			throughput_function = throughput_intr_lcore_ldpc_enc;
-		else if (test_vector.op_type == RTE_BBDEV_OP_FFT)
-			throughput_function = throughput_intr_lcore_fft;
-		else if (test_vector.op_type == RTE_BBDEV_OP_MLDTS)
-			throughput_function = throughput_intr_lcore_mldts;
 		else
 			throughput_function = throughput_intr_lcore_enc;
 
@@ -5182,15 +3842,11 @@ throughput_test(struct active_device *ad,
 			throughput_function = throughput_pmd_lcore_enc;
 		else if (test_vector.op_type == RTE_BBDEV_OP_LDPC_ENC)
 			throughput_function = throughput_pmd_lcore_ldpc_enc;
-		else if (test_vector.op_type == RTE_BBDEV_OP_FFT)
-			throughput_function = throughput_pmd_lcore_fft;
-		else if (test_vector.op_type == RTE_BBDEV_OP_MLDTS)
-			throughput_function = throughput_pmd_lcore_mldts;
 		else
 			throughput_function = throughput_pmd_lcore_enc;
 	}
 
-	rte_atomic_store_explicit(&op_params->sync, SYNC_WAIT, rte_memory_order_relaxed);
+	rte_atomic16_set(&op_params->sync, SYNC_WAIT);
 
 	/* Main core is set at first entry */
 	t_params[0].dev_id = ad->dev_id;
@@ -5213,7 +3869,7 @@ throughput_test(struct active_device *ad,
 				&t_params[used_cores++], lcore_id);
 	}
 
-	rte_atomic_store_explicit(&op_params->sync, SYNC_START, rte_memory_order_relaxed);
+	rte_atomic16_set(&op_params->sync, SYNC_START);
 	ret = throughput_function(&t_params[0]);
 
 	/* Main core is always used */
@@ -5243,30 +3899,29 @@ throughput_test(struct active_device *ad,
 	 * Wait for main lcore operations.
 	 */
 	tp = &t_params[0];
-	while ((rte_atomic_load_explicit(&tp->nb_dequeued, rte_memory_order_relaxed) <
-		op_params->num_to_process) &&
-		(rte_atomic_load_explicit(&tp->processing_status, rte_memory_order_relaxed) !=
-		TEST_FAILED))
+	while ((rte_atomic16_read(&tp->nb_dequeued) <
+			op_params->num_to_process) &&
+			(rte_atomic16_read(&tp->processing_status) !=
+			TEST_FAILED))
 		rte_pause();
 
 	tp->ops_per_sec /= TEST_REPETITIONS;
 	tp->mbps /= TEST_REPETITIONS;
-	ret |= (int)rte_atomic_load_explicit(&tp->processing_status, rte_memory_order_relaxed);
+	ret |= (int)rte_atomic16_read(&tp->processing_status);
 
 	/* Wait for worker lcores operations */
 	for (used_cores = 1; used_cores < num_lcores; used_cores++) {
 		tp = &t_params[used_cores];
 
-		while ((rte_atomic_load_explicit(&tp->nb_dequeued, rte_memory_order_relaxed) <
-			op_params->num_to_process) &&
-			(rte_atomic_load_explicit(&tp->processing_status,
-					rte_memory_order_relaxed) != TEST_FAILED))
+		while ((rte_atomic16_read(&tp->nb_dequeued) <
+				op_params->num_to_process) &&
+				(rte_atomic16_read(&tp->processing_status) !=
+				TEST_FAILED))
 			rte_pause();
 
 		tp->ops_per_sec /= TEST_REPETITIONS;
 		tp->mbps /= TEST_REPETITIONS;
-		ret |= (int)rte_atomic_load_explicit(&tp->processing_status,
-				rte_memory_order_relaxed);
+		ret |= (int)rte_atomic16_read(&tp->processing_status);
 	}
 
 	/* Print throughput if test passed */
@@ -5286,9 +3941,9 @@ throughput_test(struct active_device *ad,
 static int
 latency_test_dec(struct rte_mempool *mempool,
 		struct test_buffers *bufs, struct rte_bbdev_dec_op *ref_op,
-		uint16_t dev_id, uint16_t queue_id,
+		int vector_mask, uint16_t dev_id, uint16_t queue_id,
 		const uint16_t num_to_process, uint16_t burst_sz,
-		uint64_t *total_time, uint64_t *min_time, uint64_t *max_time, bool disable_et)
+		uint64_t *total_time, uint64_t *min_time, uint64_t *max_time)
 {
 	int ret = TEST_SUCCESS;
 	uint16_t i, j, dequeued;
@@ -5297,7 +3952,6 @@ latency_test_dec(struct rte_mempool *mempool,
 
 	for (i = 0, dequeued = 0; dequeued < num_to_process; ++i) {
 		uint16_t enq = 0, deq = 0;
-		uint32_t time_out = 0;
 		bool first_time = true;
 		last_time = 0;
 
@@ -5305,14 +3959,8 @@ latency_test_dec(struct rte_mempool *mempool,
 			burst_sz = num_to_process - dequeued;
 
 		ret = rte_bbdev_dec_op_alloc_bulk(mempool, ops_enq, burst_sz);
-		TEST_ASSERT_SUCCESS(ret, "rte_bbdev_dec_op_alloc_bulk() failed");
-
-		ref_op->turbo_dec.iter_max = get_iter_max();
-		/* For validation tests we want to enable early termination */
-		if (!disable_et && !check_bit(ref_op->turbo_dec.op_flags,
-				RTE_BBDEV_TURBO_EARLY_TERMINATION))
-			ref_op->turbo_dec.op_flags |= RTE_BBDEV_TURBO_EARLY_TERMINATION;
-
+		TEST_ASSERT_SUCCESS(ret,
+				"rte_bbdev_dec_op_alloc_bulk() failed");
 		if (test_vector.op_type != RTE_BBDEV_OP_NONE)
 			copy_reference_dec_op(ops_enq, burst_sz, dequeued,
 					bufs->inputs,
@@ -5340,11 +3988,6 @@ latency_test_dec(struct rte_mempool *mempool,
 				last_time = rte_rdtsc_precise() - start_time;
 				first_time = false;
 			}
-			time_out++;
-			if (time_out >= TIME_OUT_POLL) {
-				timeout_exit(dev_id);
-				TEST_ASSERT_SUCCESS(TEST_FAILED, "Dequeue timeout!");
-			}
 		} while (unlikely(burst_sz != deq));
 
 		*max_time = RTE_MAX(*max_time, last_time);
@@ -5352,7 +3995,8 @@ latency_test_dec(struct rte_mempool *mempool,
 		*total_time += last_time;
 
 		if (test_vector.op_type != RTE_BBDEV_OP_NONE) {
-			ret = validate_dec_op(ops_deq, burst_sz, ref_op);
+			ret = validate_dec_op(ops_deq, burst_sz, ref_op,
+					vector_mask);
 			TEST_ASSERT_SUCCESS(ret, "Validation failed!");
 		}
 
@@ -5381,7 +4025,6 @@ latency_test_ldpc_dec(struct rte_mempool *mempool,
 
 	for (i = 0, dequeued = 0; dequeued < num_to_process; ++i) {
 		uint16_t enq = 0, deq = 0;
-		uint32_t time_out = 0;
 		bool first_time = true;
 		last_time = 0;
 
@@ -5395,12 +4038,10 @@ latency_test_ldpc_dec(struct rte_mempool *mempool,
 		/* For latency tests we need to disable early termination */
 		if (disable_et && check_bit(ref_op->ldpc_dec.op_flags,
 				RTE_BBDEV_LDPC_ITERATION_STOP_ENABLE))
-			ref_op->ldpc_dec.op_flags -= RTE_BBDEV_LDPC_ITERATION_STOP_ENABLE;
-
+			ref_op->ldpc_dec.op_flags -=
+					RTE_BBDEV_LDPC_ITERATION_STOP_ENABLE;
 		ref_op->ldpc_dec.iter_max = get_iter_max();
-		/* When ET is disabled, the expected iter_count is iter_max */
-		if (disable_et)
-			ref_op->ldpc_dec.iter_count = ref_op->ldpc_dec.iter_max;
+		ref_op->ldpc_dec.iter_count = ref_op->ldpc_dec.iter_max;
 
 		if (test_vector.op_type != RTE_BBDEV_OP_NONE)
 			copy_reference_ldpc_dec_op(ops_enq, burst_sz, dequeued,
@@ -5435,11 +4076,6 @@ latency_test_ldpc_dec(struct rte_mempool *mempool,
 				last_time = rte_rdtsc_precise() - start_time;
 				first_time = false;
 			}
-			time_out++;
-			if (time_out >= TIME_OUT_POLL) {
-				timeout_exit(dev_id);
-				TEST_ASSERT_SUCCESS(TEST_FAILED, "Dequeue timeout!");
-			}
 		} while (unlikely(burst_sz != deq));
 
 		*max_time = RTE_MAX(*max_time, last_time);
@@ -5450,7 +4086,8 @@ latency_test_ldpc_dec(struct rte_mempool *mempool,
 			retrieve_harq_ddr(dev_id, queue_id, ops_enq, burst_sz);
 
 		if (test_vector.op_type != RTE_BBDEV_OP_NONE) {
-			ret = validate_ldpc_dec_op(ops_deq, burst_sz, ref_op, vector_mask);
+			ret = validate_ldpc_dec_op(ops_deq, burst_sz, ref_op,
+					vector_mask);
 			TEST_ASSERT_SUCCESS(ret, "Validation failed!");
 		}
 
@@ -5474,7 +4111,6 @@ latency_test_enc(struct rte_mempool *mempool,
 
 	for (i = 0, dequeued = 0; dequeued < num_to_process; ++i) {
 		uint16_t enq = 0, deq = 0;
-		uint32_t time_out = 0;
 		bool first_time = true;
 		last_time = 0;
 
@@ -5510,11 +4146,6 @@ latency_test_enc(struct rte_mempool *mempool,
 				last_time += rte_rdtsc_precise() - start_time;
 				first_time = false;
 			}
-			time_out++;
-			if (time_out >= TIME_OUT_POLL) {
-				timeout_exit(dev_id);
-				TEST_ASSERT_SUCCESS(TEST_FAILED, "Dequeue timeout!");
-			}
 		} while (unlikely(burst_sz != deq));
 
 		*max_time = RTE_MAX(*max_time, last_time);
@@ -5547,7 +4178,6 @@ latency_test_ldpc_enc(struct rte_mempool *mempool,
 
 	for (i = 0, dequeued = 0; dequeued < num_to_process; ++i) {
 		uint16_t enq = 0, deq = 0;
-		uint32_t time_out = 0;
 		bool first_time = true;
 		last_time = 0;
 
@@ -5583,11 +4213,6 @@ latency_test_ldpc_enc(struct rte_mempool *mempool,
 				last_time += rte_rdtsc_precise() - start_time;
 				first_time = false;
 			}
-			time_out++;
-			if (time_out >= TIME_OUT_POLL) {
-				timeout_exit(dev_id);
-				TEST_ASSERT_SUCCESS(TEST_FAILED, "Dequeue timeout!");
-			}
 		} while (unlikely(burst_sz != deq));
 
 		*max_time = RTE_MAX(*max_time, last_time);
@@ -5600,151 +4225,6 @@ latency_test_ldpc_enc(struct rte_mempool *mempool,
 		}
 
 		rte_bbdev_enc_op_free_bulk(ops_enq, deq);
-		dequeued += deq;
-	}
-
-	return i;
-}
-
-
-static int
-latency_test_fft(struct rte_mempool *mempool,
-		struct test_buffers *bufs, struct rte_bbdev_fft_op *ref_op,
-		uint16_t dev_id, uint16_t queue_id,
-		const uint16_t num_to_process, uint16_t burst_sz,
-		uint64_t *total_time, uint64_t *min_time, uint64_t *max_time)
-{
-	int ret = TEST_SUCCESS;
-	uint16_t i, j, dequeued;
-	struct rte_bbdev_fft_op *ops_enq[MAX_BURST], *ops_deq[MAX_BURST];
-	uint64_t start_time = 0, last_time = 0;
-
-	for (i = 0, dequeued = 0; dequeued < num_to_process; ++i) {
-		uint16_t enq = 0, deq = 0;
-		uint32_t time_out = 0;
-		bool first_time = true;
-		last_time = 0;
-
-		if (unlikely(num_to_process - dequeued < burst_sz))
-			burst_sz = num_to_process - dequeued;
-
-		ret = rte_bbdev_fft_op_alloc_bulk(mempool, ops_enq, burst_sz);
-		TEST_ASSERT_SUCCESS(ret,
-				"rte_bbdev_fft_op_alloc_bulk() failed");
-		if (test_vector.op_type != RTE_BBDEV_OP_NONE)
-			copy_reference_fft_op(ops_enq, burst_sz, dequeued,
-					bufs->inputs,
-					bufs->hard_outputs, bufs->soft_outputs, bufs->harq_inputs,
-					ref_op);
-
-		/* Set counter to validate the ordering */
-		for (j = 0; j < burst_sz; ++j)
-			ops_enq[j]->opaque_data = (void *)(uintptr_t)j;
-
-		start_time = rte_rdtsc_precise();
-
-		enq = rte_bbdev_enqueue_fft_ops(dev_id, queue_id,
-				&ops_enq[enq], burst_sz);
-		TEST_ASSERT(enq == burst_sz,
-				"Error enqueueing burst, expected %u, got %u",
-				burst_sz, enq);
-
-		/* Dequeue */
-		do {
-			deq += rte_bbdev_dequeue_fft_ops(dev_id, queue_id,
-					&ops_deq[deq], burst_sz - deq);
-			if (likely(first_time && (deq > 0))) {
-				last_time += rte_rdtsc_precise() - start_time;
-				first_time = false;
-			}
-			time_out++;
-			if (time_out >= TIME_OUT_POLL) {
-				timeout_exit(dev_id);
-				TEST_ASSERT_SUCCESS(TEST_FAILED, "Dequeue timeout!");
-			}
-		} while (unlikely(burst_sz != deq));
-
-		*max_time = RTE_MAX(*max_time, last_time);
-		*min_time = RTE_MIN(*min_time, last_time);
-		*total_time += last_time;
-
-		if (test_vector.op_type != RTE_BBDEV_OP_NONE) {
-			ret = validate_fft_op(ops_deq, burst_sz, ref_op);
-			TEST_ASSERT_SUCCESS(ret, "Validation failed!");
-		}
-
-		rte_bbdev_fft_op_free_bulk(ops_enq, deq);
-		dequeued += deq;
-	}
-
-	return i;
-}
-
-static int
-latency_test_mldts(struct rte_mempool *mempool,
-		struct test_buffers *bufs, struct rte_bbdev_mldts_op *ref_op,
-		uint16_t dev_id, uint16_t queue_id,
-		const uint16_t num_to_process, uint16_t burst_sz,
-		uint64_t *total_time, uint64_t *min_time, uint64_t *max_time)
-{
-	int ret = TEST_SUCCESS;
-	uint16_t i, j, dequeued;
-	struct rte_bbdev_mldts_op *ops_enq[MAX_BURST], *ops_deq[MAX_BURST];
-	uint64_t start_time = 0, last_time = 0;
-
-	for (i = 0, dequeued = 0; dequeued < num_to_process; ++i) {
-		uint16_t enq = 0, deq = 0;
-		uint32_t time_out = 0;
-		bool first_time = true;
-		last_time = 0;
-
-		if (unlikely(num_to_process - dequeued < burst_sz))
-			burst_sz = num_to_process - dequeued;
-
-		ret = rte_bbdev_mldts_op_alloc_bulk(mempool, ops_enq, burst_sz);
-		TEST_ASSERT_SUCCESS(ret, "rte_bbdev_mldts_op_alloc_bulk() failed");
-		if (test_vector.op_type != RTE_BBDEV_OP_NONE)
-			copy_reference_mldts_op(ops_enq, burst_sz, dequeued,
-					bufs->inputs, bufs->harq_inputs,
-					bufs->hard_outputs,
-					ref_op);
-
-		/* Set counter to validate the ordering */
-		for (j = 0; j < burst_sz; ++j)
-			ops_enq[j]->opaque_data = (void *)(uintptr_t)j;
-
-		start_time = rte_rdtsc_precise();
-
-		enq = rte_bbdev_enqueue_mldts_ops(dev_id, queue_id, &ops_enq[enq], burst_sz);
-		TEST_ASSERT(enq == burst_sz,
-				"Error enqueueing burst, expected %u, got %u",
-				burst_sz, enq);
-
-		/* Dequeue */
-		do {
-			deq += rte_bbdev_dequeue_mldts_ops(dev_id, queue_id,
-					&ops_deq[deq], burst_sz - deq);
-			if (likely(first_time && (deq > 0))) {
-				last_time += rte_rdtsc_precise() - start_time;
-				first_time = false;
-			}
-			time_out++;
-			if (time_out >= TIME_OUT_POLL) {
-				timeout_exit(dev_id);
-				TEST_ASSERT_SUCCESS(TEST_FAILED, "Dequeue timeout!");
-			}
-		} while (unlikely(burst_sz != deq));
-
-		*max_time = RTE_MAX(*max_time, last_time);
-		*min_time = RTE_MIN(*min_time, last_time);
-		*total_time += last_time;
-
-		if (test_vector.op_type != RTE_BBDEV_OP_NONE) {
-			ret = validate_mldts_op(ops_deq, burst_sz, ref_op);
-			TEST_ASSERT_SUCCESS(ret, "Validation failed!");
-		}
-
-		rte_bbdev_mldts_op_free_bulk(ops_enq, deq);
 		dequeued += deq;
 	}
 
@@ -5788,9 +4268,9 @@ validation_latency_test(struct active_device *ad,
 
 	if (op_type == RTE_BBDEV_OP_TURBO_DEC)
 		iter = latency_test_dec(op_params->mp, bufs,
-				op_params->ref_dec_op, ad->dev_id, queue_id,
-				num_to_process, burst_sz, &total_time,
-				&min_time, &max_time, latency_flag);
+				op_params->ref_dec_op, op_params->vector_mask,
+				ad->dev_id, queue_id, num_to_process,
+				burst_sz, &total_time, &min_time, &max_time);
 	else if (op_type == RTE_BBDEV_OP_LDPC_ENC)
 		iter = latency_test_ldpc_enc(op_params->mp, bufs,
 				op_params->ref_enc_op, ad->dev_id, queue_id,
@@ -5802,18 +4282,6 @@ validation_latency_test(struct active_device *ad,
 				ad->dev_id, queue_id, num_to_process,
 				burst_sz, &total_time, &min_time, &max_time,
 				latency_flag);
-	else if (op_type == RTE_BBDEV_OP_FFT)
-		iter = latency_test_fft(op_params->mp, bufs,
-				op_params->ref_fft_op,
-				ad->dev_id, queue_id,
-				num_to_process, burst_sz, &total_time,
-				&min_time, &max_time);
-	else if (op_type == RTE_BBDEV_OP_MLDTS)
-		iter = latency_test_mldts(op_params->mp, bufs,
-				op_params->ref_mldts_op,
-				ad->dev_id, queue_id,
-				num_to_process, burst_sz, &total_time,
-				&min_time, &max_time);
 	else /* RTE_BBDEV_OP_TURBO_ENC */
 		iter = latency_test_enc(op_params->mp, bufs,
 				op_params->ref_enc_op,
@@ -5850,6 +4318,7 @@ validation_test(struct active_device *ad, struct test_op_params *op_params)
 	return validation_latency_test(ad, op_params, false);
 }
 
+#ifdef RTE_BBDEV_OFFLOAD_COST
 static int
 get_bbdev_queue_stats(uint16_t dev_id, uint16_t queue_id,
 		struct rte_bbdev_stats *stats)
@@ -5866,173 +4335,9 @@ get_bbdev_queue_stats(uint16_t dev_id, uint16_t queue_id,
 	stats->dequeued_count = q_stats->dequeued_count;
 	stats->enqueue_err_count = q_stats->enqueue_err_count;
 	stats->dequeue_err_count = q_stats->dequeue_err_count;
-	stats->enqueue_warn_count = q_stats->enqueue_warn_count;
-	stats->dequeue_warn_count = q_stats->dequeue_warn_count;
 	stats->acc_offload_cycles = q_stats->acc_offload_cycles;
-	stats->enqueue_depth_avail = q_stats->enqueue_depth_avail;
 
 	return 0;
-}
-
-static int
-offload_latency_test_fft(struct rte_mempool *mempool, struct test_buffers *bufs,
-		struct rte_bbdev_fft_op *ref_op, uint16_t dev_id,
-		uint16_t queue_id, const uint16_t num_to_process,
-		uint16_t burst_sz, struct test_time_stats *time_st)
-{
-	int i, dequeued, ret;
-	struct rte_bbdev_fft_op *ops_enq[MAX_BURST], *ops_deq[MAX_BURST];
-	uint64_t enq_start_time, deq_start_time;
-	uint64_t enq_sw_last_time, deq_last_time;
-	struct rte_bbdev_stats stats;
-
-	for (i = 0, dequeued = 0; dequeued < num_to_process; ++i) {
-		uint16_t enq = 0, deq = 0;
-
-		if (unlikely(num_to_process - dequeued < burst_sz))
-			burst_sz = num_to_process - dequeued;
-
-		ret = rte_bbdev_fft_op_alloc_bulk(mempool, ops_enq, burst_sz);
-		TEST_ASSERT_SUCCESS(ret, "rte_bbdev_fft_op_alloc_bulk() failed");
-		if (test_vector.op_type != RTE_BBDEV_OP_NONE)
-			copy_reference_fft_op(ops_enq, burst_sz, dequeued,
-					bufs->inputs,
-					bufs->hard_outputs, bufs->soft_outputs, bufs->harq_inputs,
-					ref_op);
-
-		/* Start time meas for enqueue function offload latency */
-		enq_start_time = rte_rdtsc_precise();
-		do {
-			enq += rte_bbdev_enqueue_fft_ops(dev_id, queue_id,
-					&ops_enq[enq], burst_sz - enq);
-		} while (unlikely(burst_sz != enq));
-
-		ret = get_bbdev_queue_stats(dev_id, queue_id, &stats);
-		TEST_ASSERT_SUCCESS(ret,
-				"Failed to get stats for queue (%u) of device (%u)",
-				queue_id, dev_id);
-
-		enq_sw_last_time = rte_rdtsc_precise() - enq_start_time -
-				stats.acc_offload_cycles;
-		time_st->enq_sw_max_time = RTE_MAX(time_st->enq_sw_max_time,
-				enq_sw_last_time);
-		time_st->enq_sw_min_time = RTE_MIN(time_st->enq_sw_min_time,
-				enq_sw_last_time);
-		time_st->enq_sw_total_time += enq_sw_last_time;
-
-		time_st->enq_acc_max_time = RTE_MAX(time_st->enq_acc_max_time,
-				stats.acc_offload_cycles);
-		time_st->enq_acc_min_time = RTE_MIN(time_st->enq_acc_min_time,
-				stats.acc_offload_cycles);
-		time_st->enq_acc_total_time += stats.acc_offload_cycles;
-
-		/* give time for device to process ops */
-		rte_delay_us(WAIT_OFFLOAD_US);
-
-		/* Start time meas for dequeue function offload latency */
-		deq_start_time = rte_rdtsc_precise();
-		/* Dequeue one operation */
-		do {
-			deq += rte_bbdev_dequeue_fft_ops(dev_id, queue_id,
-					&ops_deq[deq], enq);
-		} while (unlikely(deq == 0));
-
-		deq_last_time = rte_rdtsc_precise() - deq_start_time;
-		time_st->deq_max_time = RTE_MAX(time_st->deq_max_time,
-				deq_last_time);
-		time_st->deq_min_time = RTE_MIN(time_st->deq_min_time,
-				deq_last_time);
-		time_st->deq_total_time += deq_last_time;
-
-		/* Dequeue remaining operations if needed*/
-		while (burst_sz != deq)
-			deq += rte_bbdev_dequeue_fft_ops(dev_id, queue_id,
-					&ops_deq[deq], burst_sz - deq);
-
-		rte_bbdev_fft_op_free_bulk(ops_enq, deq);
-		dequeued += deq;
-	}
-
-	return i;
-}
-
-static int
-offload_latency_test_mldts(struct rte_mempool *mempool, struct test_buffers *bufs,
-		struct rte_bbdev_mldts_op *ref_op, uint16_t dev_id,
-		uint16_t queue_id, const uint16_t num_to_process,
-		uint16_t burst_sz, struct test_time_stats *time_st)
-{
-	int i, dequeued, ret;
-	struct rte_bbdev_mldts_op *ops_enq[MAX_BURST], *ops_deq[MAX_BURST];
-	uint64_t enq_start_time, deq_start_time;
-	uint64_t enq_sw_last_time, deq_last_time;
-	struct rte_bbdev_stats stats;
-
-	for (i = 0, dequeued = 0; dequeued < num_to_process; ++i) {
-		uint16_t enq = 0, deq = 0;
-
-		if (unlikely(num_to_process - dequeued < burst_sz))
-			burst_sz = num_to_process - dequeued;
-
-		ret = rte_bbdev_mldts_op_alloc_bulk(mempool, ops_enq, burst_sz);
-		TEST_ASSERT_SUCCESS(ret, "rte_bbdev_mldts_op_alloc_bulk() failed");
-		if (test_vector.op_type != RTE_BBDEV_OP_NONE)
-			copy_reference_mldts_op(ops_enq, burst_sz, dequeued,
-					bufs->inputs, bufs->harq_inputs,
-					bufs->hard_outputs,
-					ref_op);
-
-		/* Start time meas for enqueue function offload latency */
-		enq_start_time = rte_rdtsc_precise();
-		do {
-			enq += rte_bbdev_enqueue_mldts_ops(dev_id, queue_id,
-					&ops_enq[enq], burst_sz - enq);
-		} while (unlikely(burst_sz != enq));
-
-		ret = get_bbdev_queue_stats(dev_id, queue_id, &stats);
-		TEST_ASSERT_SUCCESS(ret,
-				"Failed to get stats for queue (%u) of device (%u)",
-				queue_id, dev_id);
-
-		enq_sw_last_time = rte_rdtsc_precise() - enq_start_time -
-				stats.acc_offload_cycles;
-		time_st->enq_sw_max_time = RTE_MAX(time_st->enq_sw_max_time,
-				enq_sw_last_time);
-		time_st->enq_sw_min_time = RTE_MIN(time_st->enq_sw_min_time,
-				enq_sw_last_time);
-		time_st->enq_sw_total_time += enq_sw_last_time;
-
-		time_st->enq_acc_max_time = RTE_MAX(time_st->enq_acc_max_time,
-				stats.acc_offload_cycles);
-		time_st->enq_acc_min_time = RTE_MIN(time_st->enq_acc_min_time,
-				stats.acc_offload_cycles);
-		time_st->enq_acc_total_time += stats.acc_offload_cycles;
-
-		/* give time for device to process ops */
-		rte_delay_us(WAIT_OFFLOAD_US);
-
-		/* Start time meas for dequeue function offload latency */
-		deq_start_time = rte_rdtsc_precise();
-		/* Dequeue one operation */
-		do {
-			deq += rte_bbdev_dequeue_mldts_ops(dev_id, queue_id, &ops_deq[deq], enq);
-		} while (unlikely(deq == 0));
-
-		deq_last_time = rte_rdtsc_precise() - deq_start_time;
-		time_st->deq_max_time = RTE_MAX(time_st->deq_max_time, deq_last_time);
-		time_st->deq_min_time = RTE_MIN(time_st->deq_min_time, deq_last_time);
-		time_st->deq_total_time += deq_last_time;
-
-		/* Dequeue remaining operations if needed*/
-		while (burst_sz != deq)
-			deq += rte_bbdev_dequeue_mldts_ops(dev_id, queue_id,
-					&ops_deq[deq], burst_sz - deq);
-
-		rte_bbdev_mldts_op_free_bulk(ops_enq, deq);
-		dequeued += deq;
-	}
-
-	return i;
 }
 
 static int
@@ -6053,9 +4358,7 @@ offload_latency_test_dec(struct rte_mempool *mempool, struct test_buffers *bufs,
 		if (unlikely(num_to_process - dequeued < burst_sz))
 			burst_sz = num_to_process - dequeued;
 
-		ret = rte_bbdev_dec_op_alloc_bulk(mempool, ops_enq, burst_sz);
-		TEST_ASSERT_SUCCESS(ret, "rte_bbdev_dec_op_alloc_bulk() failed");
-		ref_op->turbo_dec.iter_max = get_iter_max();
+		rte_bbdev_dec_op_alloc_bulk(mempool, ops_enq, burst_sz);
 		if (test_vector.op_type != RTE_BBDEV_OP_NONE)
 			copy_reference_dec_op(ops_enq, burst_sz, dequeued,
 					bufs->inputs,
@@ -6140,9 +4443,7 @@ offload_latency_test_ldpc_dec(struct rte_mempool *mempool,
 		if (unlikely(num_to_process - dequeued < burst_sz))
 			burst_sz = num_to_process - dequeued;
 
-		ret = rte_bbdev_dec_op_alloc_bulk(mempool, ops_enq, burst_sz);
-		TEST_ASSERT_SUCCESS(ret, "rte_bbdev_dec_op_alloc_bulk() failed");
-		ref_op->ldpc_dec.iter_max = get_iter_max();
+		rte_bbdev_dec_op_alloc_bulk(mempool, ops_enq, burst_sz);
 		if (test_vector.op_type != RTE_BBDEV_OP_NONE)
 			copy_reference_ldpc_dec_op(ops_enq, burst_sz, dequeued,
 					bufs->inputs,
@@ -6236,7 +4537,8 @@ offload_latency_test_enc(struct rte_mempool *mempool, struct test_buffers *bufs,
 			burst_sz = num_to_process - dequeued;
 
 		ret = rte_bbdev_enc_op_alloc_bulk(mempool, ops_enq, burst_sz);
-		TEST_ASSERT_SUCCESS(ret, "rte_bbdev_enc_op_alloc_bulk() failed");
+		TEST_ASSERT_SUCCESS(ret,
+				"rte_bbdev_enc_op_alloc_bulk() failed");
 		if (test_vector.op_type != RTE_BBDEV_OP_NONE)
 			copy_reference_enc_op(ops_enq, burst_sz, dequeued,
 					bufs->inputs,
@@ -6318,7 +4620,8 @@ offload_latency_test_ldpc_enc(struct rte_mempool *mempool,
 			burst_sz = num_to_process - dequeued;
 
 		ret = rte_bbdev_enc_op_alloc_bulk(mempool, ops_enq, burst_sz);
-		TEST_ASSERT_SUCCESS(ret, "rte_bbdev_enc_op_alloc_bulk() failed");
+		TEST_ASSERT_SUCCESS(ret,
+				"rte_bbdev_enc_op_alloc_bulk() failed");
 		if (test_vector.op_type != RTE_BBDEV_OP_NONE)
 			copy_reference_ldpc_enc_op(ops_enq, burst_sz, dequeued,
 					bufs->inputs,
@@ -6379,12 +4682,20 @@ offload_latency_test_ldpc_enc(struct rte_mempool *mempool,
 
 	return i;
 }
+#endif
 
 static int
 offload_cost_test(struct active_device *ad,
 		struct test_op_params *op_params)
 {
-	int iter, ret;
+#ifndef RTE_BBDEV_OFFLOAD_COST
+	RTE_SET_USED(ad);
+	RTE_SET_USED(op_params);
+	printf("Offload latency test is disabled.\n");
+	printf("Set RTE_BBDEV_OFFLOAD_COST to 'y' to turn the test on.\n");
+	return TEST_SKIPPED;
+#else
+	int iter;
 	uint16_t burst_sz = op_params->burst_sz;
 	const uint16_t num_to_process = op_params->num_to_process;
 	const enum rte_bbdev_op_type op_type = test_vector.op_type;
@@ -6427,14 +4738,6 @@ offload_cost_test(struct active_device *ad,
 	else if (op_type == RTE_BBDEV_OP_LDPC_DEC)
 		iter = offload_latency_test_ldpc_dec(op_params->mp, bufs,
 			op_params->ref_dec_op, ad->dev_id, queue_id,
-			num_to_process, burst_sz, &time_st);
-	else if (op_type == RTE_BBDEV_OP_FFT)
-		iter = offload_latency_test_fft(op_params->mp, bufs,
-			op_params->ref_fft_op, ad->dev_id, queue_id,
-			num_to_process, burst_sz, &time_st);
-	else if (op_type == RTE_BBDEV_OP_MLDTS)
-		iter = offload_latency_test_mldts(op_params->mp, bufs,
-			op_params->ref_mldts_op, ad->dev_id, queue_id,
 			num_to_process, burst_sz, &time_st);
 	else
 		iter = offload_latency_test_enc(op_params->mp, bufs,
@@ -6483,13 +4786,7 @@ offload_cost_test(struct active_device *ad,
 			rte_get_tsc_hz());
 
 	struct rte_bbdev_stats stats = {0};
-	ret = get_bbdev_queue_stats(ad->dev_id, queue_id, &stats);
-	TEST_ASSERT_SUCCESS(ret,
-			"Failed to get stats for queue (%u) of device (%u)",
-			queue_id, ad->dev_id);
-	if (stats.enqueue_warn_count > 0)
-		printf("Warning reported on the queue : %10"PRIu64"\n",
-			stats.enqueue_warn_count);
+	get_bbdev_queue_stats(ad->dev_id, queue_id, &stats);
 	if (op_type != RTE_BBDEV_OP_LDPC_DEC) {
 		TEST_ASSERT_SUCCESS(stats.enqueued_count != num_to_process,
 				"Mismatch in enqueue count %10"PRIu64" %d",
@@ -6506,8 +4803,10 @@ offload_cost_test(struct active_device *ad,
 			stats.dequeue_err_count);
 
 	return TEST_SUCCESS;
+#endif
 }
 
+#ifdef RTE_BBDEV_OFFLOAD_COST
 static int
 offload_latency_empty_q_test_dec(uint16_t dev_id, uint16_t queue_id,
 		const uint16_t num_to_process, uint16_t burst_sz,
@@ -6575,10 +4874,19 @@ offload_latency_empty_q_test_enc(uint16_t dev_id, uint16_t queue_id,
 	return i;
 }
 
+#endif
+
 static int
 offload_latency_empty_q_test(struct active_device *ad,
 		struct test_op_params *op_params)
 {
+#ifndef RTE_BBDEV_OFFLOAD_COST
+	RTE_SET_USED(ad);
+	RTE_SET_USED(op_params);
+	printf("Offload latency empty dequeue test is disabled.\n");
+	printf("Set RTE_BBDEV_OFFLOAD_COST to 'y' to turn the test on.\n");
+	return TEST_SKIPPED;
+#else
 	int iter;
 	uint64_t deq_total_time, deq_min_time, deq_max_time;
 	uint16_t burst_sz = op_params->burst_sz;
@@ -6628,6 +4936,7 @@ offload_latency_empty_q_test(struct active_device *ad,
 			rte_get_tsc_hz());
 
 	return TEST_SUCCESS;
+#endif
 }
 
 static int

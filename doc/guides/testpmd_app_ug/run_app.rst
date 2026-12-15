@@ -56,12 +56,6 @@ The command line options are:
     Display statistics every PERIOD seconds, if interactive mode is disabled.
     The default value is 0, which means that the statistics will not be displayed.
 
-*   ``--display-xstats xstat_name1[,...]``
-
-    Display comma-separated list of extended statistics every PERIOD seconds
-    as specified in ``--stats-period`` or when used with interactive commands
-    that show Rx/Tx statistics (i.e. 'show port stats').
-
 *   ``--nb-cores=N``
 
     Set the number of forwarding cores,
@@ -118,7 +112,7 @@ The command line options are:
     Set the data size of the mbufs used to N bytes, where N < 65536.
     The default value is 2048. If multiple mbuf-size values are specified the
     extra memory pools will be created for allocating mbufs to receive packets
-    with buffer splitting features.
+    with buffer splittling features.
 
 *   ``--total-num-mbufs=N``
 
@@ -158,6 +152,33 @@ The command line options are:
     Set the source and destination UDP port number for transmit test only test.
     The default port is the port 9 which is defined for the discard protocol
     (RFC 863).
+
+*   ``--pkt-filter-mode=mode``
+
+    Set Flow Director mode where mode is either ``none`` (the default), ``signature`` or ``perfect``.
+    See :ref:`testpmd_flow_director` for more details.
+
+*   ``--pkt-filter-report-hash=mode``
+
+    Set Flow Director hash match reporting mode where mode is ``none``, ``match`` (the default) or ``always``.
+
+*   ``--pkt-filter-size=N``
+
+    Set Flow Director allocated memory size, where N is 64K, 128K or 256K.
+    Sizes are in kilobytes. The default is 64.
+
+*   ``--pkt-filter-flexbytes-offset=N``
+
+    Set the flexbytes offset.
+    The offset is defined in words (not bytes) counted from the first byte of the destination Ethernet MAC address,
+    where N is 0 <= N <= 32.
+    The default value is 0x6.
+
+*   ``--pkt-filter-drop-queue=N``
+
+    Set the drop-queue.
+    In perfect filter mode, when a rule is added with queue = -1, the packet will be enqueued into the RX drop-queue.
+    If the drop-queue does not exist, the packet is dropped. The default value is N=127.
 
 *   ``--disable-crc-strip``
 
@@ -231,8 +252,6 @@ The command line options are:
        tm
        noisy
        5tswap
-       shared-rxq
-       recycle_mbufs
 
 *   ``--rss-ip``
 
@@ -279,18 +298,6 @@ The command line options are:
     The default value is 32.
     If set to 0, driver default is used if defined. Else, if driver
     default is not defined, default of 32 is used.
-
-*   ``--flowgen-clones=N``
-
-    Set the number of each packet clones to be sent in `flowgen` mode.
-    Sending clones reduces host CPU load on creating packets and may help
-    in testing extreme speeds or maxing out Tx packet performance.
-    N should be not zero, but less than 'burst' parameter.
-
-*   ``--flowgen-flows=N``
-
-    Set the number of flows to be generated in `flowgen` mode, where
-    1 <= N <= INT32_MAX.
 
 *   ``--mbcache=N``
 
@@ -342,6 +349,14 @@ The command line options are:
     Set the transmit RS bit threshold of TX rings to N, where 0 <= N <= value of ``--txd``.
     The default value is 0.
 
+*   ``--rx-queue-stats-mapping=(port,queue,mapping)[,(port,queue,mapping)]``
+
+    Set the RX queues statistics counters mapping 0 <= mapping <= 15.
+
+*   ``--tx-queue-stats-mapping=(port,queue,mapping)[,(port,queue,mapping)]``
+
+    Set the TX queues statistics counters mapping 0 <= mapping <= 15.
+
 *   ``--no-flush-rx``
 
     Don't flush the RX streams before starting forwarding. Used mainly with the PCAP PMD.
@@ -366,39 +381,9 @@ The command line options are:
     Set TX segment sizes or total packet length. Valid for ``tx-only``
     and ``flowgen`` forwarding modes.
 
-* ``--multi-rx-mempool``
-
-    Enable multiple mbuf pools per Rx queue.
-
 *   ``--txonly-multi-flow``
 
     Generate multiple flows in txonly mode.
-
-*   ``--rxq-share=[X]``
-
-    Create queues in shared Rx queue mode if device supports.
-    Shared Rx queues are grouped per X ports. X defaults to UINT32_MAX,
-    implies all ports join share group 1. Forwarding engine "shared-rxq"
-    should be used for shared Rx queues. This engine does Rx only and
-    update stream statistics accordingly.
-
-*   ``--eth-link-speed``
-
-    Set a forced link speed to the ethernet port::
-
-       10 - 10Mbps (not supported)
-       100 - 100Mbps (not supported)
-       1000 - 1Gbps
-       2500 - 2.5Gbps
-       5000 - 5Gbps
-       10000 - 10Gbps
-       25000 - 25Gbps
-       40000 - 40Gbps
-       50000 - 50Gbps
-       100000 - 100Gbps
-       200000 - 200Gbps
-       400000 - 400Gbps
-       ...
 
 *   ``--disable-link-check``
 
@@ -422,16 +407,12 @@ The command line options are:
 
     Set the logical core N to perform bitrate calculation.
 
-*   ``--latencystats=N``
-
-    Set the logical core N to perform latency and jitter calculations.
-
-*   ``--print-event <unknown|intr_lsc|queue_state|intr_reset|vf_mbox|macsec|intr_rmv|dev_probed|dev_released|flow_aged|err_recovering|recovery_success|recovery_failed|all>``
+*   ``--print-event <unknown|intr_lsc|queue_state|intr_reset|vf_mbox|macsec|intr_rmv|dev_probed|dev_released|flow_aged|all>``
 
     Enable printing the occurrence of the designated event. Using all will
     enable all of them.
 
-*   ``--mask-event <unknown|intr_lsc|queue_state|intr_reset|vf_mbox|macsec|intr_rmv|dev_probed|dev_released|flow_aged|err_recovering|recovery_success|recovery_failed|all>``
+*   ``--mask-event <unknown|intr_lsc|queue_state|intr_reset|vf_mbox|macsec|intr_rmv|dev_probed|dev_released|flow_aged|all>``
 
     Disable printing the occurrence of the designated event. Using all will
     disable all of them.
@@ -443,11 +424,6 @@ The command line options are:
     configured flow rules only (see flow command).
 
     Ports that do not support this mode are automatically discarded.
-
-*   ``--disable-flow-flush``
-
-    Disable port flow flush when stopping port.
-    This allows testing keep flow rules or shared flow objects across restart.
 
 *   ``--tx-offloads=0xXXXXXXXX``
 
@@ -494,15 +470,6 @@ The command line options are:
     * xmemhuge: create and populate mempool using externally and anonymously
       allocated hugepage area
 
-*   ``--noisy-forward-mode=mode``
-
-    Set the noisy vnf forwarding mode where ``mode`` is one of the following::
-
-       io (the default)
-       mac
-       macswap
-       5tswap
-
 *   ``--noisy-tx-sw-buffer-size``
 
     Set the number of maximum elements  of the FIFO queue to be created
@@ -545,7 +512,7 @@ The command line options are:
     Set the hexadecimal bitmask of RX multi queue mode which can be enabled.
     The default value is 0x7::
 
-       RTE_ETH_MQ_RX_RSS_FLAG | RTE_ETH_MQ_RX_DCB_FLAG | RTE_ETH_MQ_RX_VMDQ_FLAG
+       ETH_MQ_RX_RSS_FLAG | ETH_MQ_RX_DCB_FLAG | ETH_MQ_RX_VMDQ_FLAG
 
 *   ``--record-core-cycles``
 
@@ -555,106 +522,10 @@ The command line options are:
 
     Enable display of RX and TX burst stats.
 
-*   ``--hairpin-mode=0xXXXX``
+*   ``--hairpin-mode=0xXX``
 
-    Set the hairpin port configuration with bitmask, only valid when hairpin queues number is set::
-
-	bit 18 - hairpin TX queues will use RTE memory
-	bit 16 - hairpin TX queues will use locked device memory
-	bit 13 - hairpin RX queues will use RTE memory
-	bit 12 - hairpin RX queues will use locked device memory
-	bit 9 - force memory settings of hairpin TX queue
-	bit 8 - force memory settings of hairpin RX queue
-	bit 4 - explicit Tx flow rule
-	bit 1 - two hairpin ports paired
-	bit 0 - two hairpin ports loop
-
+    Set the hairpin port mode with bitmask, only valid when hairpin queues number is set.
+    bit 4 - explicit Tx flow rule
+    bit 1 - two hairpin ports paired
+    bit 0 - two hairpin ports loop
     The default value is 0. Hairpin will use single port mode and implicit Tx flow mode.
-
-*   ``--hairpin-map=Rx port id:Rx queue:Tx port id:Tx queue:queues number``
-
-    Set explicit hairpin configuration.
-
-Testpmd Multi-Process Command-line Options
-~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
-
-The following are the command-line options for testpmd multi-process support:
-
-*   primary process:
-
-.. code-block:: console
-
-    sudo ./dpdk-testpmd -a xxx --proc-type=auto -l 0-1 -- -i --rxq=4 --txq=4 \
-        --num-procs=2 --proc-id=0
-
-*   secondary process:
-
-.. code-block:: console
-
-    sudo ./dpdk-testpmd -a xxx --proc-type=auto -l 2-3 -- -i --rxq=4 --txq=4 \
-        --num-procs=2 --proc-id=1
-
-The command line options are:
-
-*   ``--num-procs=N``
-
-    The number of processes which will be used.
-
-*   ``--proc-id=ID``
-
-    The ID of the current process (ID < num-procs). ID should be different in
-    primary process and secondary process, which starts from '0'.
-
-Calculation rule for queue:
-All queues are allocated to different processes based on ``proc_num`` and
-``proc_id``.
-Calculation rule for the testpmd to allocate queues to each process:
-*   start(queue start id) = proc_id * nb_q / num_procs；
-
-*   end(queue end id) = start + nb_q / num_procs；
-
-For example, if testpmd is configured to have 4 Tx and Rx queues,
-queues 0 and 1 will be used by the primary process and
-queues 2 and 3 will be used by the secondary process.
-
-The number of queues should be a multiple of the number of processes. If not,
-redundant queues will exist after queues are allocated to processes. If RSS
-is enabled, packet loss occurs when traffic is sent to all processes at the same
-time. Some traffic goes to redundant queues and cannot be forwarded.
-
-All the dev ops is supported in primary process. While secondary process is
-not permitted to allocate or release shared memory, so some ops are not supported
-as follows:
-
-- ``dev_configure``
-- ``dev_start``
-- ``dev_stop``
-- ``dev_reset``
-- ``rx_queue_setup``
-- ``tx_queue_setup``
-- ``rx_queue_release``
-- ``tx_queue_release``
-
-So, any command from testpmd which calls those APIs will not be supported in
-secondary process, like:
-
-.. code-block:: console
-
-    port config all rxq|txq|rxd|txd <value>
-    port config <port_id> rx_offload xxx on/off
-    port config <port_id> tx_offload xxx on/off
-
-etc.
-
-When secondary is running, port in primary is not permitted to be stopped.
-Reconfigure operation is only valid in primary.
-
-Stats is supported, stats will not change when one quits and starts, as they
-share the same buffer to store the stats. Flow rules are maintained in process
-level: primary and secondary has its own flow list (but one flow list in HW).
-The two can see all the queues, so setting the flow rules for the other is OK.
-But in the testpmd primary process receiving or transmitting packets from the
-queue allocated for secondary process is not permitted, and same for secondary
-process.
-
-Flow API and RSS are supported.

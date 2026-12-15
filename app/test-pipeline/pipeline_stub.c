@@ -122,16 +122,14 @@ app_main_loop_worker_pipeline_stub(void) {
 
 	/* Run-time */
 #if APP_FLUSH == 0
-	while (!force_quit)
+	for ( ; ; )
 		rte_pipeline_run(p);
 #else
-	i = 0;
-	while (!force_quit) {
+	for (i = 0; ; i++) {
 		rte_pipeline_run(p);
 
 		if ((i & APP_FLUSH) == 0)
 			rte_pipeline_flush(p);
-		i++;
 	}
 #endif
 }

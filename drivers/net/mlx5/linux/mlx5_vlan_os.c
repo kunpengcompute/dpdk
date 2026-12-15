@@ -14,7 +14,7 @@
  */
 #include <sys/types.h>
 
-#include <ethdev_driver.h>
+#include <rte_ethdev_driver.h>
 #include <rte_common.h>
 #include <rte_malloc.h>
 #include <rte_hypervisor.h>
@@ -103,25 +103,26 @@ void *
 mlx5_vlan_vmwa_init(struct rte_eth_dev *dev, uint32_t ifindex)
 {
 	struct mlx5_priv *priv = dev->data->dev_private;
+	struct mlx5_dev_config *config = &priv->config;
 	struct mlx5_nl_vlan_vmwa_context *vmwa;
 	enum rte_hypervisor hv_type;
 
 	/* Do not engage workaround over PF. */
-	if (!priv->sh->dev_cap.vf)
+	if (!config->vf)
 		return NULL;
 	/* Check whether there is desired virtual environment */
 	hv_type = rte_hypervisor_get();
 	switch (hv_type) {
-#if defined(RTE_ARCH_X86) || defined(RTE_ARCH_X86_64)
-	/* Always misdetected on ARM archs, let's ignore this */
 	case RTE_HYPERVISOR_UNKNOWN:
-#endif
 	case RTE_HYPERVISOR_VMWARE:
-		/* The list of configurations to engage the workaround. */
+		/*
+		 * The "white list" of configurations
+		 * to engage the workaround.
+		 */
 		break;
 	default:
 		/*
-		 * The configuration is not found in the list.
+		 * The configuration is not found in the "white list".
 		 * We should not engage the VLAN workaround.
 		 */
 		return NULL;
@@ -135,7 +136,7 @@ mlx5_vlan_vmwa_init(struct rte_eth_dev *dev, uint32_t ifindex)
 		return NULL;
 	}
 	rte_spinlock_init(&vmwa->sl);
-	vmwa->nl_socket = mlx5_nl_init(NETLINK_ROUTE, 0);
+	vmwa->nl_socket = mlx5_nl_init(NETLINK_ROUTE);
 	if (vmwa->nl_socket < 0) {
 		DRV_LOG(WARNING,
 			"Can not create Netlink socket"

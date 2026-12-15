@@ -15,7 +15,7 @@
 #include <sys/types.h>
 
 #include <rte_log.h>
-#include <rte_power_cpufreq.h>
+#include <rte_power.h>
 #include <rte_spinlock.h>
 
 #include "channel_manager.h"
@@ -32,11 +32,11 @@
 	rte_spinlock_unlock(&global_core_freq_info[core_num].power_sl); \
 } while (0)
 
-struct __rte_cache_aligned freq_info {
+struct freq_info {
 	rte_spinlock_t power_sl;
 	uint32_t freqs[RTE_MAX_LCORE_FREQS];
 	unsigned num_freqs;
-};
+} __rte_cache_aligned;
 
 static struct freq_info global_core_freq_info[RTE_MAX_LCORE];
 
@@ -96,9 +96,6 @@ power_manager_init(void)
 		max_core_num = ci->core_count;
 
 	for (i = 0; i < max_core_num; i++) {
-		if (rte_lcore_index(i) == -1)
-			continue;
-
 		if (ci->cd[i].global_enabled_cpus) {
 			if (rte_power_init(i) < 0)
 				RTE_LOG(ERR, POWER_MANAGER,
@@ -173,9 +170,6 @@ power_manager_exit(void)
 		max_core_num = ci->core_count;
 
 	for (i = 0; i < max_core_num; i++) {
-		if (rte_lcore_index(i) == -1)
-			continue;
-
 		if (ci->cd[i].global_enabled_cpus) {
 			if (rte_power_exit(i) < 0) {
 				RTE_LOG(ERR, POWER_MANAGER, "Unable to shutdown power manager "
