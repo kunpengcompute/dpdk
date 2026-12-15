@@ -3,7 +3,7 @@
  */
 
 /*
- * Sample application demonstrating how to do packet I/O in a multi-process
+ * Sample application demostrating how to do packet I/O in a multi-process
  * environment. The same code can be run as a primary process and as a
  * secondary process, just with a different proc-id parameter in each case
  * (apart from the EAL flag to indicate a secondary process).
@@ -31,6 +31,7 @@
 #include <rte_eal.h>
 #include <rte_per_lcore.h>
 #include <rte_lcore.h>
+#include <rte_atomic.h>
 #include <rte_branch_prediction.h>
 #include <rte_debug.h>
 #include <rte_interrupts.h>
@@ -61,11 +62,11 @@ struct lcore_ports{
 
 /* structure to record the rx and tx packets. Put two per cache line as ports
  * used in pairs */
-struct __rte_aligned(RTE_CACHE_LINE_SIZE / 2) port_stats{
+struct port_stats{
 	unsigned rx;
 	unsigned tx;
 	unsigned drop;
-};
+} __rte_aligned(RTE_CACHE_LINE_SIZE / 2);
 
 static int proc_id = -1;
 static unsigned num_procs = 0;
@@ -175,17 +176,18 @@ smp_port_init(uint16_t port, struct rte_mempool *mbuf_pool,
 {
 	struct rte_eth_conf port_conf = {
 			.rxmode = {
-				.mq_mode	= RTE_ETH_MQ_RX_RSS,
-				.offloads = RTE_ETH_RX_OFFLOAD_CHECKSUM,
+				.mq_mode	= ETH_MQ_RX_RSS,
+				.split_hdr_size = 0,
+				.offloads = DEV_RX_OFFLOAD_CHECKSUM,
 			},
 			.rx_adv_conf = {
 				.rss_conf = {
 					.rss_key = NULL,
-					.rss_hf = RTE_ETH_RSS_IP,
+					.rss_hf = ETH_RSS_IP,
 				},
 			},
 			.txmode = {
-				.mq_mode = RTE_ETH_MQ_TX_NONE,
+				.mq_mode = ETH_MQ_TX_NONE,
 			}
 	};
 	const uint16_t rx_rings = num_queues, tx_rings = num_queues;
@@ -216,9 +218,9 @@ smp_port_init(uint16_t port, struct rte_mempool *mbuf_pool,
 
 	info.default_rxconf.rx_drop_en = 1;
 
-	if (info.tx_offload_capa & RTE_ETH_TX_OFFLOAD_MBUF_FAST_FREE)
+	if (info.tx_offload_capa & DEV_TX_OFFLOAD_MBUF_FAST_FREE)
 		port_conf.txmode.offloads |=
-			RTE_ETH_TX_OFFLOAD_MBUF_FAST_FREE;
+			DEV_TX_OFFLOAD_MBUF_FAST_FREE;
 
 	rss_hf_tmp = port_conf.rx_adv_conf.rss_conf.rss_hf;
 	port_conf.rx_adv_conf.rss_conf.rss_hf &= info.flow_type_rss_offloads;
@@ -231,20 +233,6 @@ smp_port_init(uint16_t port, struct rte_mempool *mbuf_pool,
 	}
 
 	retval = rte_eth_dev_configure(port, rx_rings, tx_rings, &port_conf);
-	if (retval == -EINVAL) {
-		printf("Port %u configuration failed. Re-attempting with HW checksum disabled.\n",
-			port);
-		port_conf.rxmode.offloads &= ~(RTE_ETH_RX_OFFLOAD_CHECKSUM);
-		retval = rte_eth_dev_configure(port, rx_rings, tx_rings, &port_conf);
-	}
-
-	if (retval == -ENOTSUP) {
-		printf("Port %u configuration failed. Re-attempting with HW RSS disabled.\n",
-			port);
-		port_conf.rxmode.mq_mode &= ~(RTE_ETH_MQ_RX_RSS);
-		retval = rte_eth_dev_configure(port, rx_rings, tx_rings, &port_conf);
-	}
-
 	if (retval < 0)
 		return retval;
 
@@ -404,7 +392,7 @@ check_all_ports_link_status(uint16_t port_num, uint32_t port_mask)
 				continue;
 			}
 			/* clear all_ports_up flag if any link down */
-			if (link.link_status == RTE_ETH_LINK_DOWN) {
+			if (link.link_status == ETH_LINK_DOWN) {
 				all_ports_up = 0;
 				break;
 			}
@@ -467,7 +455,6 @@ main(int argc, char **argv)
 	if (mp == NULL)
 		rte_exit(EXIT_FAILURE, "Cannot get memory pool for buffers\n");
 
-	/* Primary instance initialized. 8< */
 	if (num_ports & 1)
 		rte_exit(EXIT_FAILURE, "Application must use an even number of ports\n");
 	for(i = 0; i < num_ports; i++){
@@ -475,7 +462,6 @@ main(int argc, char **argv)
 			if (smp_port_init(ports[i], mp, (uint16_t)num_procs) < 0)
 				rte_exit(EXIT_FAILURE, "Error initialising ports\n");
 	}
-	/* >8 End of primary instance initialization. */
 
 	if (proc_type == RTE_PROC_PRIMARY)
 		check_all_ports_link_status((uint8_t)num_ports, (~0x0));
@@ -485,9 +471,6 @@ main(int argc, char **argv)
 	RTE_LOG(INFO, APP, "Finished Process Init.\n");
 
 	rte_eal_mp_remote_launch(lcore_main, NULL, CALL_MAIN);
-
-	/* clean up the EAL */
-	rte_eal_cleanup();
 
 	return 0;
 }

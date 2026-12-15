@@ -2,8 +2,6 @@
  * Copyright(c) 2016 Intel Corporation
  */
 
-#include <ctype.h>
-#include <errno.h>
 #include <getopt.h>
 #include <inttypes.h>
 #include <limits.h>
@@ -874,7 +872,8 @@ cat_fini(void)
 #if PQOS_VERSION <= 103
 	memset(m_sockets, 0, sizeof(m_sockets));
 #else
-	free(m_sockets);
+	if (m_sockets != NULL)
+		free(m_sockets);
 #endif
 	m_sock_count = 0;
 	memset(m_config, 0, sizeof(m_config));

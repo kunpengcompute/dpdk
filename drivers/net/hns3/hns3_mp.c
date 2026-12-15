@@ -1,11 +1,9 @@
 /* SPDX-License-Identifier: BSD-3-Clause
- * Copyright(c) 2018-2021 HiSilicon Limited.
+ * Copyright(c) 2018-2019 Hisilicon Limited.
  */
 
-#include <stdlib.h>
-
 #include <rte_eal.h>
-#include <ethdev_driver.h>
+#include <rte_ethdev_driver.h>
 #include <rte_string_fns.h>
 #include <rte_io.h>
 
@@ -14,8 +12,7 @@
 #include "hns3_rxtx.h"
 #include "hns3_mp.h"
 
-/* local data for primary or secondary process. */
-static struct hns3_process_local_data process_data;
+static bool hns3_inited;
 
 /*
  * Initialize IPC message.
@@ -89,22 +86,20 @@ mp_secondary_handle(const struct rte_mp_msg *mp_msg, const void *peer)
 	case HNS3_MP_REQ_START_RXTX:
 		PMD_INIT_LOG(INFO, "port %u starting datapath",
 			     dev->data->port_id);
-		hns3_start_rxtx_datapath(dev);
+		rte_mb();
+		hns3_set_rxtx_function(dev);
+		mp_init_msg(dev, &mp_res, param->type);
+		res->result = 0;
+		ret = rte_mp_reply(&mp_res, peer);
 		break;
 	case HNS3_MP_REQ_STOP_RXTX:
 		PMD_INIT_LOG(INFO, "port %u stopping datapath",
 			     dev->data->port_id);
-		hns3_stop_rxtx_datapath(dev);
-		break;
-	case HNS3_MP_REQ_START_TX:
-		PMD_INIT_LOG(INFO, "port %u starting Tx datapath",
-			     dev->data->port_id);
-		hns3_start_tx_datapath(dev);
-		break;
-	case HNS3_MP_REQ_STOP_TX:
-		PMD_INIT_LOG(INFO, "port %u stopping Tx datapath",
-			     dev->data->port_id);
-		hns3_stop_tx_datapath(dev);
+		hns3_set_rxtx_function(dev);
+		rte_mb();
+		mp_init_msg(dev, &mp_res, param->type);
+		res->result = 0;
+		ret = rte_mp_reply(&mp_res, peer);
 		break;
 	default:
 		rte_errno = EINVAL;
@@ -112,22 +107,7 @@ mp_secondary_handle(const struct rte_mp_msg *mp_msg, const void *peer)
 			     dev->data->port_id);
 		return -rte_errno;
 	}
-
-	rte_mb();
-	mp_init_msg(dev, &mp_res, param->type);
-	res->result = 0;
-	ret = rte_mp_reply(&mp_res, peer);
-
 	return ret;
-}
-
-static bool
-mp_req_type_is_valid(enum hns3_mp_req_type type)
-{
-	return type == HNS3_MP_REQ_START_RXTX ||
-		type == HNS3_MP_REQ_STOP_RXTX ||
-		type == HNS3_MP_REQ_START_TX ||
-		type == HNS3_MP_REQ_STOP_TX;
 }
 
 /*
@@ -150,11 +130,9 @@ mp_req_on_rxtx(struct rte_eth_dev *dev, enum hns3_mp_req_type type)
 	int ret;
 	int i;
 
-	if (rte_eal_process_type() == RTE_PROC_SECONDARY ||
-		rte_atomic_load_explicit(&hw->secondary_cnt, rte_memory_order_relaxed) == 0)
+	if (!hw->secondary_cnt)
 		return;
-
-	if (!mp_req_type_is_valid(type)) {
+	if (type != HNS3_MP_REQ_START_RXTX && type != HNS3_MP_REQ_STOP_RXTX) {
 		hns3_err(hw, "port %u unknown request (req_type %d)",
 			 dev->data->port_id, type);
 		return;
@@ -211,97 +189,48 @@ void hns3_mp_req_stop_rxtx(struct rte_eth_dev *dev)
 	mp_req_on_rxtx(dev, HNS3_MP_REQ_STOP_RXTX);
 }
 
-void
-hns3_mp_req_stop_tx(struct rte_eth_dev *dev)
-{
-	mp_req_on_rxtx(dev, HNS3_MP_REQ_STOP_TX);
-}
-
-void
-hns3_mp_req_start_tx(struct rte_eth_dev *dev)
-{
-	mp_req_on_rxtx(dev, HNS3_MP_REQ_START_TX);
-}
-
 /*
  * Initialize by primary process.
  */
-static int
-hns3_mp_init_primary(void)
+int hns3_mp_init_primary(void)
 {
 	int ret;
 
-	if (process_data.init_done)
-		return 0;
+	if (!hns3_inited) {
+		/* primary is allowed to not support IPC */
+		ret = rte_mp_action_register(HNS3_MP_NAME, mp_primary_handle);
+		if (ret && rte_errno != ENOTSUP)
+			return ret;
 
-	/* primary is allowed to not support IPC */
-	ret = rte_mp_action_register(HNS3_MP_NAME, mp_primary_handle);
-	if (ret && rte_errno != ENOTSUP)
-		return ret;
-
-	process_data.init_done = true;
+		hns3_inited = true;
+	}
 
 	return 0;
+}
+
+/*
+ * Un-initialize by primary process.
+ */
+void hns3_mp_uninit_primary(void)
+{
+	if (hns3_inited)
+		rte_mp_action_unregister(HNS3_MP_NAME);
 }
 
 /*
  * Initialize by secondary process.
  */
-static int
-hns3_mp_init_secondary(void)
+int hns3_mp_init_secondary(void)
 {
 	int ret;
 
-	if (process_data.init_done)
-		return 0;
-
-	ret = rte_mp_action_register(HNS3_MP_NAME, mp_secondary_handle);
-	if (ret && rte_errno != ENOTSUP)
-		return ret;
-
-	process_data.init_done = true;
-
-	return 0;
-}
-
-int
-hns3_mp_init(struct rte_eth_dev *dev)
-{
-	struct hns3_hw *hw = HNS3_DEV_PRIVATE_TO_HW(dev->data->dev_private);
-	int ret;
-
-	if (rte_eal_process_type() != RTE_PROC_PRIMARY) {
-		ret = hns3_mp_init_secondary();
-		if (ret) {
-			PMD_INIT_LOG(ERR, "Failed to init for secondary process, ret = %d",
-				     ret);
+	if (!hns3_inited) {
+		ret = rte_mp_action_register(HNS3_MP_NAME, mp_secondary_handle);
+		if (ret)
 			return ret;
-		}
-		rte_atomic_fetch_add_explicit(&hw->secondary_cnt, 1, rte_memory_order_relaxed);
-	} else {
-		ret = hns3_mp_init_primary();
-		if (ret) {
-			PMD_INIT_LOG(ERR, "Failed to init for primary process, ret = %d",
-				     ret);
-			return ret;
-		}
+
+		hns3_inited = true;
 	}
 
-	process_data.eth_dev_cnt++;
-
 	return 0;
-}
-
-void hns3_mp_uninit(struct rte_eth_dev *dev)
-{
-	struct hns3_hw *hw = HNS3_DEV_PRIVATE_TO_HW(dev->data->dev_private);
-
-	if (rte_eal_process_type() != RTE_PROC_PRIMARY)
-		rte_atomic_fetch_sub_explicit(&hw->secondary_cnt, 1, rte_memory_order_relaxed);
-
-	process_data.eth_dev_cnt--;
-	if (process_data.eth_dev_cnt == 0) {
-		rte_mp_action_unregister(HNS3_MP_NAME);
-		process_data.init_done = false;
-	}
 }

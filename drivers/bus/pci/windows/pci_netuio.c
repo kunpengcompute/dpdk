@@ -2,19 +2,10 @@
  * Copyright(c) 2020 Intel Corporation.
  */
 
-#include <sys/queue.h>
-
 #include <rte_windows.h>
 #include <rte_errno.h>
 #include <rte_log.h>
 #include <rte_eal.h>
-#include <rte_bus_pci.h>
-
-#ifdef __MINGW32__
-#include <ddk/ndisguid.h>
-#else
-#include <ndisguid.h>
-#endif
 
 #include "private.h"
 #include "pci_netuio.h"
@@ -96,7 +87,7 @@ get_netuio_device_interface_detail(HDEVINFO di_set)
 
 	dev_ifx_detail = malloc(required_size);
 	if (!dev_ifx_detail) {
-		PCI_LOG(ERR, "Could not allocate memory for dev interface.");
+		RTE_LOG(ERR, EAL, "Could not allocate memory for dev interface.\n");
 		goto end;
 	}
 	dev_ifx_detail->cbSize = sizeof(SP_DEVICE_INTERFACE_DETAIL_DATA);
@@ -148,14 +139,15 @@ get_netuio_device_info(HDEVINFO dev_info, PSP_DEVINFO_DATA dev_info_data,
 		NULL);
 	if (netuio == INVALID_HANDLE_VALUE) {
 		RTE_LOG_WIN32_ERR("CreateFile");
-		PCI_LOG(ERR, "Unable to open driver file \"%s\".", dev_ifx_detail->DevicePath);
+		RTE_LOG(ERR, EAL, "Unable to open driver file \"%s\".\n",
+			dev_ifx_detail->DevicePath);
 		goto end;
 	}
 
 	/* send ioctl to retrieve device information */
 	if (send_ioctl(netuio, IOCTL_NETUIO_MAP_HW_INTO_USERSPACE, NULL, 0,
 		&hw_info, sizeof(hw_info)) != ERROR_SUCCESS) {
-		PCI_LOG(ERR, "Unable to send ioctl to driver.");
+		RTE_LOG(ERR, EAL, "Unable to send ioctl to driver.\n");
 		goto end;
 	}
 
@@ -180,7 +172,8 @@ end:
 			CloseHandle(netuio);
 	}
 
-	free(dev_ifx_detail);
+	if (dev_ifx_detail)
+		free(dev_ifx_detail);
 
 	if (di_set != INVALID_HANDLE_VALUE)
 		SetupDiDestroyDeviceInfoList(di_set);

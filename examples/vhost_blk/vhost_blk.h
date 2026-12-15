@@ -66,7 +66,7 @@ struct vhost_block_dev {
 	uint8_t *data;
 };
 
-struct __rte_cache_aligned vhost_blk_ctrlr {
+struct vhost_blk_ctrlr {
 	uint8_t started;
 	/** ID for vhost library. */
 	int vid;
@@ -76,7 +76,7 @@ struct __rte_cache_aligned vhost_blk_ctrlr {
 	struct vhost_block_dev *bdev;
 	/** VM memory region */
 	struct rte_vhost_memory *mem;
-};
+} __rte_cache_aligned;
 
 #define VHOST_BLK_MAX_IOVS 128
 
@@ -104,7 +104,7 @@ struct vhost_blk_task {
 };
 
 extern struct vhost_blk_ctrlr *g_vhost_ctrlr;
-extern struct rte_vhost_device_ops vhost_blk_device_ops;
+extern struct vhost_device_ops vhost_blk_device_ops;
 
 int vhost_bdev_process_blk_commands(struct vhost_block_dev *bdev,
 				     struct vhost_blk_task *task);

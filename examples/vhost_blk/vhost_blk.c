@@ -5,9 +5,10 @@
 #ifndef _GNU_SOURCE
 #define _GNU_SOURCE
 #endif
+#include <pthread.h>
+#include <sched.h>
 
 #include <stdint.h>
-#include <stdlib.h>
 #include <unistd.h>
 #include <stdbool.h>
 #include <signal.h>
@@ -85,9 +86,9 @@ enqueue_task(struct vhost_blk_task *task)
 	 */
 	used->ring[used->idx & (vq->vring.size - 1)].id = task->req_idx;
 	used->ring[used->idx & (vq->vring.size - 1)].len = task->data_len;
-	rte_atomic_thread_fence(rte_memory_order_seq_cst);
+	rte_smp_mb();
 	used->idx++;
-	rte_atomic_thread_fence(rte_memory_order_seq_cst);
+	rte_smp_mb();
 
 	rte_vhost_clr_inflight_desc_split(task->ctrlr->vid,
 		vq->id, used->idx, task->req_idx);
@@ -111,12 +112,12 @@ enqueue_task_packed(struct vhost_blk_task *task)
 	desc->id = task->buffer_id;
 	desc->addr = 0;
 
-	rte_atomic_thread_fence(rte_memory_order_seq_cst);
+	rte_smp_mb();
 	if (vq->used_wrap_counter)
 		desc->flags |= VIRTQ_DESC_F_AVAIL | VIRTQ_DESC_F_USED;
 	else
 		desc->flags &= ~(VIRTQ_DESC_F_AVAIL | VIRTQ_DESC_F_USED);
-	rte_atomic_thread_fence(rte_memory_order_seq_cst);
+	rte_smp_mb();
 
 	rte_vhost_clr_inflight_desc_packed(task->ctrlr->vid, vq->id,
 					   task->inflight_idx);
@@ -527,10 +528,12 @@ process_vq(struct vhost_blk_queue *vq)
 	}
 }
 
-static uint32_t
+static void *
 ctrlr_worker(void *arg)
 {
 	struct vhost_blk_ctrlr *ctrlr = (struct vhost_blk_ctrlr *)arg;
+	cpu_set_t cpuset;
+	pthread_t thread;
 	int i;
 
 	fprintf(stdout, "Ctrlr Worker Thread start\n");
@@ -542,6 +545,11 @@ ctrlr_worker(void *arg)
 		exit(0);
 	}
 
+	thread = pthread_self();
+	CPU_ZERO(&cpuset);
+	CPU_SET(0, &cpuset);
+	pthread_setaffinity_np(thread, sizeof(cpu_set_t), &cpuset);
+
 	for (i = 0; i < NUM_OF_BLK_QUEUES; i++)
 		submit_inflight_vq(&ctrlr->queues[i]);
 
@@ -551,7 +559,7 @@ ctrlr_worker(void *arg)
 
 	fprintf(stdout, "Ctrlr Worker Thread Exiting\n");
 	sem_post(&exit_sem);
-	return 0;
+	return NULL;
 }
 
 static int
@@ -595,10 +603,10 @@ new_device(int vid)
 	struct vhost_blk_ctrlr *ctrlr;
 	struct vhost_blk_queue *vq;
 	char path[PATH_MAX];
-	uint64_t features, protocol_features;
-	rte_thread_t tid;
+	uint64_t features;
+	pthread_t tid;
 	int i, ret;
-	bool packed_ring, inflight_shmfd;
+	bool packed_ring;
 
 	ret = rte_vhost_get_ifname(vid, path, PATH_MAX);
 	if (ret) {
@@ -623,16 +631,6 @@ new_device(int vid)
 	}
 	packed_ring = !!(features & (1ULL << VIRTIO_F_RING_PACKED));
 
-	ret = rte_vhost_get_negotiated_protocol_features(
-		vid, &protocol_features);
-	if (ret) {
-		fprintf(stderr,
-			"Failed to get the negotiated protocol features\n");
-		return -1;
-	}
-	inflight_shmfd = !!(features &
-			    (1ULL << VHOST_USER_PROTOCOL_F_INFLIGHT_SHMFD));
-
 	/* Disable Notifications and init last idx */
 	for (i = 0; i < NUM_OF_BLK_QUEUES; i++) {
 		vq = &ctrlr->queues[i];
@@ -643,13 +641,10 @@ new_device(int vid)
 		assert(rte_vhost_get_vring_base(ctrlr->vid, i,
 					       &vq->last_avail_idx,
 					       &vq->last_used_idx) == 0);
+		assert(rte_vhost_get_vhost_ring_inflight(ctrlr->vid, i,
+						&vq->inflight_ring) == 0);
 
-		if (inflight_shmfd)
-			assert(rte_vhost_get_vhost_ring_inflight(
-				       ctrlr->vid, i,
-				       &vq->inflight_ring) == 0);
-
-		if (packed_ring && inflight_shmfd) {
+		if (packed_ring) {
 			/* for the reconnection */
 			assert(rte_vhost_get_vring_base_from_inflight(
 				ctrlr->vid, i,
@@ -677,15 +672,14 @@ new_device(int vid)
 	/* start polling vring */
 	worker_thread_status = WORKER_STATE_START;
 	fprintf(stdout, "New Device %s, Device ID %d\n", path, vid);
-	if (rte_thread_create_control(&tid, "dpdk-vhost-blk",
-			&ctrlr_worker, ctrlr) != 0) {
+	if (pthread_create(&tid, NULL, &ctrlr_worker, ctrlr) < 0) {
 		fprintf(stderr, "Worker Thread Started Failed\n");
 		return -1;
 	}
 
 	/* device has been started */
 	ctrlr->started = 1;
-	rte_thread_detach(tid);
+	pthread_detach(tid);
 	return 0;
 }
 
@@ -745,7 +739,7 @@ new_connection(int vid)
 	return 0;
 }
 
-struct rte_vhost_device_ops vhost_blk_device_ops = {
+struct vhost_device_ops vhost_blk_device_ops = {
 	.new_device =  new_device,
 	.destroy_device = destroy_device,
 	.new_connection = new_connection,
@@ -776,7 +770,7 @@ vhost_blk_bdev_construct(const char *bdev_name,
 	bdev->data = rte_zmalloc(NULL, blk_cnt * blk_size, 0);
 	if (!bdev->data) {
 		fprintf(stderr, "No enough reserved huge memory for disk\n");
-		rte_free(bdev);
+		free(bdev);
 		return NULL;
 	}
 
@@ -841,7 +835,8 @@ static void
 vhost_blk_ctrlr_destroy(struct vhost_blk_ctrlr *ctrlr)
 {
 	if (ctrlr->bdev != NULL) {
-		rte_free(ctrlr->bdev->data);
+		if (ctrlr->bdev->data != NULL)
+			rte_free(ctrlr->bdev->data);
 
 		rte_free(ctrlr->bdev);
 	}
@@ -897,9 +892,6 @@ int main(int argc, char *argv[])
 	/* loop for exit the application */
 	while (1)
 		sleep(1);
-
-	/* clean up the EAL */
-	rte_eal_cleanup();
 
 	return 0;
 }

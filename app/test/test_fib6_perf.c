@@ -13,7 +13,6 @@
 #include <rte_fib6.h>
 
 #include "test.h"
-
 #include "test_lpm6_data.h"
 
 #define TEST_FIB_ASSERT(cond) do {				\
@@ -73,15 +72,16 @@ test_fib6_perf(void)
 	uint64_t next_hop_add;
 	int status = 0;
 	int64_t count = 0;
-	struct rte_ipv6_addr ip_batch[NUM_IPS_ENTRIES];
+	uint8_t ip_batch[NUM_IPS_ENTRIES][16];
 	uint64_t next_hops[NUM_IPS_ENTRIES];
 
 	conf.type = RTE_FIB6_TRIE;
 	conf.default_nh = 0;
 	conf.max_routes = 1000000;
-	conf.rib_ext_sz = 0;
 	conf.trie.nh_sz = RTE_FIB6_TRIE_4B;
 	conf.trie.num_tbl8 = RTE_MIN(get_max_nh(conf.trie.nh_sz), 1000000U);
+
+	rte_srand(rte_rdtsc());
 
 	printf("No. routes = %u\n", (unsigned int) NUM_ROUTE_ENTRIES);
 
@@ -101,7 +101,7 @@ test_fib6_perf(void)
 
 	for (i = 0; i < NUM_ROUTE_ENTRIES; i++) {
 		next_hop_add = (i & ((1 << 14) - 1)) + 1;
-		if (rte_fib6_add(fib, &large_route_table[i].ip,
+		if (rte_fib6_add(fib, large_route_table[i].ip,
 				large_route_table[i].depth, next_hop_add) == 0)
 			status++;
 	}
@@ -117,7 +117,7 @@ test_fib6_perf(void)
 	count = 0;
 
 	for (i = 0; i < NUM_IPS_ENTRIES; i++)
-		ip_batch[i] = large_ips_table[i].ip;
+		memcpy(ip_batch[i], large_ips_table[i].ip, 16);
 
 	for (i = 0; i < ITERATIONS; i++) {
 
@@ -140,7 +140,7 @@ test_fib6_perf(void)
 
 	for (i = 0; i < NUM_ROUTE_ENTRIES; i++) {
 		/* rte_fib_delete(fib, ip, depth) */
-		status += rte_fib6_delete(fib, &large_route_table[i].ip,
+		status += rte_fib6_delete(fib, large_route_table[i].ip,
 				large_route_table[i].depth);
 	}
 
@@ -154,4 +154,4 @@ test_fib6_perf(void)
 	return 0;
 }
 
-REGISTER_PERF_TEST(fib6_perf_autotest, test_fib6_perf);
+REGISTER_TEST_COMMAND(fib6_perf_autotest, test_fib6_perf);

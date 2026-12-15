@@ -2,16 +2,12 @@
  * Copyright(c) 2017 Intel Corporation
  */
 
-#include <ctype.h>
-#include <stdlib.h>
-
 #include <cmdline_parse.h>
 #include <cmdline_parse_num.h>
 #include <cmdline_parse_string.h>
 
 #include <rte_ethdev.h>
 #include <rte_flow.h>
-#include <rte_string_fns.h>
 #include <rte_tm.h>
 
 #include "testpmd.h"
@@ -19,6 +15,14 @@
 
 #define PARSE_DELIMITER				" \f\n\r\t\v"
 #define MAX_NUM_SHARED_SHAPERS		256
+
+#define skip_white_spaces(pos)			\
+({						\
+	__typeof__(pos) _p = (pos);		\
+	for ( ; isspace(*_p); _p++)		\
+		;				\
+	_p;					\
+})
 
 /** Display TM Error Message */
 static void
@@ -65,7 +69,7 @@ print_err_msg(struct rte_tm_error *error)
 		[RTE_TM_ERROR_TYPE_NODE_PARAMS_N_SHARED_SHAPERS]
 			= "num shared shapers field (node params)",
 		[RTE_TM_ERROR_TYPE_NODE_PARAMS_WFQ_WEIGHT_MODE]
-			= "wfq weight mode field (node params)",
+			= "wfq weght mode field (node params)",
 		[RTE_TM_ERROR_TYPE_NODE_PARAMS_N_SP_PRIORITIES]
 			= "num strict priorities field (node params)",
 		[RTE_TM_ERROR_TYPE_NODE_PARAMS_CMAN]
@@ -93,8 +97,7 @@ print_err_msg(struct rte_tm_error *error)
 	if (error->cause)
 		snprintf(buf, sizeof(buf), "cause: %p, ", error->cause);
 
-	fprintf(stderr, "%s: %s%s (error %d)\n",
-		errstr, error->cause ? buf : "",
+	printf("%s: %s%s (error %d)\n", errstr, error->cause ? buf : "",
 		error->message ? error->message : "(no stated reason)",
 		error->type);
 }
@@ -105,7 +108,7 @@ read_uint64(uint64_t *value, const char *p)
 	char *next;
 	uint64_t val;
 
-	p = rte_str_skip_leading_spaces(p);
+	p = skip_white_spaces(p);
 	if (!isdigit(*p))
 		return -EINVAL;
 
@@ -131,7 +134,7 @@ read_uint64(uint64_t *value, const char *p)
 		break;
 	}
 
-	p = rte_str_skip_leading_spaces(p);
+	p = skip_white_spaces(p);
 	if (*p != '\0')
 		return -EINVAL;
 
@@ -171,8 +174,7 @@ parse_multi_ss_id_str(char *s_str, uint32_t *n_ssp, uint32_t shaper_id[])
 
 	/* Check: num of shared shaper */
 	if (n_shared_shapers >= MAX_NUM_SHARED_SHAPERS) {
-		fprintf(stderr,
-			" Number of shared shapers exceed the max (error)\n");
+		printf(" Number of shared shapers exceed the max (error)\n");
 		return -1;
 	}
 
@@ -203,19 +205,19 @@ struct cmd_show_port_tm_cap_result {
 	uint16_t port_id;
 };
 
-static cmdline_parse_token_string_t cmd_show_port_tm_cap_show =
+cmdline_parse_token_string_t cmd_show_port_tm_cap_show =
 	TOKEN_STRING_INITIALIZER(struct cmd_show_port_tm_cap_result,
 		show, "show");
-static cmdline_parse_token_string_t cmd_show_port_tm_cap_port =
+cmdline_parse_token_string_t cmd_show_port_tm_cap_port =
 	TOKEN_STRING_INITIALIZER(struct cmd_show_port_tm_cap_result,
 		port, "port");
-static cmdline_parse_token_string_t cmd_show_port_tm_cap_tm =
+cmdline_parse_token_string_t cmd_show_port_tm_cap_tm =
 	TOKEN_STRING_INITIALIZER(struct cmd_show_port_tm_cap_result,
 		tm, "tm");
-static cmdline_parse_token_string_t cmd_show_port_tm_cap_cap =
+cmdline_parse_token_string_t cmd_show_port_tm_cap_cap =
 	TOKEN_STRING_INITIALIZER(struct cmd_show_port_tm_cap_result,
 		cap, "cap");
-static cmdline_parse_token_num_t cmd_show_port_tm_cap_port_id =
+cmdline_parse_token_num_t cmd_show_port_tm_cap_port_id =
 	TOKEN_NUM_INITIALIZER(struct cmd_show_port_tm_cap_result,
 		 port_id, RTE_UINT16);
 
@@ -349,25 +351,25 @@ struct cmd_show_port_tm_level_cap_result {
 	uint32_t level_id;
 };
 
-static cmdline_parse_token_string_t cmd_show_port_tm_level_cap_show =
+cmdline_parse_token_string_t cmd_show_port_tm_level_cap_show =
 	TOKEN_STRING_INITIALIZER(struct cmd_show_port_tm_level_cap_result,
 		show, "show");
-static cmdline_parse_token_string_t cmd_show_port_tm_level_cap_port =
+cmdline_parse_token_string_t cmd_show_port_tm_level_cap_port =
 	TOKEN_STRING_INITIALIZER(struct cmd_show_port_tm_level_cap_result,
 		port, "port");
-static cmdline_parse_token_string_t cmd_show_port_tm_level_cap_tm =
+cmdline_parse_token_string_t cmd_show_port_tm_level_cap_tm =
 	TOKEN_STRING_INITIALIZER(struct cmd_show_port_tm_level_cap_result,
 		tm, "tm");
-static cmdline_parse_token_string_t cmd_show_port_tm_level_cap_level =
+cmdline_parse_token_string_t cmd_show_port_tm_level_cap_level =
 	TOKEN_STRING_INITIALIZER(struct cmd_show_port_tm_level_cap_result,
 		level, "level");
-static cmdline_parse_token_string_t cmd_show_port_tm_level_cap_cap =
+cmdline_parse_token_string_t cmd_show_port_tm_level_cap_cap =
 	TOKEN_STRING_INITIALIZER(struct cmd_show_port_tm_level_cap_result,
 		cap, "cap");
-static cmdline_parse_token_num_t cmd_show_port_tm_level_cap_port_id =
+cmdline_parse_token_num_t cmd_show_port_tm_level_cap_port_id =
 	TOKEN_NUM_INITIALIZER(struct cmd_show_port_tm_level_cap_result,
 		 port_id, RTE_UINT16);
-static cmdline_parse_token_num_t cmd_show_port_tm_level_cap_level_id =
+cmdline_parse_token_num_t cmd_show_port_tm_level_cap_level_id =
 	TOKEN_NUM_INITIALIZER(struct cmd_show_port_tm_level_cap_result,
 		 level_id, RTE_UINT32);
 
@@ -475,7 +477,7 @@ static void cmd_show_port_tm_level_cap_parsed(void *parsed_result,
 cmdline_parse_inst_t cmd_show_port_tm_level_cap = {
 	.f = cmd_show_port_tm_level_cap_parsed,
 	.data = NULL,
-	.help_str = "Show port TM hierarchical level capabilities",
+	.help_str = "Show Port TM Hierarhical level Capabilities",
 	.tokens = {
 		(void *)&cmd_show_port_tm_level_cap_show,
 		(void *)&cmd_show_port_tm_level_cap_port,
@@ -499,25 +501,25 @@ struct cmd_show_port_tm_node_cap_result {
 	uint32_t node_id;
 };
 
-static cmdline_parse_token_string_t cmd_show_port_tm_node_cap_show =
+cmdline_parse_token_string_t cmd_show_port_tm_node_cap_show =
 	TOKEN_STRING_INITIALIZER(struct cmd_show_port_tm_node_cap_result,
 		show, "show");
-static cmdline_parse_token_string_t cmd_show_port_tm_node_cap_port =
+cmdline_parse_token_string_t cmd_show_port_tm_node_cap_port =
 	TOKEN_STRING_INITIALIZER(struct cmd_show_port_tm_node_cap_result,
 		port, "port");
-static cmdline_parse_token_string_t cmd_show_port_tm_node_cap_tm =
+cmdline_parse_token_string_t cmd_show_port_tm_node_cap_tm =
 	TOKEN_STRING_INITIALIZER(struct cmd_show_port_tm_node_cap_result,
 		tm, "tm");
-static cmdline_parse_token_string_t cmd_show_port_tm_node_cap_node =
+cmdline_parse_token_string_t cmd_show_port_tm_node_cap_node =
 	TOKEN_STRING_INITIALIZER(struct cmd_show_port_tm_node_cap_result,
 		node, "node");
-static cmdline_parse_token_string_t cmd_show_port_tm_node_cap_cap =
+cmdline_parse_token_string_t cmd_show_port_tm_node_cap_cap =
 	TOKEN_STRING_INITIALIZER(struct cmd_show_port_tm_node_cap_result,
 		cap, "cap");
-static cmdline_parse_token_num_t cmd_show_port_tm_node_cap_port_id =
+cmdline_parse_token_num_t cmd_show_port_tm_node_cap_port_id =
 	TOKEN_NUM_INITIALIZER(struct cmd_show_port_tm_node_cap_result,
 		 port_id, RTE_UINT16);
-static cmdline_parse_token_num_t cmd_show_port_tm_node_cap_node_id =
+cmdline_parse_token_num_t cmd_show_port_tm_node_cap_node_id =
 	TOKEN_NUM_INITIALIZER(struct cmd_show_port_tm_node_cap_result,
 		 node_id, RTE_UINT32);
 
@@ -623,29 +625,29 @@ struct cmd_show_port_tm_node_stats_result {
 	uint32_t clear;
 };
 
-static cmdline_parse_token_string_t cmd_show_port_tm_node_stats_show =
+cmdline_parse_token_string_t cmd_show_port_tm_node_stats_show =
 	TOKEN_STRING_INITIALIZER(
 		struct cmd_show_port_tm_node_stats_result, show, "show");
-static cmdline_parse_token_string_t cmd_show_port_tm_node_stats_port =
+cmdline_parse_token_string_t cmd_show_port_tm_node_stats_port =
 	TOKEN_STRING_INITIALIZER(
 		struct cmd_show_port_tm_node_stats_result, port, "port");
-static cmdline_parse_token_string_t cmd_show_port_tm_node_stats_tm =
+cmdline_parse_token_string_t cmd_show_port_tm_node_stats_tm =
 	TOKEN_STRING_INITIALIZER(
 		struct cmd_show_port_tm_node_stats_result, tm, "tm");
-static cmdline_parse_token_string_t cmd_show_port_tm_node_stats_node =
+cmdline_parse_token_string_t cmd_show_port_tm_node_stats_node =
 	TOKEN_STRING_INITIALIZER(
 		struct cmd_show_port_tm_node_stats_result, node, "node");
-static cmdline_parse_token_string_t cmd_show_port_tm_node_stats_stats =
+cmdline_parse_token_string_t cmd_show_port_tm_node_stats_stats =
 	TOKEN_STRING_INITIALIZER(
 		struct cmd_show_port_tm_node_stats_result, stats, "stats");
-static cmdline_parse_token_num_t cmd_show_port_tm_node_stats_port_id =
+cmdline_parse_token_num_t cmd_show_port_tm_node_stats_port_id =
 	TOKEN_NUM_INITIALIZER(struct cmd_show_port_tm_node_stats_result,
 			port_id, RTE_UINT16);
-static cmdline_parse_token_num_t cmd_show_port_tm_node_stats_node_id =
+cmdline_parse_token_num_t cmd_show_port_tm_node_stats_node_id =
 	TOKEN_NUM_INITIALIZER(
 		struct cmd_show_port_tm_node_stats_result,
 			node_id, RTE_UINT32);
-static cmdline_parse_token_num_t cmd_show_port_tm_node_stats_clear =
+cmdline_parse_token_num_t cmd_show_port_tm_node_stats_clear =
 	TOKEN_NUM_INITIALIZER(
 		struct cmd_show_port_tm_node_stats_result, clear, RTE_UINT32);
 
@@ -668,7 +670,7 @@ static void cmd_show_port_tm_node_stats_parsed(void *parsed_result,
 	memset(&error, 0, sizeof(struct rte_tm_error));
 	/* Port status */
 	if (!port_is_started(port_id)) {
-		fprintf(stderr, " Port %u not started (error)\n", port_id);
+		printf(" Port %u not started (error)\n", port_id);
 		return;
 	}
 
@@ -741,26 +743,26 @@ struct cmd_show_port_tm_node_type_result {
 	uint32_t node_id;
 };
 
-static cmdline_parse_token_string_t cmd_show_port_tm_node_type_show =
+cmdline_parse_token_string_t cmd_show_port_tm_node_type_show =
 	TOKEN_STRING_INITIALIZER(
 		struct cmd_show_port_tm_node_type_result, show, "show");
-static cmdline_parse_token_string_t cmd_show_port_tm_node_type_port =
+cmdline_parse_token_string_t cmd_show_port_tm_node_type_port =
 	TOKEN_STRING_INITIALIZER(
 		struct cmd_show_port_tm_node_type_result, port, "port");
-static cmdline_parse_token_string_t cmd_show_port_tm_node_type_tm =
+cmdline_parse_token_string_t cmd_show_port_tm_node_type_tm =
 	TOKEN_STRING_INITIALIZER(
 		struct cmd_show_port_tm_node_type_result, tm, "tm");
-static cmdline_parse_token_string_t cmd_show_port_tm_node_type_node =
+cmdline_parse_token_string_t cmd_show_port_tm_node_type_node =
 	TOKEN_STRING_INITIALIZER(
 		struct cmd_show_port_tm_node_type_result, node, "node");
-static cmdline_parse_token_string_t cmd_show_port_tm_node_type_type =
+cmdline_parse_token_string_t cmd_show_port_tm_node_type_type =
 	TOKEN_STRING_INITIALIZER(
 		struct cmd_show_port_tm_node_type_result, type, "type");
-static cmdline_parse_token_num_t cmd_show_port_tm_node_type_port_id =
+cmdline_parse_token_num_t cmd_show_port_tm_node_type_port_id =
 	TOKEN_NUM_INITIALIZER(
 		struct cmd_show_port_tm_node_type_result,
 			port_id, RTE_UINT16);
-static cmdline_parse_token_num_t cmd_show_port_tm_node_type_node_id =
+cmdline_parse_token_num_t cmd_show_port_tm_node_type_node_id =
 	TOKEN_NUM_INITIALIZER(
 		struct cmd_show_port_tm_node_type_result,
 			node_id, RTE_UINT32);
@@ -826,77 +828,64 @@ struct cmd_add_port_tm_node_shaper_profile_result {
 	int pkt_mode;
 };
 
-static cmdline_parse_token_string_t cmd_add_port_tm_node_shaper_profile_add =
+cmdline_parse_token_string_t cmd_add_port_tm_node_shaper_profile_add =
 	TOKEN_STRING_INITIALIZER(
 		struct cmd_add_port_tm_node_shaper_profile_result, add, "add");
-static cmdline_parse_token_string_t cmd_add_port_tm_node_shaper_profile_port =
+cmdline_parse_token_string_t cmd_add_port_tm_node_shaper_profile_port =
 	TOKEN_STRING_INITIALIZER(
 		struct cmd_add_port_tm_node_shaper_profile_result,
 			port, "port");
-static cmdline_parse_token_string_t cmd_add_port_tm_node_shaper_profile_tm =
+cmdline_parse_token_string_t cmd_add_port_tm_node_shaper_profile_tm =
 	TOKEN_STRING_INITIALIZER(
 		struct cmd_add_port_tm_node_shaper_profile_result,
 			tm, "tm");
-static cmdline_parse_token_string_t cmd_add_port_tm_node_shaper_profile_node =
+cmdline_parse_token_string_t cmd_add_port_tm_node_shaper_profile_node =
 	TOKEN_STRING_INITIALIZER(
 		struct cmd_add_port_tm_node_shaper_profile_result,
 			node, "node");
-static cmdline_parse_token_string_t cmd_add_port_tm_node_shaper_profile_shaper =
+cmdline_parse_token_string_t cmd_add_port_tm_node_shaper_profile_shaper =
 	TOKEN_STRING_INITIALIZER(
 		struct cmd_add_port_tm_node_shaper_profile_result,
 			shaper, "shaper");
-static cmdline_parse_token_string_t cmd_add_port_tm_node_shaper_profile_profile =
+cmdline_parse_token_string_t cmd_add_port_tm_node_shaper_profile_profile =
 	TOKEN_STRING_INITIALIZER(
 		struct cmd_add_port_tm_node_shaper_profile_result,
 			profile, "profile");
-static cmdline_parse_token_num_t cmd_add_port_tm_node_shaper_profile_port_id =
+cmdline_parse_token_num_t cmd_add_port_tm_node_shaper_profile_port_id =
 	TOKEN_NUM_INITIALIZER(
 		struct cmd_add_port_tm_node_shaper_profile_result,
 			port_id, RTE_UINT16);
-static cmdline_parse_token_num_t cmd_add_port_tm_node_shaper_profile_shaper_id =
+cmdline_parse_token_num_t cmd_add_port_tm_node_shaper_profile_shaper_id =
 	TOKEN_NUM_INITIALIZER(
 		struct cmd_add_port_tm_node_shaper_profile_result,
 			shaper_id, RTE_UINT32);
-static cmdline_parse_token_num_t cmd_add_port_tm_node_shaper_profile_cmit_tb_rate =
+cmdline_parse_token_num_t cmd_add_port_tm_node_shaper_profile_cmit_tb_rate =
 	TOKEN_NUM_INITIALIZER(
 		struct cmd_add_port_tm_node_shaper_profile_result,
 			cmit_tb_rate, RTE_UINT64);
-static cmdline_parse_token_num_t cmd_add_port_tm_node_shaper_profile_cmit_tb_size =
+cmdline_parse_token_num_t cmd_add_port_tm_node_shaper_profile_cmit_tb_size =
 	TOKEN_NUM_INITIALIZER(
 		struct cmd_add_port_tm_node_shaper_profile_result,
 			cmit_tb_size, RTE_UINT64);
-static cmdline_parse_token_num_t cmd_add_port_tm_node_shaper_profile_peak_tb_rate =
+cmdline_parse_token_num_t cmd_add_port_tm_node_shaper_profile_peak_tb_rate =
 	TOKEN_NUM_INITIALIZER(
 		struct cmd_add_port_tm_node_shaper_profile_result,
 			peak_tb_rate, RTE_UINT64);
-static cmdline_parse_token_num_t cmd_add_port_tm_node_shaper_profile_peak_tb_size =
+cmdline_parse_token_num_t cmd_add_port_tm_node_shaper_profile_peak_tb_size =
 	TOKEN_NUM_INITIALIZER(
 		struct cmd_add_port_tm_node_shaper_profile_result,
 			peak_tb_size, RTE_UINT64);
-static cmdline_parse_token_num_t cmd_add_port_tm_node_shaper_profile_pktlen_adjust =
+cmdline_parse_token_num_t cmd_add_port_tm_node_shaper_profile_pktlen_adjust =
 	TOKEN_NUM_INITIALIZER(
 		struct cmd_add_port_tm_node_shaper_profile_result,
 			pktlen_adjust, RTE_UINT32);
-static cmdline_parse_token_num_t cmd_add_port_tm_node_shaper_profile_packet_mode =
+cmdline_parse_token_num_t cmd_add_port_tm_node_shaper_profile_packet_mode =
 	TOKEN_NUM_INITIALIZER(
 		struct cmd_add_port_tm_node_shaper_profile_result,
 			pkt_mode, RTE_UINT32);
 
-static int
-get_printable_rate(uint64_t rate, char *buffer, size_t size)
-{
-	if (rate >= 1000 * 1000 * 1000)
-		return snprintf(buffer, size, "%.1fG", rate / (1000 * 1000 * 1000.0));
-	else if (rate >= 1000 * 1000)
-		return snprintf(buffer, size, "%.1fM", rate / (1000 * 1000.0));
-	else if (rate >= 1000)
-		return snprintf(buffer, size, "%.1fK", rate / 1000.0);
-	else
-		return snprintf(buffer, size, "%"PRIu64, rate);
-}
-
 static void cmd_add_port_tm_node_shaper_profile_parsed(void *parsed_result,
-	struct cmdline *cl,
+	__rte_unused struct cmdline *cl,
 	__rte_unused void *data)
 {
 	struct cmd_add_port_tm_node_shaper_profile_result *res = parsed_result;
@@ -905,19 +894,7 @@ static void cmd_add_port_tm_node_shaper_profile_parsed(void *parsed_result,
 	uint32_t shaper_id = res->shaper_id;
 	uint32_t pkt_len_adjust = res->pktlen_adjust;
 	portid_t port_id = res->port_id;
-	char rate_str[20];
 	int ret;
-
-	cmdline_printf(cl, "adding node shaper on port %u, with id %u\n", res->port_id, shaper_id);
-	get_printable_rate(res->cmit_tb_rate, rate_str, sizeof(rate_str));
-	cmdline_printf(cl, "# committed rate: %s, t.b. size: %"PRIu64"\n",
-			rate_str, res->cmit_tb_size);
-
-	get_printable_rate(res->peak_tb_rate, rate_str, sizeof(rate_str));
-	cmdline_printf(cl, "# peak rate: %s, t.b. size: %"PRIu64"\n",
-			rate_str, res->peak_tb_size);
-	cmdline_printf(cl, "# pkt length adjust: %u\n", res->pktlen_adjust);
-	cmdline_printf(cl, "# packet mode: %s\n", res->pkt_mode ? "true" : "false (bytes mode)");
 
 	if (port_id_is_invalid(port_id, ENABLED_WARN))
 		return;
@@ -974,33 +951,33 @@ struct cmd_del_port_tm_node_shaper_profile_result {
 	uint32_t shaper_id;
 };
 
-static cmdline_parse_token_string_t cmd_del_port_tm_node_shaper_profile_del =
+cmdline_parse_token_string_t cmd_del_port_tm_node_shaper_profile_del =
 	TOKEN_STRING_INITIALIZER(
 		struct cmd_del_port_tm_node_shaper_profile_result, del, "del");
-static cmdline_parse_token_string_t cmd_del_port_tm_node_shaper_profile_port =
+cmdline_parse_token_string_t cmd_del_port_tm_node_shaper_profile_port =
 	TOKEN_STRING_INITIALIZER(
 		struct cmd_del_port_tm_node_shaper_profile_result,
 			port, "port");
-static cmdline_parse_token_string_t cmd_del_port_tm_node_shaper_profile_tm =
+cmdline_parse_token_string_t cmd_del_port_tm_node_shaper_profile_tm =
 	TOKEN_STRING_INITIALIZER(
 		struct cmd_del_port_tm_node_shaper_profile_result, tm, "tm");
-static cmdline_parse_token_string_t cmd_del_port_tm_node_shaper_profile_node =
+cmdline_parse_token_string_t cmd_del_port_tm_node_shaper_profile_node =
 	TOKEN_STRING_INITIALIZER(
 		struct cmd_del_port_tm_node_shaper_profile_result,
 			node, "node");
-static cmdline_parse_token_string_t cmd_del_port_tm_node_shaper_profile_shaper =
+cmdline_parse_token_string_t cmd_del_port_tm_node_shaper_profile_shaper =
 	TOKEN_STRING_INITIALIZER(
 		struct cmd_del_port_tm_node_shaper_profile_result,
 			shaper, "shaper");
-static cmdline_parse_token_string_t cmd_del_port_tm_node_shaper_profile_profile =
+cmdline_parse_token_string_t cmd_del_port_tm_node_shaper_profile_profile =
 	TOKEN_STRING_INITIALIZER(
 		struct cmd_del_port_tm_node_shaper_profile_result,
 			profile, "profile");
-static cmdline_parse_token_num_t cmd_del_port_tm_node_shaper_profile_port_id =
+cmdline_parse_token_num_t cmd_del_port_tm_node_shaper_profile_port_id =
 	TOKEN_NUM_INITIALIZER(
 		struct cmd_del_port_tm_node_shaper_profile_result,
 			port_id, RTE_UINT16);
-static cmdline_parse_token_num_t cmd_del_port_tm_node_shaper_profile_shaper_id =
+cmdline_parse_token_num_t cmd_del_port_tm_node_shaper_profile_shaper_id =
 	TOKEN_NUM_INITIALIZER(
 		struct cmd_del_port_tm_node_shaper_profile_result,
 			shaper_id, RTE_UINT32);
@@ -1056,36 +1033,36 @@ struct cmd_add_port_tm_node_shared_shaper_result {
 	uint32_t shaper_profile_id;
 };
 
-static cmdline_parse_token_string_t cmd_add_port_tm_node_shared_shaper_cmd_type =
+cmdline_parse_token_string_t cmd_add_port_tm_node_shared_shaper_cmd_type =
 	TOKEN_STRING_INITIALIZER(
 		struct cmd_add_port_tm_node_shared_shaper_result,
 			cmd_type, "add#set");
-static cmdline_parse_token_string_t cmd_add_port_tm_node_shared_shaper_port =
+cmdline_parse_token_string_t cmd_add_port_tm_node_shared_shaper_port =
 	TOKEN_STRING_INITIALIZER(
 		struct cmd_add_port_tm_node_shared_shaper_result, port, "port");
-static cmdline_parse_token_string_t cmd_add_port_tm_node_shared_shaper_tm =
+cmdline_parse_token_string_t cmd_add_port_tm_node_shared_shaper_tm =
 	TOKEN_STRING_INITIALIZER(
 		struct cmd_add_port_tm_node_shared_shaper_result, tm, "tm");
-static cmdline_parse_token_string_t cmd_add_port_tm_node_shared_shaper_node =
+cmdline_parse_token_string_t cmd_add_port_tm_node_shared_shaper_node =
 	TOKEN_STRING_INITIALIZER(
 		struct cmd_add_port_tm_node_shared_shaper_result, node, "node");
-static cmdline_parse_token_string_t cmd_add_port_tm_node_shared_shaper_shared =
+cmdline_parse_token_string_t cmd_add_port_tm_node_shared_shaper_shared =
 	TOKEN_STRING_INITIALIZER(
 		struct cmd_add_port_tm_node_shared_shaper_result,
 			shared, "shared");
-static cmdline_parse_token_string_t cmd_add_port_tm_node_shared_shaper_shaper =
+cmdline_parse_token_string_t cmd_add_port_tm_node_shared_shaper_shaper =
 	TOKEN_STRING_INITIALIZER(
 		struct cmd_add_port_tm_node_shared_shaper_result,
 			shaper, "shaper");
-static cmdline_parse_token_num_t cmd_add_port_tm_node_shared_shaper_port_id =
+cmdline_parse_token_num_t cmd_add_port_tm_node_shared_shaper_port_id =
 	TOKEN_NUM_INITIALIZER(
 		struct cmd_add_port_tm_node_shared_shaper_result,
 			port_id, RTE_UINT16);
-static cmdline_parse_token_num_t cmd_add_port_tm_node_shared_shaper_shared_shaper_id =
+cmdline_parse_token_num_t cmd_add_port_tm_node_shared_shaper_shared_shaper_id =
 	TOKEN_NUM_INITIALIZER(
 		struct cmd_add_port_tm_node_shared_shaper_result,
 			shared_shaper_id, RTE_UINT32);
-static cmdline_parse_token_num_t cmd_add_port_tm_node_shared_shaper_shaper_profile_id =
+cmdline_parse_token_num_t cmd_add_port_tm_node_shared_shaper_shaper_profile_id =
 	TOKEN_NUM_INITIALIZER(
 		struct cmd_add_port_tm_node_shared_shaper_result,
 			shaper_profile_id, RTE_UINT32);
@@ -1108,14 +1085,14 @@ static void cmd_add_port_tm_node_shared_shaper_parsed(void *parsed_result,
 	/* Command type: add */
 	if ((strcmp(res->cmd_type, "add") == 0) &&
 		(port_is_started(port_id))) {
-		fprintf(stderr, " Port %u not stopped (error)\n", port_id);
+		printf(" Port %u not stopped (error)\n", port_id);
 		return;
 	}
 
 	/* Command type: set (update) */
 	if ((strcmp(res->cmd_type, "set") == 0) &&
 		(!port_is_started(port_id))) {
-		fprintf(stderr, " Port %u not started (error)\n", port_id);
+		printf(" Port %u not started (error)\n", port_id);
 		return;
 	}
 
@@ -1157,31 +1134,31 @@ struct cmd_del_port_tm_node_shared_shaper_result {
 	uint32_t shared_shaper_id;
 };
 
-static cmdline_parse_token_string_t cmd_del_port_tm_node_shared_shaper_del =
+cmdline_parse_token_string_t cmd_del_port_tm_node_shared_shaper_del =
 	TOKEN_STRING_INITIALIZER(
 		struct cmd_del_port_tm_node_shared_shaper_result, del, "del");
-static cmdline_parse_token_string_t cmd_del_port_tm_node_shared_shaper_port =
+cmdline_parse_token_string_t cmd_del_port_tm_node_shared_shaper_port =
 	TOKEN_STRING_INITIALIZER(
 		struct cmd_del_port_tm_node_shared_shaper_result, port, "port");
-static cmdline_parse_token_string_t cmd_del_port_tm_node_shared_shaper_tm =
+cmdline_parse_token_string_t cmd_del_port_tm_node_shared_shaper_tm =
 	TOKEN_STRING_INITIALIZER(
 		struct cmd_del_port_tm_node_shared_shaper_result, tm, "tm");
-static cmdline_parse_token_string_t cmd_del_port_tm_node_shared_shaper_node =
+cmdline_parse_token_string_t cmd_del_port_tm_node_shared_shaper_node =
 	TOKEN_STRING_INITIALIZER(
 		struct cmd_del_port_tm_node_shared_shaper_result, node, "node");
-static cmdline_parse_token_string_t cmd_del_port_tm_node_shared_shaper_shared =
+cmdline_parse_token_string_t cmd_del_port_tm_node_shared_shaper_shared =
 	TOKEN_STRING_INITIALIZER(
 		struct cmd_del_port_tm_node_shared_shaper_result,
 			shared, "shared");
-static cmdline_parse_token_string_t cmd_del_port_tm_node_shared_shaper_shaper =
+cmdline_parse_token_string_t cmd_del_port_tm_node_shared_shaper_shaper =
 	TOKEN_STRING_INITIALIZER(
 		struct cmd_del_port_tm_node_shared_shaper_result,
 			shaper, "shaper");
-static cmdline_parse_token_num_t cmd_del_port_tm_node_shared_shaper_port_id =
+cmdline_parse_token_num_t cmd_del_port_tm_node_shared_shaper_port_id =
 	TOKEN_NUM_INITIALIZER(
 		struct cmd_del_port_tm_node_shared_shaper_result,
 			port_id, RTE_UINT16);
-static cmdline_parse_token_num_t cmd_del_port_tm_node_shared_shaper_shared_shaper_id =
+cmdline_parse_token_num_t cmd_del_port_tm_node_shared_shaper_shared_shaper_id =
 	TOKEN_NUM_INITIALIZER(
 		struct cmd_del_port_tm_node_shared_shaper_result,
 			shared_shaper_id, RTE_UINT32);
@@ -1251,90 +1228,90 @@ struct cmd_add_port_tm_node_wred_profile_result {
 	uint16_t wq_log2_r;
 };
 
-static cmdline_parse_token_string_t cmd_add_port_tm_node_wred_profile_add =
+cmdline_parse_token_string_t cmd_add_port_tm_node_wred_profile_add =
 	TOKEN_STRING_INITIALIZER(
 		struct cmd_add_port_tm_node_wred_profile_result, add, "add");
-static cmdline_parse_token_string_t cmd_add_port_tm_node_wred_profile_port =
+cmdline_parse_token_string_t cmd_add_port_tm_node_wred_profile_port =
 	TOKEN_STRING_INITIALIZER(
 		struct cmd_add_port_tm_node_wred_profile_result, port, "port");
-static cmdline_parse_token_string_t cmd_add_port_tm_node_wred_profile_tm =
+cmdline_parse_token_string_t cmd_add_port_tm_node_wred_profile_tm =
 	TOKEN_STRING_INITIALIZER(
 		struct cmd_add_port_tm_node_wred_profile_result, tm, "tm");
-static cmdline_parse_token_string_t cmd_add_port_tm_node_wred_profile_node =
+cmdline_parse_token_string_t cmd_add_port_tm_node_wred_profile_node =
 	TOKEN_STRING_INITIALIZER(
 		struct cmd_add_port_tm_node_wred_profile_result, node, "node");
-static cmdline_parse_token_string_t cmd_add_port_tm_node_wred_profile_wred =
+cmdline_parse_token_string_t cmd_add_port_tm_node_wred_profile_wred =
 	TOKEN_STRING_INITIALIZER(
 		struct cmd_add_port_tm_node_wred_profile_result, wred, "wred");
-static cmdline_parse_token_string_t cmd_add_port_tm_node_wred_profile_profile =
+cmdline_parse_token_string_t cmd_add_port_tm_node_wred_profile_profile =
 	TOKEN_STRING_INITIALIZER(
 		struct cmd_add_port_tm_node_wred_profile_result,
 			profile, "profile");
-static cmdline_parse_token_num_t cmd_add_port_tm_node_wred_profile_port_id =
+cmdline_parse_token_num_t cmd_add_port_tm_node_wred_profile_port_id =
 	TOKEN_NUM_INITIALIZER(
 		struct cmd_add_port_tm_node_wred_profile_result,
 			port_id, RTE_UINT16);
-static cmdline_parse_token_num_t cmd_add_port_tm_node_wred_profile_wred_profile_id =
+cmdline_parse_token_num_t cmd_add_port_tm_node_wred_profile_wred_profile_id =
 	TOKEN_NUM_INITIALIZER(
 		struct cmd_add_port_tm_node_wred_profile_result,
 			wred_profile_id, RTE_UINT32);
-static cmdline_parse_token_string_t cmd_add_port_tm_node_wred_profile_color_g =
+cmdline_parse_token_string_t cmd_add_port_tm_node_wred_profile_color_g =
 	TOKEN_STRING_INITIALIZER(
 		struct cmd_add_port_tm_node_wred_profile_result,
 			color_g, "G#g");
-static cmdline_parse_token_num_t cmd_add_port_tm_node_wred_profile_min_th_g =
+cmdline_parse_token_num_t cmd_add_port_tm_node_wred_profile_min_th_g =
 	TOKEN_NUM_INITIALIZER(
 		struct cmd_add_port_tm_node_wred_profile_result,
 			min_th_g, RTE_UINT64);
-static cmdline_parse_token_num_t cmd_add_port_tm_node_wred_profile_max_th_g =
+cmdline_parse_token_num_t cmd_add_port_tm_node_wred_profile_max_th_g =
 	TOKEN_NUM_INITIALIZER(
 		struct cmd_add_port_tm_node_wred_profile_result,
 			max_th_g, RTE_UINT64);
-static cmdline_parse_token_num_t cmd_add_port_tm_node_wred_profile_maxp_inv_g =
+cmdline_parse_token_num_t cmd_add_port_tm_node_wred_profile_maxp_inv_g =
 	TOKEN_NUM_INITIALIZER(
 		struct cmd_add_port_tm_node_wred_profile_result,
 			maxp_inv_g, RTE_UINT16);
-static cmdline_parse_token_num_t cmd_add_port_tm_node_wred_profile_wq_log2_g =
+cmdline_parse_token_num_t cmd_add_port_tm_node_wred_profile_wq_log2_g =
 	TOKEN_NUM_INITIALIZER(
 		struct cmd_add_port_tm_node_wred_profile_result,
 			wq_log2_g, RTE_UINT16);
-static cmdline_parse_token_string_t cmd_add_port_tm_node_wred_profile_color_y =
+cmdline_parse_token_string_t cmd_add_port_tm_node_wred_profile_color_y =
 	TOKEN_STRING_INITIALIZER(
 		struct cmd_add_port_tm_node_wred_profile_result,
 			color_y, "Y#y");
-static cmdline_parse_token_num_t cmd_add_port_tm_node_wred_profile_min_th_y =
+cmdline_parse_token_num_t cmd_add_port_tm_node_wred_profile_min_th_y =
 	TOKEN_NUM_INITIALIZER(
 		struct cmd_add_port_tm_node_wred_profile_result,
 			min_th_y, RTE_UINT64);
-static cmdline_parse_token_num_t cmd_add_port_tm_node_wred_profile_max_th_y =
+cmdline_parse_token_num_t cmd_add_port_tm_node_wred_profile_max_th_y =
 	TOKEN_NUM_INITIALIZER(
 		struct cmd_add_port_tm_node_wred_profile_result,
 			max_th_y, RTE_UINT64);
-static cmdline_parse_token_num_t cmd_add_port_tm_node_wred_profile_maxp_inv_y =
+cmdline_parse_token_num_t cmd_add_port_tm_node_wred_profile_maxp_inv_y =
 	TOKEN_NUM_INITIALIZER(
 		struct cmd_add_port_tm_node_wred_profile_result,
 			maxp_inv_y, RTE_UINT16);
-static cmdline_parse_token_num_t cmd_add_port_tm_node_wred_profile_wq_log2_y =
+cmdline_parse_token_num_t cmd_add_port_tm_node_wred_profile_wq_log2_y =
 	TOKEN_NUM_INITIALIZER(
 		struct cmd_add_port_tm_node_wred_profile_result,
 			wq_log2_y, RTE_UINT16);
-static cmdline_parse_token_string_t cmd_add_port_tm_node_wred_profile_color_r =
+cmdline_parse_token_string_t cmd_add_port_tm_node_wred_profile_color_r =
 	TOKEN_STRING_INITIALIZER(
 		struct cmd_add_port_tm_node_wred_profile_result,
 			color_r, "R#r");
-static cmdline_parse_token_num_t cmd_add_port_tm_node_wred_profile_min_th_r =
+cmdline_parse_token_num_t cmd_add_port_tm_node_wred_profile_min_th_r =
 	TOKEN_NUM_INITIALIZER(
 		struct cmd_add_port_tm_node_wred_profile_result,
 			min_th_r, RTE_UINT64);
-static cmdline_parse_token_num_t cmd_add_port_tm_node_wred_profile_max_th_r =
+cmdline_parse_token_num_t cmd_add_port_tm_node_wred_profile_max_th_r =
 	TOKEN_NUM_INITIALIZER(
 		struct cmd_add_port_tm_node_wred_profile_result,
 			max_th_r, RTE_UINT64);
-static cmdline_parse_token_num_t cmd_add_port_tm_node_wred_profile_maxp_inv_r =
+cmdline_parse_token_num_t cmd_add_port_tm_node_wred_profile_maxp_inv_r =
 	TOKEN_NUM_INITIALIZER(
 		struct cmd_add_port_tm_node_wred_profile_result,
 			maxp_inv_r, RTE_UINT16);
-static cmdline_parse_token_num_t cmd_add_port_tm_node_wred_profile_wq_log2_r =
+cmdline_parse_token_num_t cmd_add_port_tm_node_wred_profile_wq_log2_r =
 	TOKEN_NUM_INITIALIZER(
 		struct cmd_add_port_tm_node_wred_profile_result,
 			wq_log2_r, RTE_UINT16);
@@ -1431,30 +1408,30 @@ struct cmd_del_port_tm_node_wred_profile_result {
 	uint32_t wred_profile_id;
 };
 
-static cmdline_parse_token_string_t cmd_del_port_tm_node_wred_profile_del =
+cmdline_parse_token_string_t cmd_del_port_tm_node_wred_profile_del =
 	TOKEN_STRING_INITIALIZER(
 		struct cmd_del_port_tm_node_wred_profile_result, del, "del");
-static cmdline_parse_token_string_t cmd_del_port_tm_node_wred_profile_port =
+cmdline_parse_token_string_t cmd_del_port_tm_node_wred_profile_port =
 	TOKEN_STRING_INITIALIZER(
 		struct cmd_del_port_tm_node_wred_profile_result, port, "port");
-static cmdline_parse_token_string_t cmd_del_port_tm_node_wred_profile_tm =
+cmdline_parse_token_string_t cmd_del_port_tm_node_wred_profile_tm =
 	TOKEN_STRING_INITIALIZER(
 		struct cmd_del_port_tm_node_wred_profile_result, tm, "tm");
-static cmdline_parse_token_string_t cmd_del_port_tm_node_wred_profile_node =
+cmdline_parse_token_string_t cmd_del_port_tm_node_wred_profile_node =
 	TOKEN_STRING_INITIALIZER(
 		struct cmd_del_port_tm_node_wred_profile_result, node, "node");
-static cmdline_parse_token_string_t cmd_del_port_tm_node_wred_profile_wred =
+cmdline_parse_token_string_t cmd_del_port_tm_node_wred_profile_wred =
 	TOKEN_STRING_INITIALIZER(
 		struct cmd_del_port_tm_node_wred_profile_result, wred, "wred");
-static cmdline_parse_token_string_t cmd_del_port_tm_node_wred_profile_profile =
+cmdline_parse_token_string_t cmd_del_port_tm_node_wred_profile_profile =
 	TOKEN_STRING_INITIALIZER(
 		struct cmd_del_port_tm_node_wred_profile_result,
 			profile, "profile");
-static cmdline_parse_token_num_t cmd_del_port_tm_node_wred_profile_port_id =
+cmdline_parse_token_num_t cmd_del_port_tm_node_wred_profile_port_id =
 	TOKEN_NUM_INITIALIZER(
 		struct cmd_del_port_tm_node_wred_profile_result,
 			port_id, RTE_UINT16);
-static cmdline_parse_token_num_t cmd_del_port_tm_node_wred_profile_wred_profile_id =
+cmdline_parse_token_num_t cmd_del_port_tm_node_wred_profile_wred_profile_id =
 	TOKEN_NUM_INITIALIZER(
 		struct cmd_del_port_tm_node_wred_profile_result,
 			wred_profile_id, RTE_UINT32);
@@ -1510,36 +1487,36 @@ struct cmd_set_port_tm_node_shaper_profile_result {
 	uint32_t shaper_profile_id;
 };
 
-static cmdline_parse_token_string_t cmd_set_port_tm_node_shaper_profile_set =
+cmdline_parse_token_string_t cmd_set_port_tm_node_shaper_profile_set =
 	TOKEN_STRING_INITIALIZER(
 		struct cmd_set_port_tm_node_shaper_profile_result, set, "set");
-static cmdline_parse_token_string_t cmd_set_port_tm_node_shaper_profile_port =
+cmdline_parse_token_string_t cmd_set_port_tm_node_shaper_profile_port =
 	TOKEN_STRING_INITIALIZER(
 		struct cmd_set_port_tm_node_shaper_profile_result,
 			port, "port");
-static cmdline_parse_token_string_t cmd_set_port_tm_node_shaper_profile_tm =
+cmdline_parse_token_string_t cmd_set_port_tm_node_shaper_profile_tm =
 	TOKEN_STRING_INITIALIZER(
 		struct cmd_set_port_tm_node_shaper_profile_result, tm, "tm");
-static cmdline_parse_token_string_t cmd_set_port_tm_node_shaper_profile_node =
+cmdline_parse_token_string_t cmd_set_port_tm_node_shaper_profile_node =
 	TOKEN_STRING_INITIALIZER(
 		struct cmd_set_port_tm_node_shaper_profile_result,
 			node, "node");
-static cmdline_parse_token_string_t cmd_set_port_tm_node_shaper_profile_shaper =
+cmdline_parse_token_string_t cmd_set_port_tm_node_shaper_profile_shaper =
 	TOKEN_STRING_INITIALIZER(
 		struct cmd_set_port_tm_node_shaper_profile_result,
 			shaper, "shaper");
-static cmdline_parse_token_string_t cmd_set_port_tm_node_shaper_profile_profile =
+cmdline_parse_token_string_t cmd_set_port_tm_node_shaper_profile_profile =
 	TOKEN_STRING_INITIALIZER(
 		struct cmd_set_port_tm_node_shaper_profile_result,
 			profile, "profile");
-static cmdline_parse_token_num_t cmd_set_port_tm_node_shaper_profile_port_id =
+cmdline_parse_token_num_t cmd_set_port_tm_node_shaper_profile_port_id =
 	TOKEN_NUM_INITIALIZER(
 		struct cmd_set_port_tm_node_shaper_profile_result,
 			port_id, RTE_UINT16);
-static cmdline_parse_token_num_t cmd_set_port_tm_node_shaper_profile_node_id =
+cmdline_parse_token_num_t cmd_set_port_tm_node_shaper_profile_node_id =
 	TOKEN_NUM_INITIALIZER(struct cmd_set_port_tm_node_shaper_profile_result,
 		node_id, RTE_UINT32);
-static cmdline_parse_token_num_t
+cmdline_parse_token_num_t
 	cmd_set_port_tm_node_shaper_shaper_profile_profile_id =
 		TOKEN_NUM_INITIALIZER(
 			struct cmd_set_port_tm_node_shaper_profile_result,
@@ -1562,7 +1539,7 @@ static void cmd_set_port_tm_node_shaper_profile_parsed(void *parsed_result,
 	memset(&error, 0, sizeof(struct rte_tm_error));
 	/* Port status */
 	if (!port_is_started(port_id)) {
-		fprintf(stderr, " Port %u not started (error)\n", port_id);
+		printf(" Port %u not started (error)\n", port_id);
 		return;
 	}
 
@@ -1611,56 +1588,56 @@ struct cmd_add_port_tm_nonleaf_node_result {
 	cmdline_multi_string_t multi_shared_shaper_id;
 };
 
-static cmdline_parse_token_string_t cmd_add_port_tm_nonleaf_node_add =
+cmdline_parse_token_string_t cmd_add_port_tm_nonleaf_node_add =
 	TOKEN_STRING_INITIALIZER(
 		struct cmd_add_port_tm_nonleaf_node_result, add, "add");
-static cmdline_parse_token_string_t cmd_add_port_tm_nonleaf_node_port =
+cmdline_parse_token_string_t cmd_add_port_tm_nonleaf_node_port =
 	TOKEN_STRING_INITIALIZER(
 		struct cmd_add_port_tm_nonleaf_node_result, port, "port");
-static cmdline_parse_token_string_t cmd_add_port_tm_nonleaf_node_tm =
+cmdline_parse_token_string_t cmd_add_port_tm_nonleaf_node_tm =
 	TOKEN_STRING_INITIALIZER(
 		struct cmd_add_port_tm_nonleaf_node_result, tm, "tm");
-static cmdline_parse_token_string_t cmd_add_port_tm_nonleaf_node_nonleaf =
+cmdline_parse_token_string_t cmd_add_port_tm_nonleaf_node_nonleaf =
 	TOKEN_STRING_INITIALIZER(
 		struct cmd_add_port_tm_nonleaf_node_result, nonleaf, "nonleaf");
-static cmdline_parse_token_string_t cmd_add_port_tm_nonleaf_node_node =
+cmdline_parse_token_string_t cmd_add_port_tm_nonleaf_node_node =
 	TOKEN_STRING_INITIALIZER(
 		struct cmd_add_port_tm_nonleaf_node_result, node, "node");
-static cmdline_parse_token_num_t cmd_add_port_tm_nonleaf_node_port_id =
+cmdline_parse_token_num_t cmd_add_port_tm_nonleaf_node_port_id =
 	TOKEN_NUM_INITIALIZER(
 		struct cmd_add_port_tm_nonleaf_node_result,
 		 port_id, RTE_UINT16);
-static cmdline_parse_token_num_t cmd_add_port_tm_nonleaf_node_node_id =
+cmdline_parse_token_num_t cmd_add_port_tm_nonleaf_node_node_id =
 	TOKEN_NUM_INITIALIZER(struct cmd_add_port_tm_nonleaf_node_result,
 		 node_id, RTE_UINT32);
-static cmdline_parse_token_num_t cmd_add_port_tm_nonleaf_node_parent_node_id =
+cmdline_parse_token_num_t cmd_add_port_tm_nonleaf_node_parent_node_id =
 	TOKEN_NUM_INITIALIZER(struct cmd_add_port_tm_nonleaf_node_result,
 		 parent_node_id, RTE_INT32);
-static cmdline_parse_token_num_t cmd_add_port_tm_nonleaf_node_priority =
+cmdline_parse_token_num_t cmd_add_port_tm_nonleaf_node_priority =
 	TOKEN_NUM_INITIALIZER(struct cmd_add_port_tm_nonleaf_node_result,
 		 priority, RTE_UINT32);
-static cmdline_parse_token_num_t cmd_add_port_tm_nonleaf_node_weight =
+cmdline_parse_token_num_t cmd_add_port_tm_nonleaf_node_weight =
 	TOKEN_NUM_INITIALIZER(struct cmd_add_port_tm_nonleaf_node_result,
 		 weight, RTE_UINT32);
-static cmdline_parse_token_num_t cmd_add_port_tm_nonleaf_node_level_id =
+cmdline_parse_token_num_t cmd_add_port_tm_nonleaf_node_level_id =
 	TOKEN_NUM_INITIALIZER(struct cmd_add_port_tm_nonleaf_node_result,
 		 level_id, RTE_UINT32);
-static cmdline_parse_token_num_t cmd_add_port_tm_nonleaf_node_shaper_profile_id =
+cmdline_parse_token_num_t cmd_add_port_tm_nonleaf_node_shaper_profile_id =
 	TOKEN_NUM_INITIALIZER(struct cmd_add_port_tm_nonleaf_node_result,
 		 shaper_profile_id, RTE_INT32);
-static cmdline_parse_token_num_t cmd_add_port_tm_nonleaf_node_n_sp_priorities =
+cmdline_parse_token_num_t cmd_add_port_tm_nonleaf_node_n_sp_priorities =
 	TOKEN_NUM_INITIALIZER(struct cmd_add_port_tm_nonleaf_node_result,
 		 n_sp_priorities, RTE_UINT32);
-static cmdline_parse_token_num_t cmd_add_port_tm_nonleaf_node_stats_mask =
+cmdline_parse_token_num_t cmd_add_port_tm_nonleaf_node_stats_mask =
 	TOKEN_NUM_INITIALIZER(struct cmd_add_port_tm_nonleaf_node_result,
 		 stats_mask, RTE_UINT64);
-static cmdline_parse_token_string_t
+cmdline_parse_token_string_t
 	cmd_add_port_tm_nonleaf_node_multi_shared_shaper_id =
 	TOKEN_STRING_INITIALIZER(struct cmd_add_port_tm_nonleaf_node_result,
 		 multi_shared_shaper_id, TOKEN_STRING_MULTI);
 
 static void cmd_add_port_tm_nonleaf_node_parsed(void *parsed_result,
-	struct cmdline *cl,
+	__rte_unused struct cmdline *cl,
 	__rte_unused void *data)
 {
 	struct cmd_add_port_tm_nonleaf_node_result *res = parsed_result;
@@ -1684,32 +1661,17 @@ static void cmd_add_port_tm_nonleaf_node_parsed(void *parsed_result,
 	else
 		parent_node_id = res->parent_node_id;
 
-	if (parent_node_id != UINT32_MAX)
-		cmdline_printf(cl, "adding node on port %u, with id %u and parent node %u\n",
-				port_id, res->node_id, parent_node_id);
-	else
-		cmdline_printf(cl, "adding node on port %u, with id %u as root node\n",
-				port_id, res->node_id);
-	cmdline_printf(cl, "# priority: %u\n", res->priority);
-	cmdline_printf(cl, "# weight: %u\n", res->weight);
-	cmdline_printf(cl, "# level_id: %u\n", res->level_id);
-	cmdline_printf(cl, "# shaper_profile_id: %d\n", res->shaper_profile_id);
-	cmdline_printf(cl, "# num SP priorities: %u\n", res->n_sp_priorities);
-	cmdline_printf(cl, "# stats_mask: %"PRIx64"\n", res->stats_mask);
-	cmdline_printf(cl, "# shared shapers: '%s'\n", s_str);
-
 	shared_shaper_id = (uint32_t *)malloc(MAX_NUM_SHARED_SHAPERS *
 		sizeof(uint32_t));
 	if (shared_shaper_id == NULL) {
-		fprintf(stderr,
-			" Memory not allocated for shared shapers (error)\n");
+		printf(" Memory not allocated for shared shapers (error)\n");
 		return;
 	}
 
 	/* Parse multi shared shaper id string */
 	ret = parse_multi_ss_id_str(s_str, &n_shared_shapers, shared_shaper_id);
 	if (ret) {
-		fprintf(stderr, " Shared shapers params string parse error\n");
+		printf(" Shared shapers params string parse error\n");
 		free(shared_shaper_id);
 		return;
 	}
@@ -1784,53 +1746,53 @@ struct cmd_add_port_tm_nonleaf_node_pmode_result {
 	cmdline_multi_string_t multi_shared_shaper_id;
 };
 
-static cmdline_parse_token_string_t cmd_add_port_tm_nonleaf_node_pmode_add =
+cmdline_parse_token_string_t cmd_add_port_tm_nonleaf_node_pmode_add =
 	TOKEN_STRING_INITIALIZER(
 		struct cmd_add_port_tm_nonleaf_node_pmode_result, add, "add");
-static cmdline_parse_token_string_t cmd_add_port_tm_nonleaf_node_pmode_port =
+cmdline_parse_token_string_t cmd_add_port_tm_nonleaf_node_pmode_port =
 	TOKEN_STRING_INITIALIZER(
 		struct cmd_add_port_tm_nonleaf_node_pmode_result, port, "port");
-static cmdline_parse_token_string_t cmd_add_port_tm_nonleaf_node_pmode_tm =
+cmdline_parse_token_string_t cmd_add_port_tm_nonleaf_node_pmode_tm =
 	TOKEN_STRING_INITIALIZER(
 		struct cmd_add_port_tm_nonleaf_node_pmode_result, tm, "tm");
-static cmdline_parse_token_string_t cmd_add_port_tm_nonleaf_node_pmode_nonleaf =
+cmdline_parse_token_string_t cmd_add_port_tm_nonleaf_node_pmode_nonleaf =
 	TOKEN_STRING_INITIALIZER(
 		struct cmd_add_port_tm_nonleaf_node_pmode_result, nonleaf, "nonleaf");
-static cmdline_parse_token_string_t cmd_add_port_tm_nonleaf_node_pmode_node =
+cmdline_parse_token_string_t cmd_add_port_tm_nonleaf_node_pmode_node =
 	TOKEN_STRING_INITIALIZER(
 		struct cmd_add_port_tm_nonleaf_node_pmode_result, node, "node");
-static cmdline_parse_token_string_t cmd_add_port_tm_nonleaf_node_pmode_pktmode =
+cmdline_parse_token_string_t cmd_add_port_tm_nonleaf_node_pmode_pktmode =
 	TOKEN_STRING_INITIALIZER(
 		struct cmd_add_port_tm_nonleaf_node_pmode_result, node, "pktmode");
-static cmdline_parse_token_num_t cmd_add_port_tm_nonleaf_node_pmode_port_id =
+cmdline_parse_token_num_t cmd_add_port_tm_nonleaf_node_pmode_port_id =
 	TOKEN_NUM_INITIALIZER(
 		struct cmd_add_port_tm_nonleaf_node_pmode_result,
 		 port_id, RTE_UINT16);
-static cmdline_parse_token_num_t cmd_add_port_tm_nonleaf_node_pmode_node_id =
+cmdline_parse_token_num_t cmd_add_port_tm_nonleaf_node_pmode_node_id =
 	TOKEN_NUM_INITIALIZER(struct cmd_add_port_tm_nonleaf_node_pmode_result,
 		 node_id, RTE_UINT32);
-static cmdline_parse_token_num_t cmd_add_port_tm_nonleaf_node_pmode_parent_node_id =
+cmdline_parse_token_num_t cmd_add_port_tm_nonleaf_node_pmode_parent_node_id =
 	TOKEN_NUM_INITIALIZER(struct cmd_add_port_tm_nonleaf_node_pmode_result,
 		 parent_node_id, RTE_INT32);
-static cmdline_parse_token_num_t cmd_add_port_tm_nonleaf_node_pmode_priority =
+cmdline_parse_token_num_t cmd_add_port_tm_nonleaf_node_pmode_priority =
 	TOKEN_NUM_INITIALIZER(struct cmd_add_port_tm_nonleaf_node_pmode_result,
 		 priority, RTE_UINT32);
-static cmdline_parse_token_num_t cmd_add_port_tm_nonleaf_node_pmode_weight =
+cmdline_parse_token_num_t cmd_add_port_tm_nonleaf_node_pmode_weight =
 	TOKEN_NUM_INITIALIZER(struct cmd_add_port_tm_nonleaf_node_pmode_result,
 		 weight, RTE_UINT32);
-static cmdline_parse_token_num_t cmd_add_port_tm_nonleaf_node_pmode_level_id =
+cmdline_parse_token_num_t cmd_add_port_tm_nonleaf_node_pmode_level_id =
 	TOKEN_NUM_INITIALIZER(struct cmd_add_port_tm_nonleaf_node_pmode_result,
 		 level_id, RTE_UINT32);
-static cmdline_parse_token_num_t cmd_add_port_tm_nonleaf_node_pmode_shaper_profile_id =
+cmdline_parse_token_num_t cmd_add_port_tm_nonleaf_node_pmode_shaper_profile_id =
 	TOKEN_NUM_INITIALIZER(struct cmd_add_port_tm_nonleaf_node_pmode_result,
 		 shaper_profile_id, RTE_INT32);
-static cmdline_parse_token_num_t cmd_add_port_tm_nonleaf_node_pmode_n_sp_priorities =
+cmdline_parse_token_num_t cmd_add_port_tm_nonleaf_node_pmode_n_sp_priorities =
 	TOKEN_NUM_INITIALIZER(struct cmd_add_port_tm_nonleaf_node_pmode_result,
 		 n_sp_priorities, RTE_UINT32);
-static cmdline_parse_token_num_t cmd_add_port_tm_nonleaf_node_pmode_stats_mask =
+cmdline_parse_token_num_t cmd_add_port_tm_nonleaf_node_pmode_stats_mask =
 	TOKEN_NUM_INITIALIZER(struct cmd_add_port_tm_nonleaf_node_pmode_result,
 		 stats_mask, RTE_UINT64);
-static cmdline_parse_token_string_t
+cmdline_parse_token_string_t
 	cmd_add_port_tm_nonleaf_node_pmode_multi_shrd_shpr_id =
 	TOKEN_STRING_INITIALIZER(
 			struct cmd_add_port_tm_nonleaf_node_pmode_result,
@@ -1865,15 +1827,14 @@ static void cmd_add_port_tm_nonleaf_node_pmode_parsed(void *parsed_result,
 	shared_shaper_id = (uint32_t *)malloc(MAX_NUM_SHARED_SHAPERS *
 		sizeof(uint32_t));
 	if (shared_shaper_id == NULL) {
-		fprintf(stderr,
-			" Memory not allocated for shared shapers (error)\n");
+		printf(" Memory not allocated for shared shapers (error)\n");
 		return;
 	}
 
 	/* Parse multi shared shaper id string */
 	ret = parse_multi_ss_id_str(s_str, &n_shared_shapers, shared_shaper_id);
 	if (ret) {
-		fprintf(stderr, " Shared shapers params string parse error\n");
+		printf(" Shared shapers params string parse error\n");
 		free(shared_shaper_id);
 		return;
 	}
@@ -1952,58 +1913,58 @@ struct cmd_add_port_tm_leaf_node_result {
 	cmdline_multi_string_t multi_shared_shaper_id;
 };
 
-static cmdline_parse_token_string_t cmd_add_port_tm_leaf_node_add =
+cmdline_parse_token_string_t cmd_add_port_tm_leaf_node_add =
 	TOKEN_STRING_INITIALIZER(
 		struct cmd_add_port_tm_leaf_node_result, add, "add");
-static cmdline_parse_token_string_t cmd_add_port_tm_leaf_node_port =
+cmdline_parse_token_string_t cmd_add_port_tm_leaf_node_port =
 	TOKEN_STRING_INITIALIZER(
 		struct cmd_add_port_tm_leaf_node_result, port, "port");
-static cmdline_parse_token_string_t cmd_add_port_tm_leaf_node_tm =
+cmdline_parse_token_string_t cmd_add_port_tm_leaf_node_tm =
 	TOKEN_STRING_INITIALIZER(
 		struct cmd_add_port_tm_leaf_node_result, tm, "tm");
-static cmdline_parse_token_string_t cmd_add_port_tm_leaf_node_nonleaf =
+cmdline_parse_token_string_t cmd_add_port_tm_leaf_node_nonleaf =
 	TOKEN_STRING_INITIALIZER(
 		struct cmd_add_port_tm_leaf_node_result, leaf, "leaf");
-static cmdline_parse_token_string_t cmd_add_port_tm_leaf_node_node =
+cmdline_parse_token_string_t cmd_add_port_tm_leaf_node_node =
 	TOKEN_STRING_INITIALIZER(
 		struct cmd_add_port_tm_leaf_node_result, node, "node");
-static cmdline_parse_token_num_t cmd_add_port_tm_leaf_node_port_id =
+cmdline_parse_token_num_t cmd_add_port_tm_leaf_node_port_id =
 	TOKEN_NUM_INITIALIZER(struct cmd_add_port_tm_leaf_node_result,
 		 port_id, RTE_UINT16);
-static cmdline_parse_token_num_t cmd_add_port_tm_leaf_node_node_id =
+cmdline_parse_token_num_t cmd_add_port_tm_leaf_node_node_id =
 	TOKEN_NUM_INITIALIZER(struct cmd_add_port_tm_leaf_node_result,
 		 node_id, RTE_UINT32);
-static cmdline_parse_token_num_t cmd_add_port_tm_leaf_node_parent_node_id =
+cmdline_parse_token_num_t cmd_add_port_tm_leaf_node_parent_node_id =
 	TOKEN_NUM_INITIALIZER(struct cmd_add_port_tm_leaf_node_result,
 		 parent_node_id, RTE_INT32);
-static cmdline_parse_token_num_t cmd_add_port_tm_leaf_node_priority =
+cmdline_parse_token_num_t cmd_add_port_tm_leaf_node_priority =
 	TOKEN_NUM_INITIALIZER(struct cmd_add_port_tm_leaf_node_result,
 		 priority, RTE_UINT32);
-static cmdline_parse_token_num_t cmd_add_port_tm_leaf_node_weight =
+cmdline_parse_token_num_t cmd_add_port_tm_leaf_node_weight =
 	TOKEN_NUM_INITIALIZER(struct cmd_add_port_tm_leaf_node_result,
 		 weight, RTE_UINT32);
-static cmdline_parse_token_num_t cmd_add_port_tm_leaf_node_level_id =
+cmdline_parse_token_num_t cmd_add_port_tm_leaf_node_level_id =
 	TOKEN_NUM_INITIALIZER(struct cmd_add_port_tm_leaf_node_result,
 		 level_id, RTE_UINT32);
-static cmdline_parse_token_num_t cmd_add_port_tm_leaf_node_shaper_profile_id =
+cmdline_parse_token_num_t cmd_add_port_tm_leaf_node_shaper_profile_id =
 	TOKEN_NUM_INITIALIZER(struct cmd_add_port_tm_leaf_node_result,
 		 shaper_profile_id, RTE_INT32);
-static cmdline_parse_token_num_t cmd_add_port_tm_leaf_node_cman_mode =
+cmdline_parse_token_num_t cmd_add_port_tm_leaf_node_cman_mode =
 	TOKEN_NUM_INITIALIZER(struct cmd_add_port_tm_leaf_node_result,
 		 cman_mode, RTE_UINT32);
-static cmdline_parse_token_num_t cmd_add_port_tm_leaf_node_wred_profile_id =
+cmdline_parse_token_num_t cmd_add_port_tm_leaf_node_wred_profile_id =
 	TOKEN_NUM_INITIALIZER(struct cmd_add_port_tm_leaf_node_result,
 		 wred_profile_id, RTE_UINT32);
-static cmdline_parse_token_num_t cmd_add_port_tm_leaf_node_stats_mask =
+cmdline_parse_token_num_t cmd_add_port_tm_leaf_node_stats_mask =
 	TOKEN_NUM_INITIALIZER(struct cmd_add_port_tm_leaf_node_result,
 		 stats_mask, RTE_UINT64);
-static cmdline_parse_token_string_t
+cmdline_parse_token_string_t
 	cmd_add_port_tm_leaf_node_multi_shared_shaper_id =
 	TOKEN_STRING_INITIALIZER(struct cmd_add_port_tm_leaf_node_result,
 		 multi_shared_shaper_id, TOKEN_STRING_MULTI);
 
 static void cmd_add_port_tm_leaf_node_parsed(void *parsed_result,
-	struct cmdline *cl,
+	__rte_unused struct cmdline *cl,
 	__rte_unused void *data)
 {
 	struct cmd_add_port_tm_leaf_node_result *res = parsed_result;
@@ -2027,33 +1988,17 @@ static void cmd_add_port_tm_leaf_node_parsed(void *parsed_result,
 	else
 		parent_node_id = res->parent_node_id;
 
-	if (parent_node_id != UINT32_MAX)
-		cmdline_printf(cl, "adding leaf node on port %u, with id %u and parent node %u\n",
-				port_id, res->node_id, parent_node_id);
-	else
-		cmdline_printf(cl, "adding leaf node on port %u, with id %u as root node\n",
-				port_id, res->node_id);
-	cmdline_printf(cl, "# priority: %u\n", res->priority);
-	cmdline_printf(cl, "# weight: %u\n", res->weight);
-	cmdline_printf(cl, "# level_id: %u\n", res->level_id);
-	cmdline_printf(cl, "# shaper_profile_id: %d\n", res->shaper_profile_id);
-	cmdline_printf(cl, "# cman_mode: %u\n", res->cman_mode);
-	cmdline_printf(cl, "# wred_profile_id: %d\n", res->wred_profile_id);
-	cmdline_printf(cl, "# stats_mask: %"PRIx64"\n", res->stats_mask);
-	cmdline_printf(cl, "# shared shapers: '%s'\n", s_str);
-
 	shared_shaper_id = (uint32_t *)malloc(MAX_NUM_SHARED_SHAPERS *
 		sizeof(uint32_t));
 	if (shared_shaper_id == NULL) {
-		fprintf(stderr,
-			" Memory not allocated for shared shapers (error)\n");
+		printf(" Memory not allocated for shared shapers (error)\n");
 		return;
 	}
 
 	/* Parse multi shared shaper id string */
 	ret = parse_multi_ss_id_str(s_str, &n_shared_shapers, shared_shaper_id);
 	if (ret) {
-		fprintf(stderr, " Shared shapers params string parse error\n");
+		printf(" Shared shapers params string parse error\n");
 		free(shared_shaper_id);
 		return;
 	}
@@ -2111,137 +2056,6 @@ cmdline_parse_inst_t cmd_add_port_tm_leaf_node = {
 	},
 };
 
-struct cmd_show_port_tm_node_result {
-	cmdline_fixed_string_t show;
-	cmdline_fixed_string_t port;
-	cmdline_fixed_string_t tm;
-	cmdline_fixed_string_t node;
-	uint16_t port_id;
-	uint32_t node_id;
-};
-
-static cmdline_parse_token_string_t cmd_show_port_tm_node_show_tok =
-	TOKEN_STRING_INITIALIZER(struct cmd_show_port_tm_node_result, show, "show");
-static cmdline_parse_token_string_t cmd_show_port_tm_node_port_tok =
-	TOKEN_STRING_INITIALIZER(struct cmd_show_port_tm_node_result, port, "port");
-static cmdline_parse_token_string_t cmd_show_port_tm_node_tm_tok =
-	TOKEN_STRING_INITIALIZER(struct cmd_show_port_tm_node_result, tm, "tm");
-static cmdline_parse_token_string_t cmd_show_port_tm_node_node_tok =
-	TOKEN_STRING_INITIALIZER(struct cmd_show_port_tm_node_result, node, "node");
-static cmdline_parse_token_num_t cmd_show_port_tm_node_port_id_tok =
-	TOKEN_NUM_INITIALIZER(struct cmd_show_port_tm_node_result, port_id, RTE_UINT16);
-static cmdline_parse_token_num_t cmd_show_port_tm_node_node_id_tok =
-	TOKEN_NUM_INITIALIZER(struct cmd_show_port_tm_node_result, node_id, RTE_UINT32);
-
-static void
-cmd_show_port_tm_node_parsed(void *parsed_result, struct cmdline *cl, void *data __rte_unused)
-{
-	const struct cmd_show_port_tm_node_result *res = parsed_result;
-	const portid_t port_id = res->port_id;
-	const uint32_t node_id = res->node_id;
-	struct rte_tm_node_params params = {0};
-	struct rte_tm_error error = {0};
-	uint32_t parent_id, priority, weight, level_id;
-	int is_leaf;
-	int ret;
-
-	if (port_id_is_invalid(port_id, ENABLED_WARN))
-		return;
-
-	ret = rte_tm_node_query(port_id, node_id,
-			&parent_id, &priority, &weight, &level_id, &params, &error);
-	if (ret != 0) {
-		print_err_msg(&error);
-		return;
-	}
-
-	ret = rte_tm_node_type_get(port_id, node_id, &is_leaf, &error);
-	if (ret != 0) {
-		print_err_msg(&error);
-		return;
-	}
-
-	cmdline_printf(cl, "Port %u TM Node %u\n", port_id, node_id);
-	if (parent_id == RTE_TM_NODE_ID_NULL)
-		cmdline_printf(cl, "  Parent Node ID: <NULL>\n");
-	else
-		cmdline_printf(cl, "  Parent Node ID: %d\n", parent_id);
-	cmdline_printf(cl, "  Level ID: %u\n", level_id);
-	cmdline_printf(cl, "  Priority: %u\n", priority);
-	cmdline_printf(cl, "  Weight: %u\n", weight);
-	if (params.shaper_profile_id == RTE_TM_SHAPER_PROFILE_ID_NONE)
-		cmdline_printf(cl, "  Shaper Profile ID: <none>\n");
-	else
-		cmdline_printf(cl, "  Shaper Profile ID: %d\n", params.shaper_profile_id);
-	cmdline_printf(cl, "  Shared Shaper IDs: ");
-	if (params.n_shared_shapers == 0)
-		cmdline_printf(cl, "<none>\n");
-	else {
-		for (uint32_t i = 0; i < params.n_shared_shapers; i++)
-			cmdline_printf(cl, "%u ", params.shared_shaper_id[i]);
-		cmdline_printf(cl, "\n");
-	}
-	cmdline_printf(cl, "  Stats Mask: %"PRIu64"\n", params.stats_mask);
-	if (is_leaf) {
-		cmdline_printf(cl, "  Leaf Node Parameters\n");
-		switch (params.leaf.cman) {
-		case RTE_TM_CMAN_TAIL_DROP:
-			cmdline_printf(cl, "    CMAN Mode: Tail Drop\n");
-			break;
-		case RTE_TM_CMAN_HEAD_DROP:
-			cmdline_printf(cl, "    CMAN Mode: Head Drop\n");
-			break;
-		case RTE_TM_CMAN_WRED:
-			cmdline_printf(cl, "    CMAN Mode: WRED\n");
-			break;
-		}
-		if (params.leaf.wred.wred_profile_id == RTE_TM_WRED_PROFILE_ID_NONE)
-			cmdline_printf(cl, "    WRED Profile ID: <none>\n");
-		else
-			cmdline_printf(cl, "    WRED Profile ID: %u\n",
-					params.leaf.wred.wred_profile_id);
-		cmdline_printf(cl, "    Shared WRED Context Ids: ");
-		if (params.leaf.wred.n_shared_wred_contexts == 0)
-			cmdline_printf(cl, "<none>\n");
-		else {
-			for (uint32_t i = 0; i < params.leaf.wred.n_shared_wred_contexts; i++)
-				cmdline_printf(cl, "%u ",
-						params.leaf.wred.shared_wred_context_id[i]);
-			cmdline_printf(cl, "\n");
-		}
-	} else {
-		cmdline_printf(cl, "  Nonleaf Node Parameters\n");
-		cmdline_printf(cl, "    Num Strict Priorities: %u\n",
-				params.nonleaf.n_sp_priorities);
-		cmdline_printf(cl, "    WFQ Weights Mode: ");
-		if (params.nonleaf.wfq_weight_mode == NULL)
-			cmdline_printf(cl, "WFQ\n");
-		else {
-			for (uint32_t i = 0; i < params.nonleaf.n_sp_priorities; i++)
-				cmdline_printf(cl, "%s(%d) ",
-					params.nonleaf.wfq_weight_mode[i] ? "Bytes" : "Packet",
-					params.nonleaf.wfq_weight_mode[i]);
-			cmdline_printf(cl, "\n");
-		}
-	}
-}
-
-
-cmdline_parse_inst_t cmd_show_port_tm_node = {
-	.f = cmd_show_port_tm_node_parsed,
-	.data = NULL,
-	.help_str = "",
-	.tokens = {
-		(void *)&cmd_show_port_tm_node_show_tok,
-		(void *)&cmd_show_port_tm_node_port_tok,
-		(void *)&cmd_show_port_tm_node_tm_tok,
-		(void *)&cmd_show_port_tm_node_node_tok,
-		(void *)&cmd_show_port_tm_node_port_id_tok,
-		(void *)&cmd_show_port_tm_node_node_id_tok,
-		NULL,
-	}
-};
-
 /* *** Delete Port TM Node *** */
 struct cmd_del_port_tm_node_result {
 	cmdline_fixed_string_t del;
@@ -2252,22 +2066,22 @@ struct cmd_del_port_tm_node_result {
 	uint32_t node_id;
 };
 
-static cmdline_parse_token_string_t cmd_del_port_tm_node_del =
+cmdline_parse_token_string_t cmd_del_port_tm_node_del =
 	TOKEN_STRING_INITIALIZER(
 		struct cmd_del_port_tm_node_result, del, "del");
-static cmdline_parse_token_string_t cmd_del_port_tm_node_port =
+cmdline_parse_token_string_t cmd_del_port_tm_node_port =
 	TOKEN_STRING_INITIALIZER(
 		struct cmd_del_port_tm_node_result, port, "port");
-static cmdline_parse_token_string_t cmd_del_port_tm_node_tm =
+cmdline_parse_token_string_t cmd_del_port_tm_node_tm =
 	TOKEN_STRING_INITIALIZER(
 		struct cmd_del_port_tm_node_result, tm, "tm");
-static cmdline_parse_token_string_t cmd_del_port_tm_node_node =
+cmdline_parse_token_string_t cmd_del_port_tm_node_node =
 	TOKEN_STRING_INITIALIZER(
 		struct cmd_del_port_tm_node_result, node, "node");
-static cmdline_parse_token_num_t cmd_del_port_tm_node_port_id =
+cmdline_parse_token_num_t cmd_del_port_tm_node_port_id =
 	TOKEN_NUM_INITIALIZER(struct cmd_del_port_tm_node_result,
 		 port_id, RTE_UINT16);
-static cmdline_parse_token_num_t cmd_del_port_tm_node_node_id =
+cmdline_parse_token_num_t cmd_del_port_tm_node_node_id =
 	TOKEN_NUM_INITIALIZER(struct cmd_del_port_tm_node_result,
 		node_id, RTE_UINT32);
 
@@ -2287,7 +2101,7 @@ static void cmd_del_port_tm_node_parsed(void *parsed_result,
 	memset(&error, 0, sizeof(struct rte_tm_error));
 	/* Port status */
 	if (port_is_started(port_id)) {
-		fprintf(stderr, " Port %u not stopped (error)\n", port_id);
+		printf(" Port %u not stopped (error)\n", port_id);
 		return;
 	}
 
@@ -2327,36 +2141,36 @@ struct cmd_set_port_tm_node_parent_result {
 	uint32_t weight;
 };
 
-static cmdline_parse_token_string_t cmd_set_port_tm_node_parent_set =
+cmdline_parse_token_string_t cmd_set_port_tm_node_parent_set =
 	TOKEN_STRING_INITIALIZER(
 		struct cmd_set_port_tm_node_parent_result, set, "set");
-static cmdline_parse_token_string_t cmd_set_port_tm_node_parent_port =
+cmdline_parse_token_string_t cmd_set_port_tm_node_parent_port =
 	TOKEN_STRING_INITIALIZER(
 		struct cmd_set_port_tm_node_parent_result, port, "port");
-static cmdline_parse_token_string_t cmd_set_port_tm_node_parent_tm =
+cmdline_parse_token_string_t cmd_set_port_tm_node_parent_tm =
 	TOKEN_STRING_INITIALIZER(
 		struct cmd_set_port_tm_node_parent_result, tm, "tm");
-static cmdline_parse_token_string_t cmd_set_port_tm_node_parent_node =
+cmdline_parse_token_string_t cmd_set_port_tm_node_parent_node =
 	TOKEN_STRING_INITIALIZER(
 		struct cmd_set_port_tm_node_parent_result, node, "node");
-static cmdline_parse_token_string_t cmd_set_port_tm_node_parent_parent =
+cmdline_parse_token_string_t cmd_set_port_tm_node_parent_parent =
 	TOKEN_STRING_INITIALIZER(
 		struct cmd_set_port_tm_node_parent_result, parent, "parent");
-static cmdline_parse_token_num_t cmd_set_port_tm_node_parent_port_id =
+cmdline_parse_token_num_t cmd_set_port_tm_node_parent_port_id =
 	TOKEN_NUM_INITIALIZER(
 		struct cmd_set_port_tm_node_parent_result, port_id,
 		RTE_UINT16);
-static cmdline_parse_token_num_t cmd_set_port_tm_node_parent_node_id =
+cmdline_parse_token_num_t cmd_set_port_tm_node_parent_node_id =
 	TOKEN_NUM_INITIALIZER(
 		struct cmd_set_port_tm_node_parent_result, node_id,
 		RTE_UINT32);
-static cmdline_parse_token_num_t cmd_set_port_tm_node_parent_parent_id =
+cmdline_parse_token_num_t cmd_set_port_tm_node_parent_parent_id =
 	TOKEN_NUM_INITIALIZER(struct cmd_set_port_tm_node_parent_result,
 		parent_id, RTE_UINT32);
-static cmdline_parse_token_num_t cmd_set_port_tm_node_parent_priority =
+cmdline_parse_token_num_t cmd_set_port_tm_node_parent_priority =
 	TOKEN_NUM_INITIALIZER(struct cmd_set_port_tm_node_parent_result,
 		priority, RTE_UINT32);
-static cmdline_parse_token_num_t cmd_set_port_tm_node_parent_weight =
+cmdline_parse_token_num_t cmd_set_port_tm_node_parent_weight =
 	TOKEN_NUM_INITIALIZER(struct cmd_set_port_tm_node_parent_result,
 		weight, RTE_UINT32);
 
@@ -2379,7 +2193,7 @@ static void cmd_set_port_tm_node_parent_parsed(void *parsed_result,
 	memset(&error, 0, sizeof(struct rte_tm_error));
 	/* Port status */
 	if (!port_is_started(port_id)) {
-		fprintf(stderr, " Port %u not started (error)\n", port_id);
+		printf(" Port %u not started (error)\n", port_id);
 		return;
 	}
 
@@ -2420,23 +2234,23 @@ struct cmd_suspend_port_tm_node_result {
 	uint32_t node_id;
 };
 
-static cmdline_parse_token_string_t cmd_suspend_port_tm_node_suspend =
+cmdline_parse_token_string_t cmd_suspend_port_tm_node_suspend =
 	TOKEN_STRING_INITIALIZER(
 		struct cmd_suspend_port_tm_node_result, suspend, "suspend");
-static cmdline_parse_token_string_t cmd_suspend_port_tm_node_port =
+cmdline_parse_token_string_t cmd_suspend_port_tm_node_port =
 	TOKEN_STRING_INITIALIZER(
 		struct cmd_suspend_port_tm_node_result, port, "port");
-static cmdline_parse_token_string_t cmd_suspend_port_tm_node_tm =
+cmdline_parse_token_string_t cmd_suspend_port_tm_node_tm =
 	TOKEN_STRING_INITIALIZER(
 		struct cmd_suspend_port_tm_node_result, tm, "tm");
-static cmdline_parse_token_string_t cmd_suspend_port_tm_node_node =
+cmdline_parse_token_string_t cmd_suspend_port_tm_node_node =
 	TOKEN_STRING_INITIALIZER(
 		struct cmd_suspend_port_tm_node_result, node, "node");
-static cmdline_parse_token_num_t cmd_suspend_port_tm_node_port_id =
+cmdline_parse_token_num_t cmd_suspend_port_tm_node_port_id =
 	TOKEN_NUM_INITIALIZER(
 		struct cmd_suspend_port_tm_node_result, port_id,
 		RTE_UINT16);
-static cmdline_parse_token_num_t cmd_suspend_port_tm_node_node_id =
+cmdline_parse_token_num_t cmd_suspend_port_tm_node_node_id =
 	TOKEN_NUM_INITIALIZER(
 		struct cmd_suspend_port_tm_node_result, node_id,
 		RTE_UINT32);
@@ -2487,22 +2301,22 @@ struct cmd_resume_port_tm_node_result {
 	uint32_t node_id;
 };
 
-static cmdline_parse_token_string_t cmd_resume_port_tm_node_resume =
+cmdline_parse_token_string_t cmd_resume_port_tm_node_resume =
 	TOKEN_STRING_INITIALIZER(
 		struct cmd_resume_port_tm_node_result, resume, "resume");
-static cmdline_parse_token_string_t cmd_resume_port_tm_node_port =
+cmdline_parse_token_string_t cmd_resume_port_tm_node_port =
 	TOKEN_STRING_INITIALIZER(
 		struct cmd_resume_port_tm_node_result, port, "port");
-static cmdline_parse_token_string_t cmd_resume_port_tm_node_tm =
+cmdline_parse_token_string_t cmd_resume_port_tm_node_tm =
 	TOKEN_STRING_INITIALIZER(
 		struct cmd_resume_port_tm_node_result, tm, "tm");
-static cmdline_parse_token_string_t cmd_resume_port_tm_node_node =
+cmdline_parse_token_string_t cmd_resume_port_tm_node_node =
 	TOKEN_STRING_INITIALIZER(
 		struct cmd_resume_port_tm_node_result, node, "node");
-static cmdline_parse_token_num_t cmd_resume_port_tm_node_port_id =
+cmdline_parse_token_num_t cmd_resume_port_tm_node_port_id =
 	TOKEN_NUM_INITIALIZER(
 		struct cmd_resume_port_tm_node_result, port_id, RTE_UINT16);
-static cmdline_parse_token_num_t cmd_resume_port_tm_node_node_id =
+cmdline_parse_token_num_t cmd_resume_port_tm_node_node_id =
 	TOKEN_NUM_INITIALIZER(
 		struct cmd_resume_port_tm_node_result, node_id, RTE_UINT32);
 
@@ -2552,24 +2366,24 @@ struct cmd_port_tm_hierarchy_commit_result {
 	cmdline_fixed_string_t clean_on_fail;
 };
 
-static cmdline_parse_token_string_t cmd_port_tm_hierarchy_commit_port =
+cmdline_parse_token_string_t cmd_port_tm_hierarchy_commit_port =
 	TOKEN_STRING_INITIALIZER(
 		struct cmd_port_tm_hierarchy_commit_result, port, "port");
-static cmdline_parse_token_string_t cmd_port_tm_hierarchy_commit_tm =
+cmdline_parse_token_string_t cmd_port_tm_hierarchy_commit_tm =
 	TOKEN_STRING_INITIALIZER(
 		struct cmd_port_tm_hierarchy_commit_result, tm, "tm");
-static cmdline_parse_token_string_t cmd_port_tm_hierarchy_commit_hierarchy =
+cmdline_parse_token_string_t cmd_port_tm_hierarchy_commit_hierarchy =
 	TOKEN_STRING_INITIALIZER(
 		struct cmd_port_tm_hierarchy_commit_result,
 			hierarchy, "hierarchy");
-static cmdline_parse_token_string_t cmd_port_tm_hierarchy_commit_commit =
+cmdline_parse_token_string_t cmd_port_tm_hierarchy_commit_commit =
 	TOKEN_STRING_INITIALIZER(
 		struct cmd_port_tm_hierarchy_commit_result, commit, "commit");
-static cmdline_parse_token_num_t cmd_port_tm_hierarchy_commit_port_id =
+cmdline_parse_token_num_t cmd_port_tm_hierarchy_commit_port_id =
 	TOKEN_NUM_INITIALIZER(
 		struct cmd_port_tm_hierarchy_commit_result,
 			port_id, RTE_UINT16);
-static cmdline_parse_token_string_t cmd_port_tm_hierarchy_commit_clean_on_fail =
+cmdline_parse_token_string_t cmd_port_tm_hierarchy_commit_clean_on_fail =
 	TOKEN_STRING_INITIALIZER(struct cmd_port_tm_hierarchy_commit_result,
 		 clean_on_fail, "yes#no");
 
@@ -2627,36 +2441,36 @@ struct cmd_port_tm_mark_ip_ecn_result {
 	uint16_t red;
 };
 
-static cmdline_parse_token_string_t cmd_port_tm_mark_ip_ecn_set =
+cmdline_parse_token_string_t cmd_port_tm_mark_ip_ecn_set =
 	TOKEN_STRING_INITIALIZER(struct cmd_port_tm_mark_ip_ecn_result,
 				 set, "set");
 
-static cmdline_parse_token_string_t cmd_port_tm_mark_ip_ecn_port =
+cmdline_parse_token_string_t cmd_port_tm_mark_ip_ecn_port =
 	TOKEN_STRING_INITIALIZER(struct cmd_port_tm_mark_ip_ecn_result,
 				 port, "port");
 
-static cmdline_parse_token_string_t cmd_port_tm_mark_ip_ecn_tm =
+cmdline_parse_token_string_t cmd_port_tm_mark_ip_ecn_tm =
 	TOKEN_STRING_INITIALIZER(struct cmd_port_tm_mark_ip_ecn_result, tm,
 				 "tm");
 
-static cmdline_parse_token_string_t cmd_port_tm_mark_ip_ecn_mark =
+cmdline_parse_token_string_t cmd_port_tm_mark_ip_ecn_mark =
 	TOKEN_STRING_INITIALIZER(struct cmd_port_tm_mark_ip_ecn_result,
 				 mark, "mark");
 
-static cmdline_parse_token_string_t cmd_port_tm_mark_ip_ecn_ip_ecn =
+cmdline_parse_token_string_t cmd_port_tm_mark_ip_ecn_ip_ecn =
 	TOKEN_STRING_INITIALIZER(struct cmd_port_tm_mark_ip_ecn_result,
 				 ip_ecn, "ip_ecn");
-static cmdline_parse_token_num_t cmd_port_tm_mark_ip_ecn_port_id =
+cmdline_parse_token_num_t cmd_port_tm_mark_ip_ecn_port_id =
 	TOKEN_NUM_INITIALIZER(struct cmd_port_tm_mark_ip_ecn_result,
 			      port_id, RTE_UINT16);
 
-static cmdline_parse_token_num_t cmd_port_tm_mark_ip_ecn_green =
+cmdline_parse_token_num_t cmd_port_tm_mark_ip_ecn_green =
 	TOKEN_NUM_INITIALIZER(struct cmd_port_tm_mark_ip_ecn_result,
 			      green, RTE_UINT16);
-static cmdline_parse_token_num_t cmd_port_tm_mark_ip_ecn_yellow =
+cmdline_parse_token_num_t cmd_port_tm_mark_ip_ecn_yellow =
 	TOKEN_NUM_INITIALIZER(struct cmd_port_tm_mark_ip_ecn_result,
 			      yellow, RTE_UINT16);
-static cmdline_parse_token_num_t cmd_port_tm_mark_ip_ecn_red =
+cmdline_parse_token_num_t cmd_port_tm_mark_ip_ecn_red =
 	TOKEN_NUM_INITIALIZER(struct cmd_port_tm_mark_ip_ecn_result,
 				red, RTE_UINT16);
 
@@ -2714,36 +2528,36 @@ struct cmd_port_tm_mark_ip_dscp_result {
 	uint16_t red;
 };
 
-static cmdline_parse_token_string_t cmd_port_tm_mark_ip_dscp_set =
+cmdline_parse_token_string_t cmd_port_tm_mark_ip_dscp_set =
 	TOKEN_STRING_INITIALIZER(struct cmd_port_tm_mark_ip_dscp_result,
 				 set, "set");
 
-static cmdline_parse_token_string_t cmd_port_tm_mark_ip_dscp_port =
+cmdline_parse_token_string_t cmd_port_tm_mark_ip_dscp_port =
 	TOKEN_STRING_INITIALIZER(struct cmd_port_tm_mark_ip_dscp_result,
 				 port, "port");
 
-static cmdline_parse_token_string_t cmd_port_tm_mark_ip_dscp_tm =
+cmdline_parse_token_string_t cmd_port_tm_mark_ip_dscp_tm =
 	TOKEN_STRING_INITIALIZER(struct cmd_port_tm_mark_ip_dscp_result, tm,
 				 "tm");
 
-static cmdline_parse_token_string_t cmd_port_tm_mark_ip_dscp_mark =
+cmdline_parse_token_string_t cmd_port_tm_mark_ip_dscp_mark =
 	TOKEN_STRING_INITIALIZER(struct cmd_port_tm_mark_ip_dscp_result,
 				 mark, "mark");
 
-static cmdline_parse_token_string_t cmd_port_tm_mark_ip_dscp_ip_dscp =
+cmdline_parse_token_string_t cmd_port_tm_mark_ip_dscp_ip_dscp =
 	TOKEN_STRING_INITIALIZER(struct cmd_port_tm_mark_ip_dscp_result,
 				 ip_dscp, "ip_dscp");
-static cmdline_parse_token_num_t cmd_port_tm_mark_ip_dscp_port_id =
+cmdline_parse_token_num_t cmd_port_tm_mark_ip_dscp_port_id =
 	TOKEN_NUM_INITIALIZER(struct cmd_port_tm_mark_ip_dscp_result,
 			      port_id, RTE_UINT16);
 
-static cmdline_parse_token_num_t cmd_port_tm_mark_ip_dscp_green =
+cmdline_parse_token_num_t cmd_port_tm_mark_ip_dscp_green =
 	TOKEN_NUM_INITIALIZER(struct cmd_port_tm_mark_ip_dscp_result,
 				green, RTE_UINT16);
-static cmdline_parse_token_num_t cmd_port_tm_mark_ip_dscp_yellow =
+cmdline_parse_token_num_t cmd_port_tm_mark_ip_dscp_yellow =
 	TOKEN_NUM_INITIALIZER(struct cmd_port_tm_mark_ip_dscp_result,
 				yellow, RTE_UINT16);
-static cmdline_parse_token_num_t cmd_port_tm_mark_ip_dscp_red =
+cmdline_parse_token_num_t cmd_port_tm_mark_ip_dscp_red =
 	TOKEN_NUM_INITIALIZER(struct cmd_port_tm_mark_ip_dscp_result,
 				red, RTE_UINT16);
 
@@ -2801,36 +2615,36 @@ struct cmd_port_tm_mark_vlan_dei_result {
 	uint16_t red;
 };
 
-static cmdline_parse_token_string_t cmd_port_tm_mark_vlan_dei_set =
+cmdline_parse_token_string_t cmd_port_tm_mark_vlan_dei_set =
 	TOKEN_STRING_INITIALIZER(struct cmd_port_tm_mark_vlan_dei_result,
 				 set, "set");
 
-static cmdline_parse_token_string_t cmd_port_tm_mark_vlan_dei_port =
+cmdline_parse_token_string_t cmd_port_tm_mark_vlan_dei_port =
 	TOKEN_STRING_INITIALIZER(struct cmd_port_tm_mark_vlan_dei_result,
 				 port, "port");
 
-static cmdline_parse_token_string_t cmd_port_tm_mark_vlan_dei_tm =
+cmdline_parse_token_string_t cmd_port_tm_mark_vlan_dei_tm =
 	TOKEN_STRING_INITIALIZER(struct cmd_port_tm_mark_vlan_dei_result, tm,
 				 "tm");
 
-static cmdline_parse_token_string_t cmd_port_tm_mark_vlan_dei_mark =
+cmdline_parse_token_string_t cmd_port_tm_mark_vlan_dei_mark =
 	TOKEN_STRING_INITIALIZER(struct cmd_port_tm_mark_vlan_dei_result,
 				 mark, "mark");
 
-static cmdline_parse_token_string_t cmd_port_tm_mark_vlan_dei_vlan_dei =
+cmdline_parse_token_string_t cmd_port_tm_mark_vlan_dei_vlan_dei =
 	TOKEN_STRING_INITIALIZER(struct cmd_port_tm_mark_vlan_dei_result,
 				 vlan_dei, "vlan_dei");
-static cmdline_parse_token_num_t cmd_port_tm_mark_vlan_dei_port_id =
+cmdline_parse_token_num_t cmd_port_tm_mark_vlan_dei_port_id =
 	TOKEN_NUM_INITIALIZER(struct cmd_port_tm_mark_vlan_dei_result,
 			      port_id, RTE_UINT16);
 
-static cmdline_parse_token_num_t cmd_port_tm_mark_vlan_dei_green =
+cmdline_parse_token_num_t cmd_port_tm_mark_vlan_dei_green =
 	TOKEN_NUM_INITIALIZER(struct cmd_port_tm_mark_vlan_dei_result,
 				green, RTE_UINT16);
-static cmdline_parse_token_num_t cmd_port_tm_mark_vlan_dei_yellow =
+cmdline_parse_token_num_t cmd_port_tm_mark_vlan_dei_yellow =
 	TOKEN_NUM_INITIALIZER(struct cmd_port_tm_mark_vlan_dei_result,
 				yellow, RTE_UINT16);
-static cmdline_parse_token_num_t cmd_port_tm_mark_vlan_dei_red =
+cmdline_parse_token_num_t cmd_port_tm_mark_vlan_dei_red =
 	TOKEN_NUM_INITIALIZER(struct cmd_port_tm_mark_vlan_dei_result,
 				red, RTE_UINT16);
 

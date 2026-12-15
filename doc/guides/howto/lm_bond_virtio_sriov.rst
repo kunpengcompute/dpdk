@@ -16,9 +16,9 @@ The following sections show an example of how to do this.
 Test Setup
 ----------
 
-A bonding device is created in the VM.
-The virtio and VF PMD's are added as members to the bonding device.
-The VF is set as the primary member of the bonding device.
+A bonded device is created in the VM.
+The virtio and VF PMD's are added as slaves to the bonded device.
+The VF is set as the primary slave of the bonded device.
 
 A bridge must be set up on the Host connecting the tap device, which is the
 backend of the Virtio device and the Physical Function (PF) device.
@@ -102,7 +102,7 @@ The ``mac_addr`` command only works with kernel PF for Niantic
 
 The syntax of the ``testpmd`` command is:
 
-Create bonding device (mode) (socket).
+Create bonded device (mode) (socket).
 
 Mode 1 is active backup.
 
@@ -114,15 +114,15 @@ Bonding is port 2 (P2).
 
 .. code-block:: console
 
-   testpmd> create bonding device 1 0
-   Created new bonding device net_bond_testpmd_0 on (port 2).
-   testpmd> add bonding member 0 2
-   testpmd> add bonding member 1 2
+   testpmd> create bonded device 1 0
+   Created new bonded device net_bond_testpmd_0 on (port 2).
+   testpmd> add bonding slave 0 2
+   testpmd> add bonding slave 1 2
    testpmd> show bonding config 2
 
 The syntax of the ``testpmd`` command is:
 
-set bonding primary (member id) (port id)
+set bonding primary (slave id) (port id)
 
 Set primary to P1 before starting bonding port.
 
@@ -139,7 +139,7 @@ Set primary to P1 before starting bonding port.
 
    testpmd> show bonding config 2
 
-Primary is now P1. There are 2 active members.
+Primary is now P1. There are 2 active slaves.
 
 Use P2 only for forwarding.
 
@@ -151,7 +151,7 @@ Use P2 only for forwarding.
    testpmd> start
    testpmd> show bonding config 2
 
-Primary is now P1. There are 2 active members.
+Primary is now P1. There are 2 active slaves.
 
 .. code-block:: console
 
@@ -163,10 +163,10 @@ VF traffic is seen at P1 and P2.
 
    testpmd> clear port stats all
    testpmd> set bonding primary 0 2
-   testpmd> remove bonding member 1 2
+   testpmd> remove bonding slave 1 2
    testpmd> show bonding config 2
 
-Primary is now P0. There is 1 active member.
+Primary is now P0. There is 1 active slave.
 
 .. code-block:: console
 
@@ -210,7 +210,7 @@ On host_server_1: Terminal 1
 
    testpmd> show bonding config 2
 
-Primary is now P0. There is 1 active member.
+Primary is now P0. There is 1 active slave.
 
 .. code-block:: console
 
@@ -346,7 +346,7 @@ The ``mac_addr`` command only works with the Kernel PF for Niantic.
    testpmd> show port stats all.
    testpmd> show config fwd
    testpmd> show bonding config 2
-   testpmd> add bonding member 1 2
+   testpmd> add bonding slave 1 2
    testpmd> set bonding primary 1 2
    testpmd> show bonding config 2
    testpmd> show port stats all
@@ -355,7 +355,7 @@ VF traffic is seen at P1 (VF) and P2 (Bonded device).
 
 .. code-block:: console
 
-   testpmd> remove bonding member 0 2
+   testpmd> remove bonding slave 0 2
    testpmd> show bonding config 2
    testpmd> port stop 0
    testpmd> port close 0
@@ -392,7 +392,7 @@ Set up Virtual Functions on host_server_1
    cat /sys/bus/pci/devices/0000\:02\:00.0/sriov_numvfs
    echo 1 > /sys/bus/pci/devices/0000\:02\:00.0/sriov_numvfs
    cat /sys/bus/pci/devices/0000\:02\:00.0/sriov_numvfs
-   rmmod iavf
+   rmmod i40evf
 
 vm_virtio_vf_one_212_46.sh
 ~~~~~~~~~~~~~~~~~~~~~~~~~~
@@ -492,7 +492,7 @@ Set up Virtual Functions on host_server_2
    cat /sys/bus/pci/devices/0000\:03\:00.0/sriov_numvfs
    echo 1 > /sys/bus/pci/devices/0000\:03\:00.0/sriov_numvfs
    cat /sys/bus/pci/devices/0000\:03\:00.0/sriov_numvfs
-   rmmod iavf
+   rmmod i40evf
 
 vm_virtio_one_migrate.sh
 ~~~~~~~~~~~~~~~~~~~~~~~~
@@ -581,9 +581,9 @@ Set up DPDK in the Virtual Machine
    # virtio port is 03
    # vf port is 04
 
-   /root/dpdk/usertools/dpdk-hugepages.py --show
-   /root/dpdk/usertools/dpdk-hugepages.py --setup 2G
-   /root/dpdk/usertools/dpdk-hugepages.py --show
+   cat  /sys/kernel/mm/hugepages/hugepages-2048kB/nr_hugepages
+   echo 1024 > /sys/kernel/mm/hugepages/hugepages-2048kB/nr_hugepages
+   cat  /sys/kernel/mm/hugepages/hugepages-2048kB/nr_hugepages
 
    ifconfig -a
    /root/dpdk/usertools/dpdk-devbind.py --status

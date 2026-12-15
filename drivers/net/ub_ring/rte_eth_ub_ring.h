@@ -52,8 +52,8 @@ unsigned int rte_eth_ub_ring_drain(int port_id);
 /**
  * Set the wire-format headroom mode for this port (TX path).
  *
- * When false (default) the payload is packed right after the mbuf
- * header — the headroom gap (data_off) is NOT copied into the shared
+ * When false (default) the payload stays at its original offset, but
+ * the headroom gap (data_off) is NOT copied into the shared
  * buffer, shrinking the remote write by data_off bytes per packet.
  * When true, the legacy layout (header + headroom gap + payload) is
  * kept. The copied header always describes its own layout, so the RX

@@ -1,12 +1,9 @@
 /* SPDX-License-Identifier: BSD-3-Clause
- * Copyright(c) 2018-2021 HiSilicon Limited.
+ * Copyright(c) 2018-2019 Hisilicon Limited.
  */
 
-#ifndef HNS3_REGS_H
-#define HNS3_REGS_H
-
-#include <ethdev_driver.h>
-#include <rte_dev_info.h>
+#ifndef _HNS3_REGS_H_
+#define _HNS3_REGS_H_
 
 /* bar registers for cmdq */
 #define HNS3_CMDQ_TX_ADDR_L_REG		0x27000
@@ -39,9 +36,6 @@
 #define HNS3_GLOBAL_RESET_REG		0x20A00
 #define HNS3_FUN_RST_ING		0x20C00
 #define HNS3_GRO_EN_REG			0x28000
-
-#define HNS3_RPU_DROP_CNT_REG		0x28004
-#define HNS3_RXD_ADV_LAYOUT_EN_REG	0x28008
 
 /* Vector0 register bits for reset */
 #define HNS3_VECTOR0_FUNCRESET_INT_B	0
@@ -101,21 +95,15 @@
 #define HNS3_MIN_EXTEND_QUEUE_ID		1024
 
 /* bar registers for tqp interrupt */
-#define HNS3_TQP_INTR_REG_BASE			0x20000
-#define HNS3_TQP_INTR_EXT_REG_BASE		0x30000
-#define HNS3_TQP_INTR_CTRL_REG			0
-#define HNS3_TQP_INTR_GL0_REG			0x100
-#define HNS3_TQP_INTR_GL1_REG			0x200
-#define HNS3_TQP_INTR_GL2_REG			0x300
-#define HNS3_TQP_INTR_RL_REG			0x900
-#define HNS3_TQP_INTR_TX_QL_REG			0xe00
-#define HNS3_TQP_INTR_RX_QL_REG			0xf00
-#define HNS3_TQP_INTR_RL_EN_B			6
+#define HNS3_TQP_INTR_CTRL_REG			0x20000
+#define HNS3_TQP_INTR_GL0_REG			0x20100
+#define HNS3_TQP_INTR_GL1_REG			0x20200
+#define HNS3_TQP_INTR_GL2_REG			0x20300
+#define HNS3_TQP_INTR_RL_REG			0x20900
+#define HNS3_TQP_INTR_TX_QL_REG			0x20e00
+#define HNS3_TQP_INTR_RX_QL_REG			0x20f00
 
-#define HNS3_MIN_EXT_TQP_INTR_ID		64
-#define HNS3_TQP_INTR_LOW_ORDER_OFFSET		0x4
-#define HNS3_TQP_INTR_HIGH_ORDER_OFFSET		0x1000
-
+#define HNS3_TQP_INTR_REG_SIZE			4
 #define HNS3_TQP_INTR_GL_MAX			0x1FE0
 #define HNS3_TQP_INTR_GL_DEFAULT		20
 #define HNS3_TQP_INTR_GL_UNIT_1US		BIT(31)
@@ -130,4 +118,4 @@
 #define HNS3_RL_USEC_TO_REG(rl_usec)		((rl_usec) >> 2)
 
 int hns3_get_regs(struct rte_eth_dev *eth_dev, struct rte_dev_reg_info *regs);
-#endif /* HNS3_REGS_H */
+#endif /* _HNS3_REGS_H_ */

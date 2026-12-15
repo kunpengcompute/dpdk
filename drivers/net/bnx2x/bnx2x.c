@@ -23,14 +23,10 @@
 
 #include <sys/types.h>
 #include <sys/stat.h>
-#include <arpa/inet.h>
 #include <fcntl.h>
 #include <zlib.h>
-
 #include <rte_bitops.h>
 #include <rte_string_fns.h>
-
-#include "eal_firmware.h"
 
 #define BNX2X_PMD_VER_PREFIX "BNX2X PMD"
 #define BNX2X_PMD_VERSION_MAJOR 1
@@ -926,7 +922,7 @@ storm_memset_eq_prod(struct bnx2x_softc *sc, uint16_t eq_prod, uint16_t pfid)
  *   block.
  *
  * RAMROD_CMD_ID_ETH_UPDATE
- *   Used to update the state of the leading connection, usually to update
+ *   Used to update the state of the leading connection, usually to udpate
  *   the RSS indirection table.  Completes on the RCQ of the leading
  *   connection. (Not currently used under FreeBSD until OS support becomes
  *   available.)
@@ -941,7 +937,7 @@ storm_memset_eq_prod(struct bnx2x_softc *sc, uint16_t eq_prod, uint16_t pfid)
  *   the RCQ of the leading connection.
  *
  * RAMROD_CMD_ID_ETH_CFC_DEL
- *   Used when tearing down a connection prior to driver unload.  Completes
+ *   Used when tearing down a conneciton prior to driver unload.  Completes
  *   on the RCQ of the leading connection (since the current connection
  *   has been completely removed from controller memory).
  *
@@ -1072,7 +1068,7 @@ bnx2x_sp_post(struct bnx2x_softc *sc, int command, int cid, uint32_t data_hi,
 
 	/*
 	 * It's ok if the actual decrement is issued towards the memory
-	 * somewhere between the lock and unlock. Thus no more explicit
+	 * somewhere between the lock and unlock. Thus no more explict
 	 * memory barrier is needed.
 	 */
 	if (common) {
@@ -1190,7 +1186,7 @@ bnx2x_sp_event(struct bnx2x_softc *sc, struct bnx2x_fastpath *fp,
 		break;
 
 	case (RAMROD_CMD_ID_ETH_TERMINATE):
-		PMD_DRV_LOG(DEBUG, sc, "got MULTI[%d] terminate ramrod", cid);
+		PMD_DRV_LOG(DEBUG, sc, "got MULTI[%d] teminate ramrod", cid);
 		drv_cmd = ECORE_Q_CMD_TERMINATE;
 		break;
 
@@ -1476,7 +1472,7 @@ bnx2x_fill_accept_flags(struct bnx2x_softc *sc, uint32_t rx_mode,
 	case BNX2X_RX_MODE_ALLMULTI_PROMISC:
 	case BNX2X_RX_MODE_PROMISC:
 		/*
-		 * According to definition of SI mode, iface in promisc mode
+		 * According to deffinition of SI mode, iface in promisc mode
 		 * should receive matched and unmatched (in resolution of port)
 		 * unicast packets.
 		 */
@@ -1623,12 +1619,16 @@ static int bnx2x_nic_unload_no_mcp(struct bnx2x_softc *sc)
 }
 
 /* request unload mode from the MCP: COMMON, PORT or FUNCTION */
-static uint32_t bnx2x_send_unload_req(struct bnx2x_softc *sc, int unload_mode __rte_unused)
+static uint32_t bnx2x_send_unload_req(struct bnx2x_softc *sc, int unload_mode)
 {
 	uint32_t reset_code = 0;
 
 	/* Select the UNLOAD request mode */
-	reset_code = DRV_MSG_CODE_UNLOAD_REQ_WOL_DIS;
+	if (unload_mode == UNLOAD_NORMAL) {
+		reset_code = DRV_MSG_CODE_UNLOAD_REQ_WOL_DIS;
+	} else {
+		reset_code = DRV_MSG_CODE_UNLOAD_REQ_WOL_DIS;
+	}
 
 	/* Send the request to the MCP */
 	if (!BNX2X_NOMCP(sc)) {
@@ -1940,7 +1940,7 @@ static void bnx2x_disable_close_the_gate(struct bnx2x_softc *sc)
 
 /*
  * Cleans the object that have internal lists without sending
- * ramrods. Should be run when interrupts are disabled.
+ * ramrods. Should be run when interrutps are disabled.
  */
 static void bnx2x_squeeze_objects(struct bnx2x_softc *sc)
 {
@@ -2039,7 +2039,7 @@ bnx2x_nic_unload(struct bnx2x_softc *sc, uint32_t unload_mode, uint8_t keep_link
 
 	/*
 	 * Nothing to do during unload if previous bnx2x_nic_load()
-	 * did not complete successfully - all resources are released.
+	 * did not completed successfully - all resourses are released.
 	 */
 	if ((sc->state == BNX2X_STATE_CLOSED) || (sc->state == BNX2X_STATE_ERROR)) {
 		return 0;
@@ -2080,7 +2080,7 @@ bnx2x_nic_unload(struct bnx2x_softc *sc, uint32_t unload_mode, uint8_t keep_link
 		/*
 		 * Prevent transactions to host from the functions on the
 		 * engine that doesn't reset global blocks in case of global
-		 * attention once global blocks are reset and gates are opened
+		 * attention once gloabl blocks are reset and gates are opened
 		 * (the engine which leader will perform the recovery
 		 * last).
 		 */
@@ -2097,7 +2097,7 @@ bnx2x_nic_unload(struct bnx2x_softc *sc, uint32_t unload_mode, uint8_t keep_link
 
 	/*
 	 * At this stage no more interrupts will arrive so we may safely clean
-	 * the queueable objects here in case they failed to get cleaned so far.
+	 * the queue'able objects here in case they failed to get cleaned so far.
 	 */
 	if (IS_PF(sc)) {
 		bnx2x_squeeze_objects(sc);
@@ -2147,7 +2147,7 @@ bnx2x_nic_unload(struct bnx2x_softc *sc, uint32_t unload_mode, uint8_t keep_link
 }
 
 /*
- * Encapsulate an mbuf cluster into the Tx BD chain and makes the memory
+ * Encapsulte an mbuf cluster into the tx bd chain and makes the memory
  * visible to the controller.
  *
  * If an mbuf is submitted to this routine and cannot be given to the
@@ -2185,7 +2185,7 @@ int bnx2x_tx_encap(struct bnx2x_tx_queue *txq, struct rte_mbuf *m0)
 
 	tx_start_bd->nbd = rte_cpu_to_le_16(2);
 
-	if (m0->ol_flags & RTE_MBUF_F_TX_VLAN) {
+	if (m0->ol_flags & PKT_TX_VLAN_PKT) {
 		tx_start_bd->vlan_or_ethertype =
 		    rte_cpu_to_le_16(m0->vlan_tci);
 		tx_start_bd->bd_flags.as_bitfield |=
@@ -2229,8 +2229,8 @@ int bnx2x_tx_encap(struct bnx2x_tx_queue *txq, struct rte_mbuf *m0)
 
 		tx_parse_bd =
 		    &txq->tx_ring[TX_BD(bd_prod, txq)].parse_bd_e2;
-		if (rte_is_multicast_ether_addr(&eh->dst_addr)) {
-			if (rte_is_broadcast_ether_addr(&eh->dst_addr))
+		if (rte_is_multicast_ether_addr(&eh->d_addr)) {
+			if (rte_is_broadcast_ether_addr(&eh->d_addr))
 				mac_type = BROADCAST_ADDRESS;
 			else
 				mac_type = MULTICAST_ADDRESS;
@@ -2239,17 +2239,17 @@ int bnx2x_tx_encap(struct bnx2x_tx_queue *txq, struct rte_mbuf *m0)
 		    (mac_type << ETH_TX_PARSE_BD_E2_ETH_ADDR_TYPE_SHIFT);
 
 		rte_memcpy(&tx_parse_bd->data.mac_addr.dst_hi,
-			   &eh->dst_addr.addr_bytes[0], 2);
+			   &eh->d_addr.addr_bytes[0], 2);
 		rte_memcpy(&tx_parse_bd->data.mac_addr.dst_mid,
-			   &eh->dst_addr.addr_bytes[2], 2);
+			   &eh->d_addr.addr_bytes[2], 2);
 		rte_memcpy(&tx_parse_bd->data.mac_addr.dst_lo,
-			   &eh->dst_addr.addr_bytes[4], 2);
+			   &eh->d_addr.addr_bytes[4], 2);
 		rte_memcpy(&tx_parse_bd->data.mac_addr.src_hi,
-			   &eh->src_addr.addr_bytes[0], 2);
+			   &eh->s_addr.addr_bytes[0], 2);
 		rte_memcpy(&tx_parse_bd->data.mac_addr.src_mid,
-			   &eh->src_addr.addr_bytes[2], 2);
+			   &eh->s_addr.addr_bytes[2], 2);
 		rte_memcpy(&tx_parse_bd->data.mac_addr.src_lo,
-			   &eh->src_addr.addr_bytes[4], 2);
+			   &eh->s_addr.addr_bytes[4], 2);
 
 		tx_parse_bd->data.mac_addr.dst_hi =
 		    rte_cpu_to_be_16(tx_parse_bd->data.mac_addr.dst_hi);
@@ -2385,7 +2385,7 @@ int bnx2x_alloc_ilt_mem(struct bnx2x_softc *sc)
 static int bnx2x_alloc_ilt_lines_mem(struct bnx2x_softc *sc)
 {
 	sc->ilt->lines = rte_calloc("",
-				    ILT_MAX_LINES, sizeof(struct ilt_line),
+				    sizeof(struct ilt_line), ILT_MAX_LINES,
 				    RTE_CACHE_LINE_SIZE);
 	return sc->ilt->lines == NULL;
 }
@@ -2715,7 +2715,7 @@ static uint8_t bnx2x_clear_pf_load(struct bnx2x_softc *sc)
 	return val1 != 0;
 }
 
-/* send load request to MCP and analyze response */
+/* send load requrest to mcp and analyze response */
 static int bnx2x_nic_load_request(struct bnx2x_softc *sc, uint32_t * load_code)
 {
 	PMD_INIT_FUNC_TRACE(sc);
@@ -5321,7 +5321,7 @@ static void bnx2x_func_init(struct bnx2x_softc *sc, struct bnx2x_func_init_param
  *   sum of vn_min_rates.
  *     or
  *   0 - if all the min_rates are 0.
- * In the later case fairness algorithm should be deactivated.
+ * In the later case fainess algorithm should be deactivated.
  * If all min rates are not zero then those that are zeroes will be set to 1.
  */
 static void bnx2x_calc_vn_min(struct bnx2x_softc *sc, struct cmng_init_input *input)
@@ -5839,15 +5839,17 @@ static int bnx2x_set_power_state(struct bnx2x_softc *sc, uint8_t state)
 		return 0;
 	}
 
-	pci_read(sc, (sc->devinfo.pcie_pm_cap_reg + RTE_PCI_PM_CTRL), &pmcsr,
+	pci_read(sc, (sc->devinfo.pcie_pm_cap_reg + PCIR_POWER_STATUS), &pmcsr,
 		 2);
 
 	switch (state) {
 	case PCI_PM_D0:
-		pci_write_word(sc, (sc->devinfo.pcie_pm_cap_reg + RTE_PCI_PM_CTRL),
-			((pmcsr & ~RTE_PCI_PM_CTRL_STATE_MASK) | RTE_PCI_PM_CTRL_PME_STATUS));
+		pci_write_word(sc,
+			       (sc->devinfo.pcie_pm_cap_reg +
+				PCIR_POWER_STATUS),
+			       ((pmcsr & ~PCIM_PSTAT_DMASK) | PCIM_PSTAT_PME));
 
-		if (pmcsr & RTE_PCI_PM_CTRL_STATE_MASK) {
+		if (pmcsr & PCIM_PSTAT_DMASK) {
 			/* delay required during transition out of D3hot */
 			DELAY(20000);
 		}
@@ -5860,17 +5862,16 @@ static int bnx2x_set_power_state(struct bnx2x_softc *sc, uint8_t state)
 			return 0;
 		}
 
-		pmcsr &= ~RTE_PCI_PM_CTRL_STATE_MASK;
-		/* D3 power state */
-		pmcsr |= 0x3;
+		pmcsr &= ~PCIM_PSTAT_DMASK;
+		pmcsr |= PCIM_PSTAT_D3;
 
 		if (sc->wol) {
-			pmcsr |= RTE_PCI_PM_CTRL_PME_ENABLE;
+			pmcsr |= PCIM_PSTAT_PMEENABLE;
 		}
 
 		pci_write_long(sc,
 			       (sc->devinfo.pcie_pm_cap_reg +
-				RTE_PCI_PM_CTRL), pmcsr);
+				PCIR_POWER_STATUS), pmcsr);
 
 		/*
 		 * No more memory access after this point until device is brought back
@@ -5924,7 +5925,7 @@ static uint8_t bnx2x_trylock_hw_lock(struct bnx2x_softc *sc, uint32_t resource)
 
 /*
  * Get the recovery leader resource id according to the engine this function
- * belongs to. Currently only 2 engines are supported.
+ * belongs to. Currently only only 2 engines is supported.
  */
 static int bnx2x_get_leader_lock_resource(struct bnx2x_softc *sc)
 {
@@ -6559,7 +6560,7 @@ bnx2x_pf_tx_q_prep(struct bnx2x_softc *sc, struct bnx2x_fastpath *fp,
 	txq_init->fw_sb_id = fp->fw_sb_id;
 
 	/*
-	 * set the TSS leading client id for Tx classification to the
+	 * set the TSS leading client id for TX classfication to the
 	 * leading RSS client id
 	 */
 	txq_init->tss_leading_cl_id = BNX2X_FP(sc, 0, cl_id);
@@ -7608,7 +7609,7 @@ static uint32_t bnx2x_pcie_capability_read(struct bnx2x_softc *sc, int reg)
 	struct bnx2x_pci_cap *caps;
 
 	/* ensure PCIe capability is enabled */
-	caps = pci_find_cap(sc, RTE_PCI_CAP_ID_EXP, BNX2X_PCI_CAP);
+	caps = pci_find_cap(sc, PCIY_EXPRESS, BNX2X_PCI_CAP);
 	if (NULL != caps) {
 		PMD_DRV_LOG(DEBUG, sc, "Found PCIe capability: "
 			    "id=0x%04X type=0x%04X addr=0x%08X",
@@ -7624,13 +7625,13 @@ static uint32_t bnx2x_pcie_capability_read(struct bnx2x_softc *sc, int reg)
 
 static uint8_t bnx2x_is_pcie_pending(struct bnx2x_softc *sc)
 {
-	return bnx2x_pcie_capability_read(sc, RTE_PCI_EXP_TYPE_RC_EC) &
-		RTE_PCI_EXP_DEVSTA_TRPND;
+	return bnx2x_pcie_capability_read(sc, PCIR_EXPRESS_DEVICE_STA) &
+		PCIM_EXP_STA_TRANSACTION_PND;
 }
 
 /*
-* Walk the PCI capabilities list for the device to find what features are
-* supported. These capabilities may be enabled/disabled by firmware so it's
+* Walk the PCI capabiites list for the device to find what features are
+* supported. These capabilites may be enabled/disabled by firmware so it's
 * best to walk the list rather than make assumptions.
 */
 static void bnx2x_probe_pci_caps(struct bnx2x_softc *sc)
@@ -7642,7 +7643,7 @@ static void bnx2x_probe_pci_caps(struct bnx2x_softc *sc)
 	int reg = 0;
 
 	/* check if PCI Power Management is enabled */
-	caps = pci_find_cap(sc, RTE_PCI_CAP_ID_PM, BNX2X_PCI_CAP);
+	caps = pci_find_cap(sc, PCIY_PMG, BNX2X_PCI_CAP);
 	if (NULL != caps) {
 		PMD_DRV_LOG(DEBUG, sc, "Found PM capability: "
 			    "id=0x%04X type=0x%04X addr=0x%08X",
@@ -7652,11 +7653,11 @@ static void bnx2x_probe_pci_caps(struct bnx2x_softc *sc)
 		sc->devinfo.pcie_pm_cap_reg = caps->addr;
 	}
 
-	link_status = bnx2x_pcie_capability_read(sc, RTE_PCI_EXP_LNKSTA);
+	link_status = bnx2x_pcie_capability_read(sc, PCIR_EXPRESS_LINK_STA);
 
-	sc->devinfo.pcie_link_speed = (link_status & RTE_PCI_EXP_LNKSTA_CLS);
+	sc->devinfo.pcie_link_speed = (link_status & PCIM_LINK_STA_SPEED);
 	sc->devinfo.pcie_link_width =
-	    ((link_status & RTE_PCI_EXP_LNKSTA_NLW) >> 4);
+	    ((link_status & PCIM_LINK_STA_WIDTH) >> 4);
 
 	PMD_DRV_LOG(DEBUG, sc, "PCIe link speed=%d width=%d",
 		    sc->devinfo.pcie_link_speed, sc->devinfo.pcie_link_width);
@@ -7664,7 +7665,7 @@ static void bnx2x_probe_pci_caps(struct bnx2x_softc *sc)
 	sc->devinfo.pcie_cap_flags |= BNX2X_PCIE_CAPABLE_FLAG;
 
 	/* check if MSI capability is enabled */
-	caps = pci_find_cap(sc, RTE_PCI_CAP_ID_MSI, BNX2X_PCI_CAP);
+	caps = pci_find_cap(sc, PCIY_MSI, BNX2X_PCI_CAP);
 	if (NULL != caps) {
 		PMD_DRV_LOG(DEBUG, sc, "Found MSI capability at 0x%04x", reg);
 
@@ -7673,7 +7674,7 @@ static void bnx2x_probe_pci_caps(struct bnx2x_softc *sc)
 	}
 
 	/* check if MSI-X capability is enabled */
-	caps = pci_find_cap(sc, RTE_PCI_CAP_ID_MSIX, BNX2X_PCI_CAP);
+	caps = pci_find_cap(sc, PCIY_MSIX, BNX2X_PCI_CAP);
 	if (NULL != caps) {
 		PMD_DRV_LOG(DEBUG, sc, "Found MSI-X capability at 0x%04x", reg);
 
@@ -8120,7 +8121,7 @@ static int bnx2x_get_shmem_info(struct bnx2x_softc *sc)
 	val = sc->devinfo.bc_ver >> 8;
 	if (val < BNX2X_BC_VER) {
 		/* for now only warn later we might need to enforce this */
-		PMD_DRV_LOG(NOTICE, sc, "This driver needs bc_ver %X but found %X, please upgrade BC",
+		PMD_DRV_LOG(NOTICE, sc, "This driver needs bc_ver %X but found %X, please upgrade BC\n",
 			    BNX2X_BC_VER, val);
 	}
 	sc->link_params.feature_config_flags |=
@@ -8171,7 +8172,7 @@ static int bnx2x_get_shmem_info(struct bnx2x_softc *sc)
 		sc->link_params.mac_addr[4] = (uint8_t) (mac_lo >> 8);
 		sc->link_params.mac_addr[5] = (uint8_t) (mac_lo);
 		snprintf(sc->mac_addr_str, sizeof(sc->mac_addr_str),
-			 RTE_ETHER_ADDR_PRT_FMT,
+			 "%02x:%02x:%02x:%02x:%02x:%02x",
 			 sc->link_params.mac_addr[0],
 			 sc->link_params.mac_addr[1],
 			 sc->link_params.mac_addr[2],
@@ -8420,7 +8421,7 @@ static int bnx2x_get_device_info(struct bnx2x_softc *sc)
 	} else {
 		sc->devinfo.int_block = INT_BLOCK_IGU;
 
-/* do not allow device reset during IGU info processing */
+/* do not allow device reset during IGU info preocessing */
 		bnx2x_acquire_hw_lock(sc, HW_LOCK_RESOURCE_RESET);
 
 		val = REG_RD(sc, IGU_REG_BLOCK_CONFIGURATION);
@@ -9485,16 +9486,16 @@ static int bnx2x_prev_unload(struct bnx2x_softc *sc)
 	hw_lock_val = (REG_RD(sc, hw_lock_reg));
 	if (hw_lock_val) {
 		if (hw_lock_val & HW_LOCK_RESOURCE_NVRAM) {
-			PMD_DRV_LOG(DEBUG, sc, "Releasing previously held NVRAM lock");
+			PMD_DRV_LOG(DEBUG, sc, "Releasing previously held NVRAM lock\n");
 			REG_WR(sc, MCP_REG_MCPR_NVM_SW_ARB,
 			       (MCPR_NVM_SW_ARB_ARB_REQ_CLR1 << SC_PORT(sc)));
 		}
-		PMD_DRV_LOG(DEBUG, sc, "Releasing previously held HW lock");
+		PMD_DRV_LOG(DEBUG, sc, "Releasing previously held HW lock\n");
 		REG_WR(sc, hw_lock_reg, 0xffffffff);
 	}
 
 	if (MCPR_ACCESS_LOCK_LOCK & REG_RD(sc, MCP_REG_MCPR_ACCESS_LOCK)) {
-		PMD_DRV_LOG(DEBUG, sc, "Releasing previously held ALR");
+		PMD_DRV_LOG(DEBUG, sc, "Releasing previously held ALR\n");
 		REG_WR(sc, MCP_REG_MCPR_ACCESS_LOCK, 0);
 	}
 
@@ -9581,17 +9582,14 @@ static void bnx2x_init_multi_cos(struct bnx2x_softc *sc)
 	}
 }
 
-static uint8_t bnx2x_pci_capabilities[] = {
-	RTE_PCI_CAP_ID_EXP,
-	RTE_PCI_CAP_ID_PM,
-	RTE_PCI_CAP_ID_MSI,
-	RTE_PCI_CAP_ID_MSIX,
-};
-
 static int bnx2x_pci_get_caps(struct bnx2x_softc *sc)
 {
+	struct {
+		uint8_t id;
+		uint8_t next;
+	} pci_cap;
+	uint16_t status;
 	struct bnx2x_pci_cap *cap;
-	unsigned int i;
 
 	cap = sc->pci_caps = rte_zmalloc("caps", sizeof(struct bnx2x_pci_cap),
 					 RTE_CACHE_LINE_SIZE);
@@ -9600,21 +9598,29 @@ static int bnx2x_pci_get_caps(struct bnx2x_softc *sc)
 		return -ENOMEM;
 	}
 
-	if (!rte_pci_has_capability_list(sc->pci_dev)) {
+#ifndef RTE_EXEC_ENV_FREEBSD
+	pci_read(sc, PCI_STATUS, &status, 2);
+	if (!(status & PCI_STATUS_CAP_LIST)) {
+#else
+	pci_read(sc, PCIR_STATUS, &status, 2);
+	if (!(status & PCIM_STATUS_CAPPRESENT)) {
+#endif
 		PMD_DRV_LOG(NOTICE, sc, "PCIe capability reading failed");
 		return -1;
 	}
 
-	for (i = 0; i < RTE_DIM(bnx2x_pci_capabilities); i++) {
-		off_t pos = rte_pci_find_capability(sc->pci_dev,
-			bnx2x_pci_capabilities[i]);
-
-		if (pos <= 0)
-			continue;
-
-		cap->id = bnx2x_pci_capabilities[i];
+#ifndef RTE_EXEC_ENV_FREEBSD
+	pci_read(sc, PCI_CAPABILITY_LIST, &pci_cap.next, 1);
+#else
+	pci_read(sc, PCIR_CAP_PTR, &pci_cap.next, 1);
+#endif
+	while (pci_cap.next) {
+		cap->addr = pci_cap.next & ~3;
+		pci_read(sc, pci_cap.next & ~3, &pci_cap, 2);
+		if (pci_cap.id == 0xff)
+			break;
+		cap->id = pci_cap.id;
 		cap->type = BNX2X_PCI_CAP;
-		cap->addr = pos;
 		cap->next = rte_zmalloc("pci_cap",
 					sizeof(struct bnx2x_pci_cap),
 					RTE_CACHE_LINE_SIZE);
@@ -9648,33 +9654,44 @@ static void bnx2x_init_rte(struct bnx2x_softc *sc)
 void bnx2x_load_firmware(struct bnx2x_softc *sc)
 {
 	const char *fwname;
-	void *buf;
-	size_t bufsz;
+	int f;
+	struct stat st;
 
 	fwname = sc->devinfo.device_id == CHIP_NUM_57711
 		? FW_NAME_57711 : FW_NAME_57810;
-	if (rte_firmware_read(fwname, &buf, &bufsz) != 0) {
+	f = open(fwname, O_RDONLY);
+	if (f < 0) {
 		PMD_DRV_LOG(NOTICE, sc, "Can't open firmware file");
 		return;
 	}
 
-	sc->firmware = rte_zmalloc("bnx2x_fw", bufsz, RTE_CACHE_LINE_SIZE);
-	if (!sc->firmware) {
-		PMD_DRV_LOG(NOTICE, sc, "Can't allocate memory for firmware");
-		goto out;
+	if (fstat(f, &st) < 0) {
+		PMD_DRV_LOG(NOTICE, sc, "Can't stat firmware file");
+		close(f);
+		return;
 	}
 
-	sc->fw_len = bufsz;
+	sc->firmware = rte_zmalloc("bnx2x_fw", st.st_size, RTE_CACHE_LINE_SIZE);
+	if (!sc->firmware) {
+		PMD_DRV_LOG(NOTICE, sc, "Can't allocate memory for firmware");
+		close(f);
+		return;
+	}
+
+	if (read(f, sc->firmware, st.st_size) != st.st_size) {
+		PMD_DRV_LOG(NOTICE, sc, "Can't read firmware data");
+		close(f);
+		return;
+	}
+	close(f);
+
+	sc->fw_len = st.st_size;
 	if (sc->fw_len < FW_HEADER_LEN) {
 		PMD_DRV_LOG(NOTICE, sc,
 			    "Invalid fw size: %" PRIu64, sc->fw_len);
-		goto out;
+		return;
 	}
-
-	memcpy(sc->firmware, buf, sc->fw_len);
 	PMD_DRV_LOG(DEBUG, sc, "fw_len = %" PRIu64, sc->fw_len);
-out:
-	free(buf);
 }
 
 static void
@@ -9755,15 +9772,15 @@ int bnx2x_attach(struct bnx2x_softc *sc)
 
 	sc->igu_base_addr = IS_VF(sc) ? PXP_VF_ADDR_IGU_START : BAR_IGU_INTMEM;
 
-	/* get PCI capabilities */
+	/* get PCI capabilites */
 	bnx2x_probe_pci_caps(sc);
 
 	if (sc->devinfo.pcie_msix_cap_reg != 0) {
 		uint32_t val;
 		pci_read(sc,
-			 (sc->devinfo.pcie_msix_cap_reg + RTE_PCI_MSIX_FLAGS), &val,
+			 (sc->devinfo.pcie_msix_cap_reg + PCIR_MSIX_CTRL), &val,
 			 2);
-		sc->igu_sb_cnt = (val & RTE_PCI_MSIX_FLAGS_QSIZE) + 1;
+		sc->igu_sb_cnt = (val & PCIM_MSIXCTRL_TABLE_SIZE) + 1;
 	} else {
 		sc->igu_sb_cnt = 1;
 	}
@@ -9973,10 +9990,10 @@ static void bnx2x_init_pxp(struct bnx2x_softc *sc)
 	uint16_t devctl;
 	int r_order, w_order;
 
-	devctl = bnx2x_pcie_capability_read(sc, RTE_PCI_EXP_DEVCTL);
+	devctl = bnx2x_pcie_capability_read(sc, PCIR_EXPRESS_DEVICE_CTL);
 
-	w_order = ((devctl & RTE_PCI_EXP_DEVCTL_PAYLOAD) >> 5);
-	r_order = ((devctl & RTE_PCI_EXP_DEVCTL_READRQ) >> 12);
+	w_order = ((devctl & PCIM_EXP_CTL_MAX_PAYLOAD) >> 5);
+	r_order = ((devctl & PCIM_EXP_CTL_MAX_READ_REQUEST) >> 12);
 
 	ecore_init_pxp_arb(sc, r_order, w_order);
 }
@@ -10274,7 +10291,7 @@ static int bnx2x_init_hw_common(struct bnx2x_softc *sc)
  *          stay set)
  *      f.  If this is VNIC 3 of a port then also init
  *          first_timers_ilt_entry to zero and last_timers_ilt_entry
- *          to the last entry in the ILT.
+ *          to the last enrty in the ILT.
  *
  *      Notes:
  *      Currently the PF error in the PGLC is non recoverable.
@@ -10327,13 +10344,12 @@ static int bnx2x_init_hw_common(struct bnx2x_softc *sc)
 	REG_WR(sc, PXP2_REG_RD_DISABLE_INPUTS, 0);
 
 	if (!CHIP_IS_E1x(sc)) {
-		int factor = CHIP_REV_IS_EMUL(sc) ? 1000 :
-				(CHIP_REV_IS_FPGA(sc) ? 400 : 0);
+		int factor = 0;
 
 		ecore_init_block(sc, BLOCK_PGLUE_B, PHASE_COMMON);
 		ecore_init_block(sc, BLOCK_ATC, PHASE_COMMON);
 
-		/* let the HW do it's magic... */
+/* let the HW do it's magic... */
 		do {
 			DELAY(200000);
 			val = REG_RD(sc, ATC_REG_ATC_INIT_DONE);
@@ -11081,7 +11097,7 @@ static void bnx2x_hw_enable_status(struct bnx2x_softc *sc)
 /**
  *	bnx2x_pf_flr_clnup
  *	a. re-enable target read on the PF
- *	b. poll cfc per function usage counter
+ *	b. poll cfc per function usgae counter
  *	c. poll the qm perfunction usage counter
  *	d. poll the tm per function usage counter
  *	e. poll the tm per function scan-done indication
@@ -11186,9 +11202,11 @@ static int bnx2x_init_hw_func(struct bnx2x_softc *sc)
 /* Turn on a single ISR mode in IGU if driver is going to use
  * INT#x or MSI
  */
-		if (sc->interrupt_mode == INTR_MODE_INTX ||
-		    sc->interrupt_mode == INTR_MODE_MSI)
+		if ((sc->interrupt_mode != INTR_MODE_MSIX)
+		    || (sc->interrupt_mode != INTR_MODE_SINGLE_MSIX)) {
 			pf_conf |= IGU_PF_CONF_SINGLE_ISR_EN;
+		}
+
 /*
  * Timers workaround bug: function init part.
  * Need to wait 20msec after initializing ILT,
@@ -11883,7 +11901,7 @@ void bnx2x_print_device_info(struct bnx2x_softc *sc)
 	PMD_DRV_LOG(INFO, sc, "%12s : %u", "MTU", sc->mtu);
 	PMD_DRV_LOG(INFO, sc,
 		    "%12s : %s", "PHY Type", get_ext_phy_type(ext_phy_type));
-	PMD_DRV_LOG(INFO, sc, "%12s : " RTE_ETHER_ADDR_PRT_FMT, "MAC Addr",
+	PMD_DRV_LOG(INFO, sc, "%12s : %x:%x:%x:%x:%x:%x", "MAC Addr",
 			sc->link_params.mac_addr[0],
 			sc->link_params.mac_addr[1],
 			sc->link_params.mac_addr[2],

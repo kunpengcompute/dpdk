@@ -17,6 +17,7 @@
 #include <rte_lcore.h>
 #include <rte_cycles.h>
 #include <rte_mcslock.h>
+#include <rte_atomic.h>
 
 #include "test.h"
 
@@ -36,23 +37,23 @@
  *   lock multiple times.
  */
 
-RTE_ATOMIC(rte_mcslock_t *) p_ml;
-RTE_ATOMIC(rte_mcslock_t *) p_ml_try;
-RTE_ATOMIC(rte_mcslock_t *) p_ml_perf;
+RTE_DEFINE_PER_LCORE(rte_mcslock_t, _ml_me);
+RTE_DEFINE_PER_LCORE(rte_mcslock_t, _ml_try_me);
+RTE_DEFINE_PER_LCORE(rte_mcslock_t, _ml_perf_me);
+
+rte_mcslock_t *p_ml;
+rte_mcslock_t *p_ml_try;
+rte_mcslock_t *p_ml_perf;
 
 static unsigned int count;
 
-#define MAX_LOOP_BASE  1000000u
-#define MAX_LOOP_MIN   10000u
-static unsigned int max_loop;
-
-static RTE_ATOMIC(uint32_t) synchro;
+static rte_atomic32_t synchro;
 
 static int
 test_mcslock_per_core(__rte_unused void *arg)
 {
 	/* Per core me node. */
-	rte_mcslock_t ml_me;
+	rte_mcslock_t ml_me = RTE_PER_LCORE(_ml_me);
 
 	rte_mcslock_lock(&p_ml, &ml_me);
 	printf("MCS lock taken on core %u\n", rte_lcore_id());
@@ -64,6 +65,8 @@ test_mcslock_per_core(__rte_unused void *arg)
 
 static uint64_t time_count[RTE_MAX_LCORE] = {0};
 
+#define MAX_LOOP 1000000
+
 static int
 load_loop_fn(void *func_param)
 {
@@ -74,13 +77,14 @@ load_loop_fn(void *func_param)
 	const unsigned int lcore = rte_lcore_id();
 
 	/**< Per core me node. */
-	rte_mcslock_t ml_perf_me;
+	rte_mcslock_t ml_perf_me = RTE_PER_LCORE(_ml_perf_me);
 
 	/* wait synchro */
-	rte_wait_until_equal_32((uint32_t *)(uintptr_t)&synchro, 1, rte_memory_order_relaxed);
+	while (rte_atomic32_read(&synchro) == 0)
+		;
 
 	begin = rte_get_timer_cycles();
-	while (lcount < max_loop) {
+	while (lcount < MAX_LOOP) {
 		if (use_lock)
 			rte_mcslock_lock(&p_ml_perf, &ml_perf_me);
 
@@ -102,15 +106,15 @@ test_mcslock_perf(void)
 	const unsigned int lcore = rte_lcore_id();
 
 	printf("\nTest with no lock on single core...\n");
-	rte_atomic_store_explicit(&synchro, 1, rte_memory_order_relaxed);
+	rte_atomic32_set(&synchro, 1);
 	load_loop_fn(&lock);
 	printf("Core [%u] Cost Time = %"PRIu64" us\n",
 			lcore, time_count[lcore]);
 	memset(time_count, 0, sizeof(time_count));
 
 	printf("\nTest with lock on single core...\n");
-	rte_atomic_store_explicit(&synchro, 1, rte_memory_order_relaxed);
 	lock = 1;
+	rte_atomic32_set(&synchro, 1);
 	load_loop_fn(&lock);
 	printf("Core [%u] Cost Time = %"PRIu64" us\n",
 			lcore, time_count[lcore]);
@@ -118,11 +122,11 @@ test_mcslock_perf(void)
 
 	printf("\nTest with lock on %u cores...\n", (rte_lcore_count()));
 
-	rte_atomic_store_explicit(&synchro, 0, rte_memory_order_relaxed);
+	rte_atomic32_set(&synchro, 0);
 	rte_eal_mp_remote_launch(load_loop_fn, &lock, SKIP_MAIN);
 
 	/* start synchro and launch test on main */
-	rte_atomic_store_explicit(&synchro, 1, rte_memory_order_relaxed);
+	rte_atomic32_set(&synchro, 1);
 	load_loop_fn(&lock);
 
 	rte_eal_mp_wait_lcore();
@@ -147,8 +151,8 @@ static int
 test_mcslock_try(__rte_unused void *arg)
 {
 	/**< Per core me node. */
-	rte_mcslock_t ml_me;
-	rte_mcslock_t ml_try_me;
+	rte_mcslock_t ml_me     = RTE_PER_LCORE(_ml_me);
+	rte_mcslock_t ml_try_me = RTE_PER_LCORE(_ml_try_me);
 
 	/* Locked ml_try in the main lcore, so it should fail
 	 * when trying to lock it in the worker lcore.
@@ -174,10 +178,8 @@ test_mcslock(void)
 	int i;
 
 	/* Define per core me node. */
-	rte_mcslock_t ml_me;
-	rte_mcslock_t ml_try_me;
-
-	max_loop = test_scale_iterations(MAX_LOOP_BASE, MAX_LOOP_MIN);
+	rte_mcslock_t ml_me     = RTE_PER_LCORE(_ml_me);
+	rte_mcslock_t ml_try_me = RTE_PER_LCORE(_ml_try_me);
 
 	/*
 	 * Test mcs lock & unlock on each core
@@ -245,4 +247,4 @@ test_mcslock(void)
 	return ret;
 }
 
-REGISTER_FAST_TEST(mcslock_autotest, false, true, test_mcslock);
+REGISTER_TEST_COMMAND(mcslock_autotest, test_mcslock);

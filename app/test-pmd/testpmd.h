@@ -7,34 +7,22 @@
 
 #include <stdbool.h>
 
-#ifdef RTE_LIB_GRO
+#include <rte_pci.h>
+#include <rte_bus_pci.h>
 #include <rte_gro.h>
-#endif
-#ifdef RTE_LIB_GSO
 #include <rte_gso.h>
-#endif
-#include <rte_os_shim.h>
-#include <rte_ethdev.h>
-#include <rte_flow.h>
-#include <rte_mbuf_dyn.h>
-
 #include <cmdline.h>
-#include <cmdline_parse.h>
-
 #include <sys/queue.h>
-#ifdef RTE_HAS_JANSSON
-#include <jansson.h>
-#endif
 
 #define RTE_PORT_ALL            (~(portid_t)0x0)
+
+#define RTE_TEST_RX_DESC_MAX    2048
+#define RTE_TEST_TX_DESC_MAX    2048
 
 #define RTE_PORT_STOPPED        (uint16_t)0
 #define RTE_PORT_STARTED        (uint16_t)1
 #define RTE_PORT_CLOSED         (uint16_t)2
 #define RTE_PORT_HANDLING       (uint16_t)3
-
-extern uint8_t cl_quit;
-extern volatile uint8_t f_quit;
 
 /*
  * It is used to allocate the memory for hash key.
@@ -65,9 +53,6 @@ extern volatile uint8_t f_quit;
 /* The prefix of the mbuf pool names created by the application. */
 #define MBUF_POOL_NAME_PFX "mb_pool"
 
-#define RX_DESC_MAX    2048
-#define TX_DESC_MAX    2048
-
 #define MAX_PKT_BURST 512
 #define DEF_PKT_BURST 32
 
@@ -79,12 +64,7 @@ extern volatile uint8_t f_quit;
 #define NUMA_NO_CONFIG 0xFF
 #define UMA_NO_CONFIG  0xFF
 
-#define MIN_TOTAL_NUM_MBUFS 1024
-
-/* Maximum number of pools supported per Rx queue */
-#define MAX_MEMPOOL 8
-
-typedef uint32_t lcoreid_t;
+typedef uint8_t  lcoreid_t;
 typedef uint16_t portid_t;
 typedef uint16_t queueid_t;
 typedef uint16_t streamid_t;
@@ -107,45 +87,14 @@ enum {
 	/**< allocate mempool natively, use rte_pktmbuf_pool_create_extbuf */
 };
 
-enum {
-	QUEUE_JOB_TYPE_FLOW_CREATE,
-	QUEUE_JOB_TYPE_FLOW_DESTROY,
-	QUEUE_JOB_TYPE_FLOW_TRANSFER,
-	QUEUE_JOB_TYPE_FLOW_UPDATE,
-	QUEUE_JOB_TYPE_ACTION_CREATE,
-	QUEUE_JOB_TYPE_ACTION_DESTROY,
-	QUEUE_JOB_TYPE_ACTION_UPDATE,
-	QUEUE_JOB_TYPE_ACTION_QUERY,
-};
-
-enum noisy_fwd_mode {
-	NOISY_FWD_MODE_IO,
-	NOISY_FWD_MODE_MAC,
-	NOISY_FWD_MODE_MACSWAP,
-	NOISY_FWD_MODE_5TSWAP,
-	NOISY_FWD_MODE_MAX,
-};
-
-/**
- * Command line arguments parser sets `hairpin_multiport_mode` to True
- * if explicit hairpin map configuration mode was used.
- */
-extern bool hairpin_multiport_mode;
-
-/** Hairpin maps list. */
-struct hairpin_map;
-extern void hairpin_add_multiport_map(struct hairpin_map *map);
-
 /**
  * The data structure associated with RX and TX packet burst statistics
  * that are recorded for each forwarding stream.
  */
 struct pkt_burst_stats {
-	unsigned int pkt_burst_spread[MAX_PKT_BURST + 1];
+	unsigned int pkt_burst_spread[MAX_PKT_BURST];
 };
 
-
-#define TESTPMD_RSS_TYPES_CHAR_NUM_PER_LINE 64
 /** Information for a given RSS type. */
 struct rss_type_info {
 	const char *str; /**< Type name. */
@@ -177,7 +126,6 @@ struct fwd_stream {
 	portid_t   tx_port;   /**< forwarding port of received packets */
 	queueid_t  tx_queue;  /**< TX queue to send forwarded packets */
 	streamid_t peer_addr; /**< index of peer ethernet address of packets */
-	bool       disabled;  /**< the stream is disabled and should not run */
 
 	unsigned int retry_enabled;
 
@@ -189,18 +137,10 @@ struct fwd_stream {
 	uint64_t rx_bad_l4_csum ; /**< received packets has bad l4 checksum */
 	uint64_t rx_bad_outer_l4_csum;
 	/**< received packets has bad outer l4 checksum */
-	uint64_t rx_bad_outer_ip_csum;
-	/**< received packets having bad outer ip checksum */
-	uint64_t ts_skew; /**< TX scheduling timestamp */
-#ifdef RTE_LIB_GRO
 	unsigned int gro_times;	/**< GRO operation times */
-#endif
-	uint64_t busy_cycles; /**< used with --record-core-cycles */
+	uint64_t     core_cycles; /**< used for RX and TX processing */
 	struct pkt_burst_stats rx_burst_stats;
 	struct pkt_burst_stats tx_burst_stats;
-	struct fwd_lcore *lcore; /**< Lcore being scheduled. */
-	/**< Rx queue information for recycling mbufs */
-	struct rte_eth_recycle_rxq_info recycle_rxq_info;
 };
 
 /**
@@ -209,78 +149,28 @@ struct fwd_stream {
  */
 enum age_action_context_type {
 	ACTION_AGE_CONTEXT_TYPE_FLOW,
-	ACTION_AGE_CONTEXT_TYPE_INDIRECT_ACTION,
-};
-
-/** Descriptor for a template. */
-struct port_template {
-	struct port_template *next; /**< Next template in list. */
-	struct port_template *tmp; /**< Temporary linking. */
-	uint32_t id; /**< Template ID. */
-	union {
-		struct rte_flow_pattern_template *pattern_template;
-		struct rte_flow_actions_template *actions_template;
-	} template; /**< PMD opaque template object */
-};
-
-/** Descriptor for a flow table. */
-struct port_table {
-	struct port_table *next; /**< Next table in list. */
-	struct port_table *tmp; /**< Temporary linking. */
-	uint32_t id; /**< Table ID. */
-	uint32_t nb_pattern_templates; /**< Number of pattern templates. */
-	uint32_t nb_actions_templates; /**< Number of actions templates. */
-	struct rte_flow_template_table_attr attr; /**< Table attributes. */
-	struct rte_flow_template_table *table; /**< PMD opaque template object */
+	ACTION_AGE_CONTEXT_TYPE_SHARED_ACTION,
 };
 
 /** Descriptor for a single flow. */
 struct port_flow {
 	struct port_flow *next; /**< Next flow in list. */
 	struct port_flow *tmp; /**< Temporary linking. */
-	uint64_t id; /**< Flow rule ID. */
-	uint64_t user_id; /**< User rule ID. */
-	struct port_table *table; /**< Flow table. */
+	uint32_t id; /**< Flow rule ID. */
 	struct rte_flow *flow; /**< Opaque flow object returned by PMD. */
 	struct rte_flow_conv_rule rule; /**< Saved flow rule description. */
 	enum age_action_context_type age_type; /**< Age action context type. */
 	uint8_t data[]; /**< Storage for flow rule description */
 };
 
-/* Descriptor for indirect action */
-struct port_indirect_action {
-	struct port_indirect_action *next; /**< Next flow in list. */
-	uint32_t id; /**< Indirect action ID. */
+/* Descriptor for shared action */
+struct port_shared_action {
+	struct port_shared_action *next; /**< Next flow in list. */
+	uint32_t id; /**< Shared action ID. */
 	enum rte_flow_action_type type; /**< Action type. */
-	union {
-		struct rte_flow_action_handle *handle;
-		/**< Indirect action handle. */
-		struct rte_flow_action_list_handle *list_handle;
-		/**< Indirect action list handle*/
-	};
+	struct rte_flow_shared_action *action;	/**< Shared action handle. */
 	enum age_action_context_type age_type; /**< Age action context type. */
 };
-
-/* Descriptor for action query data. */
-union port_action_query {
-	struct rte_flow_query_count count;
-	struct rte_flow_query_age age;
-	struct rte_flow_action_conntrack ct;
-	struct rte_flow_query_quota quota;
-};
-
-/* Descriptor for queue job. */
-struct queue_job {
-	LIST_ENTRY(queue_job) chain;
-	uint32_t type; /**< Job type. */
-	union {
-		struct port_flow *pf;
-		struct port_indirect_action *pia;
-	};
-	union port_action_query query;
-};
-
-LIST_HEAD(queue_job_list, queue_job);
 
 struct port_flow_tunnel {
 	LIST_ENTRY(port_flow_tunnel) chain;
@@ -302,34 +192,11 @@ struct tunnel_ops {
 	uint32_t items:1;
 };
 
-/** Information for an extended statistics to show. */
-struct xstat_display_info {
-	/** Supported xstats IDs in the order of xstats_display */
-	uint64_t *ids_supp;
-	size_t   ids_supp_sz;
-	uint64_t *prev_values;
-	uint64_t *curr_values;
-	uint64_t prev_ns;
-	bool	 allocated;
-};
-
-/** RX queue configuration and state. */
-struct port_rxqueue {
-	struct rte_eth_rxconf conf;
-	uint8_t state; /**< RTE_ETH_QUEUE_STATE_* value. */
-};
-
-/** TX queue configuration and state. */
-struct port_txqueue {
-	struct rte_eth_txconf conf;
-	uint8_t state; /**< RTE_ETH_QUEUE_STATE_* value. */
-};
-
 /**
  * The data structure associated with each port.
  */
 struct rte_port {
-	struct rte_eth_dev_info dev_info;   /**< Device info + driver name */
+	struct rte_eth_dev_info dev_info;   /**< PCI info + driver name */
 	struct rte_eth_conf     dev_conf;   /**< Port configuration. */
 	struct rte_ether_addr       eth_addr;   /**< Port ethernet address */
 	struct rte_eth_stats    stats;      /**< Last port statistics */
@@ -339,6 +206,8 @@ struct rte_port {
 	uint16_t                tunnel_tso_segsz; /**< Segmentation offload MSS for tunneled pkts. */
 	uint16_t                tx_vlan_id;/**< The tag ID */
 	uint16_t                tx_vlan_id_outer;/**< The outer tag ID */
+	uint8_t                 tx_queue_stats_mapping_enabled;
+	uint8_t                 rx_queue_stats_mapping_enabled;
 	volatile uint16_t        port_status;    /**< port started or not */
 	uint8_t                 need_setup;     /**< port just attached */
 	uint8_t                 need_reconfig;  /**< need reconfiguring port or not */
@@ -347,23 +216,14 @@ struct rte_port {
 	uint8_t                 dcb_flag;   /**< enable dcb */
 	uint16_t                nb_rx_desc[RTE_MAX_QUEUES_PER_PORT+1]; /**< per queue rx desc number */
 	uint16_t                nb_tx_desc[RTE_MAX_QUEUES_PER_PORT+1]; /**< per queue tx desc number */
-	struct port_rxqueue     rxq[RTE_MAX_QUEUES_PER_PORT+1]; /**< per queue Rx config and state */
-	struct port_txqueue     txq[RTE_MAX_QUEUES_PER_PORT+1]; /**< per queue Tx config and state */
+	struct rte_eth_rxconf   rx_conf[RTE_MAX_QUEUES_PER_PORT+1]; /**< per queue rx configuration */
+	struct rte_eth_txconf   tx_conf[RTE_MAX_QUEUES_PER_PORT+1]; /**< per queue tx configuration */
 	struct rte_ether_addr   *mc_addr_pool; /**< pool of multicast addrs */
 	uint32_t                mc_addr_nb; /**< nb. of addr. in mc_addr_pool */
-	queueid_t               queue_nb; /**< nb. of queues for flow rules */
-	uint32_t                queue_sz; /**< size of a queue for flow rules */
-	uint8_t                 member_flag : 1, /**< bonding member port */
-				bond_flag : 1, /**< port is bond device */
-				fwd_mac_swap : 1, /**< swap packet MAC before forward */
-				update_conf : 1; /**< need to update bonding device configuration */
-	struct port_template    *pattern_templ_list; /**< Pattern templates. */
-	struct port_template    *actions_templ_list; /**< Actions templates. */
-	struct port_table       *table_list; /**< Flow tables. */
+	uint8_t                 slave_flag; /**< bonding slave port */
 	struct port_flow        *flow_list; /**< Associated flows. */
-	struct port_indirect_action *actions_list;
-	/**< Associated indirect actions. */
-	struct queue_job_list *job_list; /**< Pending async flow API operations, per queue. */
+	struct port_shared_action *actions_list;
+	/**< Associated shared actions. */
 	LIST_HEAD(, port_flow_tunnel) flow_tunnel_list;
 	const struct rte_eth_rxtx_callback *rx_dump_cb[RTE_MAX_QUEUES_PER_PORT+1];
 	const struct rte_eth_rxtx_callback *tx_dump_cb[RTE_MAX_QUEUES_PER_PORT+1];
@@ -373,7 +233,6 @@ struct rte_port {
 	/**< dynamic flags. */
 	uint64_t		mbuf_dynf;
 	const struct rte_eth_rxtx_callback *tx_set_dynf_cb[RTE_MAX_QUEUES_PER_PORT+1];
-	struct xstat_display_info xstats_info;
 };
 
 /**
@@ -384,18 +243,14 @@ struct rte_port {
  * CPU id. configuration table.
  */
 struct fwd_lcore {
-#ifdef RTE_LIB_GSO
 	struct rte_gso_ctx gso_ctx;     /**< GSO context */
-#endif
 	struct rte_mempool *mbp; /**< The mbuf pool to use by this core */
-#ifdef RTE_LIB_GRO
 	void *gro_ctx;		/**< GRO context */
-#endif
 	streamid_t stream_idx;   /**< index of 1st stream in "fwd_streams" */
 	streamid_t stream_nb;    /**< number of streams in "fwd_streams" */
 	lcoreid_t  cpuid_idx;    /**< index of logical core in CPU id table */
+	queueid_t  tx_queue;     /**< TX queue to send forwarded packets */
 	volatile char stopped;   /**< stop forwarding when set */
-	uint64_t total_cycles;   /**< used with --record-core-cycles */
 };
 
 /*
@@ -413,42 +268,16 @@ struct fwd_lcore {
  *     Forwards packets unchanged on the same port.
  *     Check that sent IEEE1588 PTP packets are timestamped by the hardware.
  */
-typedef int (*port_fwd_begin_t)(portid_t pi);
+typedef void (*port_fwd_begin_t)(portid_t pi);
 typedef void (*port_fwd_end_t)(portid_t pi);
-typedef void (*stream_init_t)(struct fwd_stream *fs);
-typedef bool (*packet_fwd_t)(struct fwd_stream *fs);
+typedef void (*packet_fwd_t)(struct fwd_stream *fs);
 
 struct fwd_engine {
 	const char       *fwd_mode_name; /**< Forwarding mode name. */
 	port_fwd_begin_t port_fwd_begin; /**< NULL if nothing special to do. */
 	port_fwd_end_t   port_fwd_end;   /**< NULL if nothing special to do. */
-	stream_init_t    stream_init;    /**< NULL if nothing special to do. */
 	packet_fwd_t     packet_fwd;     /**< Mandatory. */
-	const char       *status;        /**< NULL if nothing to display. */
 };
-
-void common_fwd_stream_init(struct fwd_stream *fs);
-
-#define FLEX_ITEM_MAX_SAMPLES_NUM 16
-#define FLEX_ITEM_MAX_LINKS_NUM 16
-#define FLEX_MAX_FLOW_PATTERN_LENGTH 64
-#define FLEX_MAX_PARSERS_NUM 8
-#define FLEX_MAX_PATTERNS_NUM 64
-#define FLEX_PARSER_ERR ((struct flex_item *)-1)
-
-struct flex_item {
-	struct rte_flow_item_flex_conf flex_conf;
-	struct rte_flow_item_flex_handle *flex_handle;
-	uint32_t flex_id;
-};
-
-struct flex_pattern {
-	struct rte_flow_item_flex spec, mask;
-	uint8_t spec_pattern[FLEX_MAX_FLOW_PATTERN_LENGTH];
-	uint8_t mask_pattern[FLEX_MAX_FLOW_PATTERN_LENGTH];
-};
-extern struct flex_item *flex_items[RTE_MAX_ETHPORTS][FLEX_MAX_PARSERS_NUM];
-extern struct flex_pattern flex_patterns[FLEX_MAX_PATTERNS_NUM];
 
 #define BURST_TX_WAIT_US 1
 #define BURST_TX_RETRIES 64
@@ -466,18 +295,14 @@ extern struct fwd_engine csum_fwd_engine;
 extern struct fwd_engine icmp_echo_engine;
 extern struct fwd_engine noisy_vnf_engine;
 extern struct fwd_engine five_tuple_swap_fwd_engine;
-extern struct fwd_engine recycle_mbufs_engine;
 #ifdef RTE_LIBRTE_IEEE1588
 extern struct fwd_engine ieee1588_fwd_engine;
 #endif
-extern struct fwd_engine shared_rxq_engine;
 
 extern struct fwd_engine * fwd_engines[]; /**< NULL terminated array. */
 extern cmdline_parse_inst_t cmd_set_raw;
 extern cmdline_parse_inst_t cmd_show_set_raw;
 extern cmdline_parse_inst_t cmd_show_set_raw_all;
-extern cmdline_parse_inst_t cmd_set_flex_is_pattern;
-extern cmdline_parse_inst_t cmd_set_flex_spec_pattern;
 
 extern uint16_t mempool_flags;
 
@@ -501,6 +326,25 @@ enum dcb_mode_enable
 	DCB_ENABLED
 };
 
+#define MAX_TX_QUEUE_STATS_MAPPINGS 1024 /* MAX_PORT of 32 @ 32 tx_queues/port */
+#define MAX_RX_QUEUE_STATS_MAPPINGS 4096 /* MAX_PORT of 32 @ 128 rx_queues/port */
+
+struct queue_stats_mappings {
+	portid_t port_id;
+	uint16_t queue_id;
+	uint8_t stats_counter_id;
+} __rte_cache_aligned;
+
+extern struct queue_stats_mappings tx_queue_stats_mappings_array[];
+extern struct queue_stats_mappings rx_queue_stats_mappings_array[];
+
+/* Assign both tx and rx queue stats mappings to the same default values */
+extern struct queue_stats_mappings *tx_queue_stats_mappings;
+extern struct queue_stats_mappings *rx_queue_stats_mappings;
+
+extern uint16_t nb_tx_queue_stats_mappings;
+extern uint16_t nb_rx_queue_stats_mappings;
+
 extern uint8_t xstats_hide_zero; /**< Hide zero values for xstats display */
 
 /* globals used for configuration */
@@ -516,10 +360,8 @@ extern uint8_t  numa_support; /**< set by "--numa" parameter */
 extern uint16_t port_topology; /**< set by "--port-topology" parameter */
 extern uint8_t no_flush_rx; /**<set by "--no-flush-rx" parameter */
 extern uint8_t flow_isolate_all; /**< set by "--flow-isolate-all */
-extern uint8_t no_flow_flush; /**< set by "--disable-flow-flush" parameter */
 extern uint8_t  mp_alloc_type;
 /**< set by "--mp-anon" or "--mp-alloc" parameter */
-extern uint32_t eth_link_speed;
 extern uint8_t no_link_check; /**<set by "--disable-link-check" parameter */
 extern uint8_t no_device_start; /**<set by "--disable-device-start" parameter */
 extern volatile int test_done; /* stop packet forwarding when set to 1. */
@@ -531,6 +373,10 @@ extern bool setup_on_probe_event; /**< disabled by port setup-on iterator */
 extern uint8_t hot_plug; /**< enable by "--hot-plug" parameter */
 extern int do_mlockall; /**< set by "--mlockall" or "--no-mlockall" parameter */
 extern uint8_t clear_ptypes; /**< disabled by set ptype cmd */
+
+#ifdef RTE_LIBRTE_IXGBE_BYPASS
+extern uint32_t bypass_timeout; /**< Store the NIC bypass watchdog timeout */
+#endif
 
 /*
  * Store specified sockets on which memory pool to be used by ports
@@ -590,8 +436,6 @@ extern int8_t rx_drop_en;
 extern int16_t tx_free_thresh;
 extern int16_t tx_rs_thresh;
 
-extern enum noisy_fwd_mode noisy_fwd_mode;
-extern const char * const noisy_fwd_mode_desc[];
 extern uint16_t noisy_tx_sw_bufsz;
 extern uint16_t noisy_tx_sw_buf_flush_time;
 extern uint64_t noisy_lkup_mem_sz;
@@ -600,6 +444,7 @@ extern uint64_t noisy_lkup_num_reads;
 extern uint64_t noisy_lkup_num_reads_writes;
 
 extern uint8_t dcb_config;
+extern uint8_t dcb_test;
 
 extern uint32_t mbuf_data_size_n;
 extern uint16_t mbuf_data_size[MAX_SEGS_BUFFER_SPLIT];
@@ -608,10 +453,7 @@ extern uint32_t param_total_num_mbufs;
 
 extern uint16_t stats_period;
 
-extern struct rte_eth_xstat_name *xstats_display;
-extern unsigned int xstats_display_num;
-
-extern uint32_t hairpin_mode;
+extern uint16_t hairpin_mode;
 
 #ifdef RTE_LIB_LATENCYSTATS
 extern uint8_t latencystats_enabled;
@@ -623,19 +465,16 @@ extern lcoreid_t bitrate_lcore_id;
 extern uint8_t bitrate_enabled;
 #endif
 
-extern uint32_t max_rx_pkt_len;
+extern struct rte_fdir_conf fdir_conf;
 
 /*
  * Configuration of packet segments used to scatter received packets
  * if some of split features is configured.
  */
-extern uint32_t rx_pkt_hdr_protos[MAX_SEGS_BUFFER_SPLIT];
 extern uint16_t rx_pkt_seg_lengths[MAX_SEGS_BUFFER_SPLIT];
 extern uint8_t  rx_pkt_nb_segs; /**< Number of segments to split */
 extern uint16_t rx_pkt_seg_offsets[MAX_SEGS_BUFFER_SPLIT];
 extern uint8_t  rx_pkt_nb_offs; /**< Number of specified offsets */
-
-extern uint8_t multi_rx_mempool; /**< Enables multi-rx-mempool feature. */
 
 /*
  * Configuration of packet segments used by the "txonly" processing engine.
@@ -657,11 +496,7 @@ extern enum tx_pkt_split tx_pkt_split;
 
 extern uint8_t txonly_multi_flow;
 
-extern uint32_t rxq_share;
-
 extern uint16_t nb_pkt_per_burst;
-extern uint16_t nb_pkt_flowgen_clones;
-extern int nb_flows_flowgen;
 extern uint16_t mb_mempool_cache;
 extern int8_t rx_pthresh;
 extern int8_t rx_hthresh;
@@ -691,7 +526,6 @@ extern struct rte_ether_addr peer_eth_addrs[RTE_MAX_ETHPORTS];
 extern uint32_t burst_tx_delay_time; /**< Burst tx delay time(us) for mac-retry. */
 extern uint32_t burst_tx_retry_num;  /**< Burst tx retry number for mac-retry. */
 
-#ifdef RTE_LIB_GRO
 #define GRO_DEFAULT_ITEM_NUM_PER_FLOW 32
 #define GRO_DEFAULT_FLOW_NUM (RTE_GRO_MAX_BURST_ITEM_NUM / \
 		GRO_DEFAULT_ITEM_NUM_PER_FLOW)
@@ -705,16 +539,13 @@ struct gro_status {
 };
 extern struct gro_status gro_ports[RTE_MAX_ETHPORTS];
 extern uint8_t gro_flush_cycles;
-#endif /* RTE_LIB_GRO */
 
-#ifdef RTE_LIB_GSO
 #define GSO_MAX_PKT_BURST 2048
 struct gso_status {
 	uint8_t enable;
 };
 extern struct gso_status gso_ports[RTE_MAX_ETHPORTS];
 extern uint16_t gso_max_segment_size;
-#endif /* RTE_LIB_GSO */
 
 /* VXLAN encap/decap parameters. */
 struct vxlan_encap_conf {
@@ -726,8 +557,8 @@ struct vxlan_encap_conf {
 	rte_be16_t udp_dst;
 	rte_be32_t ipv4_src;
 	rte_be32_t ipv4_dst;
-	struct rte_ipv6_addr ipv6_src;
-	struct rte_ipv6_addr ipv6_dst;
+	uint8_t ipv6_src[16];
+	uint8_t ipv6_dst[16];
 	rte_be16_t vlan_tci;
 	uint8_t ip_tos;
 	uint8_t ip_ttl;
@@ -744,8 +575,8 @@ struct nvgre_encap_conf {
 	uint8_t tni[3];
 	rte_be32_t ipv4_src;
 	rte_be32_t ipv4_dst;
-	struct rte_ipv6_addr ipv6_src;
-	struct rte_ipv6_addr ipv6_dst;
+	uint8_t ipv6_src[16];
+	uint8_t ipv6_dst[16];
 	rte_be16_t vlan_tci;
 	uint8_t eth_src[RTE_ETHER_ADDR_LEN];
 	uint8_t eth_dst[RTE_ETHER_ADDR_LEN];
@@ -776,8 +607,8 @@ struct mplsogre_encap_conf {
 	uint8_t label[3];
 	rte_be32_t ipv4_src;
 	rte_be32_t ipv4_dst;
-	struct rte_ipv6_addr ipv6_src;
-	struct rte_ipv6_addr ipv6_dst;
+	uint8_t ipv6_src[16];
+	uint8_t ipv6_dst[16];
 	rte_be16_t vlan_tci;
 	uint8_t eth_src[RTE_ETHER_ADDR_LEN];
 	uint8_t eth_dst[RTE_ETHER_ADDR_LEN];
@@ -800,8 +631,8 @@ struct mplsoudp_encap_conf {
 	rte_be16_t udp_dst;
 	rte_be32_t ipv4_src;
 	rte_be32_t ipv4_dst;
-	struct rte_ipv6_addr ipv6_src;
-	struct rte_ipv6_addr ipv6_dst;
+	uint8_t ipv6_src[16];
+	uint8_t ipv6_dst[16];
 	rte_be16_t vlan_tci;
 	uint8_t eth_src[RTE_ETHER_ADDR_LEN];
 	uint8_t eth_dst[RTE_ETHER_ADDR_LEN];
@@ -817,43 +648,26 @@ extern struct mplsoudp_decap_conf mplsoudp_decap_conf;
 
 extern enum rte_eth_rx_mq_mode rx_mq_mode;
 
-extern struct rte_flow_action_conntrack conntrack_context;
-
-extern int proc_id;
-extern unsigned int num_procs;
-
-static inline bool
-is_proc_primary(void)
-{
-	return rte_eal_process_type() == RTE_PROC_PRIMARY;
-}
-
-static inline struct fwd_lcore *
-lcore_to_fwd_lcore(uint16_t lcore_id)
+static inline unsigned int
+lcore_num(void)
 {
 	unsigned int i;
 
-	for (i = 0; i < cur_fwd_config.nb_fwd_lcores; ++i) {
-		if (fwd_lcores_cpuids[i] == lcore_id)
-			return fwd_lcores[i];
-	}
+	for (i = 0; i < RTE_MAX_LCORE; ++i)
+		if (fwd_lcores_cpuids[i] == rte_lcore_id())
+			return i;
 
-	return NULL;
-}
-
-static inline struct fwd_lcore *
-current_fwd_lcore(void)
-{
-	struct fwd_lcore *fc = lcore_to_fwd_lcore(rte_lcore_id());
-
-	if (fc == NULL)
-		rte_panic("lcore_id of current thread not found in fwd_lcores_cpuids\n");
-
-	return fc;
+	rte_panic("lcore_id of current thread not found in fwd_lcores_cpuids\n");
 }
 
 void
 parse_fwd_portlist(const char *port);
+
+static inline struct fwd_lcore *
+current_fwd_lcore(void)
+{
+	return fwd_lcores[lcore_num()];
+}
 
 /* Mbuf Pools */
 static inline void
@@ -877,78 +691,116 @@ mbuf_pool_find(unsigned int sock_id, uint16_t idx)
 	return rte_mempool_lookup((const char *)pool_name);
 }
 
-static inline uint16_t
-common_fwd_stream_receive(struct fwd_stream *fs, struct rte_mbuf **burst,
-	unsigned int nb_pkts)
+/**
+ * Read/Write operations on a PCI register of a port.
+ */
+static inline uint32_t
+port_pci_reg_read(struct rte_port *port, uint32_t reg_off)
 {
-	uint16_t nb_rx;
+	const struct rte_pci_device *pci_dev;
+	const struct rte_bus *bus;
+	void *reg_addr;
+	uint32_t reg_v;
 
-	nb_rx = rte_eth_rx_burst(fs->rx_port, fs->rx_queue, burst, nb_pkts);
-	if (record_burst_stats)
-		fs->rx_burst_stats.pkt_burst_spread[nb_rx]++;
-	fs->rx_packets += nb_rx;
-	return nb_rx;
+	if (!port->dev_info.device) {
+		printf("Invalid device\n");
+		return 0;
+	}
+
+	bus = rte_bus_find_by_device(port->dev_info.device);
+	if (bus && !strcmp(bus->name, "pci")) {
+		pci_dev = RTE_DEV_TO_PCI(port->dev_info.device);
+	} else {
+		printf("Not a PCI device\n");
+		return 0;
+	}
+
+	reg_addr = ((char *)pci_dev->mem_resource[0].addr + reg_off);
+	reg_v = *((volatile uint32_t *)reg_addr);
+	return rte_le_to_cpu_32(reg_v);
 }
 
-static inline uint16_t
-common_fwd_stream_transmit(struct fwd_stream *fs, struct rte_mbuf **burst,
-	unsigned int nb_pkts)
-{
-	uint16_t nb_tx;
-	uint32_t retry;
+#define port_id_pci_reg_read(pt_id, reg_off) \
+	port_pci_reg_read(&ports[(pt_id)], (reg_off))
 
-	nb_tx = rte_eth_tx_burst(fs->tx_port, fs->tx_queue, burst, nb_pkts);
-	/*
-	 * Retry if necessary
-	 */
-	if (unlikely(nb_tx < nb_pkts) && fs->retry_enabled) {
-		retry = 0;
-		while (nb_tx < nb_pkts && retry++ < burst_tx_retry_num) {
-			rte_delay_us(burst_tx_delay_time);
-			nb_tx += rte_eth_tx_burst(fs->tx_port, fs->tx_queue,
-				&burst[nb_tx], nb_pkts - nb_tx);
-		}
+static inline void
+port_pci_reg_write(struct rte_port *port, uint32_t reg_off, uint32_t reg_v)
+{
+	const struct rte_pci_device *pci_dev;
+	const struct rte_bus *bus;
+	void *reg_addr;
+
+	if (!port->dev_info.device) {
+		printf("Invalid device\n");
+		return;
 	}
-	fs->tx_packets += nb_tx;
+
+	bus = rte_bus_find_by_device(port->dev_info.device);
+	if (bus && !strcmp(bus->name, "pci")) {
+		pci_dev = RTE_DEV_TO_PCI(port->dev_info.device);
+	} else {
+		printf("Not a PCI device\n");
+		return;
+	}
+
+	reg_addr = ((char *)pci_dev->mem_resource[0].addr + reg_off);
+	*((volatile uint32_t *)reg_addr) = rte_cpu_to_le_32(reg_v);
+}
+
+#define port_id_pci_reg_write(pt_id, reg_off, reg_value) \
+	port_pci_reg_write(&ports[(pt_id)], (reg_off), (reg_value))
+
+static inline void
+get_start_cycles(uint64_t *start_tsc)
+{
+	if (record_core_cycles)
+		*start_tsc = rte_rdtsc();
+}
+
+static inline void
+get_end_cycles(struct fwd_stream *fs, uint64_t start_tsc)
+{
+	if (record_core_cycles)
+		fs->core_cycles += rte_rdtsc() - start_tsc;
+}
+
+static inline void
+inc_rx_burst_stats(struct fwd_stream *fs, uint16_t nb_rx)
+{
+	if (record_burst_stats)
+		fs->rx_burst_stats.pkt_burst_spread[nb_rx]++;
+}
+
+static inline void
+inc_tx_burst_stats(struct fwd_stream *fs, uint16_t nb_tx)
+{
 	if (record_burst_stats)
 		fs->tx_burst_stats.pkt_burst_spread[nb_tx]++;
-	if (unlikely(nb_tx < nb_pkts)) {
-		fs->fwd_dropped += (nb_pkts - nb_tx);
-		rte_pktmbuf_free_bulk(&burst[nb_tx], nb_pkts - nb_tx);
-	}
-
-	return nb_tx;
 }
 
 /* Prototypes */
-unsigned int parse_item_list(const char *str, const char *item_name,
+unsigned int parse_item_list(char* str, const char* item_name,
 			unsigned int max_items,
 			unsigned int *parsed_items, int check_unique_values);
-unsigned int parse_hdrs_list(const char *str, const char *item_name,
-			unsigned int max_item,
-			unsigned int *parsed_items);
 void launch_args_parse(int argc, char** argv);
-void cmd_reconfig_device_queue(portid_t id, uint8_t dev, uint8_t queue);
 void cmdline_read_from_file(const char *filename);
-int init_cmdline(void);
 void prompt(void);
 void prompt_exit(void);
 void nic_stats_display(portid_t port_id);
 void nic_stats_clear(portid_t port_id);
 void nic_xstats_display(portid_t port_id);
 void nic_xstats_clear(portid_t port_id);
+void nic_stats_mapping_display(portid_t port_id);
 void device_infos_display(const char *identifier);
 void port_infos_display(portid_t port_id);
 void port_summary_display(portid_t port_id);
 void port_eeprom_display(portid_t port_id);
-void port_eeprom_set(portid_t port_id, uint32_t magic, uint32_t offset,
-		     uint32_t length, uint8_t *value);
 void port_module_eeprom_display(portid_t port_id);
 void port_summary_header_display(void);
+void port_offload_cap_display(portid_t port_id);
 void rx_queue_infos_display(portid_t port_idi, uint16_t queue_id);
 void tx_queue_infos_display(portid_t port_idi, uint16_t queue_id);
 void fwd_lcores_config_display(void);
-bool pkt_fwd_shared_rxq_check(void);
 void pkt_fwd_config_display(struct fwd_config *cfg);
 void rxtx_config_display(void);
 void fwd_config_setup(void);
@@ -958,92 +810,26 @@ int init_fwd_streams(void);
 void update_fwd_ports(portid_t new_pid);
 
 void set_fwd_eth_peer(portid_t port_id, char *peer_addr);
-void set_dev_led(portid_t port_id, bool active);
 
 void port_mtu_set(portid_t port_id, uint16_t mtu);
-int port_action_handle_create(portid_t port_id, uint32_t id, bool indirect_list,
-			      const struct rte_flow_indir_action_conf *conf,
+void port_reg_bit_display(portid_t port_id, uint32_t reg_off, uint8_t bit_pos);
+void port_reg_bit_set(portid_t port_id, uint32_t reg_off, uint8_t bit_pos,
+		      uint8_t bit_v);
+void port_reg_bit_field_display(portid_t port_id, uint32_t reg_off,
+				uint8_t bit1_pos, uint8_t bit2_pos);
+void port_reg_bit_field_set(portid_t port_id, uint32_t reg_off,
+			    uint8_t bit1_pos, uint8_t bit2_pos, uint32_t value);
+void port_reg_display(portid_t port_id, uint32_t reg_off);
+void port_reg_set(portid_t port_id, uint32_t reg_off, uint32_t value);
+int port_shared_action_create(portid_t port_id, uint32_t id,
+			      const struct rte_flow_shared_action_conf *conf,
 			      const struct rte_flow_action *action);
-int port_action_handle_destroy(portid_t port_id,
+int port_shared_action_destroy(portid_t port_id,
 			       uint32_t n, const uint32_t *action);
-int port_action_handle_flush(portid_t port_id);
-struct rte_flow_action_handle *port_action_handle_get_by_id(portid_t port_id,
+struct rte_flow_shared_action *port_shared_action_get_by_id(portid_t port_id,
 							    uint32_t id);
-int port_action_handle_update(portid_t port_id, uint32_t id,
+int port_shared_action_update(portid_t port_id, uint32_t id,
 			      const struct rte_flow_action *action);
-void
-port_action_handle_query_update(portid_t port_id, uint32_t id,
-				enum rte_flow_query_update_mode qu_mode,
-				const struct rte_flow_action *action);
-int port_flow_get_info(portid_t port_id);
-int port_flow_configure(portid_t port_id,
-			const struct rte_flow_port_attr *port_attr,
-			uint16_t nb_queue,
-			const struct rte_flow_queue_attr *queue_attr);
-int port_flow_pattern_template_create(portid_t port_id, uint32_t id,
-				      const struct rte_flow_pattern_template_attr *attr,
-				      const struct rte_flow_item *pattern);
-int port_flow_pattern_template_destroy(portid_t port_id, uint32_t n,
-				       const uint32_t *template);
-int port_flow_pattern_template_flush(portid_t port_id);
-int port_flow_actions_template_create(portid_t port_id, uint32_t id,
-				      const struct rte_flow_actions_template_attr *attr,
-				      const struct rte_flow_action *actions,
-				      const struct rte_flow_action *masks);
-int port_flow_actions_template_destroy(portid_t port_id, uint32_t n,
-				       const uint32_t *template);
-int port_flow_actions_template_flush(portid_t port_id);
-int port_flow_template_table_create(portid_t port_id, uint32_t id,
-		   const struct rte_flow_template_table_attr *table_attr,
-		   uint32_t nb_pattern_templates, uint32_t *pattern_templates,
-		   uint32_t nb_actions_templates, uint32_t *actions_templates);
-int port_flow_template_table_destroy(portid_t port_id,
-			    uint32_t n, const uint32_t *table);
-int port_queue_flow_update_resized(portid_t port_id, queueid_t queue_id,
-				   bool postpone, uint32_t flow_id);
-int port_flow_template_table_flush(portid_t port_id);
-int port_flow_template_table_resize_complete(portid_t port_id, uint32_t table_id);
-int port_flow_template_table_resize(portid_t port_id,
-				    uint32_t table_id, uint32_t flows_num);
-int port_queue_group_set_miss_actions(portid_t port_id, const struct rte_flow_attr *attr,
-				      const struct rte_flow_action *actions);
-int port_queue_flow_create(portid_t port_id, queueid_t queue_id,
-			   bool postpone, uint32_t table_id, uint32_t rule_idx,
-			   uint32_t pattern_idx, uint32_t actions_idx,
-			   const struct rte_flow_item *pattern,
-			   const struct rte_flow_action *actions);
-int port_queue_flow_destroy(portid_t port_id, queueid_t queue_id,
-			    bool postpone, uint32_t n, const uint64_t *rule);
-int port_queue_flow_update(portid_t port_id, queueid_t queue_id,
-			   bool postpone, uint32_t rule_idx, uint32_t actions_idx,
-			   const struct rte_flow_action *actions);
-int port_queue_action_handle_create(portid_t port_id, uint32_t queue_id,
-			bool postpone, uint32_t id,
-			bool indirect_list,
-			const struct rte_flow_indir_action_conf *conf,
-			const struct rte_flow_action *action);
-int port_queue_action_handle_destroy(portid_t port_id,
-				     uint32_t queue_id, bool postpone,
-				     uint32_t n, const uint32_t *action);
-int port_queue_action_handle_update(portid_t port_id, uint32_t queue_id,
-				    bool postpone, uint32_t id,
-				    const struct rte_flow_action *action);
-int port_queue_action_handle_query(portid_t port_id, uint32_t queue_id,
-				   bool postpone, uint32_t id);
-void
-port_queue_action_handle_query_update(portid_t port_id,
-				      uint32_t queue_id, bool postpone,
-				      uint32_t id,
-				      enum rte_flow_query_update_mode qu_mode,
-				      const struct rte_flow_action *action);
-int port_queue_flow_push(portid_t port_id, queueid_t queue_id);
-int port_queue_flow_pull(portid_t port_id, queueid_t queue_id);
-int port_flow_hash_calc(portid_t port_id, uint32_t table_id,
-			uint8_t pattern_template_index, const struct rte_flow_item pattern[]);
-int port_flow_hash_calc_encap(portid_t port_id,
-			      enum rte_flow_encap_hash_field encap_hash_field,
-			      const struct rte_flow_item pattern[]);
-void port_queue_flow_aged(portid_t port_id, uint32_t queue_id, uint8_t destroy);
 int port_flow_validate(portid_t port_id,
 		       const struct rte_flow_attr *attr,
 		       const struct rte_flow_item *pattern,
@@ -1053,22 +839,15 @@ int port_flow_create(portid_t port_id,
 		     const struct rte_flow_attr *attr,
 		     const struct rte_flow_item *pattern,
 		     const struct rte_flow_action *actions,
-		     const struct tunnel_ops *tunnel_ops,
-		     uintptr_t user_id);
-int port_action_handle_query(portid_t port_id, uint32_t id);
+		     const struct tunnel_ops *tunnel_ops);
+int port_shared_action_query(portid_t port_id, uint32_t id);
 void update_age_action_context(const struct rte_flow_action *actions,
 		     struct port_flow *pf);
-int mcast_addr_pool_destroy(portid_t port_id);
-int port_flow_destroy(portid_t port_id, uint32_t n, const uint64_t *rule,
-		      bool is_user_id);
-int port_flow_update(portid_t port_id, uint32_t rule,
-		     const struct rte_flow_action *actions, bool is_user_id);
+int port_flow_destroy(portid_t port_id, uint32_t n, const uint32_t *rule);
 int port_flow_flush(portid_t port_id);
-int port_flow_dump(portid_t port_id, bool dump_all,
-			uint64_t rule, const char *file_name,
-			bool is_user_id);
-int port_flow_query(portid_t port_id, uint64_t rule,
-		    const struct rte_flow_action *action, bool is_user_id);
+int port_flow_dump(portid_t port_id, const char *file_name);
+int port_flow_query(portid_t port_id, uint32_t rule,
+		    const struct rte_flow_action *action);
 void port_flow_list(portid_t port_id, uint32_t n, const uint32_t *group);
 void port_flow_aged(portid_t port_id, uint8_t destroy);
 const char *port_flow_tunnel_type(struct rte_flow_tunnel *tunnel);
@@ -1078,12 +857,6 @@ void port_flow_tunnel_list(portid_t port_id);
 void port_flow_tunnel_destroy(portid_t port_id, uint32_t tunnel_id);
 void port_flow_tunnel_create(portid_t port_id, const struct tunnel_ops *ops);
 int port_flow_isolate(portid_t port_id, int set);
-int port_meter_policy_add(portid_t port_id, uint32_t policy_id,
-		const struct rte_flow_action *actions);
-struct rte_flow_meter_profile *port_meter_profile_get_by_id(portid_t port_id,
-							    uint32_t id);
-struct rte_flow_meter_policy *port_meter_policy_get_by_id(portid_t port_id,
-							  uint32_t id);
 
 void rx_ring_desc_display(portid_t port_id, queueid_t rxq_id, uint16_t rxd_id);
 void tx_ring_desc_display(portid_t port_id, queueid_t txq_id, uint16_t txd_id);
@@ -1120,8 +893,6 @@ void set_record_core_cycles(uint8_t on_off);
 void set_record_burst_stats(uint8_t on_off);
 void set_verbose_level(uint16_t vb_level);
 void set_rx_pkt_segments(unsigned int *seg_lengths, unsigned int nb_segs);
-void set_rx_pkt_hdrs(unsigned int *seg_protos, unsigned int nb_segs);
-void show_rx_pkt_hdrs(void);
 void show_rx_pkt_segments(void);
 void set_rx_pkt_offsets(unsigned int *seg_offsets, unsigned int nb_offs);
 void show_rx_pkt_offsets(void);
@@ -1130,7 +901,7 @@ void show_tx_pkt_segments(void);
 void set_tx_pkt_times(unsigned int *tx_times);
 void show_tx_pkt_times(void);
 void set_tx_pkt_split(const char *name);
-int parse_fec_mode(const char *name, uint32_t *fec_capa);
+int parse_fec_mode(const char *name, enum rte_eth_fec_mode *mode);
 void show_fec_capability(uint32_t num, struct rte_eth_fec_capa *speed_fec_capa);
 void set_nb_pkt_per_burst(uint16_t pkt_burst);
 char *list_pkt_forwarding_modes(void);
@@ -1143,9 +914,9 @@ void stop_packet_forwarding(void);
 void dev_set_link_up(portid_t pid);
 void dev_set_link_down(portid_t pid);
 void init_port_config(void);
-void set_port_member_flag(portid_t member_pid);
-void clear_port_member_flag(portid_t member_pid);
-uint8_t port_is_bonding_member(portid_t member_pid);
+void set_port_slave_flag(portid_t slave_pid);
+void clear_port_slave_flag(portid_t slave_pid);
+uint8_t port_is_bonding_slave(portid_t slave_pid);
 
 int init_port_dcb_config(portid_t pid, enum dcb_mode_enable dcb_mode,
 		     enum rte_eth_nb_tcs num_tcs,
@@ -1164,6 +935,10 @@ void pmd_test_exit(void);
 #if defined(RTE_NET_I40E) || defined(RTE_NET_IXGBE)
 void fdir_get_infos(portid_t port_id);
 #endif
+void fdir_set_flex_mask(portid_t port_id,
+			   struct rte_eth_fdir_flex_mask *cfg);
+void fdir_set_flex_payload(portid_t port_id,
+			   struct rte_eth_flex_payload_cfg *cfg);
 void port_rss_reta_info(portid_t port_id,
 			struct rte_eth_rss_reta_entry64 *reta_conf,
 			uint16_t nb_entries);
@@ -1175,30 +950,21 @@ rx_queue_setup(uint16_t port_id, uint16_t rx_queue_id,
 	       uint16_t nb_rx_desc, unsigned int socket_id,
 	       struct rte_eth_rxconf *rx_conf, struct rte_mempool *mp);
 
-int set_queue_rate_limit(portid_t port_id, uint16_t queue_idx, uint32_t rate);
-int set_vf_rate_limit(portid_t port_id, uint16_t vf, uint32_t rate,
+int set_queue_rate_limit(portid_t port_id, uint16_t queue_idx, uint16_t rate);
+int set_vf_rate_limit(portid_t port_id, uint16_t vf, uint16_t rate,
 				uint64_t q_msk);
 
-int set_rxq_avail_thresh(portid_t port_id, uint16_t queue_id,
-			 uint8_t avail_thresh);
-
-void port_rss_hash_conf_show(portid_t port_id, int show_rss_key, int show_rss_algo);
+void port_rss_hash_conf_show(portid_t port_id, int show_rss_key);
 void port_rss_hash_key_update(portid_t port_id, char rss_type[],
-			      uint8_t *hash_key, uint8_t hash_key_len);
+			      uint8_t *hash_key, uint hash_key_len);
 int rx_queue_id_is_invalid(queueid_t rxq_id);
 int tx_queue_id_is_invalid(queueid_t txq_id);
-#ifdef RTE_LIB_GRO
 void setup_gro(const char *onoff, portid_t port_id);
 void setup_gro_flush_cycles(uint8_t cycles);
 void show_gro(portid_t port_id);
-#endif
-#ifdef RTE_LIB_GSO
 void setup_gso(const char *mode, portid_t port_id);
-#endif
 int eth_dev_info_get_print_err(uint16_t port_id,
 			struct rte_eth_dev_info *dev_info);
-int eth_dev_conf_get_print_err(uint16_t port_id,
-			struct rte_eth_conf *dev_conf);
 void eth_set_promisc_mode(uint16_t port_id, int enable);
 void eth_set_allmulticast_mode(uint16_t port, int enable);
 int eth_link_get_nowait_print_err(uint16_t port_id, struct rte_eth_link *link);
@@ -1212,12 +978,13 @@ void show_mcast_macs(portid_t port_id);
 /* Functions to manage the set of filtered Multicast MAC addresses */
 void mcast_addr_add(portid_t port_id, struct rte_ether_addr *mc_addr);
 void mcast_addr_remove(portid_t port_id, struct rte_ether_addr *mc_addr);
-void mcast_addr_flush(portid_t port_id);
 void port_dcb_info_display(portid_t port_id);
 
 uint8_t *open_file(const char *file_path, uint32_t *size);
 int save_file(const char *file_path, uint8_t *buf, uint32_t size);
 int close_file(uint8_t *buf);
+
+void port_queue_region_info_display(portid_t port_id, void *buf);
 
 enum print_warning {
 	ENABLED_WARN = 0,
@@ -1260,41 +1027,6 @@ uint16_t tx_pkt_set_dynf(uint16_t port_id, __rte_unused uint16_t queue,
 			 __rte_unused void *user_param);
 void add_tx_dynf_callback(portid_t portid);
 void remove_tx_dynf_callback(portid_t portid);
-int update_mtu_from_frame_size(portid_t portid, uint32_t max_rx_pktlen);
-void flex_item_create(portid_t port_id, uint16_t flex_id, const char *filename);
-void flex_item_destroy(portid_t port_id, uint16_t flex_id);
-void port_flex_item_flush(portid_t port_id);
-
-extern int flow_parse(const char *src, void *result, unsigned int size,
-		      struct rte_flow_attr **attr,
-		      struct rte_flow_item **pattern,
-		      struct rte_flow_action **actions);
-int setup_hairpin_queues(portid_t pi, portid_t p_pi, uint16_t cnt_pi);
-int hairpin_bind(uint16_t cfg_pi, portid_t *pl, portid_t *peer_pl);
-void hairpin_map_usage(void);
-int parse_hairpin_map(const char *hpmap);
-
-uint64_t str_to_rsstypes(const char *str);
-const char *rsstypes_to_str(uint64_t rss_type);
-
-uint16_t str_to_flowtype(const char *string);
-const char *flowtype_to_str(uint16_t flow_type);
-
-/* For registering driver specific testpmd commands. */
-struct testpmd_driver_commands {
-	TAILQ_ENTRY(testpmd_driver_commands) next;
-	struct {
-		cmdline_parse_inst_t *ctx;
-		const char *help;
-	} commands[];
-};
-
-void testpmd_add_driver_commands(struct testpmd_driver_commands *c);
-#define TESTPMD_ADD_DRIVER_COMMANDS(c) \
-RTE_INIT(__##c) \
-{ \
-	testpmd_add_driver_commands(&c); \
-}
 
 /*
  * Work-around of a compilation error with ICC on invocations of the

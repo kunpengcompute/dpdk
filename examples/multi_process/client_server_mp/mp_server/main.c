@@ -20,6 +20,7 @@
 #include <rte_per_lcore.h>
 #include <rte_lcore.h>
 #include <rte_branch_prediction.h>
+#include <rte_atomic.h>
 #include <rte_ring.h>
 #include <rte_log.h>
 #include <rte_debug.h>
@@ -157,12 +158,10 @@ static int
 sleep_lcore(__rte_unused void *dummy)
 {
 	/* Used to pick a display thread - static, so zero-initialised */
-	static RTE_ATOMIC(uint32_t) display_stats;
+	static rte_atomic32_t display_stats;
 
-	uint32_t status = 0;
 	/* Only one core should display stats */
-	if (rte_atomic_compare_exchange_strong_explicit(&display_stats, &status, 1,
-			rte_memory_order_relaxed, rte_memory_order_relaxed)) {
+	if (rte_atomic32_test_and_set(&display_stats)) {
 		const unsigned sleeptime = 1;
 		printf("Core %u displaying statistics\n", rte_lcore_id());
 
@@ -234,7 +233,7 @@ process_packets(uint32_t port_num __rte_unused,
 		struct rte_mbuf *pkts[], uint16_t rx_count)
 {
 	uint16_t i;
-	static uint8_t client;
+	uint8_t client = 0;
 
 	for (i = 0; i < rx_count; i++) {
 		enqueue_rx_packet(client, pkts[i]);
@@ -305,9 +304,5 @@ main(int argc, char *argv[])
 	rte_eal_mp_remote_launch(sleep_lcore, NULL, SKIP_MAIN);
 
 	do_packet_forwarding();
-
-	/* clean up the EAL */
-	rte_eal_cleanup();
-
 	return 0;
 }

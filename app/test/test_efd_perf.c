@@ -2,18 +2,6 @@
  * Copyright(c) 2016-2017 Intel Corporation
  */
 
-#include "test.h"
-
-#ifdef RTE_EXEC_ENV_WINDOWS
-static int
-test_efd_perf(void)
-{
-	printf("EFD not supported on Windows, skipping test\n");
-	return TEST_SKIPPED;
-}
-
-#else
-
 #include <stdio.h>
 #include <inttypes.h>
 
@@ -24,6 +12,8 @@ test_efd_perf(void)
 #include <rte_efd.h>
 #include <rte_memcpy.h>
 #include <rte_thash.h>
+
+#include "test.h"
 
 #define NUM_KEYSIZES 10
 #define NUM_SHUFFLES 10
@@ -39,9 +29,9 @@ test_efd_perf(void)
 #endif
 static unsigned int test_socket_id;
 
-static inline uint64_t efd_get_all_sockets_bitmask(void)
+static inline uint8_t efd_get_all_sockets_bitmask(void)
 {
-	uint64_t all_cpu_sockets_bitmask = 0;
+	uint8_t all_cpu_sockets_bitmask = 0;
 	unsigned int i;
 	unsigned int next_lcore = rte_get_main_lcore();
 	const int val_true = 1, val_false = 0;
@@ -153,6 +143,7 @@ setup_keys_and_data(struct efd_perf_params *params, unsigned int cycle)
 		qsort(keys, KEYS_TO_ADD, MAX_KEYSIZE, key_compare);
 
 		/* Sift through the list of keys and look for duplicates */
+		int num_duplicates = 0;
 		for (i = 0; i < KEYS_TO_ADD - 1; i++) {
 			if (memcmp(keys[i], keys[i + 1], params->key_size) == 0) {
 				/* This key already exists, try again */
@@ -391,6 +382,4 @@ test_efd_perf(void)
 	return 0;
 }
 
-#endif /* !RTE_EXEC_ENV_WINDOWS */
-
-REGISTER_PERF_TEST(efd_perf_autotest, test_efd_perf);
+REGISTER_TEST_COMMAND(efd_perf_autotest, test_efd_perf);

@@ -2,28 +2,25 @@
     Copyright 2012 6WIND S.A.
     Copyright 2015 Mellanox Technologies, Ltd
 
-NVIDIA MLX4 Ethernet Driver
-===========================
-
-.. note::
-
-   NVIDIA acquired Mellanox Technologies in 2020.
-   The DPDK documentation and code might still include instances
-   of or references to Mellanox trademarks (like BlueField and ConnectX)
-   that are now NVIDIA trademarks.
+MLX4 poll mode driver library
+=============================
 
 The MLX4 poll mode driver library (**librte_net_mlx4**) implements support
-for **NVIDIA ConnectX-3** and **NVIDIA ConnectX-3 Pro** 10/40 Gbps adapters
+for **Mellanox ConnectX-3** and **Mellanox ConnectX-3 Pro** 10/40 Gbps adapters
 as well as their virtual functions (VF) in SR-IOV context.
 
+Information and documentation about this family of adapters can be found on
+the `Mellanox website <http://www.mellanox.com>`_. Help is also provided by
+the `Mellanox community <http://community.mellanox.com/welcome>`_.
+
 There is also a `section dedicated to this poll mode driver
-<https://developer.nvidia.com/networking/dpdk>`_.
+<http://www.mellanox.com/page/products_dyn?product_family=209&mtag=pmd_for_dpdk>`_.
 
 
 Implementation details
 ----------------------
 
-Most NVIDIA ConnectX-3 devices provide two ports but expose a single PCI
+Most Mellanox ConnectX-3 devices provide two ports but expose a single PCI
 bus address, thus unlike most drivers, librte_net_mlx4 registers itself as a
 PCI driver that allocates one Ethernet device per detected port.
 
@@ -145,21 +142,6 @@ Limitations
 - TSO (Transmit Segmentation Offload) is supported in OFED version
   4.4 and above.
 
-- RSS only works on power-of-two number of queues.
-
-- It is possible to open non-power-of-two queues,
-  but the PMD will round down to the highest power-of-two queues by default for RSS.
-  Other queues can be utilized through flow API.
-  Example::
-
-      ./dpdk-testpmd -a 08:00.0 -- -i --rxq 12 --txq 12 --rss-ip
-
-  The first 8 queues will be used by default for RSS over IP.
-  The rest of the queues can be utilized with flow API like the following::
-
-      flow create 0 ingress pattern eth / ipv4 / tcp / end actions rss queues 8 9 10 11 end / end
-
-
 Prerequisites
 -------------
 
@@ -179,7 +161,7 @@ DPDK and must be installed separately:
 
 - **libmlx4** (provided by rdma-core package)
 
-  Low-level user space driver library for NVIDIA ConnectX-3 devices,
+  Low-level user space driver library for Mellanox ConnectX-3 devices,
   it is automatically loaded by libibverbs.
 
   This library basically implements send/receive calls to the hardware
@@ -194,14 +176,14 @@ DPDK and must be installed separately:
   Unlike most other PMDs, these modules must remain loaded and bound to
   their devices:
 
-  - mlx4_core: hardware driver managing NVIDIA ConnectX-3 devices.
+  - mlx4_core: hardware driver managing Mellanox ConnectX-3 devices.
   - mlx4_en: Ethernet device driver that provides kernel network interfaces.
-  - mlx4_ib: InfiniBand device driver.
+  - mlx4_ib: InifiniBand device driver.
   - ib_uverbs: user space driver for verbs (entry point for libibverbs).
 
 - **Firmware update**
 
-  NVIDIA MLNX_OFED releases include firmware updates for ConnectX-3 adapters.
+  Mellanox OFED releases include firmware updates for ConnectX-3 adapters.
 
   Because each release provides new features, these updates must be applied to
   match the kernel modules and libraries they come with.
@@ -212,7 +194,7 @@ DPDK and must be installed separately:
    licensed.
 
 Depending on system constraints and user preferences either RDMA core library
-with a recent enough Linux kernel release (recommended) or NVIDIA MLNX_OFED,
+with a recent enough Linux kernel release (recommended) or Mellanox OFED,
 which provides compatibility with older releases.
 
 Current RDMA core package and Linux kernel (recommended)
@@ -224,35 +206,34 @@ Current RDMA core package and Linux kernel (recommended)
 - Starting with rdma-core v21, static libraries can be built::
 
     cd build
-    CFLAGS=-fPIC cmake -DENABLE_STATIC=1 -DNO_PYVERBS=1 -DNO_MAN_PAGES=1 -GNinja ..
+    CFLAGS=-fPIC cmake -DIN_PLACE=1 -DENABLE_STATIC=1 -GNinja ..
     ninja
-    ninja install
 
 .. _`RDMA core installation documentation`: https://raw.githubusercontent.com/linux-rdma/rdma-core/master/README.md
 
-.. _OFED_as_a_fallback:
+.. _Mellanox_OFED_as_a_fallback:
 
-NVIDIA MLNX_OFED as a fallback
-~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+Mellanox OFED as a fallback
+~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
-- `NVIDIA MLNX_OFED`_ version: **4.4, 4.5, 4.6**.
+- `Mellanox OFED`_ version: **4.4, 4.5, 4.6**.
 - firmware version: **2.42.5000** and above.
 
-.. _`NVIDIA MLNX_OFED`: https://network.nvidia.com/products/infiniband-drivers/linux/mlnx_ofed/
+.. _`Mellanox OFED`: http://www.mellanox.com/page/products_dyn?product_family=26&mtag=linux_sw_drivers
 
 .. note::
 
-   Several versions of NVIDIA MLNX_OFED are available. Installing the version
+   Several versions of Mellanox OFED are available. Installing the version
    this DPDK release was developed and tested against is strongly
    recommended. Please check the `prerequisites`_.
 
-Installing NVIDIA MLNX_OFED
-^^^^^^^^^^^^^^^^^^^^^^^^^^^
+Installing Mellanox OFED
+^^^^^^^^^^^^^^^^^^^^^^^^
 
-#. Download latest NVIDIA MLNX_OFED.
+1. Download latest Mellanox OFED.
 
-#. Install the required libraries and kernel modules either by installing
-   only the required set, or by installing the entire NVIDIA MLNX_OFED:
+2. Install the required libraries and kernel modules either by installing
+   only the required set, or by installing the entire Mellanox OFED:
 
    For bare metal use::
 
@@ -266,22 +247,22 @@ Installing NVIDIA MLNX_OFED
 
         ./mlnxofedinstall --dpdk --upstream-libs --guest
 
-#. Verify the firmware is the correct one::
+3. Verify the firmware is the correct one::
 
         ibv_devinfo
 
-#. Set all ports links to Ethernet, follow instructions on the screen::
+4. Set all ports links to Ethernet, follow instructions on the screen::
 
         connectx_port_config
 
-#. Continue with :ref:`section 2 of the Quick Start Guide <QSG_2>`.
+5. Continue with :ref:`section 2 of the Quick Start Guide <QSG_2>`.
 
 .. _qsg:
 
 Quick Start Guide
 -----------------
 
-#. Set all ports links to Ethernet::
+1. Set all ports links to Ethernet::
 
         PCI=<NIC PCI address>
         echo eth > "/sys/bus/pci/devices/$PCI/mlx4_port0"
@@ -289,13 +270,13 @@ Quick Start Guide
 
    .. note::
 
-        If using NVIDIA MLNX_OFED one can permanently set the port link
+        If using Mellanox OFED one can permanently set the port link
         to Ethernet using connectx_port_config tool provided by it.
-        :ref:`OFED_as_a_fallback`:
+        :ref:`Mellanox_OFED_as_a_fallback`:
 
 .. _QSG_2:
 
-#. In case of bare metal or hypervisor, configure optimized steering mode
+2. In case of bare metal or hypervisor, configure optimized steering mode
    by adding the following line to ``/etc/modprobe.d/mlx4_core.conf``::
 
         options mlx4_core log_num_mgm_entry_size=-7
@@ -305,7 +286,7 @@ Quick Start Guide
         If VLAN filtering is used, set log_num_mgm_entry_size=-1.
         Performance degradation can occur on this case.
 
-#. Restart the driver::
+3. Restart the driver::
 
         /etc/init.d/openibd restart
 
@@ -313,39 +294,39 @@ Quick Start Guide
 
         service openibd restart
 
-#. Install DPDK and you are ready to go.
+4. Install DPDK and you are ready to go.
    See :doc:`compilation instructions <../linux_gsg/build_dpdk>`.
 
 Performance tuning
 ------------------
 
-#. Verify the optimized steering mode is configured::
+1. Verify the optimized steering mode is configured::
 
         cat /sys/module/mlx4_core/parameters/log_num_mgm_entry_size
 
-#. Use the CPU near local NUMA node to which the PCIe adapter is connected,
+2. Use the CPU near local NUMA node to which the PCIe adapter is connected,
    for better performance. For VMs, verify that the right CPU
    and NUMA node are pinned according to the above. Run::
 
-        lstopo-no-graphics --merge
+        lstopo-no-graphics
 
    to identify the NUMA node to which the PCIe adapter is connected.
 
-#. If more than one adapter is used, and root complex capabilities allow
+3. If more than one adapter is used, and root complex capabilities allow
    to put both adapters on the same NUMA node without PCI bandwidth degradation,
    it is recommended to locate both adapters on the same NUMA node.
    This in order to forward packets from one to the other without
    NUMA performance penalty.
 
-#. Disable pause frames::
+4. Disable pause frames::
 
         ethtool -A <netdev> rx off tx off
 
-#. Verify IO non-posted prefetch is disabled by default. This can be checked
+5. Verify IO non-posted prefetch is disabled by default. This can be checked
    via the BIOS configuration. Please contact you server provider for more
    information about the settings.
 
-   .. note::
+.. note::
 
         On some machines, depends on the machine integrator, it is beneficial
         to set the PCI max read request parameter to 1K. This can be
@@ -362,7 +343,7 @@ Performance tuning
         The XXX can be different on different systems. Make sure to configure
         according to the setpci output.
 
-#. To minimize overhead of searching Memory Regions:
+6. To minimize overhead of searching Memory Regions:
 
    - '--socket-mem' is recommended to pin memory by predictable amount.
    - Configure per-lcore cache when creating Mempools for packet buffer.
@@ -371,7 +352,7 @@ Performance tuning
 Usage example
 -------------
 
-This section demonstrates how to launch **testpmd** with NVIDIA ConnectX-3
+This section demonstrates how to launch **testpmd** with Mellanox ConnectX-3
 devices managed by librte_net_mlx4.
 
 #. Load the kernel modules::
@@ -419,16 +400,16 @@ devices managed by librte_net_mlx4.
 
    .. note::
 
-      There are only two distinct PCI bus addresses because the NVIDIA
+      There are only two distinct PCI bus addresses because the Mellanox
       ConnectX-3 adapters installed on this system are dual port.
 
 #. Request huge pages::
 
-      dpdk-hugepages.py --setup 2G
+      echo 1024 > /sys/kernel/mm/hugepages/hugepages-2048kB/nr_hugepages/nr_hugepages
 
 #. Start testpmd with basic parameters::
 
-      dpdk-testpmd -l 8-15 -n 4 -a 0000:83:00.0 -a 0000:84:00.0 -- --rxq=2 --txq=2 -i
+      testpmd -l 8-15 -n 4 -a 0000:83:00.0 -a 0000:84:00.0 -- --rxq=2 --txq=2 -i
 
    Example output::
 

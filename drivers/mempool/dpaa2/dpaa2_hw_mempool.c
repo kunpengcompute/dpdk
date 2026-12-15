@@ -14,16 +14,16 @@
 #include <errno.h>
 
 #include <rte_mbuf.h>
-#include <ethdev_driver.h>
+#include <rte_ethdev_driver.h>
 #include <rte_malloc.h>
 #include <rte_memcpy.h>
 #include <rte_string_fns.h>
 #include <rte_cycles.h>
 #include <rte_kvargs.h>
-#include <dev_driver.h>
+#include <rte_dev.h>
 #include "rte_dpaa2_mempool.h"
 
-#include <bus_fslmc_driver.h>
+#include "fslmc_vfio.h"
 #include <fslmc_logs.h>
 #include <mc/fsl_dpbp.h>
 #include <portal/dpaa2_hw_pvt.h>
@@ -44,8 +44,6 @@ rte_hw_mbuf_create_pool(struct rte_mempool *mp)
 	struct dpaa2_bp_info *bp_info;
 	struct dpbp_attr dpbp_attr;
 	uint32_t bpid;
-	unsigned int lcore_id;
-	struct rte_mempool_cache *cache;
 	int ret;
 
 	avail_dpbp = dpaa2_alloc_dpbp_dev();
@@ -69,7 +67,7 @@ rte_hw_mbuf_create_pool(struct rte_mempool *mp)
 		ret = dpaa2_affine_qbman_swp();
 		if (ret) {
 			DPAA2_MEMPOOL_ERR(
-				"Failed to allocate IO portal, tid: %d",
+				"Failed to allocate IO portal, tid: %d\n",
 				rte_gettid());
 			goto err1;
 		}
@@ -134,19 +132,6 @@ rte_hw_mbuf_create_pool(struct rte_mempool *mp)
 	DPAA2_MEMPOOL_DEBUG("BP List created for bpid =%d", dpbp_attr.bpid);
 
 	h_bp_list = bp_list;
-	/* Update per core mempool cache threshold to optimal value which is
-	 * number of buffers that can be released to HW buffer pool in
-	 * a single API call.
-	 */
-	for (lcore_id = 0; lcore_id < RTE_MAX_LCORE; lcore_id++) {
-		cache = &mp->local_cache[lcore_id];
-		DPAA2_MEMPOOL_DEBUG("lCore %d: cache->flushthresh %d -> %d",
-			lcore_id, cache->flushthresh,
-			(uint32_t)(cache->size + DPAA2_MBUF_MAX_ACQ_REL));
-		if (cache->flushthresh)
-			cache->flushthresh = cache->size + DPAA2_MBUF_MAX_ACQ_REL;
-	}
-
 	return 0;
 err3:
 	rte_free(bp_info);
@@ -213,7 +198,7 @@ rte_dpaa2_mbuf_release(struct rte_mempool *pool __rte_unused,
 		ret = dpaa2_affine_qbman_swp();
 		if (ret != 0) {
 			DPAA2_MEMPOOL_ERR(
-				"Failed to allocate IO portal, tid: %d",
+				"Failed to allocate IO portal, tid: %d\n",
 				rte_gettid());
 			return;
 		}
@@ -278,29 +263,6 @@ aligned:
 	}
 }
 
-int rte_dpaa2_bpid_info_init(struct rte_mempool *mp)
-{
-	struct dpaa2_bp_info *bp_info = mempool_to_bpinfo(mp);
-	uint32_t bpid = bp_info->bpid;
-
-	if (!rte_dpaa2_bpid_info) {
-		rte_dpaa2_bpid_info = (struct dpaa2_bp_info *)rte_malloc(NULL,
-				      sizeof(struct dpaa2_bp_info) * MAX_BPID,
-				      RTE_CACHE_LINE_SIZE);
-		if (rte_dpaa2_bpid_info == NULL)
-			return -ENOMEM;
-		memset(rte_dpaa2_bpid_info, 0,
-		       sizeof(struct dpaa2_bp_info) * MAX_BPID);
-	}
-
-	rte_dpaa2_bpid_info[bpid].meta_data_size = sizeof(struct rte_mbuf)
-				+ rte_pktmbuf_priv_size(mp);
-	rte_dpaa2_bpid_info[bpid].bp_list = bp_info->bp_list;
-	rte_dpaa2_bpid_info[bpid].bpid = bpid;
-
-	return 0;
-}
-
 uint16_t
 rte_dpaa2_mbuf_pool_bpid(struct rte_mempool *mp)
 {
@@ -308,7 +270,7 @@ rte_dpaa2_mbuf_pool_bpid(struct rte_mempool *mp)
 
 	bp_info = mempool_to_bpinfo(mp);
 	if (!(bp_info->bp_list)) {
-		DPAA2_MEMPOOL_ERR("DPAA2 buffer pool not configured");
+		RTE_LOG(ERR, PMD, "DPAA2 buffer pool not configured\n");
 		return -ENOMEM;
 	}
 
@@ -322,7 +284,7 @@ rte_dpaa2_mbuf_from_buf_addr(struct rte_mempool *mp, void *buf_addr)
 
 	bp_info = mempool_to_bpinfo(mp);
 	if (!(bp_info->bp_list)) {
-		DPAA2_MEMPOOL_ERR("DPAA2 buffer pool not configured");
+		RTE_LOG(ERR, PMD, "DPAA2 buffer pool not configured\n");
 		return NULL;
 	}
 
@@ -357,7 +319,7 @@ rte_dpaa2_mbuf_alloc_bulk(struct rte_mempool *pool,
 		ret = dpaa2_affine_qbman_swp();
 		if (ret != 0) {
 			DPAA2_MEMPOOL_ERR(
-				"Failed to allocate IO portal, tid: %d",
+				"Failed to allocate IO portal, tid: %d\n",
 				rte_gettid());
 			return ret;
 		}
@@ -431,7 +393,6 @@ rte_hw_mbuf_get_count(const struct rte_mempool *mp)
 	unsigned int num_of_bufs = 0;
 	struct dpaa2_bp_info *bp_info;
 	struct dpaa2_dpbp_dev *dpbp_node;
-	struct fsl_mc_io mc_io;
 
 	if (!mp || !mp->pool_data) {
 		DPAA2_MEMPOOL_ERR("Invalid mempool provided");
@@ -441,12 +402,7 @@ rte_hw_mbuf_get_count(const struct rte_mempool *mp)
 	bp_info = (struct dpaa2_bp_info *)mp->pool_data;
 	dpbp_node = bp_info->bp_list->buf_pool.dpbp_node;
 
-	/* In case as secondary process access stats, MCP portal in priv-hw may
-	 * have primary process address. Need the secondary process based MCP
-	 * portal address for this object.
-	 */
-	mc_io.regs = dpaa2_get_mcp_ptr(MC_PORTAL_INDEX);
-	ret = dpbp_get_num_free_bufs(&mc_io, CMD_PRI_LOW,
+	ret = dpbp_get_num_free_bufs(&dpbp_node->dpbp, CMD_PRI_LOW,
 				     dpbp_node->token, &num_of_bufs);
 	if (ret) {
 		DPAA2_MEMPOOL_ERR("Unable to obtain free buf count (err=%d)",
@@ -472,7 +428,7 @@ dpaa2_populate(struct rte_mempool *mp, unsigned int max_objs,
 	msl = rte_mem_virt2memseg_list(vaddr);
 
 	if (!msl) {
-		DPAA2_MEMPOOL_DEBUG("Memsegment is External.");
+		DPAA2_MEMPOOL_DEBUG("Memsegment is External.\n");
 		rte_fslmc_vfio_mem_dmamap((size_t)vaddr,
 				(size_t)paddr, (size_t)len);
 	}
@@ -493,6 +449,6 @@ static const struct rte_mempool_ops dpaa2_mpool_ops = {
 	.populate = dpaa2_populate,
 };
 
-RTE_MEMPOOL_REGISTER_OPS(dpaa2_mpool_ops);
+MEMPOOL_REGISTER_OPS(dpaa2_mpool_ops);
 
-RTE_LOG_REGISTER_DEFAULT(dpaa2_logtype_mempool, NOTICE);
+RTE_LOG_REGISTER(dpaa2_logtype_mempool, mempool.dpaa2, NOTICE);

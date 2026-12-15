@@ -3,73 +3,45 @@
  */
 
 #include <rte_string_fns.h>
-#include <ethdev_pci.h>
+#include <rte_ethdev_pci.h>
 
-#include <ctype.h>
-#include <fcntl.h>
 #include <stdio.h>
 #include <sys/types.h>
 #include <sys/stat.h>
 #include <unistd.h>
-#include <math.h>
-
-#include <rte_tailq.h>
-#include <rte_os_shim.h>
-
-#include "eal_firmware.h"
 
 #include "base/ice_sched.h"
 #include "base/ice_flow.h"
 #include "base/ice_dcb.h"
 #include "base/ice_common.h"
-#include "base/ice_ptp_hw.h"
 
+#include "rte_pmd_ice.h"
 #include "ice_ethdev.h"
 #include "ice_rxtx.h"
 #include "ice_generic_flow.h"
 
 /* devargs */
 #define ICE_SAFE_MODE_SUPPORT_ARG "safe-mode-support"
-#define ICE_DEFAULT_MAC_DISABLE   "default-mac-disable"
+#define ICE_PIPELINE_MODE_SUPPORT_ARG  "pipeline-mode-support"
 #define ICE_PROTO_XTR_ARG         "proto_xtr"
-#define ICE_FIELD_OFFS_ARG		  "field_offs"
-#define ICE_FIELD_NAME_ARG		  "field_name"
-#define ICE_HW_DEBUG_MASK_ARG     "hw_debug_mask"
-#define ICE_ONE_PPS_OUT_ARG       "pps_out"
-#define ICE_RX_LOW_LATENCY_ARG    "rx_low_latency"
-#define ICE_MBUF_CHECK_ARG       "mbuf_check"
-#define ICE_DDP_FILENAME_ARG      "ddp_pkg_file"
-#define ICE_DDP_LOAD_SCHED_ARG    "ddp_load_sched_topo"
-#define ICE_TM_LEVELS_ARG         "tm_sched_levels"
-
-#define ICE_CYCLECOUNTER_MASK  0xffffffffffffffffULL
-
-uint64_t ice_timestamp_dynflag;
-int ice_timestamp_dynfield_offset = -1;
 
 static const char * const ice_valid_args[] = {
 	ICE_SAFE_MODE_SUPPORT_ARG,
+	ICE_PIPELINE_MODE_SUPPORT_ARG,
 	ICE_PROTO_XTR_ARG,
-	ICE_FIELD_OFFS_ARG,
-	ICE_FIELD_NAME_ARG,
-	ICE_HW_DEBUG_MASK_ARG,
-	ICE_ONE_PPS_OUT_ARG,
-	ICE_RX_LOW_LATENCY_ARG,
-	ICE_DEFAULT_MAC_DISABLE,
-	ICE_MBUF_CHECK_ARG,
-	ICE_DDP_FILENAME_ARG,
-	ICE_DDP_LOAD_SCHED_ARG,
-	ICE_TM_LEVELS_ARG,
 	NULL
 };
 
-#define PPS_OUT_DELAY_NS  1
-
-/* Maximum number of VSI */
-#define ICE_MAX_NUM_VSIS          (768UL)
+static const struct rte_mbuf_dynfield ice_proto_xtr_metadata_param = {
+	.name = "intel_pmd_dynfield_proto_xtr_metadata",
+	.size = sizeof(uint32_t),
+	.align = __alignof__(uint32_t),
+	.flags = 0,
+};
 
 struct proto_xtr_ol_flag {
 	const struct rte_mbuf_dynflag param;
+	uint64_t *ol_flag;
 	bool required;
 };
 
@@ -77,18 +49,26 @@ static bool ice_proto_xtr_hw_support[PROTO_XTR_MAX];
 
 static struct proto_xtr_ol_flag ice_proto_xtr_ol_flag_params[] = {
 	[PROTO_XTR_VLAN] = {
-		.param = { .name = "intel_pmd_dynflag_proto_xtr_vlan" }},
+		.param = { .name = "intel_pmd_dynflag_proto_xtr_vlan" },
+		.ol_flag = &rte_net_ice_dynflag_proto_xtr_vlan_mask },
 	[PROTO_XTR_IPV4] = {
-		.param = { .name = "intel_pmd_dynflag_proto_xtr_ipv4" }},
+		.param = { .name = "intel_pmd_dynflag_proto_xtr_ipv4" },
+		.ol_flag = &rte_net_ice_dynflag_proto_xtr_ipv4_mask },
 	[PROTO_XTR_IPV6] = {
-		.param = { .name = "intel_pmd_dynflag_proto_xtr_ipv6" }},
+		.param = { .name = "intel_pmd_dynflag_proto_xtr_ipv6" },
+		.ol_flag = &rte_net_ice_dynflag_proto_xtr_ipv6_mask },
 	[PROTO_XTR_IPV6_FLOW] = {
-		.param = { .name = "intel_pmd_dynflag_proto_xtr_ipv6_flow" }},
+		.param = { .name = "intel_pmd_dynflag_proto_xtr_ipv6_flow" },
+		.ol_flag = &rte_net_ice_dynflag_proto_xtr_ipv6_flow_mask },
 	[PROTO_XTR_TCP] = {
-		.param = { .name = "intel_pmd_dynflag_proto_xtr_tcp" }},
+		.param = { .name = "intel_pmd_dynflag_proto_xtr_tcp" },
+		.ol_flag = &rte_net_ice_dynflag_proto_xtr_tcp_mask },
 	[PROTO_XTR_IP_OFFSET] = {
-		.param = { .name = "intel_pmd_dynflag_proto_xtr_ip_offset" }}
+		.param = { .name = "intel_pmd_dynflag_proto_xtr_ip_offset" },
+		.ol_flag = &rte_net_ice_dynflag_proto_xtr_ip_offset_mask },
 };
+
+#define ICE_DFLT_OUTER_TAG_TYPE ICE_AQ_VSI_OUTER_TAG_VLAN_9100
 
 #define ICE_OS_DEFAULT_PKG_NAME		"ICE OS Default Package"
 #define ICE_COMMS_PKG_NAME			"ICE COMMS Package"
@@ -101,15 +81,10 @@ static int ice_dev_close(struct rte_eth_dev *dev);
 static int ice_dev_reset(struct rte_eth_dev *dev);
 static int ice_dev_info_get(struct rte_eth_dev *dev,
 			    struct rte_eth_dev_info *dev_info);
-static int ice_phy_conf_link(struct ice_hw *hw,
-					u16 force_speed,
-					bool link_up);
 static int ice_link_update(struct rte_eth_dev *dev,
 			   int wait_to_complete);
 static int ice_dev_set_link_up(struct rte_eth_dev *dev);
 static int ice_dev_set_link_down(struct rte_eth_dev *dev);
-static int ice_dev_led_on(struct rte_eth_dev *dev);
-static int ice_dev_led_off(struct rte_eth_dev *dev);
 
 static int ice_mtu_set(struct rte_eth_dev *dev, uint16_t mtu);
 static int ice_vlan_offload_set(struct rte_eth_dev *dev, int mask);
@@ -145,16 +120,9 @@ static int ice_fw_version_get(struct rte_eth_dev *dev, char *fw_version,
 			      size_t fw_size);
 static int ice_vlan_pvid_set(struct rte_eth_dev *dev,
 			     uint16_t pvid, int on);
-static int ice_vlan_tpid_set(struct rte_eth_dev *dev,
-		   enum rte_vlan_type vlan_type,
-		   uint16_t tpid);
 static int ice_get_eeprom_length(struct rte_eth_dev *dev);
 static int ice_get_eeprom(struct rte_eth_dev *dev,
 			  struct rte_dev_eeprom_info *eeprom);
-static int ice_get_module_info(struct rte_eth_dev *dev,
-			       struct rte_eth_dev_module_info *modinfo);
-static int ice_get_module_eeprom(struct rte_eth_dev *dev,
-				 struct rte_dev_eeprom_info *info);
 static int ice_stats_get(struct rte_eth_dev *dev,
 			 struct rte_eth_stats *stats);
 static int ice_stats_reset(struct rte_eth_dev *dev);
@@ -163,31 +131,14 @@ static int ice_xstats_get(struct rte_eth_dev *dev,
 static int ice_xstats_get_names(struct rte_eth_dev *dev,
 				struct rte_eth_xstat_name *xstats_names,
 				unsigned int limit);
-static int ice_dev_flow_ops_get(struct rte_eth_dev *dev,
-				const struct rte_flow_ops **ops);
+static int ice_dev_filter_ctrl(struct rte_eth_dev *dev,
+			enum rte_filter_type filter_type,
+			enum rte_filter_op filter_op,
+			void *arg);
 static int ice_dev_udp_tunnel_port_add(struct rte_eth_dev *dev,
 			struct rte_eth_udp_tunnel *udp_tunnel);
 static int ice_dev_udp_tunnel_port_del(struct rte_eth_dev *dev,
 			struct rte_eth_udp_tunnel *udp_tunnel);
-static int ice_timesync_enable(struct rte_eth_dev *dev);
-static int ice_timesync_read_rx_timestamp(struct rte_eth_dev *dev,
-					  struct timespec *timestamp,
-					  uint32_t flags);
-static int ice_timesync_read_tx_timestamp(struct rte_eth_dev *dev,
-					  struct timespec *timestamp);
-static int ice_timesync_adjust_time(struct rte_eth_dev *dev, int64_t delta);
-static int ice_timesync_adjust_freq(struct rte_eth_dev *dev, int64_t ppm);
-static int ice_timesync_read_time(struct rte_eth_dev *dev,
-				  struct timespec *timestamp);
-static int ice_timesync_write_time(struct rte_eth_dev *dev,
-				   const struct timespec *timestamp);
-static int ice_timesync_disable(struct rte_eth_dev *dev);
-static int ice_fec_get_capability(struct rte_eth_dev *dev, struct rte_eth_fec_capa *speed_fec_capa,
-			   unsigned int num);
-static int ice_fec_get(struct rte_eth_dev *dev, uint32_t *fec_capa);
-static int ice_fec_set(struct rte_eth_dev *dev, uint32_t fec_capa);
-static const uint32_t *ice_buffer_split_supported_hdr_ptypes_get(struct rte_eth_dev *dev,
-						size_t *no_of_elements);
 
 static const struct rte_pci_id pci_id_ice_map[] = {
 	{ RTE_PCI_DEVICE(ICE_INTEL_VENDOR_ID, ICE_DEV_ID_E823L_BACKPLANE) },
@@ -201,12 +152,6 @@ static const struct rte_pci_id pci_id_ice_map[] = {
 	{ RTE_PCI_DEVICE(ICE_INTEL_VENDOR_ID, ICE_DEV_ID_E810_XXV_BACKPLANE) },
 	{ RTE_PCI_DEVICE(ICE_INTEL_VENDOR_ID, ICE_DEV_ID_E810_XXV_QSFP) },
 	{ RTE_PCI_DEVICE(ICE_INTEL_VENDOR_ID, ICE_DEV_ID_E810_XXV_SFP) },
-	{ RTE_PCI_DEVICE(ICE_INTEL_VENDOR_ID, ICE_DEV_ID_E823C_BACKPLANE) },
-	{ RTE_PCI_DEVICE(ICE_INTEL_VENDOR_ID, ICE_DEV_ID_E823C_QSFP) },
-	{ RTE_PCI_DEVICE(ICE_INTEL_VENDOR_ID, ICE_DEV_ID_E823C_SFP) },
-	{ RTE_PCI_DEVICE(ICE_INTEL_VENDOR_ID, ICE_DEV_ID_E823C_10G_BASE_T) },
-	{ RTE_PCI_DEVICE(ICE_INTEL_VENDOR_ID, ICE_DEV_ID_E823C_SGMII) },
-	{ RTE_PCI_DEVICE(ICE_INTEL_VENDOR_ID, ICE_DEV_ID_E822_SI_DFLT) },
 	{ RTE_PCI_DEVICE(ICE_INTEL_VENDOR_ID, ICE_DEV_ID_E822C_BACKPLANE) },
 	{ RTE_PCI_DEVICE(ICE_INTEL_VENDOR_ID, ICE_DEV_ID_E822C_QSFP) },
 	{ RTE_PCI_DEVICE(ICE_INTEL_VENDOR_ID, ICE_DEV_ID_E822C_SFP) },
@@ -216,35 +161,8 @@ static const struct rte_pci_id pci_id_ice_map[] = {
 	{ RTE_PCI_DEVICE(ICE_INTEL_VENDOR_ID, ICE_DEV_ID_E822L_SFP) },
 	{ RTE_PCI_DEVICE(ICE_INTEL_VENDOR_ID, ICE_DEV_ID_E822L_10G_BASE_T) },
 	{ RTE_PCI_DEVICE(ICE_INTEL_VENDOR_ID, ICE_DEV_ID_E822L_SGMII) },
-	{ RTE_PCI_DEVICE(ICE_INTEL_VENDOR_ID, ICE_DEV_ID_E824S) },
-	{ RTE_PCI_DEVICE(ICE_INTEL_VENDOR_ID, ICE_DEV_ID_E825C_BACKPLANE) },
-	{ RTE_PCI_DEVICE(ICE_INTEL_VENDOR_ID, ICE_DEV_ID_E825C_QSFP) },
-	{ RTE_PCI_DEVICE(ICE_INTEL_VENDOR_ID, ICE_DEV_ID_E825C_SFP) },
-	{ RTE_PCI_DEVICE(ICE_INTEL_VENDOR_ID, ICE_DEV_ID_C825X) },
-	{ RTE_PCI_DEVICE(ICE_INTEL_VENDOR_ID, ICE_DEV_ID_E825C_SGMII) },
-	{ RTE_PCI_DEVICE(ICE_INTEL_VENDOR_ID, ICE_DEV_ID_E830_BACKPLANE) },
-	{ RTE_PCI_DEVICE(ICE_INTEL_VENDOR_ID, ICE_DEV_ID_E830_QSFP56) },
-	{ RTE_PCI_DEVICE(ICE_INTEL_VENDOR_ID, ICE_DEV_ID_E830_SFP) },
-	{ RTE_PCI_DEVICE(ICE_INTEL_VENDOR_ID, ICE_DEV_ID_E830C_BACKPLANE) },
-	{ RTE_PCI_DEVICE(ICE_INTEL_VENDOR_ID, ICE_DEV_ID_E830_L_BACKPLANE) },
-	{ RTE_PCI_DEVICE(ICE_INTEL_VENDOR_ID, ICE_DEV_ID_E830C_QSFP) },
-	{ RTE_PCI_DEVICE(ICE_INTEL_VENDOR_ID, ICE_DEV_ID_E830_L_QSFP) },
-	{ RTE_PCI_DEVICE(ICE_INTEL_VENDOR_ID, ICE_DEV_ID_E830C_SFP) },
-	{ RTE_PCI_DEVICE(ICE_INTEL_VENDOR_ID, ICE_DEV_ID_E830_L_SFP) },
 	{ .vendor_id = 0, /* sentinel */ },
 };
-
-static int
-ice_tm_ops_get(struct rte_eth_dev *dev __rte_unused,
-		void *arg)
-{
-	if (!arg)
-		return -EINVAL;
-
-	*(const void **)arg = &ice_tm_ops;
-
-	return 0;
-}
 
 static const struct eth_dev_ops ice_eth_dev_ops = {
 	.dev_configure                = ice_dev_configure,
@@ -254,16 +172,14 @@ static const struct eth_dev_ops ice_eth_dev_ops = {
 	.dev_reset                    = ice_dev_reset,
 	.dev_set_link_up              = ice_dev_set_link_up,
 	.dev_set_link_down            = ice_dev_set_link_down,
-	.dev_led_on                   = ice_dev_led_on,
-	.dev_led_off                  = ice_dev_led_off,
 	.rx_queue_start               = ice_rx_queue_start,
 	.rx_queue_stop                = ice_rx_queue_stop,
 	.tx_queue_start               = ice_tx_queue_start,
 	.tx_queue_stop                = ice_tx_queue_stop,
 	.rx_queue_setup               = ice_rx_queue_setup,
-	.rx_queue_release             = ice_dev_rx_queue_release,
+	.rx_queue_release             = ice_rx_queue_release,
 	.tx_queue_setup               = ice_tx_queue_setup,
-	.tx_queue_release             = ice_dev_tx_queue_release,
+	.tx_queue_release             = ice_tx_queue_release,
 	.dev_infos_get                = ice_dev_info_get,
 	.dev_supported_ptypes_get     = ice_dev_supported_ptypes_get,
 	.link_update                  = ice_link_update,
@@ -285,38 +201,21 @@ static const struct eth_dev_ops ice_eth_dev_ops = {
 	.rx_queue_intr_disable        = ice_rx_queue_intr_disable,
 	.fw_version_get               = ice_fw_version_get,
 	.vlan_pvid_set                = ice_vlan_pvid_set,
-	.vlan_tpid_set                = ice_vlan_tpid_set,
 	.rxq_info_get                 = ice_rxq_info_get,
 	.txq_info_get                 = ice_txq_info_get,
 	.rx_burst_mode_get            = ice_rx_burst_mode_get,
 	.tx_burst_mode_get            = ice_tx_burst_mode_get,
 	.get_eeprom_length            = ice_get_eeprom_length,
 	.get_eeprom                   = ice_get_eeprom,
-	.get_module_info              = ice_get_module_info,
-	.get_module_eeprom            = ice_get_module_eeprom,
 	.stats_get                    = ice_stats_get,
 	.stats_reset                  = ice_stats_reset,
 	.xstats_get                   = ice_xstats_get,
 	.xstats_get_names             = ice_xstats_get_names,
 	.xstats_reset                 = ice_stats_reset,
-	.flow_ops_get                 = ice_dev_flow_ops_get,
+	.filter_ctrl                  = ice_dev_filter_ctrl,
 	.udp_tunnel_port_add          = ice_dev_udp_tunnel_port_add,
 	.udp_tunnel_port_del          = ice_dev_udp_tunnel_port_del,
 	.tx_done_cleanup              = ice_tx_done_cleanup,
-	.get_monitor_addr             = ice_get_monitor_addr,
-	.timesync_enable              = ice_timesync_enable,
-	.timesync_read_rx_timestamp   = ice_timesync_read_rx_timestamp,
-	.timesync_read_tx_timestamp   = ice_timesync_read_tx_timestamp,
-	.timesync_adjust_time         = ice_timesync_adjust_time,
-	.timesync_adjust_freq         = ice_timesync_adjust_freq,
-	.timesync_read_time           = ice_timesync_read_time,
-	.timesync_write_time          = ice_timesync_write_time,
-	.timesync_disable             = ice_timesync_disable,
-	.tm_ops_get                   = ice_tm_ops_get,
-	.fec_get_capability           = ice_fec_get_capability,
-	.fec_get                      = ice_fec_get,
-	.fec_set                      = ice_fec_set,
-	.buffer_split_supported_hdr_ptypes_get = ice_buffer_split_supported_hdr_ptypes_get,
 };
 
 /* store statistics names and its offset in stats structure */
@@ -340,12 +239,6 @@ static const struct ice_xstats_name_off ice_stats_strings[] = {
 
 #define ICE_NB_ETH_XSTATS (sizeof(ice_stats_strings) / \
 		sizeof(ice_stats_strings[0]))
-
-static const struct ice_xstats_name_off ice_mbuf_strings[] = {
-	{"tx_mbuf_error_packets", offsetof(struct ice_mbuf_stats, tx_pkt_errors)},
-};
-
-#define ICE_NB_MBUF_XSTATS (sizeof(ice_mbuf_strings) / sizeof(ice_mbuf_strings[0]))
 
 static const struct ice_xstats_name_off ice_hw_port_strings[] = {
 	{"tx_link_down_dropped", offsetof(struct ice_hw_port_stats,
@@ -418,13 +311,6 @@ ice_init_controlq_parameter(struct ice_hw *hw)
 	hw->mailboxq.num_sq_entries = ICE_MAILBOXQ_LEN;
 	hw->mailboxq.rq_buf_size = ICE_MAILBOXQ_BUF_SZ;
 	hw->mailboxq.sq_buf_size = ICE_MAILBOXQ_BUF_SZ;
-
-	/* fields for sideband queue */
-	hw->sbq.num_rq_entries = ICE_SBQ_LEN;
-	hw->sbq.num_sq_entries = ICE_SBQ_LEN;
-	hw->sbq.rq_buf_size = ICE_SBQ_MAX_BUF_LEN;
-	hw->sbq.sq_buf_size = ICE_SBQ_MAX_BUF_LEN;
-
 }
 
 static int
@@ -655,57 +541,6 @@ handle_proto_xtr_arg(__rte_unused const char *key, const char *value,
 	return 0;
 }
 
-static int
-handle_field_offs_arg(__rte_unused const char *key, const char *value,
-				void *offs_args)
-{
-	uint8_t *offset = offs_args;
-
-	if (value == NULL || offs_args == NULL)
-		return -EINVAL;
-
-	if (!isdigit(*value))
-		return -1;
-
-	*offset = atoi(value);
-
-	return 0;
-}
-
-static int
-handle_field_name_arg(__rte_unused const char *key, const char *value,
-				void *name_args)
-{
-	char *name = name_args;
-	int ret;
-
-	if (name == NULL || name_args == NULL)
-		return -EINVAL;
-	if (isdigit(*value))
-		return -1;
-
-	ret = strlcpy(name, value, RTE_MBUF_DYN_NAMESIZE);
-	if (ret < 0 || ret >= RTE_MBUF_DYN_NAMESIZE) {
-		PMD_DRV_LOG(ERR,
-			    "The protocol extraction field name too long : '%s'",
-			    name);
-		return -1;
-	}
-	return 0;
-}
-
-static int
-handle_ddp_filename_arg(__rte_unused const char *key, const char *value, void *name_args)
-{
-	const char **filename = name_args;
-	if (strlen(value) >= ICE_MAX_PKG_FILENAME_SIZE) {
-		PMD_DRV_LOG(ERR, "The DDP package filename is too long : '%s'", value);
-		return -1;
-	}
-	*filename = strdup(value);
-	return 0;
-}
-
 static void
 ice_check_proto_xtr_support(struct ice_hw *hw)
 {
@@ -876,14 +711,16 @@ ice_res_pool_destroy(struct ice_res_pool_info *pool)
 	if (!pool)
 		return;
 
-	for (entry = LIST_FIRST(&pool->alloc_list); entry; entry = next_entry) {
-		next_entry = LIST_NEXT(entry, next);
+	for (entry = LIST_FIRST(&pool->alloc_list);
+	     entry && (next_entry = LIST_NEXT(entry, next), 1);
+	     entry = next_entry) {
 		LIST_REMOVE(entry, next);
 		rte_free(entry);
 	}
 
-	for (entry = LIST_FIRST(&pool->free_list); entry; entry = next_entry) {
-		next_entry = LIST_NEXT(entry, next);
+	for (entry = LIST_FIRST(&pool->free_list);
+	     entry && (next_entry = LIST_NEXT(entry, next), 1);
+	     entry = next_entry) {
 		LIST_REMOVE(entry, next);
 		rte_free(entry);
 	}
@@ -908,12 +745,12 @@ ice_vsi_config_default_rss(struct ice_aqc_vsi_props *info)
 	info->q_opt_tc = ICE_AQ_VSI_Q_OPT_TC_OVR_M;
 }
 
-static int
-ice_vsi_config_tc_queue_mapping(struct ice_hw *hw, struct ice_vsi *vsi,
+static enum ice_status
+ice_vsi_config_tc_queue_mapping(struct ice_vsi *vsi,
 				struct ice_aqc_vsi_props *info,
 				uint8_t enabled_tcmap)
 {
-	uint16_t fls, qp_idx;
+	uint16_t bsf, qp_idx;
 
 	/* default tc 0 now. Multi-TC supporting need to be done later.
 	 * Configure TC and queue mapping parameters, for enabled TC,
@@ -924,47 +761,16 @@ ice_vsi_config_tc_queue_mapping(struct ice_hw *hw, struct ice_vsi *vsi,
 		return -ENOTSUP;
 	}
 
-	/* vector 0 is reserved and 1 vector for ctrl vsi */
-	if (vsi->adapter->hw.func_caps.common_cap.num_msix_vectors < 2) {
-		vsi->nb_qps = 0;
-	} else {
-		vsi->nb_qps = RTE_MIN(vsi->nb_qps, ICE_MAX_Q_PER_TC);
-		vsi->nb_qps = RTE_MIN(vsi->nb_qps,
-			(uint16_t)vsi->adapter->hw.func_caps.common_cap.num_msix_vectors - 2);
-
-		/* cap max QPs to what the HW reports as num-children for each layer.
-		 * Multiply num_children for each layer from the entry_point layer to
-		 * the qgroup, or second-last layer.
-		 * Avoid any potential overflow by using uint32_t type and breaking loop
-		 * once we have a number greater than the already configured max.
-		 */
-		uint32_t max_sched_vsi_nodes = 1;
-		for (uint8_t i = hw->sw_entry_point_layer; i < hw->num_tx_sched_layers - 1; i++) {
-			max_sched_vsi_nodes *= hw->max_children[i];
-			if (max_sched_vsi_nodes >= vsi->nb_qps)
-				break;
-		}
-		vsi->nb_qps = RTE_MIN(vsi->nb_qps, max_sched_vsi_nodes);
-	}
-
-	/* nb_qps(hex)  -> fls */
-	/* 0000		-> 0 */
-	/* 0001		-> 0 */
-	/* 0002		-> 1 */
-	/* 0003 ~ 0004	-> 2 */
-	/* 0005 ~ 0008	-> 3 */
-	/* 0009 ~ 0010	-> 4 */
-	/* 0011 ~ 0020	-> 5 */
-	/* 0021 ~ 0040	-> 6 */
-	/* 0041 ~ 0080	-> 7 */
-	/* 0081 ~ 0100	-> 8 */
-	fls = (vsi->nb_qps == 0) ? 0 : rte_fls_u32(vsi->nb_qps - 1);
+	vsi->nb_qps = RTE_MIN(vsi->nb_qps, ICE_MAX_Q_PER_TC);
+	bsf = rte_bsf32(vsi->nb_qps);
+	/* Adjust the queue number to actual queues that can be applied */
+	vsi->nb_qps = 0x1 << bsf;
 
 	qp_idx = 0;
 	/* Set tc and queue mapping with VSI */
 	info->tc_mapping[0] = rte_cpu_to_le_16((qp_idx <<
 						ICE_AQ_VSI_TC_Q_OFFSET_S) |
-					       (fls << ICE_AQ_VSI_TC_Q_NUM_S));
+					       (bsf << ICE_AQ_VSI_TC_Q_NUM_S));
 
 	/* Associate queue number with VSI */
 	info->mapping_flags |= rte_cpu_to_le_16(ICE_AQ_VSI_Q_MAP_CONTIG);
@@ -987,7 +793,6 @@ static int
 ice_init_mac_address(struct rte_eth_dev *dev)
 {
 	struct ice_hw *hw = ICE_DEV_PRIVATE_TO_HW(dev->data->dev_private);
-	struct ice_adapter *ad = (struct ice_adapter *)hw->back;
 
 	if (!rte_is_unicast_ether_addr
 		((struct rte_ether_addr *)hw->port_info[0].mac.lan_addr)) {
@@ -1000,16 +805,16 @@ ice_init_mac_address(struct rte_eth_dev *dev)
 		(struct rte_ether_addr *)hw->port_info[0].mac.perm_addr);
 
 	dev->data->mac_addrs =
-		rte_zmalloc(NULL, sizeof(struct rte_ether_addr) * ICE_NUM_MACADDR_MAX, 0);
+		rte_zmalloc(NULL, sizeof(struct rte_ether_addr), 0);
 	if (!dev->data->mac_addrs) {
 		PMD_INIT_LOG(ERR,
 			     "Failed to allocate memory to store mac address");
 		return -ENOMEM;
 	}
 	/* store it to dev data */
-	if (ad->devargs.default_mac_disable != 1)
-		rte_ether_addr_copy((struct rte_ether_addr *)hw->port_info[0].mac.perm_addr,
-			&dev->data->mac_addrs[0]);
+	rte_ether_addr_copy(
+		(struct rte_ether_addr *)hw->port_info[0].mac.perm_addr,
+		&dev->data->mac_addrs[0]);
 	return 0;
 }
 
@@ -1034,14 +839,8 @@ ice_add_mac_filter(struct ice_vsi *vsi, struct rte_ether_addr *mac_addr)
 	struct ice_mac_filter *f;
 	struct LIST_HEAD_TYPE list_head;
 	struct ice_hw *hw = ICE_VSI_TO_HW(vsi);
-	struct ice_adapter *ad = (struct ice_adapter *)hw->back;
 	int ret = 0;
 
-	if (ad->devargs.default_mac_disable == 1 && rte_is_same_ether_addr(mac_addr,
-			(struct rte_ether_addr *)hw->port_info[0].mac.perm_addr)) {
-		PMD_DRV_LOG(ERR, "This Default MAC filter is disabled.");
-		return 0;
-	}
 	/* If it's added and configured, return */
 	f = ice_find_mac_filter(vsi, mac_addr);
 	if (f) {
@@ -1145,13 +944,12 @@ DONE:
 
 /* Find out specific VLAN filter */
 static struct ice_vlan_filter *
-ice_find_vlan_filter(struct ice_vsi *vsi, struct ice_vlan *vlan)
+ice_find_vlan_filter(struct ice_vsi *vsi, uint16_t vlan_id)
 {
 	struct ice_vlan_filter *f;
 
 	TAILQ_FOREACH(f, &vsi->vlan_list, next) {
-		if (vlan->tpid == f->vlan_info.vlan.tpid &&
-		    vlan->vid == f->vlan_info.vlan.vid)
+		if (vlan_id == f->vlan_info.vlan_id)
 			return f;
 	}
 
@@ -1159,7 +957,7 @@ ice_find_vlan_filter(struct ice_vsi *vsi, struct ice_vlan *vlan)
 }
 
 static int
-ice_add_vlan_filter(struct ice_vsi *vsi, struct ice_vlan *vlan)
+ice_add_vlan_filter(struct ice_vsi *vsi, uint16_t vlan_id)
 {
 	struct ice_fltr_list_entry *v_list_itr = NULL;
 	struct ice_vlan_filter *f;
@@ -1167,13 +965,13 @@ ice_add_vlan_filter(struct ice_vsi *vsi, struct ice_vlan *vlan)
 	struct ice_hw *hw;
 	int ret = 0;
 
-	if (!vsi || vlan->vid > RTE_ETHER_MAX_VLAN_ID)
+	if (!vsi || vlan_id > RTE_ETHER_MAX_VLAN_ID)
 		return -EINVAL;
 
 	hw = ICE_VSI_TO_HW(vsi);
 
 	/* If it's added and configured, return. */
-	f = ice_find_vlan_filter(vsi, vlan);
+	f = ice_find_vlan_filter(vsi, vlan_id);
 	if (f) {
 		PMD_DRV_LOG(INFO, "This VLAN filter already exists.");
 		return 0;
@@ -1190,9 +988,7 @@ ice_add_vlan_filter(struct ice_vsi *vsi, struct ice_vlan *vlan)
 		ret = -ENOMEM;
 		goto DONE;
 	}
-	v_list_itr->fltr_info.l_data.vlan.vlan_id = vlan->vid;
-	v_list_itr->fltr_info.l_data.vlan.tpid = vlan->tpid;
-	v_list_itr->fltr_info.l_data.vlan.tpid_valid = true;
+	v_list_itr->fltr_info.l_data.vlan.vlan_id = vlan_id;
 	v_list_itr->fltr_info.src_id = ICE_SRC_ID_VSI;
 	v_list_itr->fltr_info.fltr_act = ICE_FWD_TO_VSI;
 	v_list_itr->fltr_info.lkup_type = ICE_SW_LKUP_VLAN;
@@ -1216,8 +1012,7 @@ ice_add_vlan_filter(struct ice_vsi *vsi, struct ice_vlan *vlan)
 		ret = -ENOMEM;
 		goto DONE;
 	}
-	f->vlan_info.vlan.tpid = vlan->tpid;
-	f->vlan_info.vlan.vid = vlan->vid;
+	f->vlan_info.vlan_id = vlan_id;
 	TAILQ_INSERT_TAIL(&vsi->vlan_list, f, next);
 	vsi->vlan_num++;
 
@@ -1229,7 +1024,7 @@ DONE:
 }
 
 static int
-ice_remove_vlan_filter(struct ice_vsi *vsi, struct ice_vlan *vlan)
+ice_remove_vlan_filter(struct ice_vsi *vsi, uint16_t vlan_id)
 {
 	struct ice_fltr_list_entry *v_list_itr = NULL;
 	struct ice_vlan_filter *f;
@@ -1237,13 +1032,17 @@ ice_remove_vlan_filter(struct ice_vsi *vsi, struct ice_vlan *vlan)
 	struct ice_hw *hw;
 	int ret = 0;
 
-	if (!vsi || vlan->vid > RTE_ETHER_MAX_VLAN_ID)
+	/**
+	 * Vlan 0 is the generic filter for untagged packets
+	 * and can't be removed.
+	 */
+	if (!vsi || vlan_id == 0 || vlan_id > RTE_ETHER_MAX_VLAN_ID)
 		return -EINVAL;
 
 	hw = ICE_VSI_TO_HW(vsi);
 
 	/* Can't find it, return an error */
-	f = ice_find_vlan_filter(vsi, vlan);
+	f = ice_find_vlan_filter(vsi, vlan_id);
 	if (!f)
 		return -EINVAL;
 
@@ -1256,9 +1055,7 @@ ice_remove_vlan_filter(struct ice_vsi *vsi, struct ice_vlan *vlan)
 		goto DONE;
 	}
 
-	v_list_itr->fltr_info.l_data.vlan.vlan_id = vlan->vid;
-	v_list_itr->fltr_info.l_data.vlan.tpid = vlan->tpid;
-	v_list_itr->fltr_info.l_data.vlan.tpid_valid = true;
+	v_list_itr->fltr_info.l_data.vlan.vlan_id = vlan_id;
 	v_list_itr->fltr_info.src_id = ICE_SRC_ID_VSI;
 	v_list_itr->fltr_info.fltr_act = ICE_FWD_TO_VSI;
 	v_list_itr->fltr_info.lkup_type = ICE_SW_LKUP_VLAN;
@@ -1291,13 +1088,12 @@ ice_remove_all_mac_vlan_filters(struct ice_vsi *vsi)
 {
 	struct ice_mac_filter *m_f;
 	struct ice_vlan_filter *v_f;
-	void *temp;
 	int ret = 0;
 
 	if (!vsi || !vsi->mac_num)
 		return -EINVAL;
 
-	RTE_TAILQ_FOREACH_SAFE(m_f, &vsi->mac_list, next, temp) {
+	TAILQ_FOREACH(m_f, &vsi->mac_list, next) {
 		ret = ice_remove_mac_filter(vsi, &m_f->mac_info.mac_addr);
 		if (ret != ICE_SUCCESS) {
 			ret = -EINVAL;
@@ -1308,8 +1104,8 @@ ice_remove_all_mac_vlan_filters(struct ice_vsi *vsi)
 	if (vsi->vlan_num == 0)
 		return 0;
 
-	RTE_TAILQ_FOREACH_SAFE(v_f, &vsi->vlan_list, next, temp) {
-		ret = ice_remove_vlan_filter(vsi, &v_f->vlan_info.vlan);
+	TAILQ_FOREACH(v_f, &vsi->vlan_list, next) {
+		ret = ice_remove_vlan_filter(vsi, v_f->vlan_info.vlan_id);
 		if (ret != ICE_SUCCESS) {
 			ret = -EINVAL;
 			goto DONE;
@@ -1317,6 +1113,127 @@ ice_remove_all_mac_vlan_filters(struct ice_vsi *vsi)
 	}
 
 DONE:
+	return ret;
+}
+
+static int
+ice_vsi_config_qinq_insertion(struct ice_vsi *vsi, bool on)
+{
+	struct ice_hw *hw = ICE_VSI_TO_HW(vsi);
+	struct ice_vsi_ctx ctxt;
+	uint8_t qinq_flags;
+	int ret = 0;
+
+	/* Check if it has been already on or off */
+	if (vsi->info.valid_sections &
+		rte_cpu_to_le_16(ICE_AQ_VSI_PROP_OUTER_TAG_VALID)) {
+		if (on) {
+			if ((vsi->info.outer_tag_flags &
+			     ICE_AQ_VSI_OUTER_TAG_ACCEPT_HOST) ==
+			    ICE_AQ_VSI_OUTER_TAG_ACCEPT_HOST)
+				return 0; /* already on */
+		} else {
+			if (!(vsi->info.outer_tag_flags &
+			      ICE_AQ_VSI_OUTER_TAG_ACCEPT_HOST))
+				return 0; /* already off */
+		}
+	}
+
+	if (on)
+		qinq_flags = ICE_AQ_VSI_OUTER_TAG_ACCEPT_HOST;
+	else
+		qinq_flags = 0;
+	/* clear global insertion and use per packet insertion */
+	vsi->info.outer_tag_flags &= ~(ICE_AQ_VSI_OUTER_TAG_INSERT);
+	vsi->info.outer_tag_flags &= ~(ICE_AQ_VSI_OUTER_TAG_ACCEPT_HOST);
+	vsi->info.outer_tag_flags |= qinq_flags;
+	/* use default vlan type 0x8100 */
+	vsi->info.outer_tag_flags &= ~(ICE_AQ_VSI_OUTER_TAG_TYPE_M);
+	vsi->info.outer_tag_flags |= ICE_DFLT_OUTER_TAG_TYPE <<
+				     ICE_AQ_VSI_OUTER_TAG_TYPE_S;
+	(void)rte_memcpy(&ctxt.info, &vsi->info, sizeof(vsi->info));
+	ctxt.info.valid_sections =
+			rte_cpu_to_le_16(ICE_AQ_VSI_PROP_OUTER_TAG_VALID);
+	ctxt.vsi_num = vsi->vsi_id;
+	ret = ice_update_vsi(hw, vsi->idx, &ctxt, NULL);
+	if (ret) {
+		PMD_DRV_LOG(INFO,
+			    "Update VSI failed to %s qinq stripping",
+			    on ? "enable" : "disable");
+		return -EINVAL;
+	}
+
+	vsi->info.valid_sections |=
+		rte_cpu_to_le_16(ICE_AQ_VSI_PROP_OUTER_TAG_VALID);
+
+	return ret;
+}
+
+static int
+ice_vsi_config_qinq_stripping(struct ice_vsi *vsi, bool on)
+{
+	struct ice_hw *hw = ICE_VSI_TO_HW(vsi);
+	struct ice_vsi_ctx ctxt;
+	uint8_t qinq_flags;
+	int ret = 0;
+
+	/* Check if it has been already on or off */
+	if (vsi->info.valid_sections &
+		rte_cpu_to_le_16(ICE_AQ_VSI_PROP_OUTER_TAG_VALID)) {
+		if (on) {
+			if ((vsi->info.outer_tag_flags &
+			     ICE_AQ_VSI_OUTER_TAG_MODE_M) ==
+			    ICE_AQ_VSI_OUTER_TAG_COPY)
+				return 0; /* already on */
+		} else {
+			if ((vsi->info.outer_tag_flags &
+			     ICE_AQ_VSI_OUTER_TAG_MODE_M) ==
+			    ICE_AQ_VSI_OUTER_TAG_NOTHING)
+				return 0; /* already off */
+		}
+	}
+
+	if (on)
+		qinq_flags = ICE_AQ_VSI_OUTER_TAG_COPY;
+	else
+		qinq_flags = ICE_AQ_VSI_OUTER_TAG_NOTHING;
+	vsi->info.outer_tag_flags &= ~(ICE_AQ_VSI_OUTER_TAG_MODE_M);
+	vsi->info.outer_tag_flags |= qinq_flags;
+	/* use default vlan type 0x8100 */
+	vsi->info.outer_tag_flags &= ~(ICE_AQ_VSI_OUTER_TAG_TYPE_M);
+	vsi->info.outer_tag_flags |= ICE_DFLT_OUTER_TAG_TYPE <<
+				     ICE_AQ_VSI_OUTER_TAG_TYPE_S;
+	(void)rte_memcpy(&ctxt.info, &vsi->info, sizeof(vsi->info));
+	ctxt.info.valid_sections =
+			rte_cpu_to_le_16(ICE_AQ_VSI_PROP_OUTER_TAG_VALID);
+	ctxt.vsi_num = vsi->vsi_id;
+	ret = ice_update_vsi(hw, vsi->idx, &ctxt, NULL);
+	if (ret) {
+		PMD_DRV_LOG(INFO,
+			    "Update VSI failed to %s qinq stripping",
+			    on ? "enable" : "disable");
+		return -EINVAL;
+	}
+
+	vsi->info.valid_sections |=
+		rte_cpu_to_le_16(ICE_AQ_VSI_PROP_OUTER_TAG_VALID);
+
+	return ret;
+}
+
+static int
+ice_vsi_config_double_vlan(struct ice_vsi *vsi, int on)
+{
+	int ret;
+
+	ret = ice_vsi_config_qinq_stripping(vsi, on);
+	if (ret)
+		PMD_DRV_LOG(ERR, "Fail to set qinq stripping - %d", ret);
+
+	ret = ice_vsi_config_qinq_insertion(vsi, on);
+	if (ret)
+		PMD_DRV_LOG(ERR, "Fail to set qinq insertion - %d", ret);
+
 	return ret;
 }
 
@@ -1419,7 +1336,7 @@ ice_handle_aq_msg(struct rte_eth_dev *dev)
  * @param handle
  *  Pointer to interrupt handle.
  * @param param
- *  The address of parameter (struct rte_eth_dev *) registered before.
+ *  The address of parameter (struct rte_eth_dev *) regsitered before.
  *
  * @return
  *  void
@@ -1498,20 +1415,6 @@ ice_interrupt_handler(void *param)
 				    "%d by TCLAN on TX queue %d PF# %d",
 				    event, queue, pf_num);
 		}
-
-		reg = ICE_READ_REG(hw, GL_MDET_TX_TDPU);
-		if (reg & GL_MDET_TX_TDPU_VALID_M) {
-			pf_num = (reg & GL_MDET_TX_TDPU_PF_NUM_M) >>
-				 GL_MDET_TX_TDPU_PF_NUM_S;
-			event = (reg & GL_MDET_TX_TDPU_MAL_TYPE_M) >>
-				GL_MDET_TX_TDPU_MAL_TYPE_S;
-			queue = (reg & GL_MDET_TX_TDPU_QNUM_M) >>
-				GL_MDET_TX_TDPU_QNUM_S;
-
-			PMD_DRV_LOG(WARNING, "Malicious Driver Detection event "
-				    "%d by TDPU on TX queue %d PF# %d",
-				    event, queue, pf_num);
-		}
 	}
 done:
 	/* Enable interrupt */
@@ -1528,7 +1431,7 @@ ice_init_proto_xtr(struct rte_eth_dev *dev)
 	struct ice_hw *hw = ICE_PF_TO_HW(pf);
 	const struct proto_xtr_ol_flag *ol_flag;
 	bool proto_xtr_enable = false;
-	int offset, field_offs;
+	int offset;
 	uint16_t i;
 
 	pf->proto_xtr = rte_zmalloc(NULL, pf->lan_nb_qps, 0);
@@ -1550,34 +1453,26 @@ ice_init_proto_xtr(struct rte_eth_dev *dev)
 		}
 	}
 
-	if (likely(!proto_xtr_enable)) {
-		ad->devargs.xtr_field_offs = -1;
+	if (likely(!proto_xtr_enable))
 		return;
-	}
 
 	ice_check_proto_xtr_support(hw);
 
-	/*check mbuf dynfield*/
-	field_offs = rte_mbuf_dynfield_lookup(ad->devargs.xtr_field_name, NULL);
-	if (ad->devargs.xtr_field_offs == field_offs) {
-		PMD_DRV_LOG(DEBUG,
-			"Protocol extraction metadata offset in mbuf is : %d",
-			ad->devargs.xtr_field_offs);
-	} else {
-		PMD_DRV_LOG(ERR, "Invalid field offset or name, no match dynfield, [%d],[%s]",
-			ad->devargs.xtr_field_offs, ad->devargs.xtr_field_name);
-		ad->devargs.xtr_field_offs = -1;
+	offset = rte_mbuf_dynfield_register(&ice_proto_xtr_metadata_param);
+	if (unlikely(offset == -1)) {
+		PMD_DRV_LOG(ERR,
+			    "Protocol extraction metadata is disabled in mbuf with error %d",
+			    -rte_errno);
 		return;
 	}
 
 	PMD_DRV_LOG(DEBUG,
 		    "Protocol extraction metadata offset in mbuf is : %d",
-		    ad->devargs.xtr_field_offs);
+		    offset);
+	rte_net_ice_dynfield_proto_xtr_metadata_offs = offset;
 
 	for (i = 0; i < RTE_DIM(ice_proto_xtr_ol_flag_params); i++) {
 		ol_flag = &ice_proto_xtr_ol_flag_params[i];
-
-		ad->devargs.xtr_flag_offs[i] = 0xff;
 
 		if (!ol_flag->required)
 			continue;
@@ -1586,7 +1481,7 @@ ice_init_proto_xtr(struct rte_eth_dev *dev)
 			PMD_DRV_LOG(ERR,
 				    "Protocol extraction type %u is not supported in hardware",
 				    i);
-			ad->devargs.xtr_field_offs = -1;
+			rte_net_ice_dynfield_proto_xtr_metadata_offs = -1;
 			break;
 		}
 
@@ -1596,15 +1491,14 @@ ice_init_proto_xtr(struct rte_eth_dev *dev)
 				    "Protocol extraction offload '%s' failed to register with error %d",
 				    ol_flag->param.name, -rte_errno);
 
-			ad->devargs.xtr_field_offs = -1;
+			rte_net_ice_dynfield_proto_xtr_metadata_offs = -1;
 			break;
 		}
 
 		PMD_DRV_LOG(DEBUG,
 			    "Protocol extraction offload '%s' offset in mbuf is : %d",
 			    ol_flag->param.name, offset);
-
-		ad->devargs.xtr_flag_offs[i] = offset;
+		*ol_flag->ol_flag = 1ULL << offset;
 	}
 }
 
@@ -1665,14 +1559,11 @@ ice_setup_vsi(struct ice_pf *pf, enum ice_vsi_type type)
 	TAILQ_INIT(&vsi->mac_list);
 	TAILQ_INIT(&vsi->vlan_list);
 
-	/* Be sync with RTE_ETH_RSS_RETA_SIZE_x maximum value definition */
+	/* Be sync with ETH_RSS_RETA_SIZE_x maximum value definition */
 	pf->hash_lut_size = hw->func_caps.common_cap.rss_table_size >
-			RTE_ETH_RSS_RETA_SIZE_512 ? RTE_ETH_RSS_RETA_SIZE_512 :
+			ETH_RSS_RETA_SIZE_512 ? ETH_RSS_RETA_SIZE_512 :
 			hw->func_caps.common_cap.rss_table_size;
 	pf->flags |= ICE_FLAG_RSS_AQ_CAPABLE;
-
-	/* Defines the type of outer tag expected */
-	pf->outer_ethertype = RTE_ETHER_TYPE_VLAN;
 
 	memset(&vsi_ctx, 0, sizeof(vsi_ctx));
 	switch (type) {
@@ -1686,29 +1577,12 @@ ice_setup_vsi(struct ice_pf *pf, enum ice_vsi_type type)
 		 * by ice_init_hw
 		 */
 		vsi_ctx.info.sw_id = hw->port_info->sw_id;
-		vsi_ctx.info.sw_flags = ICE_AQ_VSI_SW_FLAG_LOCAL_LB;
-		vsi_ctx.info.sw_flags |= ICE_AQ_VSI_SW_FLAG_SRC_PRUNE;
-		cfg = ICE_AQ_VSI_PROP_SW_VALID;
-		vsi_ctx.info.valid_sections |= rte_cpu_to_le_16(cfg);
 		vsi_ctx.info.sw_flags2 = ICE_AQ_VSI_SW_FLAG_LAN_ENA;
 		/* Allow all untagged or tagged packets */
-		vsi_ctx.info.inner_vlan_flags = ICE_AQ_VSI_INNER_VLAN_TX_MODE_ALL;
-		vsi_ctx.info.inner_vlan_flags |= ICE_AQ_VSI_INNER_VLAN_EMODE_NOTHING;
+		vsi_ctx.info.vlan_flags = ICE_AQ_VSI_VLAN_MODE_ALL;
+		vsi_ctx.info.vlan_flags |= ICE_AQ_VSI_VLAN_EMOD_NOTHING;
 		vsi_ctx.info.q_opt_rss = ICE_AQ_VSI_Q_OPT_RSS_LUT_PF |
 					 ICE_AQ_VSI_Q_OPT_RSS_TPLZ;
-		if (ice_is_dvm_ena(hw)) {
-			vsi_ctx.info.outer_vlan_flags =
-				(ICE_AQ_VSI_OUTER_VLAN_TX_MODE_ALL <<
-				 ICE_AQ_VSI_OUTER_VLAN_TX_MODE_S) &
-				ICE_AQ_VSI_OUTER_VLAN_TX_MODE_M;
-			vsi_ctx.info.outer_vlan_flags |=
-				(ICE_AQ_VSI_OUTER_TAG_VLAN_8100 <<
-				 ICE_AQ_VSI_OUTER_TAG_TYPE_S) &
-				ICE_AQ_VSI_OUTER_TAG_TYPE_M;
-			vsi_ctx.info.outer_vlan_flags |=
-				(ICE_AQ_VSI_OUTER_VLAN_EMODE_NOTHING <<
-				ICE_AQ_VSI_OUTER_VLAN_EMODE_S);
-		}
 
 		/* FDIR */
 		cfg = ICE_AQ_VSI_PROP_SECURITY_VALID |
@@ -1722,7 +1596,7 @@ ice_setup_vsi(struct ice_pf *pf, enum ice_vsi_type type)
 			rte_cpu_to_le_16(hw->func_caps.fd_fltr_best_effort);
 
 		/* Enable VLAN/UP trip */
-		ret = ice_vsi_config_tc_queue_mapping(hw, vsi,
+		ret = ice_vsi_config_tc_queue_mapping(vsi,
 						      &vsi_ctx.info,
 						      ICE_DEFAULT_TCMAP);
 		if (ret) {
@@ -1746,7 +1620,7 @@ ice_setup_vsi(struct ice_pf *pf, enum ice_vsi_type type)
 		vsi_ctx.info.fd_options = rte_cpu_to_le_16(cfg);
 		vsi_ctx.info.sw_id = hw->port_info->sw_id;
 		vsi_ctx.info.sw_flags2 = ICE_AQ_VSI_SW_FLAG_LAN_ENA;
-		ret = ice_vsi_config_tc_queue_mapping(hw, vsi,
+		ret = ice_vsi_config_tc_queue_mapping(vsi,
 						      &vsi_ctx.info,
 						      ICE_DEFAULT_TCMAP);
 		if (ret) {
@@ -1815,7 +1689,7 @@ ice_setup_vsi(struct ice_pf *pf, enum ice_vsi_type type)
 	}
 
 	/* At the beginning, only TC0. */
-	/* What we need here is the maximum number of the TX queues.
+	/* What we need here is the maximam number of the TX queues.
 	 * Currently vsi->nb_qps means it.
 	 * Correct it if any change.
 	 */
@@ -1842,7 +1716,7 @@ ice_send_driver_ver(struct ice_hw *hw)
 	dv.minor_ver = 0;
 	dv.build_ver = 0;
 	dv.subbuild_ver = 0;
-	strlcpy((char *)dv.driver_string, "dpdk", sizeof(dv.driver_string));
+	strncpy((char *)dv.driver_string, "dpdk", sizeof(dv.driver_string));
 
 	return ice_aq_send_driver_ver(hw, &dv, NULL);
 }
@@ -1850,7 +1724,6 @@ ice_send_driver_ver(struct ice_hw *hw)
 static int
 ice_pf_setup(struct ice_pf *pf)
 {
-	struct ice_adapter *ad = ICE_PF_TO_ADAPTER(pf);
 	struct ice_hw *hw = ICE_PF_TO_HW(pf);
 	struct ice_vsi *vsi;
 	uint16_t unused;
@@ -1875,35 +1748,54 @@ ice_pf_setup(struct ice_pf *pf)
 		return -EINVAL;
 	}
 
-	/* set the number of hidden Tx scheduler layers. If no devargs parameter to
-	 * set the number of exposed levels, the default is to expose all levels,
-	 * except the TC layer.
-	 *
-	 * If the number of exposed levels is set, we check that it's not greater
-	 * than the HW can provide (in which case we do nothing except log a warning),
-	 * and then set the hidden layers to be the total number of levels minus the
-	 * requested visible number.
-	 */
-	pf->tm_conf.hidden_layers = hw->port_info->has_tc;
-	if (ad->devargs.tm_exposed_levels != 0) {
-		const uint8_t avail_layers = hw->num_tx_sched_layers - hw->port_info->has_tc;
-		const uint8_t req_layers = ad->devargs.tm_exposed_levels;
-		if (req_layers > avail_layers) {
-			PMD_INIT_LOG(WARNING, "The number of TM scheduler exposed levels exceeds the number of supported levels (%u)",
-					avail_layers);
-			PMD_INIT_LOG(WARNING, "Setting scheduler layers to %u", avail_layers);
-		} else {
-			pf->tm_conf.hidden_layers = hw->num_tx_sched_layers - req_layers;
-		}
-	}
-
 	pf->main_vsi = vsi;
-	rte_spinlock_init(&pf->link_lock);
 
 	return 0;
 }
 
-static enum ice_pkg_type
+/*
+ * Extract device serial number from PCIe Configuration Space and
+ * determine the pkg file path according to the DSN.
+ */
+static int
+ice_pkg_file_search_path(struct rte_pci_device *pci_dev, char *pkg_file)
+{
+	off_t pos;
+	char opt_ddp_filename[ICE_MAX_PKG_FILENAME_SIZE];
+	uint32_t dsn_low, dsn_high;
+	memset(opt_ddp_filename, 0, ICE_MAX_PKG_FILENAME_SIZE);
+
+	pos = rte_pci_find_ext_capability(pci_dev, RTE_PCI_EXT_CAP_ID_DSN);
+
+	if (pos) {
+		rte_pci_read_config(pci_dev, &dsn_low, 4, pos + 4);
+		rte_pci_read_config(pci_dev, &dsn_high, 4, pos + 8);
+		snprintf(opt_ddp_filename, ICE_MAX_PKG_FILENAME_SIZE,
+			 "ice-%08x%08x.pkg", dsn_high, dsn_low);
+	} else {
+		PMD_INIT_LOG(ERR, "Failed to read device serial number\n");
+		goto fail_dsn;
+	}
+
+	strncpy(pkg_file, ICE_PKG_FILE_SEARCH_PATH_UPDATES,
+		ICE_MAX_PKG_FILENAME_SIZE);
+	if (!access(strcat(pkg_file, opt_ddp_filename), 0))
+		return 0;
+
+	strncpy(pkg_file, ICE_PKG_FILE_SEARCH_PATH_DEFAULT,
+		ICE_MAX_PKG_FILENAME_SIZE);
+	if (!access(strcat(pkg_file, opt_ddp_filename), 0))
+		return 0;
+
+fail_dsn:
+	strncpy(pkg_file, ICE_PKG_FILE_UPDATES, ICE_MAX_PKG_FILENAME_SIZE);
+	if (!access(pkg_file, 0))
+		return 0;
+	strncpy(pkg_file, ICE_PKG_FILE_DEFAULT, ICE_MAX_PKG_FILENAME_SIZE);
+	return 0;
+}
+
+enum ice_pkg_type
 ice_load_pkg_type(struct ice_hw *hw)
 {
 	enum ice_pkg_type package_type;
@@ -1918,112 +1810,84 @@ ice_load_pkg_type(struct ice_hw *hw)
 	else
 		package_type = ICE_PKG_TYPE_UNKNOWN;
 
-	PMD_INIT_LOG(NOTICE, "Active package is: %d.%d.%d.%d, %s (%s VLAN mode)",
+	PMD_INIT_LOG(NOTICE, "Active package is: %d.%d.%d.%d, %s",
 		hw->active_pkg_ver.major, hw->active_pkg_ver.minor,
 		hw->active_pkg_ver.update, hw->active_pkg_ver.draft,
-		hw->active_pkg_name,
-		ice_is_dvm_ena(hw) ? "double" : "single");
+		hw->active_pkg_name);
 
 	return package_type;
 }
 
-static int ice_read_customized_path(char *pkg_file, uint16_t buff_len)
+static int ice_load_pkg(struct rte_eth_dev *dev)
 {
-	int fp, n;
-
-	fp = open(ICE_PKG_FILE_CUSTOMIZED_PATH, O_RDONLY);
-	if (fp < 0) {
-		PMD_INIT_LOG(INFO, "Failed to read CUSTOMIZED_PATH");
-		return -EIO;
-	}
-
-	n = read(fp, pkg_file, buff_len - 1);
-	if (n > 0) {
-		if (pkg_file[n - 1] == '\n')
-			n--;
-		pkg_file[n] = '\0';
-	}
-
-	close(fp);
-	return n;
-}
-
-int ice_load_pkg(struct ice_adapter *adapter, bool use_dsn, uint64_t dsn)
-{
-	struct ice_hw *hw = &adapter->hw;
+	struct ice_hw *hw = ICE_DEV_PRIVATE_TO_HW(dev->data->dev_private);
 	char pkg_file[ICE_MAX_PKG_FILENAME_SIZE];
-	char customized_path[ICE_MAX_PKG_FILENAME_SIZE];
-	char opt_ddp_filename[ICE_MAX_PKG_FILENAME_SIZE];
-	void *buf;
-	size_t bufsz;
 	int err;
+	uint8_t *buf;
+	int buf_len;
+	FILE *file;
+	struct stat fstat;
+	struct rte_pci_device *pci_dev = RTE_DEV_TO_PCI(dev->device);
+	struct ice_adapter *ad =
+		ICE_DEV_PRIVATE_TO_ADAPTER(dev->data->dev_private);
 
-	/* first read any explicitly referenced DDP file*/
-	if (adapter->devargs.ddp_filename != NULL) {
-		strlcpy(pkg_file, adapter->devargs.ddp_filename, sizeof(pkg_file));
-		if (rte_firmware_read(pkg_file, &buf, &bufsz) == 0) {
-			goto load_fw;
-		} else {
-			PMD_INIT_LOG(ERR, "Cannot load DDP file: %s", pkg_file);
-			return -1;
-		}
-	}
+	ice_pkg_file_search_path(pci_dev, pkg_file);
 
-	memset(opt_ddp_filename, 0, ICE_MAX_PKG_FILENAME_SIZE);
-	snprintf(opt_ddp_filename, ICE_MAX_PKG_FILENAME_SIZE,
-		"ice-%016" PRIx64 ".pkg", dsn);
-
-	if (ice_read_customized_path(customized_path, ICE_MAX_PKG_FILENAME_SIZE) > 0) {
-		if (use_dsn) {
-			snprintf(pkg_file, RTE_DIM(pkg_file), "%s/%s",
-					customized_path, opt_ddp_filename);
-			if (rte_firmware_read(pkg_file, &buf, &bufsz) == 0)
-				goto load_fw;
-		}
-		snprintf(pkg_file, RTE_DIM(pkg_file), "%s/%s", customized_path, "ice.pkg");
-		if (rte_firmware_read(pkg_file, &buf, &bufsz) == 0)
-			goto load_fw;
-	}
-
-	if (!use_dsn)
-		goto no_dsn;
-
-	strlcpy(pkg_file, ICE_PKG_FILE_SEARCH_PATH_UPDATES, ICE_MAX_PKG_FILENAME_SIZE);
-	strlcat(pkg_file, opt_ddp_filename, ICE_MAX_PKG_FILENAME_SIZE);
-	if (rte_firmware_read(pkg_file, &buf, &bufsz) == 0)
-		goto load_fw;
-
-	strlcpy(pkg_file, ICE_PKG_FILE_SEARCH_PATH_DEFAULT, ICE_MAX_PKG_FILENAME_SIZE);
-	strlcat(pkg_file, opt_ddp_filename, ICE_MAX_PKG_FILENAME_SIZE);
-	if (rte_firmware_read(pkg_file, &buf, &bufsz) == 0)
-		goto load_fw;
-
-no_dsn:
-	strlcpy(pkg_file, ICE_PKG_FILE_UPDATES, ICE_MAX_PKG_FILENAME_SIZE);
-	if (rte_firmware_read(pkg_file, &buf, &bufsz) == 0)
-		goto load_fw;
-
-	strlcpy(pkg_file, ICE_PKG_FILE_DEFAULT, ICE_MAX_PKG_FILENAME_SIZE);
-	if (rte_firmware_read(pkg_file, &buf, &bufsz) < 0) {
-		PMD_INIT_LOG(ERR, "failed to search file path");
+	file = fopen(pkg_file, "rb");
+	if (!file)  {
+		PMD_INIT_LOG(ERR, "failed to open file: %s\n", pkg_file);
 		return -1;
 	}
 
-load_fw:
-	PMD_INIT_LOG(DEBUG, "DDP package name: %s", pkg_file);
+	err = stat(pkg_file, &fstat);
+	if (err) {
+		PMD_INIT_LOG(ERR, "failed to get file stats\n");
+		fclose(file);
+		return err;
+	}
 
-	err = ice_copy_and_init_pkg(hw, buf, bufsz, adapter->devargs.ddp_load_sched);
-	if (!ice_is_init_pkg_successful(err)) {
-		PMD_INIT_LOG(ERR, "ice_copy_and_init_hw failed: %d", err);
-		free(buf);
+	buf_len = fstat.st_size;
+	buf = rte_malloc(NULL, buf_len, 0);
+
+	if (!buf) {
+		PMD_INIT_LOG(ERR, "failed to allocate buf of size %d for package\n",
+				buf_len);
+		fclose(file);
 		return -1;
+	}
+
+	err = fread(buf, buf_len, 1, file);
+	if (err != 1) {
+		PMD_INIT_LOG(ERR, "failed to read package data\n");
+		fclose(file);
+		err = -1;
+		goto fail_exit;
+	}
+
+	fclose(file);
+
+	err = ice_copy_and_init_pkg(hw, buf, buf_len);
+	if (err) {
+		PMD_INIT_LOG(ERR, "ice_copy_and_init_hw failed: %d\n", err);
+		goto fail_exit;
 	}
 
 	/* store the loaded pkg type info */
-	adapter->active_pkg_type = ice_load_pkg_type(hw);
+	ad->active_pkg_type = ice_load_pkg_type(hw);
 
-	free(buf);
+	err = ice_init_hw_tbls(hw);
+	if (err) {
+		PMD_INIT_LOG(ERR, "ice_init_hw_tbls failed: %d\n", err);
+		goto fail_init_tbls;
+	}
+
 	return 0;
+
+fail_init_tbls:
+	rte_free(hw->pkg_copy);
+fail_exit:
+	rte_free(buf);
+	return err;
 }
 
 static void
@@ -2044,236 +1908,21 @@ ice_base_queue_get(struct ice_pf *pf)
 static int
 parse_bool(const char *key, const char *value, void *args)
 {
-	int *i = args;
+	int *i = (int *)args;
+	char *end;
+	int num;
 
-	if (value == NULL || value[0] == '\0') {
-		PMD_DRV_LOG(WARNING, "key:\"%s\", requires a value, which must be 0 or 1", key);
-		return -1;
-	}
-	if (value[1] != '\0' || (value[0] != '0' && value[0] != '1')) {
-		PMD_DRV_LOG(WARNING, "invalid value:\"%s\" for key:\"%s\", value must be 0 or 1",
+	num = strtoul(value, &end, 10);
+
+	if (num != 0 && num != 1) {
+		PMD_DRV_LOG(WARNING, "invalid value:\"%s\" for key:\"%s\", "
+			"value must be 0 or 1",
 			value, key);
 		return -1;
 	}
 
-	*i = (value[0] == '1');
+	*i = num;
 	return 0;
-}
-
-static int
-parse_u64(const char *key, const char *value, void *args)
-{
-	u64 *num = (u64 *)args;
-	u64 tmp;
-
-	errno = 0;
-	tmp = strtoull(value, NULL, 16);
-	if (errno) {
-		PMD_DRV_LOG(WARNING, "%s: \"%s\" is not a valid u64",
-			    key, value);
-		return -1;
-	}
-
-	*num = tmp;
-
-	return 0;
-}
-
-static int
-parse_tx_sched_levels(const char *key, const char *value, void *args)
-{
-	uint8_t *num = args;
-	long tmp;
-	char *endptr;
-
-	errno = 0;
-	tmp = strtol(value, &endptr, 0);
-	/* the value needs two stage validation, since the actual number of available
-	 * levels is not known at this point. Initially just validate that it is in
-	 * the correct range, between 3 and 8. Later validation will check that the
-	 * available layers on a particular port is higher than the value specified here.
-	 */
-	if (errno || *endptr != '\0' ||
-			tmp < (ICE_VSI_LAYER_OFFSET - 1) || tmp >= ICE_TM_MAX_LAYERS) {
-		PMD_DRV_LOG(WARNING, "%s: Invalid value \"%s\", should be in range [%d, %d]",
-			    key, value, ICE_VSI_LAYER_OFFSET - 1, ICE_TM_MAX_LAYERS - 1);
-		return -1;
-	}
-
-	*num = tmp;
-
-	return 0;
-}
-
-static int
-lookup_pps_type(const char *pps_name)
-{
-	static struct {
-		const char *name;
-		enum pps_type type;
-	} pps_type_map[] = {
-		{ "pin",  PPS_PIN  },
-	};
-
-	uint32_t i;
-
-	for (i = 0; i < RTE_DIM(pps_type_map); i++) {
-		if (strcmp(pps_name, pps_type_map[i].name) == 0)
-			return pps_type_map[i].type;
-	}
-
-	return -1;
-}
-
-static int
-parse_pin_set(const char *input, int pps_type, struct ice_devargs *devargs)
-{
-	const char *str = input;
-	char *end = NULL;
-	uint32_t idx;
-
-	while (isblank(*str))
-		str++;
-
-	if (!isdigit(*str))
-		return -1;
-
-	if (pps_type == PPS_PIN) {
-		idx = strtoul(str, &end, 10);
-		if (end == NULL || idx >= ICE_MAX_PIN_NUM)
-			return -1;
-		while (isblank(*end))
-			end++;
-		if (*end != ']')
-			return -1;
-
-		devargs->pin_idx = idx;
-		devargs->pps_out_ena = 1;
-
-		return 0;
-	}
-
-	return -1;
-}
-
-static int
-parse_pps_out_parameter(const char *pins, struct ice_devargs *devargs)
-{
-	const char *pin_start;
-	uint32_t idx;
-	int pps_type;
-	char pps_name[32];
-
-	while (isblank(*pins))
-		pins++;
-
-	pins++;
-	while (isblank(*pins))
-		pins++;
-	if (*pins == '\0')
-		return -1;
-
-	for (idx = 0; ; idx++) {
-		if (isblank(pins[idx]) ||
-		    pins[idx] == ':' ||
-		    pins[idx] == '\0')
-			break;
-
-		pps_name[idx] = pins[idx];
-	}
-	pps_name[idx] = '\0';
-	pps_type = lookup_pps_type(pps_name);
-	if (pps_type < 0)
-		return -1;
-
-	pins += idx;
-
-	pins += strcspn(pins, ":");
-	if (*pins++ != ':')
-		return -1;
-	while (isblank(*pins))
-		pins++;
-
-	pin_start = pins;
-
-	while (isblank(*pins))
-		pins++;
-
-	if (parse_pin_set(pin_start, pps_type, devargs) < 0)
-		return -1;
-
-	return 0;
-}
-
-static int
-handle_pps_out_arg(__rte_unused const char *key, const char *value,
-		   void *extra_args)
-{
-	struct ice_devargs *devargs = extra_args;
-
-	if (value == NULL || extra_args == NULL)
-		return -EINVAL;
-
-	if (parse_pps_out_parameter(value, devargs) < 0) {
-		PMD_DRV_LOG(ERR,
-			    "The GPIO pin parameter is wrong : '%s'",
-			    value);
-		return -1;
-	}
-
-	return 0;
-}
-
-static int
-ice_parse_mbuf_check(__rte_unused const char *key, const char *value, void *args)
-{
-	char *cur;
-	char *tmp;
-	int str_len;
-	int valid_len;
-
-	int ret = 0;
-	uint64_t *mc_flags = args;
-	char *str2 = strdup(value);
-	if (str2 == NULL)
-		return -1;
-
-	str_len = strlen(str2);
-	if (str_len == 0) {
-		ret = -1;
-		goto err_end;
-	}
-
-	/* Try stripping the outer square brackets of the parameter string. */
-	str_len = strlen(str2);
-	if (str2[0] == '[' && str2[str_len - 1] == ']') {
-		if (str_len < 3) {
-			ret = -1;
-			goto err_end;
-		}
-		valid_len = str_len - 2;
-		memmove(str2, str2 + 1, valid_len);
-		memset(str2 + valid_len, '\0', 2);
-	}
-
-	cur = strtok_r(str2, ",", &tmp);
-	while (cur != NULL) {
-		if (!strcmp(cur, "mbuf"))
-			*mc_flags |= ICE_MBUF_CHECK_F_TX_MBUF;
-		else if (!strcmp(cur, "size"))
-			*mc_flags |= ICE_MBUF_CHECK_F_TX_SIZE;
-		else if (!strcmp(cur, "segment"))
-			*mc_flags |= ICE_MBUF_CHECK_F_TX_SEGMENT;
-		else if (!strcmp(cur, "offload"))
-			*mc_flags |= ICE_MBUF_CHECK_F_TX_OFFLOAD;
-		else
-			PMD_DRV_LOG(ERR, "Unsupported diagnostic type: %s", cur);
-		cur = strtok_r(NULL, ",", &tmp);
-	}
-
-err_end:
-	free(str2);
-	return ret;
 }
 
 static int ice_parse_devargs(struct rte_eth_dev *dev)
@@ -2289,7 +1938,7 @@ static int ice_parse_devargs(struct rte_eth_dev *dev)
 
 	kvlist = rte_kvargs_parse(devargs->args, ice_valid_args);
 	if (kvlist == NULL) {
-		PMD_INIT_LOG(ERR, "Invalid kvargs key");
+		PMD_INIT_LOG(ERR, "Invalid kvargs key\n");
 		return -EINVAL;
 	}
 
@@ -2302,58 +1951,13 @@ static int ice_parse_devargs(struct rte_eth_dev *dev)
 	if (ret)
 		goto bail;
 
-	ret = rte_kvargs_process(kvlist, ICE_FIELD_OFFS_ARG,
-				 &handle_field_offs_arg, &ad->devargs.xtr_field_offs);
-	if (ret)
-		goto bail;
-
-	ret = rte_kvargs_process(kvlist, ICE_FIELD_NAME_ARG,
-				 &handle_field_name_arg, &ad->devargs.xtr_field_name);
-	if (ret)
-		goto bail;
-
 	ret = rte_kvargs_process(kvlist, ICE_SAFE_MODE_SUPPORT_ARG,
 				 &parse_bool, &ad->devargs.safe_mode_support);
 	if (ret)
 		goto bail;
 
-	ret = rte_kvargs_process(kvlist, ICE_DEFAULT_MAC_DISABLE,
-				&parse_bool, &ad->devargs.default_mac_disable);
-	if (ret)
-		goto bail;
-
-	ret = rte_kvargs_process(kvlist, ICE_HW_DEBUG_MASK_ARG,
-				 &parse_u64, &ad->hw.debug_mask);
-	if (ret)
-		goto bail;
-
-	ret = rte_kvargs_process(kvlist, ICE_ONE_PPS_OUT_ARG,
-				 &handle_pps_out_arg, &ad->devargs);
-	if (ret)
-		goto bail;
-
-	ret = rte_kvargs_process(kvlist, ICE_MBUF_CHECK_ARG,
-				 &ice_parse_mbuf_check, &ad->devargs.mbuf_check);
-	if (ret)
-		goto bail;
-
-	ret = rte_kvargs_process(kvlist, ICE_RX_LOW_LATENCY_ARG,
-				 &parse_bool, &ad->devargs.rx_low_latency);
-	if (ret)
-		goto bail;
-
-	ret = rte_kvargs_process(kvlist, ICE_DDP_FILENAME_ARG,
-				 &handle_ddp_filename_arg, &ad->devargs.ddp_filename);
-	if (ret)
-		goto bail;
-
-	ret = rte_kvargs_process(kvlist, ICE_DDP_LOAD_SCHED_ARG,
-				 &parse_bool, &ad->devargs.ddp_load_sched);
-	if (ret)
-		goto bail;
-
-	ret = rte_kvargs_process(kvlist, ICE_TM_LEVELS_ARG,
-				 &parse_tx_sched_levels, &ad->devargs.tm_exposed_levels);
+	ret = rte_kvargs_process(kvlist, ICE_PIPELINE_MODE_SUPPORT_ARG,
+				 &parse_bool, &ad->devargs.pipe_mode_support);
 	if (ret)
 		goto bail;
 
@@ -2362,7 +1966,39 @@ bail:
 	return ret;
 }
 
+/* Forward LLDP packets to default VSI by set switch rules */
 static int
+ice_vsi_config_sw_lldp(struct ice_vsi *vsi,  bool on)
+{
+	struct ice_hw *hw = ICE_VSI_TO_HW(vsi);
+	struct ice_fltr_list_entry *s_list_itr = NULL;
+	struct LIST_HEAD_TYPE list_head;
+	int ret = 0;
+
+	INIT_LIST_HEAD(&list_head);
+
+	s_list_itr = (struct ice_fltr_list_entry *)
+			ice_malloc(hw, sizeof(*s_list_itr));
+	if (!s_list_itr)
+		return -ENOMEM;
+	s_list_itr->fltr_info.lkup_type = ICE_SW_LKUP_ETHERTYPE;
+	s_list_itr->fltr_info.vsi_handle = vsi->idx;
+	s_list_itr->fltr_info.l_data.ethertype_mac.ethertype =
+			RTE_ETHER_TYPE_LLDP;
+	s_list_itr->fltr_info.fltr_act = ICE_FWD_TO_VSI;
+	s_list_itr->fltr_info.flag = ICE_FLTR_RX;
+	s_list_itr->fltr_info.src_id = ICE_SRC_ID_LPORT;
+	LIST_ADD(&s_list_itr->list_entry, &list_head);
+	if (on)
+		ret = ice_add_eth_mac(hw, &list_head);
+	else
+		ret = ice_remove_eth_mac(hw, &list_head);
+
+	rte_free(s_list_itr);
+	return ret;
+}
+
+static enum ice_status
 ice_get_hw_res(struct ice_hw *hw, uint16_t res_type,
 		uint16_t num, uint16_t desc_id,
 		uint16_t *prof_buf, uint16_t *num_prof)
@@ -2472,33 +2108,6 @@ ice_get_supported_rxdid(struct ice_hw *hw)
 	return supported_rxdid;
 }
 
-static void ice_ptp_init_info(struct rte_eth_dev *dev)
-{
-	struct ice_hw *hw = ICE_DEV_PRIVATE_TO_HW(dev->data->dev_private);
-	struct ice_adapter *ad =
-		ICE_DEV_PRIVATE_TO_ADAPTER(dev->data->dev_private);
-
-	switch (hw->phy_model) {
-	case ICE_PHY_ETH56G:
-		ad->ptp_tx_block = hw->pf_id;
-		ad->ptp_tx_index = 0;
-		break;
-	case ICE_PHY_E810:
-	case ICE_PHY_E830:
-		ad->ptp_tx_block = hw->port_info->lport;
-		ad->ptp_tx_index = 0;
-		break;
-	case ICE_PHY_E822:
-		ad->ptp_tx_block = hw->pf_id / ICE_PORTS_PER_QUAD;
-		ad->ptp_tx_index = (hw->pf_id % ICE_PORTS_PER_QUAD) *
-				ICE_PORTS_PER_PHY_E822 * ICE_QUADS_PER_PHY_E822;
-		break;
-	default:
-		PMD_DRV_LOG(WARNING, "Unsupported PHY model");
-		break;
-	}
-}
-
 static int
 ice_dev_init(struct rte_eth_dev *dev)
 {
@@ -2510,12 +2119,6 @@ ice_dev_init(struct rte_eth_dev *dev)
 		ICE_DEV_PRIVATE_TO_ADAPTER(dev->data->dev_private);
 	struct ice_vsi *vsi;
 	int ret;
-#ifndef RTE_EXEC_ENV_WINDOWS
-	off_t pos;
-	uint32_t dsn_low, dsn_high;
-	uint64_t dsn;
-	bool use_dsn;
-#endif
 
 	dev->dev_ops = &ice_eth_dev_ops;
 	dev->rx_queue_count = ice_rx_queue_count;
@@ -2538,9 +2141,10 @@ ice_dev_init(struct rte_eth_dev *dev)
 
 	ice_set_default_ptype_table(dev);
 	pci_dev = RTE_DEV_TO_PCI(dev->device);
-	intr_handle = pci_dev->intr_handle;
+	intr_handle = &pci_dev->intr_handle;
 
 	pf->adapter = ICE_DEV_PRIVATE_TO_ADAPTER(dev->data->dev_private);
+	pf->adapter->eth_dev = dev;
 	pf->dev_data = dev->data;
 	hw->back = pf->adapter;
 	hw->hw_addr = (uint8_t *)pci_dev->mem_resource[0].addr;
@@ -2565,43 +2169,18 @@ ice_dev_init(struct rte_eth_dev *dev)
 		return -EINVAL;
 	}
 
-#ifndef RTE_EXEC_ENV_WINDOWS
-	use_dsn = false;
-	dsn = 0;
-	pos = rte_pci_find_ext_capability(pci_dev, RTE_PCI_EXT_CAP_ID_DSN);
-	if (pos) {
-		if (rte_pci_read_config(pci_dev, &dsn_low, 4, pos + 4) < 0 ||
-				rte_pci_read_config(pci_dev, &dsn_high, 4, pos + 8) < 0) {
-			PMD_INIT_LOG(ERR, "Failed to read pci config space");
-		} else {
-			use_dsn = true;
-			dsn = (uint64_t)dsn_high << 32 | dsn_low;
-		}
-	} else {
-		PMD_INIT_LOG(ERR, "Failed to read device serial number");
-	}
-
-	ret = ice_load_pkg(pf->adapter, use_dsn, dsn);
-	if (ret == 0) {
-		ret = ice_init_hw_tbls(hw);
-		if (ret) {
-			PMD_INIT_LOG(ERR, "ice_init_hw_tbls failed: %d", ret);
-			rte_free(hw->pkg_copy);
-		}
-	}
-
+	ret = ice_load_pkg(dev);
 	if (ret) {
 		if (ad->devargs.safe_mode_support == 0) {
 			PMD_INIT_LOG(ERR, "Failed to load the DDP package,"
 					"Use safe-mode-support=1 to enter Safe Mode");
-			goto err_init_fw;
+			return ret;
 		}
 
 		PMD_INIT_LOG(WARNING, "Failed to load the DDP package,"
 					"Entering Safe Mode");
 		ad->is_safe_mode = 1;
 	}
-#endif
 
 	PMD_INIT_LOG(INFO, "FW %d.%d.%05d API %d.%d",
 		     hw->fw_maj_ver, hw->fw_min_ver, hw->fw_build,
@@ -2635,16 +2214,19 @@ ice_dev_init(struct rte_eth_dev *dev)
 
 	vsi = pf->main_vsi;
 
+	/* Disable double vlan by default */
+	ice_vsi_config_double_vlan(vsi, false);
+
 	ret = ice_aq_stop_lldp(hw, true, false, NULL);
 	if (ret != ICE_SUCCESS)
-		PMD_INIT_LOG(DEBUG, "lldp has already stopped");
+		PMD_INIT_LOG(DEBUG, "lldp has already stopped\n");
 	ret = ice_init_dcb(hw, true);
 	if (ret != ICE_SUCCESS)
-		PMD_INIT_LOG(DEBUG, "Failed to init DCB");
+		PMD_INIT_LOG(DEBUG, "Failed to init DCB\n");
 	/* Forward LLDP packets to default VSI */
-	ret = ice_lldp_fltr_add_remove(hw, vsi->vsi_id, true);
+	ret = ice_vsi_config_sw_lldp(vsi, true);
 	if (ret != ICE_SUCCESS)
-		PMD_INIT_LOG(DEBUG, "Failed to cfg lldp");
+		PMD_INIT_LOG(DEBUG, "Failed to cfg lldp\n");
 	/* register callback func to eal lib */
 	rte_intr_callback_register(intr_handle,
 				   ice_interrupt_handler, dev);
@@ -2660,60 +2242,34 @@ ice_dev_init(struct rte_eth_dev *dev)
 	/* Initialize RSS context for gtpu_eh */
 	ice_rss_ctx_init(pf);
 
-	/* Initialize TM configuration */
-	ice_tm_conf_init(dev);
-
-	/* Initialize PHY model */
-	ice_ptp_init_phy_model(hw);
-
-	/* Initialize PTP info */
-	ice_ptp_init_info(dev);
-
-	if (hw->phy_model == ICE_PHY_E822) {
-		ret = ice_start_phy_timer_e822(hw, hw->pf_id, true);
-		if (ret)
-			PMD_INIT_LOG(ERR, "Failed to start phy timer");
-	}
-
 	if (!ad->is_safe_mode) {
-		ad->disabled_engine_mask |= BIT(ICE_FLOW_ENGINE_ACL);
 		ret = ice_flow_init(ad);
 		if (ret) {
 			PMD_INIT_LOG(ERR, "Failed to initialize flow");
-			goto err_flow_init;
+			return ret;
 		}
 	}
 
 	ret = ice_reset_fxp_resource(hw);
 	if (ret) {
 		PMD_INIT_LOG(ERR, "Failed to reset fxp resource");
-		goto err_flow_init;
+		return ret;
 	}
 
 	pf->supported_rxdid = ice_get_supported_rxdid(hw);
 
-	/* reset all stats of the device, including pf and main vsi */
-	ice_stats_reset(dev);
-
 	return 0;
 
-err_flow_init:
-	ice_flow_uninit(ad);
-	rte_intr_disable(intr_handle);
-	ice_pf_disable_irq0(hw);
-	rte_intr_callback_unregister(intr_handle,
-				     ice_interrupt_handler, dev);
 err_pf_setup:
 	ice_res_pool_destroy(&pf->msix_pool);
 err_msix_pool_init:
 	rte_free(dev->data->mac_addrs);
 	dev->data->mac_addrs = NULL;
 err_init_mac:
+	ice_sched_cleanup_all(hw);
+	rte_free(hw->port_info);
+	ice_shutdown_all_ctrlq(hw);
 	rte_free(pf->proto_xtr);
-#ifndef RTE_EXEC_ENV_WINDOWS
-err_init_fw:
-#endif
-	ice_deinit_hw(hw);
 
 	return ret;
 }
@@ -2723,7 +2279,8 @@ ice_release_vsi(struct ice_vsi *vsi)
 {
 	struct ice_hw *hw;
 	struct ice_vsi_ctx vsi_ctx;
-	int ret, error = 0;
+	enum ice_status ret;
+	int error = 0;
 
 	if (!vsi)
 		return error;
@@ -2751,9 +2308,9 @@ ice_release_vsi(struct ice_vsi *vsi)
 void
 ice_vsi_disable_queues_intr(struct ice_vsi *vsi)
 {
-	struct rte_eth_dev *dev = &rte_eth_devices[vsi->adapter->pf.dev_data->port_id];
+	struct rte_eth_dev *dev = vsi->adapter->eth_dev;
 	struct rte_pci_device *pci_dev = ICE_DEV_TO_PCI(dev);
-	struct rte_intr_handle *intr_handle = pci_dev->intr_handle;
+	struct rte_intr_handle *intr_handle = &pci_dev->intr_handle;
 	struct ice_hw *hw = ICE_VSI_TO_HW(vsi);
 	uint16_t msix_intr, i;
 
@@ -2783,7 +2340,7 @@ ice_dev_stop(struct rte_eth_dev *dev)
 	struct ice_pf *pf = ICE_DEV_PRIVATE_TO_PF(dev->data->dev_private);
 	struct ice_vsi *main_vsi = pf->main_vsi;
 	struct rte_pci_device *pci_dev = ICE_DEV_TO_PCI(dev);
-	struct rte_intr_handle *intr_handle = pci_dev->intr_handle;
+	struct rte_intr_handle *intr_handle = &pci_dev->intr_handle;
 	uint16_t i;
 
 	/* avoid stopping again */
@@ -2808,7 +2365,10 @@ ice_dev_stop(struct rte_eth_dev *dev)
 
 	/* Clean datapath event and queue/vec mapping */
 	rte_intr_efd_disable(intr_handle);
-	rte_intr_vec_list_free(intr_handle);
+	if (intr_handle->intr_vec) {
+		rte_free(intr_handle->intr_vec);
+		intr_handle->intr_vec = NULL;
+	}
 
 	pf->adapter_stopped = true;
 	dev->data->dev_started = 0;
@@ -2822,28 +2382,20 @@ ice_dev_close(struct rte_eth_dev *dev)
 	struct ice_pf *pf = ICE_DEV_PRIVATE_TO_PF(dev->data->dev_private);
 	struct ice_hw *hw = ICE_DEV_PRIVATE_TO_HW(dev->data->dev_private);
 	struct rte_pci_device *pci_dev = RTE_ETH_DEV_TO_PCI(dev);
-	struct rte_intr_handle *intr_handle = pci_dev->intr_handle;
+	struct rte_intr_handle *intr_handle = &pci_dev->intr_handle;
 	struct ice_adapter *ad =
 		ICE_DEV_PRIVATE_TO_ADAPTER(dev->data->dev_private);
 	int ret;
-	uint32_t val;
-	uint8_t timer = hw->func_caps.ts_func_info.tmr_index_owned;
-	uint32_t pin_idx = ad->devargs.pin_idx;
 
 	if (rte_eal_process_type() != RTE_PROC_PRIMARY)
 		return 0;
 
 	/* Since stop will make link down, then the link event will be
-	 * triggered, disable the irq firstly.
+	 * triggered, disable the irq firstly to avoid the port_infoe etc
+	 * resources deallocation causing the interrupt service thread
+	 * crash.
 	 */
 	ice_pf_disable_irq0(hw);
-
-	/* Unregister callback func from eal lib, use sync version to
-	 * make sure all active interrupt callbacks is done, then it's
-	 * safe to free all resources.
-	 */
-	rte_intr_callback_unregister_sync(intr_handle,
-					  ice_interrupt_handler, dev);
 
 	ret = ice_dev_stop(dev);
 
@@ -2859,27 +2411,16 @@ ice_dev_close(struct rte_eth_dev *dev)
 	ice_free_hw_tbls(hw);
 	rte_free(hw->port_info);
 	hw->port_info = NULL;
-	free((void *)(uintptr_t)ad->devargs.ddp_filename);
-	ad->devargs.ddp_filename = NULL;
-	ice_shutdown_all_ctrlq(hw, true);
+	ice_shutdown_all_ctrlq(hw);
 	rte_free(pf->proto_xtr);
 	pf->proto_xtr = NULL;
 
-	/* Uninit TM configuration */
-	ice_tm_conf_uninit(dev);
-
-	if (ad->devargs.pps_out_ena) {
-		ICE_WRITE_REG(hw, GLTSYN_AUX_OUT(pin_idx, timer), 0);
-		ICE_WRITE_REG(hw, GLTSYN_CLKO(pin_idx, timer), 0);
-		ICE_WRITE_REG(hw, GLTSYN_TGT_L(pin_idx, timer), 0);
-		ICE_WRITE_REG(hw, GLTSYN_TGT_H(pin_idx, timer), 0);
-
-		val = GLGEN_GPIO_CTL_PIN_DIR_M;
-		ICE_WRITE_REG(hw, GLGEN_GPIO_CTL(pin_idx), val);
-	}
-
 	/* disable uio intr before callback unregister */
 	rte_intr_disable(intr_handle);
+
+	/* unregister callback func from eal lib */
+	rte_intr_callback_unregister(intr_handle,
+				     ice_interrupt_handler, dev);
 
 	return ret;
 }
@@ -2904,13 +2445,13 @@ hash_cfg_reset(struct ice_rss_hash_cfg *cfg)
 	cfg->hash_flds = 0;
 	cfg->addl_hdrs = 0;
 	cfg->symm = 0;
-	cfg->hdr_type = ICE_RSS_OUTER_HEADERS;
+	cfg->hdr_type = ICE_RSS_ANY_HEADERS;
 }
 
 static int
 ice_hash_moveout(struct ice_pf *pf, struct ice_rss_hash_cfg *cfg)
 {
-	int status;
+	enum ice_status status = ICE_SUCCESS;
 	struct ice_hw *hw = ICE_PF_TO_HW(pf);
 	struct ice_vsi *vsi = pf->main_vsi;
 
@@ -2920,7 +2461,7 @@ ice_hash_moveout(struct ice_pf *pf, struct ice_rss_hash_cfg *cfg)
 	status = ice_rem_rss_cfg(hw, vsi->idx, cfg);
 	if (status && status != ICE_ERR_DOES_NOT_EXIST) {
 		PMD_DRV_LOG(ERR,
-			    "ice_rem_rss_cfg failed for VSI:%d, error:%d",
+			    "ice_rem_rss_cfg failed for VSI:%d, error:%d\n",
 			    vsi->idx, status);
 		return -EBUSY;
 	}
@@ -2931,7 +2472,7 @@ ice_hash_moveout(struct ice_pf *pf, struct ice_rss_hash_cfg *cfg)
 static int
 ice_hash_moveback(struct ice_pf *pf, struct ice_rss_hash_cfg *cfg)
 {
-	int status;
+	enum ice_status status = ICE_SUCCESS;
 	struct ice_hw *hw = ICE_PF_TO_HW(pf);
 	struct ice_vsi *vsi = pf->main_vsi;
 
@@ -2941,7 +2482,7 @@ ice_hash_moveback(struct ice_pf *pf, struct ice_rss_hash_cfg *cfg)
 	status = ice_add_rss_cfg(hw, vsi->idx, cfg);
 	if (status) {
 		PMD_DRV_LOG(ERR,
-			    "ice_add_rss_cfg failed for VSI:%d, error:%d",
+			    "ice_add_rss_cfg failed for VSI:%d, error:%d\n",
 			    vsi->idx, status);
 		return -EBUSY;
 	}
@@ -3336,7 +2877,7 @@ ice_rem_rss_cfg_wrap(struct ice_pf *pf, uint16_t vsi_id,
 
 	ret = ice_rem_rss_cfg(hw, vsi_id, cfg);
 	if (ret && ret != ICE_ERR_DOES_NOT_EXIST)
-		PMD_DRV_LOG(ERR, "remove rss cfg failed");
+		PMD_DRV_LOG(ERR, "remove rss cfg failed\n");
 
 	ice_rem_rss_cfg_post(pf, cfg->addl_hdrs);
 
@@ -3352,15 +2893,15 @@ ice_add_rss_cfg_wrap(struct ice_pf *pf, uint16_t vsi_id,
 
 	ret = ice_add_rss_cfg_pre(pf, cfg->addl_hdrs);
 	if (ret)
-		PMD_DRV_LOG(ERR, "add rss cfg pre failed");
+		PMD_DRV_LOG(ERR, "add rss cfg pre failed\n");
 
 	ret = ice_add_rss_cfg(hw, vsi_id, cfg);
 	if (ret)
-		PMD_DRV_LOG(ERR, "add rss cfg failed");
+		PMD_DRV_LOG(ERR, "add rss cfg failed\n");
 
 	ret = ice_add_rss_cfg_post(pf, cfg);
 	if (ret)
-		PMD_DRV_LOG(ERR, "add rss cfg post failed");
+		PMD_DRV_LOG(ERR, "add rss cfg post failed\n");
 
 	return 0;
 }
@@ -3374,14 +2915,14 @@ ice_rss_hash_set(struct ice_pf *pf, uint64_t rss_hf)
 	int ret;
 
 #define ICE_RSS_HF_ALL ( \
-	RTE_ETH_RSS_IPV4 | \
-	RTE_ETH_RSS_IPV6 | \
-	RTE_ETH_RSS_NONFRAG_IPV4_UDP | \
-	RTE_ETH_RSS_NONFRAG_IPV6_UDP | \
-	RTE_ETH_RSS_NONFRAG_IPV4_TCP | \
-	RTE_ETH_RSS_NONFRAG_IPV6_TCP | \
-	RTE_ETH_RSS_NONFRAG_IPV4_SCTP | \
-	RTE_ETH_RSS_NONFRAG_IPV6_SCTP)
+	ETH_RSS_IPV4 | \
+	ETH_RSS_IPV6 | \
+	ETH_RSS_NONFRAG_IPV4_UDP | \
+	ETH_RSS_NONFRAG_IPV6_UDP | \
+	ETH_RSS_NONFRAG_IPV4_TCP | \
+	ETH_RSS_NONFRAG_IPV6_TCP | \
+	ETH_RSS_NONFRAG_IPV4_SCTP | \
+	ETH_RSS_NONFRAG_IPV6_SCTP)
 
 	ret = ice_rem_vsi_rss_cfg(hw, vsi->idx);
 	if (ret)
@@ -3389,9 +2930,9 @@ ice_rss_hash_set(struct ice_pf *pf, uint64_t rss_hf)
 			    __func__, ret);
 
 	cfg.symm = 0;
-	cfg.hdr_type = ICE_RSS_OUTER_HEADERS;
+	cfg.hdr_type = ICE_RSS_ANY_HEADERS;
 	/* Configure RSS for IPv4 with src/dst addr as input set */
-	if (rss_hf & RTE_ETH_RSS_IPV4) {
+	if (rss_hf & ETH_RSS_IPV4) {
 		cfg.addl_hdrs = ICE_FLOW_SEG_HDR_IPV4 | ICE_FLOW_SEG_HDR_IPV_OTHER;
 		cfg.hash_flds = ICE_FLOW_HASH_IPV4;
 		ret = ice_add_rss_cfg_wrap(pf, vsi->idx, &cfg);
@@ -3401,7 +2942,7 @@ ice_rss_hash_set(struct ice_pf *pf, uint64_t rss_hf)
 	}
 
 	/* Configure RSS for IPv6 with src/dst addr as input set */
-	if (rss_hf & RTE_ETH_RSS_IPV6) {
+	if (rss_hf & ETH_RSS_IPV6) {
 		cfg.addl_hdrs = ICE_FLOW_SEG_HDR_IPV6 | ICE_FLOW_SEG_HDR_IPV_OTHER;
 		cfg.hash_flds = ICE_FLOW_HASH_IPV6;
 		ret = ice_add_rss_cfg_wrap(pf, vsi->idx, &cfg);
@@ -3411,7 +2952,7 @@ ice_rss_hash_set(struct ice_pf *pf, uint64_t rss_hf)
 	}
 
 	/* Configure RSS for udp4 with src/dst addr and port as input set */
-	if (rss_hf & RTE_ETH_RSS_NONFRAG_IPV4_UDP) {
+	if (rss_hf & ETH_RSS_NONFRAG_IPV4_UDP) {
 		cfg.addl_hdrs = ICE_FLOW_SEG_HDR_UDP | ICE_FLOW_SEG_HDR_IPV4 |
 				ICE_FLOW_SEG_HDR_IPV_OTHER;
 		cfg.hash_flds = ICE_HASH_UDP_IPV4;
@@ -3422,7 +2963,7 @@ ice_rss_hash_set(struct ice_pf *pf, uint64_t rss_hf)
 	}
 
 	/* Configure RSS for udp6 with src/dst addr and port as input set */
-	if (rss_hf & RTE_ETH_RSS_NONFRAG_IPV6_UDP) {
+	if (rss_hf & ETH_RSS_NONFRAG_IPV6_UDP) {
 		cfg.addl_hdrs = ICE_FLOW_SEG_HDR_UDP | ICE_FLOW_SEG_HDR_IPV6 |
 				ICE_FLOW_SEG_HDR_IPV_OTHER;
 		cfg.hash_flds = ICE_HASH_UDP_IPV6;
@@ -3433,7 +2974,7 @@ ice_rss_hash_set(struct ice_pf *pf, uint64_t rss_hf)
 	}
 
 	/* Configure RSS for tcp4 with src/dst addr and port as input set */
-	if (rss_hf & RTE_ETH_RSS_NONFRAG_IPV4_TCP) {
+	if (rss_hf & ETH_RSS_NONFRAG_IPV4_TCP) {
 		cfg.addl_hdrs = ICE_FLOW_SEG_HDR_TCP | ICE_FLOW_SEG_HDR_IPV4 |
 				ICE_FLOW_SEG_HDR_IPV_OTHER;
 		cfg.hash_flds = ICE_HASH_TCP_IPV4;
@@ -3444,7 +2985,7 @@ ice_rss_hash_set(struct ice_pf *pf, uint64_t rss_hf)
 	}
 
 	/* Configure RSS for tcp6 with src/dst addr and port as input set */
-	if (rss_hf & RTE_ETH_RSS_NONFRAG_IPV6_TCP) {
+	if (rss_hf & ETH_RSS_NONFRAG_IPV6_TCP) {
 		cfg.addl_hdrs = ICE_FLOW_SEG_HDR_TCP | ICE_FLOW_SEG_HDR_IPV6 |
 				ICE_FLOW_SEG_HDR_IPV_OTHER;
 		cfg.hash_flds = ICE_HASH_TCP_IPV6;
@@ -3455,7 +2996,7 @@ ice_rss_hash_set(struct ice_pf *pf, uint64_t rss_hf)
 	}
 
 	/* Configure RSS for sctp4 with src/dst addr and port as input set */
-	if (rss_hf & RTE_ETH_RSS_NONFRAG_IPV4_SCTP) {
+	if (rss_hf & ETH_RSS_NONFRAG_IPV4_SCTP) {
 		cfg.addl_hdrs = ICE_FLOW_SEG_HDR_SCTP | ICE_FLOW_SEG_HDR_IPV4 |
 				ICE_FLOW_SEG_HDR_IPV_OTHER;
 		cfg.hash_flds = ICE_HASH_SCTP_IPV4;
@@ -3466,7 +3007,7 @@ ice_rss_hash_set(struct ice_pf *pf, uint64_t rss_hf)
 	}
 
 	/* Configure RSS for sctp6 with src/dst addr and port as input set */
-	if (rss_hf & RTE_ETH_RSS_NONFRAG_IPV6_SCTP) {
+	if (rss_hf & ETH_RSS_NONFRAG_IPV6_SCTP) {
 		cfg.addl_hdrs = ICE_FLOW_SEG_HDR_SCTP | ICE_FLOW_SEG_HDR_IPV6 |
 				ICE_FLOW_SEG_HDR_IPV_OTHER;
 		cfg.hash_flds = ICE_HASH_SCTP_IPV6;
@@ -3476,60 +3017,144 @@ ice_rss_hash_set(struct ice_pf *pf, uint64_t rss_hf)
 				    __func__, ret);
 	}
 
-	if (rss_hf & RTE_ETH_RSS_IPV4) {
-		cfg.addl_hdrs = ICE_FLOW_SEG_HDR_PPPOE | ICE_FLOW_SEG_HDR_IPV4 |
+	if (rss_hf & ETH_RSS_IPV4) {
+		cfg.addl_hdrs = ICE_FLOW_SEG_HDR_GTPU_IP | ICE_FLOW_SEG_HDR_IPV4 |
 				ICE_FLOW_SEG_HDR_IPV_OTHER;
 		cfg.hash_flds = ICE_FLOW_HASH_IPV4;
+		ret = ice_add_rss_cfg_wrap(pf, vsi->idx, &cfg);
+		if (ret)
+			PMD_DRV_LOG(ERR, "%s GTPU_IPV4 rss flow fail %d",
+				    __func__, ret);
+
+		cfg.addl_hdrs = ICE_FLOW_SEG_HDR_GTPU_EH | ICE_FLOW_SEG_HDR_IPV4 |
+				ICE_FLOW_SEG_HDR_IPV_OTHER;
+		ret = ice_add_rss_cfg_wrap(pf, vsi->idx, &cfg);
+		if (ret)
+			PMD_DRV_LOG(ERR, "%s GTPU_EH_IPV4 rss flow fail %d",
+				    __func__, ret);
+
+		cfg.addl_hdrs = ICE_FLOW_SEG_HDR_PPPOE | ICE_FLOW_SEG_HDR_IPV4 |
+				ICE_FLOW_SEG_HDR_IPV_OTHER;
 		ret = ice_add_rss_cfg_wrap(pf, vsi->idx, &cfg);
 		if (ret)
 			PMD_DRV_LOG(ERR, "%s PPPoE_IPV4 rss flow fail %d",
 				    __func__, ret);
 	}
 
-	if (rss_hf & RTE_ETH_RSS_IPV6) {
-		cfg.addl_hdrs = ICE_FLOW_SEG_HDR_PPPOE | ICE_FLOW_SEG_HDR_IPV6 |
+	if (rss_hf & ETH_RSS_IPV6) {
+		cfg.addl_hdrs = ICE_FLOW_SEG_HDR_GTPU_IP | ICE_FLOW_SEG_HDR_IPV6 |
 				ICE_FLOW_SEG_HDR_IPV_OTHER;
 		cfg.hash_flds = ICE_FLOW_HASH_IPV6;
+		ret = ice_add_rss_cfg_wrap(pf, vsi->idx, &cfg);
+		if (ret)
+			PMD_DRV_LOG(ERR, "%s GTPU_IPV6 rss flow fail %d",
+				    __func__, ret);
+
+		cfg.addl_hdrs = ICE_FLOW_SEG_HDR_GTPU_EH | ICE_FLOW_SEG_HDR_IPV6 |
+				ICE_FLOW_SEG_HDR_IPV_OTHER;
+		ret = ice_add_rss_cfg_wrap(pf, vsi->idx, &cfg);
+		if (ret)
+			PMD_DRV_LOG(ERR, "%s GTPU_EH_IPV6 rss flow fail %d",
+				    __func__, ret);
+
+		cfg.addl_hdrs = ICE_FLOW_SEG_HDR_PPPOE | ICE_FLOW_SEG_HDR_IPV6 |
+				ICE_FLOW_SEG_HDR_IPV_OTHER;
 		ret = ice_add_rss_cfg_wrap(pf, vsi->idx, &cfg);
 		if (ret)
 			PMD_DRV_LOG(ERR, "%s PPPoE_IPV6 rss flow fail %d",
 				    __func__, ret);
 	}
 
-	if (rss_hf & RTE_ETH_RSS_NONFRAG_IPV4_UDP) {
-		cfg.addl_hdrs = ICE_FLOW_SEG_HDR_PPPOE | ICE_FLOW_SEG_HDR_UDP |
+	if (rss_hf & ETH_RSS_NONFRAG_IPV4_UDP) {
+		cfg.addl_hdrs = ICE_FLOW_SEG_HDR_GTPU_IP | ICE_FLOW_SEG_HDR_UDP |
 				ICE_FLOW_SEG_HDR_IPV4 | ICE_FLOW_SEG_HDR_IPV_OTHER;
 		cfg.hash_flds = ICE_HASH_UDP_IPV4;
+		ret = ice_add_rss_cfg_wrap(pf, vsi->idx, &cfg);
+		if (ret)
+			PMD_DRV_LOG(ERR, "%s GTPU_IPV4_UDP rss flow fail %d",
+				    __func__, ret);
+
+		cfg.addl_hdrs = ICE_FLOW_SEG_HDR_GTPU_EH | ICE_FLOW_SEG_HDR_UDP |
+				ICE_FLOW_SEG_HDR_IPV4 | ICE_FLOW_SEG_HDR_IPV_OTHER;
+		ret = ice_add_rss_cfg_wrap(pf, vsi->idx, &cfg);
+		if (ret)
+			PMD_DRV_LOG(ERR, "%s GTPU_EH_IPV4_UDP rss flow fail %d",
+				    __func__, ret);
+
+		cfg.addl_hdrs = ICE_FLOW_SEG_HDR_PPPOE | ICE_FLOW_SEG_HDR_UDP |
+				ICE_FLOW_SEG_HDR_IPV4 | ICE_FLOW_SEG_HDR_IPV_OTHER;
 		ret = ice_add_rss_cfg_wrap(pf, vsi->idx, &cfg);
 		if (ret)
 			PMD_DRV_LOG(ERR, "%s PPPoE_IPV4_UDP rss flow fail %d",
 				    __func__, ret);
 	}
 
-	if (rss_hf & RTE_ETH_RSS_NONFRAG_IPV6_UDP) {
-		cfg.addl_hdrs = ICE_FLOW_SEG_HDR_PPPOE | ICE_FLOW_SEG_HDR_UDP |
+	if (rss_hf & ETH_RSS_NONFRAG_IPV6_UDP) {
+		cfg.addl_hdrs = ICE_FLOW_SEG_HDR_GTPU_IP | ICE_FLOW_SEG_HDR_UDP |
 				ICE_FLOW_SEG_HDR_IPV6 | ICE_FLOW_SEG_HDR_IPV_OTHER;
 		cfg.hash_flds = ICE_HASH_UDP_IPV6;
+		ret = ice_add_rss_cfg_wrap(pf, vsi->idx, &cfg);
+		if (ret)
+			PMD_DRV_LOG(ERR, "%s GTPU_IPV6_UDP rss flow fail %d",
+				    __func__, ret);
+
+		cfg.addl_hdrs = ICE_FLOW_SEG_HDR_GTPU_EH | ICE_FLOW_SEG_HDR_UDP |
+				ICE_FLOW_SEG_HDR_IPV6 | ICE_FLOW_SEG_HDR_IPV_OTHER;
+		ret = ice_add_rss_cfg_wrap(pf, vsi->idx, &cfg);
+		if (ret)
+			PMD_DRV_LOG(ERR, "%s GTPU_EH_IPV6_UDP rss flow fail %d",
+				    __func__, ret);
+
+		cfg.addl_hdrs = ICE_FLOW_SEG_HDR_PPPOE | ICE_FLOW_SEG_HDR_UDP |
+				ICE_FLOW_SEG_HDR_IPV6 | ICE_FLOW_SEG_HDR_IPV_OTHER;
 		ret = ice_add_rss_cfg_wrap(pf, vsi->idx, &cfg);
 		if (ret)
 			PMD_DRV_LOG(ERR, "%s PPPoE_IPV6_UDP rss flow fail %d",
 				    __func__, ret);
 	}
 
-	if (rss_hf & RTE_ETH_RSS_NONFRAG_IPV4_TCP) {
-		cfg.addl_hdrs = ICE_FLOW_SEG_HDR_PPPOE | ICE_FLOW_SEG_HDR_TCP |
+	if (rss_hf & ETH_RSS_NONFRAG_IPV4_TCP) {
+		cfg.addl_hdrs = ICE_FLOW_SEG_HDR_GTPU_IP | ICE_FLOW_SEG_HDR_TCP |
 				ICE_FLOW_SEG_HDR_IPV4 | ICE_FLOW_SEG_HDR_IPV_OTHER;
 		cfg.hash_flds = ICE_HASH_TCP_IPV4;
+		ret = ice_add_rss_cfg_wrap(pf, vsi->idx, &cfg);
+		if (ret)
+			PMD_DRV_LOG(ERR, "%s GTPU_IPV4_TCP rss flow fail %d",
+				    __func__, ret);
+
+		cfg.addl_hdrs = ICE_FLOW_SEG_HDR_GTPU_EH | ICE_FLOW_SEG_HDR_TCP |
+				ICE_FLOW_SEG_HDR_IPV4 | ICE_FLOW_SEG_HDR_IPV_OTHER;
+		ret = ice_add_rss_cfg_wrap(pf, vsi->idx, &cfg);
+		if (ret)
+			PMD_DRV_LOG(ERR, "%s GTPU_EH_IPV4_TCP rss flow fail %d",
+				    __func__, ret);
+
+		cfg.addl_hdrs = ICE_FLOW_SEG_HDR_PPPOE | ICE_FLOW_SEG_HDR_TCP |
+				ICE_FLOW_SEG_HDR_IPV4 | ICE_FLOW_SEG_HDR_IPV_OTHER;
 		ret = ice_add_rss_cfg_wrap(pf, vsi->idx, &cfg);
 		if (ret)
 			PMD_DRV_LOG(ERR, "%s PPPoE_IPV4_TCP rss flow fail %d",
 				    __func__, ret);
 	}
 
-	if (rss_hf & RTE_ETH_RSS_NONFRAG_IPV6_TCP) {
-		cfg.addl_hdrs = ICE_FLOW_SEG_HDR_PPPOE | ICE_FLOW_SEG_HDR_TCP |
+	if (rss_hf & ETH_RSS_NONFRAG_IPV6_TCP) {
+		cfg.addl_hdrs = ICE_FLOW_SEG_HDR_GTPU_IP | ICE_FLOW_SEG_HDR_TCP |
 				ICE_FLOW_SEG_HDR_IPV6 | ICE_FLOW_SEG_HDR_IPV_OTHER;
 		cfg.hash_flds = ICE_HASH_TCP_IPV6;
+		ret = ice_add_rss_cfg_wrap(pf, vsi->idx, &cfg);
+		if (ret)
+			PMD_DRV_LOG(ERR, "%s GTPU_IPV6_TCP rss flow fail %d",
+				    __func__, ret);
+
+		cfg.addl_hdrs = ICE_FLOW_SEG_HDR_GTPU_EH | ICE_FLOW_SEG_HDR_TCP |
+				ICE_FLOW_SEG_HDR_IPV6 | ICE_FLOW_SEG_HDR_IPV_OTHER;
+		ret = ice_add_rss_cfg_wrap(pf, vsi->idx, &cfg);
+		if (ret)
+			PMD_DRV_LOG(ERR, "%s GTPU_EH_IPV6_TCP rss flow fail %d",
+				    __func__, ret);
+
+		cfg.addl_hdrs = ICE_FLOW_SEG_HDR_PPPOE | ICE_FLOW_SEG_HDR_TCP |
+				ICE_FLOW_SEG_HDR_IPV6 | ICE_FLOW_SEG_HDR_IPV_OTHER;
 		ret = ice_add_rss_cfg_wrap(pf, vsi->idx, &cfg);
 		if (ret)
 			PMD_DRV_LOG(ERR, "%s PPPoE_IPV6_TCP rss flow fail %d",
@@ -3539,36 +3164,11 @@ ice_rss_hash_set(struct ice_pf *pf, uint64_t rss_hf)
 	pf->rss_hf = rss_hf & ICE_RSS_HF_ALL;
 }
 
-static void
-ice_get_default_rss_key(uint8_t *rss_key, uint32_t rss_key_size)
-{
-	static struct ice_aqc_get_set_rss_keys default_key;
-	static bool default_key_done;
-	uint8_t *key = (uint8_t *)&default_key;
-	size_t i;
-
-	if (rss_key_size > sizeof(default_key)) {
-		PMD_DRV_LOG(WARNING,
-			    "requested size %u is larger than default %zu, "
-			    "only %zu bytes are gotten for key",
-			    rss_key_size, sizeof(default_key),
-			    sizeof(default_key));
-	}
-
-	if (!default_key_done) {
-		/* Calculate the default hash key */
-		for (i = 0; i < sizeof(default_key); i++)
-			key[i] = (uint8_t)rte_rand();
-		default_key_done = true;
-	}
-	rte_memcpy(rss_key, key, RTE_MIN(rss_key_size, sizeof(default_key)));
-}
-
 static int ice_init_rss(struct ice_pf *pf)
 {
 	struct ice_hw *hw = ICE_PF_TO_HW(pf);
 	struct ice_vsi *vsi = pf->main_vsi;
-	struct rte_eth_dev_data *dev_data = pf->dev_data;
+	struct rte_eth_dev *dev = pf->adapter->eth_dev;
 	struct ice_aq_get_set_rss_lut_params lut_params;
 	struct rte_eth_rss_conf *rss_conf;
 	struct ice_aqc_get_set_rss_keys key;
@@ -3577,20 +3177,13 @@ static int ice_init_rss(struct ice_pf *pf)
 	bool is_safe_mode = pf->adapter->is_safe_mode;
 	uint32_t reg;
 
-	rss_conf = &dev_data->dev_conf.rx_adv_conf.rss_conf;
-	nb_q = dev_data->nb_rx_queues;
-	vsi->rss_key_size = ICE_AQC_GET_SET_RSS_KEY_DATA_RSS_KEY_SIZE +
-			    ICE_AQC_GET_SET_RSS_KEY_DATA_HASH_KEY_SIZE;
+	rss_conf = &dev->data->dev_conf.rx_adv_conf.rss_conf;
+	nb_q = dev->data->nb_rx_queues;
+	vsi->rss_key_size = ICE_AQC_GET_SET_RSS_KEY_DATA_RSS_KEY_SIZE;
 	vsi->rss_lut_size = pf->hash_lut_size;
 
-	if (nb_q == 0) {
-		PMD_DRV_LOG(WARNING,
-			"RSS is not supported as rx queues number is zero");
-		return 0;
-	}
-
 	if (is_safe_mode) {
-		PMD_DRV_LOG(WARNING, "RSS is not supported in safe mode");
+		PMD_DRV_LOG(WARNING, "RSS is not supported in safe mode\n");
 		return 0;
 	}
 
@@ -3613,18 +3206,16 @@ static int ice_init_rss(struct ice_pf *pf)
 		}
 	}
 	/* configure RSS key */
-	if (!rss_conf->rss_key)
-		ice_get_default_rss_key(vsi->rss_key, vsi->rss_key_size);
-	else
+	if (!rss_conf->rss_key) {
+		/* Calculate the default hash key */
+		for (i = 0; i <= vsi->rss_key_size; i++)
+			vsi->rss_key[i] = (uint8_t)rte_rand();
+	} else {
 		rte_memcpy(vsi->rss_key, rss_conf->rss_key,
 			   RTE_MIN(rss_conf->rss_key_len,
 				   vsi->rss_key_size));
-
-	rte_memcpy(key.standard_rss_key, vsi->rss_key,
-		ICE_AQC_GET_SET_RSS_KEY_DATA_RSS_KEY_SIZE);
-	rte_memcpy(key.extended_hash_key,
-		&vsi->rss_key[ICE_AQC_GET_SET_RSS_KEY_DATA_RSS_KEY_SIZE],
-		ICE_AQC_GET_SET_RSS_KEY_DATA_HASH_KEY_SIZE);
+	}
+	rte_memcpy(key.standard_rss_key, vsi->rss_key, vsi->rss_key_size);
 	ret = ice_aq_set_rss_key(hw, vsi->idx, &key);
 	if (ret)
 		goto out;
@@ -3674,15 +3265,13 @@ ice_dev_configure(struct rte_eth_dev *dev)
 	ad->rx_bulk_alloc_allowed = true;
 	ad->tx_simple_allowed = true;
 
-	if (dev->data->dev_conf.rxmode.mq_mode & RTE_ETH_MQ_RX_RSS_FLAG)
-		dev->data->dev_conf.rxmode.offloads |= RTE_ETH_RX_OFFLOAD_RSS_HASH;
+	if (dev->data->dev_conf.rxmode.mq_mode & ETH_MQ_RX_RSS_FLAG)
+		dev->data->dev_conf.rxmode.offloads |= DEV_RX_OFFLOAD_RSS_HASH;
 
-	if (dev->data->nb_rx_queues) {
-		ret = ice_init_rss(pf);
-		if (ret) {
-			PMD_DRV_LOG(ERR, "Failed to enable rss for PF");
-			return ret;
-		}
+	ret = ice_init_rss(pf);
+	if (ret) {
+		PMD_DRV_LOG(ERR, "Failed to enable rss for PF");
+		return ret;
 	}
 
 	return 0;
@@ -3694,9 +3283,8 @@ __vsi_queues_bind_intr(struct ice_vsi *vsi, uint16_t msix_vect,
 {
 	struct ice_hw *hw = ICE_VSI_TO_HW(vsi);
 	uint32_t val, val_tx;
-	int rx_low_latency, i;
+	int i;
 
-	rx_low_latency = vsi->adapter->devargs.rx_low_latency;
 	for (i = 0; i < nb_queue; i++) {
 		/*do actual bind*/
 		val = (msix_vect & QINT_RQCTL_MSIX_INDX_M) |
@@ -3706,21 +3294,8 @@ __vsi_queues_bind_intr(struct ice_vsi *vsi, uint16_t msix_vect,
 
 		PMD_DRV_LOG(INFO, "queue %d is binding to vect %d",
 			    base_queue + i, msix_vect);
-
 		/* set ITR0 value */
-		if (rx_low_latency) {
-			/**
-			 * Empirical configuration for optimal real time
-			 * latency reduced interrupt throttling to 2us
-			 */
-			ICE_WRITE_REG(hw, GLINT_ITR(0, msix_vect), 0x1);
-			ICE_WRITE_REG(hw, QRX_ITR(base_queue + i),
-				      QRX_ITR_NO_EXPR_M);
-		} else {
-			ICE_WRITE_REG(hw, GLINT_ITR(0, msix_vect), 0x2);
-			ICE_WRITE_REG(hw, QRX_ITR(base_queue + i), 0);
-		}
-
+		ICE_WRITE_REG(hw, GLINT_ITR(0, msix_vect), 0x2);
 		ICE_WRITE_REG(hw, QINT_RQCTL(base_queue + i), val);
 		ICE_WRITE_REG(hw, QINT_TQCTL(base_queue + i), val_tx);
 	}
@@ -3729,13 +3304,12 @@ __vsi_queues_bind_intr(struct ice_vsi *vsi, uint16_t msix_vect,
 void
 ice_vsi_queues_bind_intr(struct ice_vsi *vsi)
 {
-	struct rte_eth_dev *dev = &rte_eth_devices[vsi->adapter->pf.dev_data->port_id];
+	struct rte_eth_dev *dev = vsi->adapter->eth_dev;
 	struct rte_pci_device *pci_dev = ICE_DEV_TO_PCI(dev);
-	struct rte_intr_handle *intr_handle = pci_dev->intr_handle;
+	struct rte_intr_handle *intr_handle = &pci_dev->intr_handle;
 	struct ice_hw *hw = ICE_VSI_TO_HW(vsi);
 	uint16_t msix_vect = vsi->msix_intr;
-	uint16_t nb_msix = RTE_MIN(vsi->nb_msix,
-				   rte_intr_nb_efd_get(intr_handle));
+	uint16_t nb_msix = RTE_MIN(vsi->nb_msix, intr_handle->nb_efd);
 	uint16_t queue_idx = 0;
 	int record = 0;
 	int i;
@@ -3763,9 +3337,8 @@ ice_vsi_queues_bind_intr(struct ice_vsi *vsi)
 					       vsi->nb_used_qps - i);
 
 			for (; !!record && i < vsi->nb_used_qps; i++)
-				rte_intr_vec_list_index_set(intr_handle,
-						queue_idx + i, msix_vect);
-
+				intr_handle->intr_vec[queue_idx + i] =
+					msix_vect;
 			break;
 		}
 
@@ -3774,9 +3347,7 @@ ice_vsi_queues_bind_intr(struct ice_vsi *vsi)
 				       vsi->base_queue + i, 1);
 
 		if (!!record)
-			rte_intr_vec_list_index_set(intr_handle,
-							   queue_idx + i,
-							   msix_vect);
+			intr_handle->intr_vec[queue_idx + i] = msix_vect;
 
 		msix_vect++;
 		nb_msix--;
@@ -3786,9 +3357,9 @@ ice_vsi_queues_bind_intr(struct ice_vsi *vsi)
 void
 ice_vsi_enable_queues_intr(struct ice_vsi *vsi)
 {
-	struct rte_eth_dev *dev = &rte_eth_devices[vsi->adapter->pf.dev_data->port_id];
+	struct rte_eth_dev *dev = vsi->adapter->eth_dev;
 	struct rte_pci_device *pci_dev = ICE_DEV_TO_PCI(dev);
-	struct rte_intr_handle *intr_handle = pci_dev->intr_handle;
+	struct rte_intr_handle *intr_handle = &pci_dev->intr_handle;
 	struct ice_hw *hw = ICE_VSI_TO_HW(vsi);
 	uint16_t msix_intr, i;
 
@@ -3814,7 +3385,7 @@ ice_rxq_intr_setup(struct rte_eth_dev *dev)
 {
 	struct ice_pf *pf = ICE_DEV_PRIVATE_TO_PF(dev->data->dev_private);
 	struct rte_pci_device *pci_dev = ICE_DEV_TO_PCI(dev);
-	struct rte_intr_handle *intr_handle = pci_dev->intr_handle;
+	struct rte_intr_handle *intr_handle = &pci_dev->intr_handle;
 	struct ice_vsi *vsi = pf->main_vsi;
 	uint32_t intr_vector = 0;
 
@@ -3834,9 +3405,11 @@ ice_rxq_intr_setup(struct rte_eth_dev *dev)
 			return -1;
 	}
 
-	if (rte_intr_dp_is_en(intr_handle)) {
-		if (rte_intr_vec_list_alloc(intr_handle, NULL,
-						   dev->data->nb_rx_queues)) {
+	if (rte_intr_dp_is_en(intr_handle) && !intr_handle->intr_vec) {
+		intr_handle->intr_vec =
+		rte_zmalloc(NULL, dev->data->nb_rx_queues * sizeof(int),
+			    0);
+		if (!intr_handle->intr_vec) {
 			PMD_DRV_LOG(ERR,
 				    "Failed to allocate %d rx_queues intr_vec",
 				    dev->data->nb_rx_queues);
@@ -3856,31 +3429,17 @@ ice_rxq_intr_setup(struct rte_eth_dev *dev)
 	return 0;
 }
 
-static int
-ice_get_link_info_safe(struct ice_pf *pf, bool ena_lse,
-		       struct ice_link_status *link)
-{
-	struct ice_hw *hw = ICE_PF_TO_HW(pf);
-	int ret;
-
-	rte_spinlock_lock(&pf->link_lock);
-
-	ret = ice_aq_get_link_info(hw->port_info, ena_lse, link, NULL);
-
-	rte_spinlock_unlock(&pf->link_lock);
-
-	return ret;
-}
-
 static void
 ice_get_init_link_status(struct rte_eth_dev *dev)
 {
+	struct ice_hw *hw = ICE_DEV_PRIVATE_TO_HW(dev->data->dev_private);
 	struct ice_pf *pf = ICE_DEV_PRIVATE_TO_PF(dev->data->dev_private);
 	bool enable_lse = dev->data->dev_conf.intr_conf.lsc ? true : false;
 	struct ice_link_status link_status;
 	int ret;
 
-	ret = ice_get_link_info_safe(pf, enable_lse, &link_status);
+	ret = ice_aq_get_link_info(hw->port_info, enable_lse,
+				   &link_status, NULL);
 	if (ret != ICE_SUCCESS) {
 		PMD_DRV_LOG(ERR, "Failed to get link info");
 		pf->init_link_up = false;
@@ -3889,51 +3448,6 @@ ice_get_init_link_status(struct rte_eth_dev *dev)
 
 	if (link_status.link_info & ICE_AQ_LINK_UP)
 		pf->init_link_up = true;
-	else
-		pf->init_link_up = false;
-}
-
-static int
-ice_pps_out_cfg(struct ice_hw *hw, int idx, int timer)
-{
-	uint64_t current_time, start_time;
-	uint32_t hi, lo, lo2, func, val;
-
-	lo = ICE_READ_REG(hw, GLTSYN_TIME_L(timer));
-	hi = ICE_READ_REG(hw, GLTSYN_TIME_H(timer));
-	lo2 = ICE_READ_REG(hw, GLTSYN_TIME_L(timer));
-
-	if (lo2 < lo) {
-		lo = ICE_READ_REG(hw, GLTSYN_TIME_L(timer));
-		hi = ICE_READ_REG(hw, GLTSYN_TIME_H(timer));
-	}
-
-	current_time = ((uint64_t)hi << 32) | lo;
-
-	start_time = (current_time + NSEC_PER_SEC) /
-			NSEC_PER_SEC * NSEC_PER_SEC;
-	start_time = start_time - PPS_OUT_DELAY_NS;
-
-	func = 8 + idx + timer * 4;
-	val = GLGEN_GPIO_CTL_PIN_DIR_M |
-		((func << GLGEN_GPIO_CTL_PIN_FUNC_S) &
-		GLGEN_GPIO_CTL_PIN_FUNC_M);
-
-	/* Write clkout with half of period value */
-	ICE_WRITE_REG(hw, GLTSYN_CLKO(idx, timer), NSEC_PER_SEC / 2);
-
-	/* Write TARGET time register */
-	ICE_WRITE_REG(hw, GLTSYN_TGT_L(idx, timer), start_time & 0xffffffff);
-	ICE_WRITE_REG(hw, GLTSYN_TGT_H(idx, timer), start_time >> 32);
-
-	/* Write AUX_OUT register */
-	ICE_WRITE_REG(hw, GLTSYN_AUX_OUT(idx, timer),
-		      GLTSYN_AUX_OUT_0_OUT_ENA_M | GLTSYN_AUX_OUT_0_OUTMOD_M);
-
-	/* Write GPIO CTL register */
-	ICE_WRITE_REG(hw, GLGEN_GPIO_CTL(idx), val);
-
-	return 0;
 }
 
 static int
@@ -3943,32 +3457,16 @@ ice_dev_start(struct rte_eth_dev *dev)
 	struct ice_hw *hw = ICE_DEV_PRIVATE_TO_HW(dev->data->dev_private);
 	struct ice_pf *pf = ICE_DEV_PRIVATE_TO_PF(dev->data->dev_private);
 	struct ice_vsi *vsi = pf->main_vsi;
-	struct ice_adapter *ad =
-			ICE_DEV_PRIVATE_TO_ADAPTER(dev->data->dev_private);
 	uint16_t nb_rxq = 0;
 	uint16_t nb_txq, i;
 	uint16_t max_frame_size;
 	int mask, ret;
-	uint8_t timer = hw->func_caps.ts_func_info.tmr_index_owned;
-	uint32_t pin_idx = ad->devargs.pin_idx;
-	ice_declare_bitmap(pmask, ICE_PROMISC_MAX);
-	ice_zero_bitmap(pmask, ICE_PROMISC_MAX);
 
 	/* program Tx queues' context in hardware */
 	for (nb_txq = 0; nb_txq < data->nb_tx_queues; nb_txq++) {
 		ret = ice_tx_queue_start(dev, nb_txq);
 		if (ret) {
 			PMD_DRV_LOG(ERR, "fail to start Tx queue %u", nb_txq);
-			goto tx_err;
-		}
-	}
-
-	if (dev->data->dev_conf.rxmode.offloads & RTE_ETH_RX_OFFLOAD_TIMESTAMP) {
-		/* Register mbuf field and flag for Rx timestamp */
-		ret = rte_mbuf_dyn_rx_timestamp_register(&ice_timestamp_dynfield_offset,
-							 &ice_timestamp_dynflag);
-		if (ret) {
-			PMD_DRV_LOG(ERR, "Cannot register mbuf field/flag for timestamp");
 			goto tx_err;
 		}
 	}
@@ -3985,28 +3483,23 @@ ice_dev_start(struct rte_eth_dev *dev)
 	ice_set_rx_function(dev);
 	ice_set_tx_function(dev);
 
-	mask = RTE_ETH_VLAN_STRIP_MASK | RTE_ETH_VLAN_FILTER_MASK |
-			RTE_ETH_VLAN_EXTEND_MASK;
-	if (ice_is_dvm_ena(hw))
-		mask |= RTE_ETH_QINQ_STRIP_MASK;
-
+	mask = ETH_VLAN_STRIP_MASK | ETH_VLAN_FILTER_MASK |
+			ETH_VLAN_EXTEND_MASK;
 	ret = ice_vlan_offload_set(dev, mask);
 	if (ret) {
 		PMD_INIT_LOG(ERR, "Unable to set VLAN offload");
 		goto rx_err;
 	}
 
-	/* enable Rx interrupt and mapping Rx queue to interrupt vector */
+	/* enable Rx interrput and mapping Rx queue to interrupt vector */
 	if (ice_rxq_intr_setup(dev))
 		return -EIO;
 
 	/* Enable receiving broadcast packets and transmitting packets */
-	ice_set_bit(ICE_PROMISC_BCAST_RX, pmask);
-	ice_set_bit(ICE_PROMISC_BCAST_TX, pmask);
-	ice_set_bit(ICE_PROMISC_UCAST_TX, pmask);
-	ice_set_bit(ICE_PROMISC_MCAST_TX, pmask);
-
-	ret = ice_set_vsi_promisc(hw, vsi->idx, pmask, 0);
+	ret = ice_set_vsi_promisc(hw, vsi->idx,
+				  ICE_PROMISC_BCAST_RX | ICE_PROMISC_BCAST_TX |
+				  ICE_PROMISC_UCAST_TX | ICE_PROMISC_MCAST_TX,
+				  0);
 	if (ret != ICE_SUCCESS)
 		PMD_DRV_LOG(INFO, "fail to set vsi broadcast");
 
@@ -4025,26 +3518,18 @@ ice_dev_start(struct rte_eth_dev *dev)
 
 	ice_dev_set_link_up(dev);
 
-	/* Call get_link_info aq command to enable/disable LSE */
-	ice_link_update(dev, 1);
+	/* Call get_link_info aq commond to enable/disable LSE */
+	ice_link_update(dev, 0);
 
 	pf->adapter_stopped = false;
 
 	/* Set the max frame size to default value*/
-	max_frame_size = pf->dev_data->mtu ?
-		pf->dev_data->mtu + ICE_ETH_OVERHEAD :
+	max_frame_size = pf->dev_data->dev_conf.rxmode.max_rx_pkt_len ?
+		pf->dev_data->dev_conf.rxmode.max_rx_pkt_len :
 		ICE_FRAME_SIZE_MAX;
 
 	/* Set the max frame size to HW*/
-	ice_aq_set_mac_cfg(hw, max_frame_size, false, NULL);
-
-	if (ad->devargs.pps_out_ena) {
-		ret = ice_pps_out_cfg(hw, pin_idx, timer);
-		if (ret) {
-			PMD_DRV_LOG(ERR, "Fail to configure 1pps out");
-			goto rx_err;
-		}
-	}
+	ice_aq_set_mac_cfg(hw, max_frame_size, NULL);
 
 	return 0;
 
@@ -4055,8 +3540,6 @@ rx_err:
 tx_err:
 	for (i = 0; i < nb_txq; i++)
 		ice_tx_queue_stop(dev, i);
-
-	pf->adapter_stopped = true;
 
 	return -EIO;
 }
@@ -4105,45 +3588,40 @@ ice_dev_info_get(struct rte_eth_dev *dev, struct rte_eth_dev_info *dev_info)
 	dev_info->min_mtu = RTE_ETHER_MIN_MTU;
 
 	dev_info->rx_offload_capa =
-		RTE_ETH_RX_OFFLOAD_VLAN_STRIP |
-		RTE_ETH_RX_OFFLOAD_KEEP_CRC |
-		RTE_ETH_RX_OFFLOAD_SCATTER |
-		RTE_ETH_RX_OFFLOAD_VLAN_FILTER;
+		DEV_RX_OFFLOAD_VLAN_STRIP |
+		DEV_RX_OFFLOAD_JUMBO_FRAME |
+		DEV_RX_OFFLOAD_KEEP_CRC |
+		DEV_RX_OFFLOAD_SCATTER |
+		DEV_RX_OFFLOAD_VLAN_FILTER;
 	dev_info->tx_offload_capa =
-		RTE_ETH_TX_OFFLOAD_VLAN_INSERT |
-		RTE_ETH_TX_OFFLOAD_TCP_TSO |
-		RTE_ETH_TX_OFFLOAD_MULTI_SEGS |
-		RTE_ETH_TX_OFFLOAD_MBUF_FAST_FREE;
+		DEV_TX_OFFLOAD_VLAN_INSERT |
+		DEV_TX_OFFLOAD_TCP_TSO |
+		DEV_TX_OFFLOAD_MULTI_SEGS |
+		DEV_TX_OFFLOAD_MBUF_FAST_FREE;
 	dev_info->flow_type_rss_offloads = 0;
 
 	if (!is_safe_mode) {
 		dev_info->rx_offload_capa |=
-			RTE_ETH_RX_OFFLOAD_IPV4_CKSUM |
-			RTE_ETH_RX_OFFLOAD_UDP_CKSUM |
-			RTE_ETH_RX_OFFLOAD_TCP_CKSUM |
-			RTE_ETH_RX_OFFLOAD_QINQ_STRIP |
-			RTE_ETH_RX_OFFLOAD_OUTER_IPV4_CKSUM |
-			RTE_ETH_RX_OFFLOAD_VLAN_EXTEND |
-			RTE_ETH_RX_OFFLOAD_RSS_HASH |
-			RTE_ETH_RX_OFFLOAD_TIMESTAMP |
-			RTE_ETH_RX_OFFLOAD_BUFFER_SPLIT;
+			DEV_RX_OFFLOAD_IPV4_CKSUM |
+			DEV_RX_OFFLOAD_UDP_CKSUM |
+			DEV_RX_OFFLOAD_TCP_CKSUM |
+			DEV_RX_OFFLOAD_QINQ_STRIP |
+			DEV_RX_OFFLOAD_OUTER_IPV4_CKSUM |
+			DEV_RX_OFFLOAD_VLAN_EXTEND |
+			DEV_RX_OFFLOAD_RSS_HASH;
 		dev_info->tx_offload_capa |=
-			RTE_ETH_TX_OFFLOAD_QINQ_INSERT |
-			RTE_ETH_TX_OFFLOAD_IPV4_CKSUM |
-			RTE_ETH_TX_OFFLOAD_UDP_CKSUM |
-			RTE_ETH_TX_OFFLOAD_TCP_CKSUM |
-			RTE_ETH_TX_OFFLOAD_SCTP_CKSUM |
-			RTE_ETH_TX_OFFLOAD_OUTER_IPV4_CKSUM |
-			RTE_ETH_TX_OFFLOAD_OUTER_UDP_CKSUM |
-			RTE_ETH_TX_OFFLOAD_VXLAN_TNL_TSO |
-			RTE_ETH_TX_OFFLOAD_GRE_TNL_TSO |
-			RTE_ETH_TX_OFFLOAD_IPIP_TNL_TSO |
-			RTE_ETH_TX_OFFLOAD_GENEVE_TNL_TSO;
+			DEV_TX_OFFLOAD_QINQ_INSERT |
+			DEV_TX_OFFLOAD_IPV4_CKSUM |
+			DEV_TX_OFFLOAD_UDP_CKSUM |
+			DEV_TX_OFFLOAD_TCP_CKSUM |
+			DEV_TX_OFFLOAD_SCTP_CKSUM |
+			DEV_TX_OFFLOAD_OUTER_IPV4_CKSUM |
+			DEV_TX_OFFLOAD_OUTER_UDP_CKSUM;
 		dev_info->flow_type_rss_offloads |= ICE_RSS_OFFLOAD_ALL;
 	}
 
-	dev_info->rx_queue_offload_capa = RTE_ETH_RX_OFFLOAD_BUFFER_SPLIT;
-	dev_info->tx_queue_offload_capa = RTE_ETH_TX_OFFLOAD_MBUF_FAST_FREE;
+	dev_info->rx_queue_offload_capa = 0;
+	dev_info->tx_queue_offload_capa = 0;
 
 	dev_info->reta_size = pf->hash_lut_size;
 	dev_info->hash_key_size = (VSIQF_HKEY_MAX_INDEX + 1) * sizeof(uint32_t);
@@ -4180,31 +3658,26 @@ ice_dev_info_get(struct rte_eth_dev *dev, struct rte_eth_dev_info *dev_info)
 		.nb_max = ICE_MAX_RING_DESC,
 		.nb_min = ICE_MIN_RING_DESC,
 		.nb_align = ICE_ALIGN_RING_DESC,
-		.nb_mtu_seg_max = ICE_TX_MTU_SEG_MAX,
-		.nb_seg_max = ICE_MAX_RING_DESC,
 	};
 
-	dev_info->speed_capa = RTE_ETH_LINK_SPEED_10M |
-			       RTE_ETH_LINK_SPEED_100M |
-			       RTE_ETH_LINK_SPEED_1G |
-			       RTE_ETH_LINK_SPEED_2_5G |
-			       RTE_ETH_LINK_SPEED_5G |
-			       RTE_ETH_LINK_SPEED_10G |
-			       RTE_ETH_LINK_SPEED_20G |
-			       RTE_ETH_LINK_SPEED_25G;
+	dev_info->speed_capa = ETH_LINK_SPEED_10M |
+			       ETH_LINK_SPEED_100M |
+			       ETH_LINK_SPEED_1G |
+			       ETH_LINK_SPEED_2_5G |
+			       ETH_LINK_SPEED_5G |
+			       ETH_LINK_SPEED_10G |
+			       ETH_LINK_SPEED_20G |
+			       ETH_LINK_SPEED_25G;
 
 	phy_type_low = hw->port_info->phy.phy_type_low;
 	phy_type_high = hw->port_info->phy.phy_type_high;
 
 	if (ICE_PHY_TYPE_SUPPORT_50G(phy_type_low))
-		dev_info->speed_capa |= RTE_ETH_LINK_SPEED_50G;
+		dev_info->speed_capa |= ETH_LINK_SPEED_50G;
 
 	if (ICE_PHY_TYPE_SUPPORT_100G_LOW(phy_type_low) ||
 			ICE_PHY_TYPE_SUPPORT_100G_HIGH(phy_type_high))
-		dev_info->speed_capa |= RTE_ETH_LINK_SPEED_100G;
-
-	if (ICE_PHY_TYPE_SUPPORT_200G_HIGH(phy_type_high))
-		dev_info->speed_capa |= RTE_ETH_LINK_SPEED_200G;
+		dev_info->speed_capa |= ETH_LINK_SPEED_100G;
 
 	dev_info->nb_rx_queues = dev->data->nb_rx_queues;
 	dev_info->nb_tx_queues = dev->data->nb_tx_queues;
@@ -4216,11 +3689,6 @@ ice_dev_info_get(struct rte_eth_dev *dev, struct rte_eth_dev_info *dev_info)
 	dev_info->default_rxportconf.ring_size = ICE_BUF_SIZE_MIN;
 	dev_info->default_txportconf.ring_size = ICE_BUF_SIZE_MIN;
 
-	dev_info->rx_seg_capa.max_nseg = ICE_RX_MAX_NSEG;
-	dev_info->rx_seg_capa.multi_pools = 1;
-	dev_info->rx_seg_capa.offset_allowed = 0;
-	dev_info->rx_seg_capa.offset_align_log2 = 0;
-
 	return 0;
 }
 
@@ -4231,10 +3699,8 @@ ice_atomic_read_link_status(struct rte_eth_dev *dev,
 	struct rte_eth_link *dst = link;
 	struct rte_eth_link *src = &dev->data->dev_link;
 
-	/* NOTE: review for potential ordering optimization */
-	if (!rte_atomic_compare_exchange_strong_explicit((uint64_t __rte_atomic *)dst,
-			(uint64_t *)dst, *(uint64_t *)src,
-			rte_memory_order_seq_cst, rte_memory_order_seq_cst))
+	if (rte_atomic64_cmpset((uint64_t *)dst, *(uint64_t *)dst,
+				*(uint64_t *)src) == 0)
 		return -1;
 
 	return 0;
@@ -4247,10 +3713,8 @@ ice_atomic_write_link_status(struct rte_eth_dev *dev,
 	struct rte_eth_link *dst = &dev->data->dev_link;
 	struct rte_eth_link *src = link;
 
-	/* NOTE: review for potential ordering optimization */
-	if (!rte_atomic_compare_exchange_strong_explicit((uint64_t __rte_atomic *)dst,
-			(uint64_t *)dst, *(uint64_t *)src,
-			rte_memory_order_seq_cst, rte_memory_order_seq_cst))
+	if (rte_atomic64_cmpset((uint64_t *)dst, *(uint64_t *)dst,
+				*(uint64_t *)src) == 0)
 		return -1;
 
 	return 0;
@@ -4259,9 +3723,9 @@ ice_atomic_write_link_status(struct rte_eth_dev *dev,
 static int
 ice_link_update(struct rte_eth_dev *dev, int wait_to_complete)
 {
-#define CHECK_INTERVAL 50  /* 50ms */
-#define MAX_REPEAT_TIME 40  /* 2s (40 * 50ms) in total */
-	struct ice_pf *pf = ICE_DEV_PRIVATE_TO_PF(dev->data->dev_private);
+#define CHECK_INTERVAL 100  /* 100ms */
+#define MAX_REPEAT_TIME 10  /* 1s (10 * 100ms) in total */
+	struct ice_hw *hw = ICE_DEV_PRIVATE_TO_HW(dev->data->dev_private);
 	struct ice_link_status link_status;
 	struct rte_eth_link link, old;
 	int status;
@@ -4275,10 +3739,11 @@ ice_link_update(struct rte_eth_dev *dev, int wait_to_complete)
 
 	do {
 		/* Get link status information from hardware */
-		status = ice_get_link_info_safe(pf, enable_lse, &link_status);
+		status = ice_aq_get_link_info(hw->port_info, enable_lse,
+					      &link_status, NULL);
 		if (status != ICE_SUCCESS) {
-			link.link_speed = RTE_ETH_SPEED_NUM_100M;
-			link.link_duplex = RTE_ETH_LINK_FULL_DUPLEX;
+			link.link_speed = ETH_SPEED_NUM_100M;
+			link.link_duplex = ETH_LINK_FULL_DUPLEX;
 			PMD_DRV_LOG(ERR, "Failed to get link info");
 			goto out;
 		}
@@ -4294,58 +3759,55 @@ ice_link_update(struct rte_eth_dev *dev, int wait_to_complete)
 		goto out;
 
 	/* Full-duplex operation at all supported speeds */
-	link.link_duplex = RTE_ETH_LINK_FULL_DUPLEX;
+	link.link_duplex = ETH_LINK_FULL_DUPLEX;
 
 	/* Parse the link status */
 	switch (link_status.link_speed) {
 	case ICE_AQ_LINK_SPEED_10MB:
-		link.link_speed = RTE_ETH_SPEED_NUM_10M;
+		link.link_speed = ETH_SPEED_NUM_10M;
 		break;
 	case ICE_AQ_LINK_SPEED_100MB:
-		link.link_speed = RTE_ETH_SPEED_NUM_100M;
+		link.link_speed = ETH_SPEED_NUM_100M;
 		break;
 	case ICE_AQ_LINK_SPEED_1000MB:
-		link.link_speed = RTE_ETH_SPEED_NUM_1G;
+		link.link_speed = ETH_SPEED_NUM_1G;
 		break;
 	case ICE_AQ_LINK_SPEED_2500MB:
-		link.link_speed = RTE_ETH_SPEED_NUM_2_5G;
+		link.link_speed = ETH_SPEED_NUM_2_5G;
 		break;
 	case ICE_AQ_LINK_SPEED_5GB:
-		link.link_speed = RTE_ETH_SPEED_NUM_5G;
+		link.link_speed = ETH_SPEED_NUM_5G;
 		break;
 	case ICE_AQ_LINK_SPEED_10GB:
-		link.link_speed = RTE_ETH_SPEED_NUM_10G;
+		link.link_speed = ETH_SPEED_NUM_10G;
 		break;
 	case ICE_AQ_LINK_SPEED_20GB:
-		link.link_speed = RTE_ETH_SPEED_NUM_20G;
+		link.link_speed = ETH_SPEED_NUM_20G;
 		break;
 	case ICE_AQ_LINK_SPEED_25GB:
-		link.link_speed = RTE_ETH_SPEED_NUM_25G;
+		link.link_speed = ETH_SPEED_NUM_25G;
 		break;
 	case ICE_AQ_LINK_SPEED_40GB:
-		link.link_speed = RTE_ETH_SPEED_NUM_40G;
+		link.link_speed = ETH_SPEED_NUM_40G;
 		break;
 	case ICE_AQ_LINK_SPEED_50GB:
-		link.link_speed = RTE_ETH_SPEED_NUM_50G;
+		link.link_speed = ETH_SPEED_NUM_50G;
 		break;
 	case ICE_AQ_LINK_SPEED_100GB:
-		link.link_speed = RTE_ETH_SPEED_NUM_100G;
-		break;
-	case ICE_AQ_LINK_SPEED_200GB:
-		link.link_speed = RTE_ETH_SPEED_NUM_200G;
+		link.link_speed = ETH_SPEED_NUM_100G;
 		break;
 	case ICE_AQ_LINK_SPEED_UNKNOWN:
 		PMD_DRV_LOG(ERR, "Unknown link speed");
-		link.link_speed = RTE_ETH_SPEED_NUM_UNKNOWN;
+		link.link_speed = ETH_SPEED_NUM_UNKNOWN;
 		break;
 	default:
 		PMD_DRV_LOG(ERR, "None link speed");
-		link.link_speed = RTE_ETH_SPEED_NUM_NONE;
+		link.link_speed = ETH_SPEED_NUM_NONE;
 		break;
 	}
 
 	link.link_autoneg = !(dev->data->dev_conf.link_speeds &
-			      RTE_ETH_LINK_SPEED_FIXED);
+			      ETH_LINK_SPEED_FIXED);
 
 out:
 	ice_atomic_write_link_status(dev, &link);
@@ -4355,167 +3817,101 @@ out:
 	return 0;
 }
 
-static inline uint16_t
-ice_parse_link_speeds(uint16_t link_speeds)
-{
-	uint16_t link_speed = ICE_AQ_LINK_SPEED_UNKNOWN;
-
-	if (link_speeds & RTE_ETH_LINK_SPEED_200G)
-		link_speed |= ICE_AQ_LINK_SPEED_200GB;
-	if (link_speeds & RTE_ETH_LINK_SPEED_100G)
-		link_speed |= ICE_AQ_LINK_SPEED_100GB;
-	if (link_speeds & RTE_ETH_LINK_SPEED_50G)
-		link_speed |= ICE_AQ_LINK_SPEED_50GB;
-	if (link_speeds & RTE_ETH_LINK_SPEED_40G)
-		link_speed |= ICE_AQ_LINK_SPEED_40GB;
-	if (link_speeds & RTE_ETH_LINK_SPEED_25G)
-		link_speed |= ICE_AQ_LINK_SPEED_25GB;
-	if (link_speeds & RTE_ETH_LINK_SPEED_20G)
-		link_speed |= ICE_AQ_LINK_SPEED_20GB;
-	if (link_speeds & RTE_ETH_LINK_SPEED_10G)
-		link_speed |= ICE_AQ_LINK_SPEED_10GB;
-	if (link_speeds & RTE_ETH_LINK_SPEED_5G)
-		link_speed |= ICE_AQ_LINK_SPEED_5GB;
-	if (link_speeds & RTE_ETH_LINK_SPEED_2_5G)
-		link_speed |= ICE_AQ_LINK_SPEED_2500MB;
-	if (link_speeds & RTE_ETH_LINK_SPEED_1G)
-		link_speed |= ICE_AQ_LINK_SPEED_1000MB;
-	if (link_speeds & RTE_ETH_LINK_SPEED_100M)
-		link_speed |= ICE_AQ_LINK_SPEED_100MB;
-
-	return link_speed;
-}
-
-static int
-ice_apply_link_speed(struct rte_eth_dev *dev)
-{
-	uint16_t speed;
-	struct ice_hw *hw = ICE_DEV_PRIVATE_TO_HW(dev->data->dev_private);
-	struct rte_eth_conf *conf = &dev->data->dev_conf;
-
-	if (conf->link_speeds == RTE_ETH_LINK_SPEED_AUTONEG) {
-		conf->link_speeds = RTE_ETH_LINK_SPEED_200G |
-				    RTE_ETH_LINK_SPEED_100G |
-				    RTE_ETH_LINK_SPEED_50G  |
-				    RTE_ETH_LINK_SPEED_40G  |
-				    RTE_ETH_LINK_SPEED_25G  |
-				    RTE_ETH_LINK_SPEED_20G  |
-				    RTE_ETH_LINK_SPEED_10G  |
-					RTE_ETH_LINK_SPEED_5G   |
-					RTE_ETH_LINK_SPEED_2_5G |
-					RTE_ETH_LINK_SPEED_1G   |
-					RTE_ETH_LINK_SPEED_100M;
-	}
-	speed = ice_parse_link_speeds(conf->link_speeds);
-
-	return ice_phy_conf_link(hw, speed, true);
-}
-
-static int
-ice_phy_conf_link(struct ice_hw *hw,
-		   u16 link_speeds_bitmap,
-		   bool link_up)
+/* Force the physical link state by getting the current PHY capabilities from
+ * hardware and setting the PHY config based on the determined capabilities. If
+ * link changes, link event will be triggered because both the Enable Automatic
+ * Link Update and LESM Enable bits are set when setting the PHY capabilities.
+ */
+static enum ice_status
+ice_force_phys_link_state(struct ice_hw *hw, bool link_up)
 {
 	struct ice_aqc_set_phy_cfg_data cfg = { 0 };
-	struct ice_port_info *pi = hw->port_info;
-	struct ice_aqc_get_phy_caps_data *phy_caps;
-	int err;
-	u64 phy_type_low = 0;
-	u64 phy_type_high = 0;
+	struct ice_aqc_get_phy_caps_data *pcaps;
+	struct ice_port_info *pi;
+	enum ice_status status;
 
-	phy_caps = (struct ice_aqc_get_phy_caps_data *)
-		ice_malloc(hw, sizeof(*phy_caps));
-	if (!phy_caps)
+	if (!hw || !hw->port_info)
+		return ICE_ERR_PARAM;
+
+	pi = hw->port_info;
+
+	pcaps = (struct ice_aqc_get_phy_caps_data *)
+		ice_malloc(hw, sizeof(*pcaps));
+	if (!pcaps)
 		return ICE_ERR_NO_MEMORY;
 
-	if (!pi)
-		return -EIO;
+	status = ice_aq_get_phy_caps(pi, false, ICE_AQC_REPORT_SW_CFG, pcaps,
+				     NULL);
+	if (status)
+		goto out;
 
+	/* No change in link */
+	if (link_up == !!(pcaps->caps & ICE_AQC_PHY_EN_LINK) &&
+	    link_up == !!(pi->phy.link_info.link_info & ICE_AQ_LINK_UP))
+		goto out;
 
-	if (ice_fw_supports_report_dflt_cfg(pi->hw))
-		err = ice_aq_get_phy_caps(pi, false, ICE_AQC_REPORT_DFLT_CFG,
-					  phy_caps, NULL);
-	else
-		err = ice_aq_get_phy_caps(pi, false, ICE_AQC_REPORT_TOPO_CAP_MEDIA,
-					  phy_caps, NULL);
-	if (err)
-		goto done;
-
-	ice_update_phy_type(&phy_type_low, &phy_type_high, link_speeds_bitmap);
-
-	if (link_speeds_bitmap == ICE_LINK_SPEED_UNKNOWN) {
-		cfg.phy_type_low = phy_caps->phy_type_low;
-		cfg.phy_type_high = phy_caps->phy_type_high;
-	} else if (phy_type_low & phy_caps->phy_type_low ||
-					phy_type_high & phy_caps->phy_type_high) {
-		cfg.phy_type_low = phy_type_low & phy_caps->phy_type_low;
-		cfg.phy_type_high = phy_type_high & phy_caps->phy_type_high;
-	} else {
-		PMD_DRV_LOG(WARNING, "Invalid speed setting, set to default!");
-		cfg.phy_type_low = phy_caps->phy_type_low;
-		cfg.phy_type_high = phy_caps->phy_type_high;
-	}
-
-	cfg.caps = phy_caps->caps | ICE_AQ_PHY_ENA_AUTO_LINK_UPDT;
-	cfg.low_power_ctrl_an = phy_caps->low_power_ctrl_an;
-	cfg.eee_cap = phy_caps->eee_cap;
-	cfg.eeer_value = phy_caps->eeer_value;
-	cfg.link_fec_opt = phy_caps->link_fec_options;
+	cfg.phy_type_low = pcaps->phy_type_low;
+	cfg.phy_type_high = pcaps->phy_type_high;
+	cfg.caps = pcaps->caps | ICE_AQ_PHY_ENA_AUTO_LINK_UPDT;
+	cfg.low_power_ctrl_an = pcaps->low_power_ctrl_an;
+	cfg.eee_cap = pcaps->eee_cap;
+	cfg.eeer_value = pcaps->eeer_value;
+	cfg.link_fec_opt = pcaps->link_fec_options;
 	if (link_up)
 		cfg.caps |= ICE_AQ_PHY_ENA_LINK;
 	else
 		cfg.caps &= ~ICE_AQ_PHY_ENA_LINK;
 
-	err = ice_aq_set_phy_cfg(hw, pi, &cfg, NULL);
+	status = ice_aq_set_phy_cfg(hw, pi, &cfg, NULL);
 
-done:
-	ice_free(hw, phy_caps);
-	return err;
+out:
+	ice_free(hw, pcaps);
+	return status;
 }
 
 static int
 ice_dev_set_link_up(struct rte_eth_dev *dev)
 {
-	return ice_apply_link_speed(dev);
+	struct ice_hw *hw = ICE_DEV_PRIVATE_TO_HW(dev->data->dev_private);
+
+	return ice_force_phys_link_state(hw, true);
 }
 
 static int
 ice_dev_set_link_down(struct rte_eth_dev *dev)
 {
 	struct ice_hw *hw = ICE_DEV_PRIVATE_TO_HW(dev->data->dev_private);
-	uint8_t speed = ICE_LINK_SPEED_UNKNOWN;
 
-	return ice_phy_conf_link(hw, speed, false);
+	return ice_force_phys_link_state(hw, false);
 }
 
 static int
-ice_dev_led_on(struct rte_eth_dev *dev)
+ice_mtu_set(struct rte_eth_dev *dev, uint16_t mtu)
 {
-	struct ice_hw *hw = ICE_DEV_PRIVATE_TO_HW(dev->data->dev_private);
-	int status = ice_aq_set_port_id_led(hw->port_info, false, NULL);
+	struct ice_pf *pf = ICE_DEV_PRIVATE_TO_PF(dev->data->dev_private);
+	struct rte_eth_dev_data *dev_data = pf->dev_data;
+	uint32_t frame_size = mtu + ICE_ETH_OVERHEAD;
 
-	return status == ICE_SUCCESS ? 0 : -ENOTSUP;
-}
+	/* check if mtu is within the allowed range */
+	if (mtu < RTE_ETHER_MIN_MTU || frame_size > ICE_FRAME_SIZE_MAX)
+		return -EINVAL;
 
-static int
-ice_dev_led_off(struct rte_eth_dev *dev)
-{
-	struct ice_hw *hw = ICE_DEV_PRIVATE_TO_HW(dev->data->dev_private);
-	int status = ice_aq_set_port_id_led(hw->port_info, true, NULL);
-
-	return status == ICE_SUCCESS ? 0 : -ENOTSUP;
-}
-
-static int
-ice_mtu_set(struct rte_eth_dev *dev, uint16_t mtu __rte_unused)
-{
 	/* mtu setting is forbidden if port is start */
-	if (dev->data->dev_started != 0) {
+	if (dev_data->dev_started) {
 		PMD_DRV_LOG(ERR,
 			    "port %d must be stopped before configuration",
-			    dev->data->port_id);
+			    dev_data->port_id);
 		return -EBUSY;
 	}
+
+	if (frame_size > RTE_ETHER_MAX_LEN)
+		dev_data->dev_conf.rxmode.offloads |=
+			DEV_RX_OFFLOAD_JUMBO_FRAME;
+	else
+		dev_data->dev_conf.rxmode.offloads &=
+			~DEV_RX_OFFLOAD_JUMBO_FRAME;
+
+	dev_data->dev_conf.rxmode.max_rx_pkt_len = frame_size;
 
 	return 0;
 }
@@ -4607,103 +4003,23 @@ static int
 ice_vlan_filter_set(struct rte_eth_dev *dev, uint16_t vlan_id, int on)
 {
 	struct ice_pf *pf = ICE_DEV_PRIVATE_TO_PF(dev->data->dev_private);
-	/* Use the configured outer_ethertype instead of hardcoded 0x8100 */
-	struct ice_vlan vlan = ICE_VLAN(pf->outer_ethertype, vlan_id);
 	struct ice_vsi *vsi = pf->main_vsi;
 	int ret;
 
 	PMD_INIT_FUNC_TRACE();
 
-	/**
-	 * Vlan 0 is the generic filter for untagged packets
-	 * and can't be removed or added by user.
-	 */
-	if (vlan_id == 0)
-		return 0;
-
 	if (on) {
-		ret = ice_add_vlan_filter(vsi, &vlan);
+		ret = ice_add_vlan_filter(vsi, vlan_id);
 		if (ret < 0) {
 			PMD_DRV_LOG(ERR, "Failed to add vlan filter");
 			return -EINVAL;
 		}
 	} else {
-		ret = ice_remove_vlan_filter(vsi, &vlan);
+		ret = ice_remove_vlan_filter(vsi, vlan_id);
 		if (ret < 0) {
 			PMD_DRV_LOG(ERR, "Failed to remove vlan filter");
 			return -EINVAL;
 		}
-	}
-
-	return 0;
-}
-
-/* In Single VLAN Mode (SVM), single VLAN filters via ICE_SW_LKUP_VLAN are
- * based on the inner VLAN ID, so the VLAN TPID (i.e. 0x8100 or 0x888a8)
- * doesn't matter. In Double VLAN Mode (DVM), outer/single VLAN filters via
- * ICE_SW_LKUP_VLAN are based on the outer/single VLAN ID + VLAN TPID.
- *
- * For both modes add a VLAN 0 + no VLAN TPID filter to handle untagged traffic
- * when VLAN pruning is enabled. Also, this handles VLAN 0 priority tagged
- * traffic in SVM, since the VLAN TPID isn't part of filtering.
- *
- * If DVM is enabled then an explicit VLAN 0 + VLAN TPID filter needs to be
- * added to allow VLAN 0 priority tagged traffic in DVM, since the VLAN TPID is
- * part of filtering.
- */
-static int
-ice_vsi_add_vlan_zero(struct ice_vsi *vsi)
-{
-	struct ice_vlan vlan;
-	int err;
-
-	vlan = ICE_VLAN(0, 0);
-	err = ice_add_vlan_filter(vsi, &vlan);
-	if (err) {
-		PMD_DRV_LOG(DEBUG, "Failed to add VLAN ID 0");
-		return err;
-	}
-
-	/* in SVM both VLAN 0 filters are identical */
-	if (!ice_is_dvm_ena(&vsi->adapter->hw))
-		return 0;
-
-	vlan = ICE_VLAN(RTE_ETHER_TYPE_VLAN, 0);
-	err = ice_add_vlan_filter(vsi, &vlan);
-	if (err) {
-		PMD_DRV_LOG(DEBUG, "Failed to add VLAN ID 0 in double VLAN mode");
-		return err;
-	}
-
-	return 0;
-}
-
-/*
- * Delete the VLAN 0 filters in the same manner that they were added in
- * ice_vsi_add_vlan_zero.
- */
-static int
-ice_vsi_del_vlan_zero(struct ice_vsi *vsi)
-{
-	struct ice_vlan vlan;
-	int err;
-
-	vlan = ICE_VLAN(0, 0);
-	err = ice_remove_vlan_filter(vsi, &vlan);
-	if (err) {
-		PMD_DRV_LOG(DEBUG, "Failed to remove VLAN ID 0");
-		return err;
-	}
-
-	/* in SVM both VLAN 0 filters are identical */
-	if (!ice_is_dvm_ena(&vsi->adapter->hw))
-		return 0;
-
-	vlan = ICE_VLAN(RTE_ETHER_TYPE_VLAN, 0);
-	err = ice_remove_vlan_filter(vsi, &vlan);
-	if (err) {
-		PMD_DRV_LOG(DEBUG, "Failed to remove VLAN ID 0 in double VLAN mode");
-		return err;
 	}
 
 	return 0;
@@ -4715,16 +4031,20 @@ ice_vsi_config_vlan_filter(struct ice_vsi *vsi, bool on)
 {
 	struct ice_hw *hw = ICE_VSI_TO_HW(vsi);
 	struct ice_vsi_ctx ctxt;
-	uint8_t sw_flags2;
+	uint8_t sec_flags, sw_flags2;
 	int ret = 0;
 
+	sec_flags = ICE_AQ_VSI_SEC_TX_VLAN_PRUNE_ENA <<
+		    ICE_AQ_VSI_SEC_TX_PRUNE_ENA_S;
 	sw_flags2 = ICE_AQ_VSI_SW_FLAG_RX_VLAN_PRUNE_ENA;
 
-	if (on)
+	if (on) {
+		vsi->info.sec_flags |= sec_flags;
 		vsi->info.sw_flags2 |= sw_flags2;
-	else
+	} else {
+		vsi->info.sec_flags &= ~sec_flags;
 		vsi->info.sw_flags2 &= ~sw_flags2;
-
+	}
 	vsi->info.sw_id = hw->port_info->sw_id;
 	(void)rte_memcpy(&ctxt.info, &vsi->info, sizeof(vsi->info));
 	ctxt.info.valid_sections =
@@ -4745,245 +4065,58 @@ ice_vsi_config_vlan_filter(struct ice_vsi *vsi, bool on)
 
 	/* consist with other drivers, allow untagged packet when vlan filter on */
 	if (on)
-		ret = ice_vsi_add_vlan_zero(vsi);
+		ret = ice_add_vlan_filter(vsi, 0);
 	else
-		ret = ice_vsi_del_vlan_zero(vsi);
+		ret = ice_remove_vlan_filter(vsi, 0);
 
 	return 0;
 }
 
-/* Manage VLAN stripping for the VSI for Rx */
 static int
-ice_vsi_manage_vlan_stripping(struct ice_vsi *vsi, bool ena)
+ice_vsi_config_vlan_stripping(struct ice_vsi *vsi, bool on)
 {
 	struct ice_hw *hw = ICE_VSI_TO_HW(vsi);
 	struct ice_vsi_ctx ctxt;
-	int status, err = 0;
+	uint8_t vlan_flags;
+	int ret = 0;
 
-	/* do not allow modifying VLAN stripping when a port VLAN is configured
-	 * on this VSI
-	 */
-	if (vsi->info.port_based_inner_vlan)
-		return 0;
-
-	memset(&ctxt, 0, sizeof(ctxt));
-
-	if (ena)
-		/* Strip VLAN tag from Rx packet and put it in the desc */
-		ctxt.info.inner_vlan_flags =
-					ICE_AQ_VSI_INNER_VLAN_EMODE_STR_BOTH;
-	else
-		/* Disable stripping. Leave tag in packet */
-		ctxt.info.inner_vlan_flags =
-					ICE_AQ_VSI_INNER_VLAN_EMODE_NOTHING;
-
-	/* Allow all packets untagged/tagged */
-	ctxt.info.inner_vlan_flags |= ICE_AQ_VSI_INNER_VLAN_TX_MODE_ALL;
-
-	ctxt.info.valid_sections = rte_cpu_to_le_16(ICE_AQ_VSI_PROP_VLAN_VALID);
-
-	status = ice_update_vsi(hw, vsi->idx, &ctxt, NULL);
-	if (status) {
-		PMD_DRV_LOG(ERR, "Update VSI failed to %s vlan stripping",
-			    ena ? "enable" : "disable");
-		err = -EIO;
-	} else {
-		vsi->info.inner_vlan_flags = ctxt.info.inner_vlan_flags;
+	/* Check if it has been already on or off */
+	if (vsi->info.valid_sections &
+		rte_cpu_to_le_16(ICE_AQ_VSI_PROP_VLAN_VALID)) {
+		if (on) {
+			if ((vsi->info.vlan_flags &
+			     ICE_AQ_VSI_VLAN_EMOD_M) ==
+			    ICE_AQ_VSI_VLAN_EMOD_STR_BOTH)
+				return 0; /* already on */
+		} else {
+			if ((vsi->info.vlan_flags &
+			     ICE_AQ_VSI_VLAN_EMOD_M) ==
+			    ICE_AQ_VSI_VLAN_EMOD_NOTHING)
+				return 0; /* already off */
+		}
 	}
 
-	return err;
-}
-
-static int
-ice_vsi_ena_inner_stripping(struct ice_vsi *vsi)
-{
-	return ice_vsi_manage_vlan_stripping(vsi, true);
-}
-
-static int
-ice_vsi_dis_inner_stripping(struct ice_vsi *vsi)
-{
-	return ice_vsi_manage_vlan_stripping(vsi, false);
-}
-
-/**
- * tpid_to_vsi_outer_vlan_type - convert from TPID to VSI context based tag_type
- * @tpid: tpid used to translate into VSI context based tag_type
- * @tag_type: output variable to hold the VSI context based tag type
- */
-static int tpid_to_vsi_outer_vlan_type(u16 tpid, u8 *tag_type)
-{
-	switch (tpid) {
-	case RTE_ETHER_TYPE_VLAN:
-		*tag_type = ICE_AQ_VSI_OUTER_TAG_VLAN_8100;
-		break;
-	case RTE_ETHER_TYPE_QINQ:
-		*tag_type = ICE_AQ_VSI_OUTER_TAG_STAG;
-		break;
-	case RTE_ETHER_TYPE_QINQ1:
-		*tag_type = ICE_AQ_VSI_OUTER_TAG_VLAN_9100;
-		break;
-	default:
-		*tag_type = 0;
+	if (on)
+		vlan_flags = ICE_AQ_VSI_VLAN_EMOD_STR_BOTH;
+	else
+		vlan_flags = ICE_AQ_VSI_VLAN_EMOD_NOTHING;
+	vsi->info.vlan_flags &= ~(ICE_AQ_VSI_VLAN_EMOD_M);
+	vsi->info.vlan_flags |= vlan_flags;
+	(void)rte_memcpy(&ctxt.info, &vsi->info, sizeof(vsi->info));
+	ctxt.info.valid_sections =
+		rte_cpu_to_le_16(ICE_AQ_VSI_PROP_VLAN_VALID);
+	ctxt.vsi_num = vsi->vsi_id;
+	ret = ice_update_vsi(hw, vsi->idx, &ctxt, NULL);
+	if (ret) {
+		PMD_DRV_LOG(INFO, "Update VSI failed to %s vlan stripping",
+			    on ? "enable" : "disable");
 		return -EINVAL;
 	}
 
-	return 0;
-}
-
-/**
- * ice_is_supported_port_vlan_proto - make sure the vlan_proto is supported
- * @hw: hardware structure used to check the VLAN mode
- * @vlan_proto: VLAN TPID being checked
- *
- * If the device is configured in Double VLAN Mode (DVM), it supports three
- * types: RTE_ETHER_TYPE_VLAN, RTE_ETHER_TYPE_QINQ1 and RTE_ETHER_TYPE_QINQ. If the device is
- * configured in Single VLAN Mode (SVM), then only RTE_ETHER_TYPE_VLAN is supported.
- */
-static bool
-ice_is_supported_port_vlan_proto(struct ice_hw *hw, u16 vlan_proto)
-{
-	bool is_supported = false;
-
-	switch (vlan_proto) {
-	case RTE_ETHER_TYPE_VLAN:
-		is_supported = true;
-		break;
-	case RTE_ETHER_TYPE_QINQ:
-		if (ice_is_dvm_ena(hw))
-			is_supported = true;
-		break;
-	case RTE_ETHER_TYPE_QINQ1:
-		if (ice_is_dvm_ena(hw))
-			is_supported = true;
-		break;
-	}
-
-	return is_supported;
-}
-
-/**
- * ice_vsi_ena_outer_stripping - enable outer VLAN stripping
- * @vsi: VSI to configure
- * @tpid: TPID to enable outer VLAN stripping for
- *
- * Enable outer VLAN stripping via VSI context. This function should only be
- * used if DVM is supported.
- *
- * Since the VSI context only supports a single TPID for insertion and
- * stripping, setting the TPID for stripping will affect the TPID for insertion.
- * Callers need to be aware of this limitation.
- *
- * Only modify outer VLAN stripping settings and the VLAN TPID. Outer VLAN
- * insertion settings are unmodified.
- *
- * This enables hardware to strip a VLAN tag with the specified TPID to be
- * stripped from the packet and placed in the receive descriptor.
- */
-static int ice_vsi_ena_outer_stripping(struct ice_vsi *vsi, u16 tpid)
-{
-	struct ice_hw *hw = ICE_VSI_TO_HW(vsi);
-	struct ice_vsi_ctx ctxt;
-	int status, err = 0;
-	u8 tag_type;
-
-	/* do not allow modifying VLAN stripping when a port VLAN is configured
-	 * on this VSI
-	 */
-	if (vsi->info.port_based_outer_vlan)
-		return 0;
-
-	if (tpid_to_vsi_outer_vlan_type(tpid, &tag_type))
-		return -EINVAL;
-
-	memset(&ctxt, 0, sizeof(ctxt));
-
-	ctxt.info.valid_sections =
-		rte_cpu_to_le_16(ICE_AQ_VSI_PROP_OUTER_TAG_VALID);
-	/* clear current outer VLAN strip settings */
-	ctxt.info.outer_vlan_flags = vsi->info.outer_vlan_flags &
-		~(ICE_AQ_VSI_OUTER_VLAN_EMODE_M | ICE_AQ_VSI_OUTER_TAG_TYPE_M);
-	ctxt.info.outer_vlan_flags |=
-		(ICE_AQ_VSI_OUTER_VLAN_EMODE_SHOW_BOTH <<
-		 ICE_AQ_VSI_OUTER_VLAN_EMODE_S) |
-		((tag_type << ICE_AQ_VSI_OUTER_TAG_TYPE_S) &
-		 ICE_AQ_VSI_OUTER_TAG_TYPE_M);
-
-	status = ice_update_vsi(hw, vsi->idx, &ctxt, NULL);
-	if (status) {
-		PMD_DRV_LOG(ERR, "Update VSI failed to enable outer VLAN stripping");
-		err = -EIO;
-	} else {
-		vsi->info.outer_vlan_flags = ctxt.info.outer_vlan_flags;
-	}
-
-	return err;
-}
-
-static int
-ice_vsi_dis_outer_stripping(struct ice_vsi *vsi)
-{
-	struct ice_hw *hw = ICE_VSI_TO_HW(vsi);
-	struct ice_vsi_ctx ctxt;
-	int status, err = 0;
-
-	if (vsi->info.port_based_outer_vlan)
-		return 0;
-
-	memset(&ctxt, 0, sizeof(ctxt));
-
-	ctxt.info.valid_sections =
-		rte_cpu_to_le_16(ICE_AQ_VSI_PROP_OUTER_TAG_VALID);
-	/* clear current outer VLAN strip settings */
-	ctxt.info.outer_vlan_flags = vsi->info.outer_vlan_flags &
-		~ICE_AQ_VSI_OUTER_VLAN_EMODE_M;
-	ctxt.info.outer_vlan_flags |= ICE_AQ_VSI_OUTER_VLAN_EMODE_NOTHING <<
-		ICE_AQ_VSI_OUTER_VLAN_EMODE_S;
-
-	status = ice_update_vsi(hw, vsi->idx, &ctxt, NULL);
-	if (status) {
-		PMD_DRV_LOG(ERR, "Update VSI failed to disable outer VLAN stripping");
-		err = -EIO;
-	} else {
-		vsi->info.outer_vlan_flags = ctxt.info.outer_vlan_flags;
-	}
-
-	return err;
-}
-
-static int
-ice_vsi_config_vlan_stripping(struct ice_vsi *vsi, bool ena)
-{
-	int ret;
-
-	if (ena)
-		ret = ice_vsi_ena_inner_stripping(vsi);
-	else
-		ret = ice_vsi_dis_inner_stripping(vsi);
+	vsi->info.valid_sections |=
+		rte_cpu_to_le_16(ICE_AQ_VSI_PROP_VLAN_VALID);
 
 	return ret;
-}
-
-/* Configure outer vlan stripping on or off in QinQ mode */
-static int
-ice_vsi_config_outer_vlan_stripping(struct ice_vsi *vsi, bool on)
-{
-	uint16_t outer_ethertype = vsi->adapter->pf.outer_ethertype;
-	struct ice_hw *hw = ICE_VSI_TO_HW(vsi);
-
-	if (vsi->vsi_id >= ICE_MAX_NUM_VSIS) {
-		PMD_DRV_LOG(ERR, "VSI ID exceeds the maximum");
-		return -EINVAL;
-	}
-
-	if (!ice_is_dvm_ena(hw)) {
-		PMD_DRV_LOG(ERR, "Single VLAN mode (SVM) does not support qinq");
-		return -EOPNOTSUPP;
-	}
-
-	return on ?
-		ice_vsi_ena_outer_stripping(vsi, outer_ethertype) :
-		ice_vsi_dis_outer_stripping(vsi);
 }
 
 static int
@@ -4994,42 +4127,25 @@ ice_vlan_offload_set(struct rte_eth_dev *dev, int mask)
 	struct rte_eth_rxmode *rxmode;
 
 	rxmode = &dev->data->dev_conf.rxmode;
-	if (mask & RTE_ETH_VLAN_FILTER_MASK) {
-		if (rxmode->offloads & RTE_ETH_RX_OFFLOAD_VLAN_FILTER)
+	if (mask & ETH_VLAN_FILTER_MASK) {
+		if (rxmode->offloads & DEV_RX_OFFLOAD_VLAN_FILTER)
 			ice_vsi_config_vlan_filter(vsi, true);
 		else
 			ice_vsi_config_vlan_filter(vsi, false);
 	}
 
-	struct ice_hw *hw = ICE_VSI_TO_HW(vsi);
-	if (!ice_is_dvm_ena(hw)) {
-		if (mask & RTE_ETH_VLAN_STRIP_MASK) {
-			if (rxmode->offloads & RTE_ETH_RX_OFFLOAD_VLAN_STRIP)
-				ice_vsi_config_vlan_stripping(vsi, true);
-			else
-				ice_vsi_config_vlan_stripping(vsi, false);
-		}
+	if (mask & ETH_VLAN_STRIP_MASK) {
+		if (rxmode->offloads & DEV_RX_OFFLOAD_VLAN_STRIP)
+			ice_vsi_config_vlan_stripping(vsi, true);
+		else
+			ice_vsi_config_vlan_stripping(vsi, false);
+	}
 
-		if (mask & RTE_ETH_QINQ_STRIP_MASK) {
-			PMD_DRV_LOG(ERR, "Single VLAN mode (SVM) does not support qinq");
-			return -ENOTSUP;
-		}
-	} else {
-		if ((mask & RTE_ETH_VLAN_STRIP_MASK) |
-				(mask & RTE_ETH_QINQ_STRIP_MASK)) {
-			if (rxmode->offloads & (RTE_ETH_RX_OFFLOAD_VLAN_STRIP |
-						RTE_ETH_RX_OFFLOAD_QINQ_STRIP))
-				ice_vsi_config_outer_vlan_stripping(vsi, true);
-			else
-				ice_vsi_config_outer_vlan_stripping(vsi, false);
-		}
-
-		if (mask & RTE_ETH_QINQ_STRIP_MASK) {
-			if (rxmode->offloads & RTE_ETH_RX_OFFLOAD_QINQ_STRIP)
-				ice_vsi_config_vlan_stripping(vsi, true);
-			else
-				ice_vsi_config_vlan_stripping(vsi, false);
-		}
+	if (mask & ETH_VLAN_EXTEND_MASK) {
+		if (rxmode->offloads & DEV_RX_OFFLOAD_VLAN_EXTEND)
+			ice_vsi_config_double_vlan(vsi, true);
+		else
+			ice_vsi_config_double_vlan(vsi, false);
 	}
 
 	return 0;
@@ -5141,8 +4257,8 @@ ice_rss_reta_update(struct rte_eth_dev *dev,
 		goto out;
 
 	for (i = 0; i < reta_size; i++) {
-		idx = i / RTE_ETH_RETA_GROUP_SIZE;
-		shift = i % RTE_ETH_RETA_GROUP_SIZE;
+		idx = i / RTE_RETA_GROUP_SIZE;
+		shift = i % RTE_RETA_GROUP_SIZE;
 		if (reta_conf[idx].mask & (1ULL << shift))
 			lut[i] = reta_conf[idx].reta[shift];
 	}
@@ -5191,8 +4307,8 @@ ice_rss_reta_query(struct rte_eth_dev *dev,
 		goto out;
 
 	for (i = 0; i < reta_size; i++) {
-		idx = i / RTE_ETH_RETA_GROUP_SIZE;
-		shift = i % RTE_ETH_RETA_GROUP_SIZE;
+		idx = i / RTE_RETA_GROUP_SIZE;
+		shift = i % RTE_RETA_GROUP_SIZE;
 		if (reta_conf[idx].mask & (1ULL << shift))
 			reta_conf[idx].reta[shift] = lut[i];
 	}
@@ -5255,9 +4371,9 @@ static int
 ice_rss_hash_update(struct rte_eth_dev *dev,
 		    struct rte_eth_rss_conf *rss_conf)
 {
+	enum ice_status status = ICE_SUCCESS;
 	struct ice_pf *pf = ICE_DEV_PRIVATE_TO_PF(dev->data->dev_private);
 	struct ice_vsi *vsi = pf->main_vsi;
-	int status;
 
 	/* set hash key */
 	status = ice_set_rss_key(vsi, rss_conf->rss_key, rss_conf->rss_key_len);
@@ -5265,7 +4381,7 @@ ice_rss_hash_update(struct rte_eth_dev *dev,
 		return status;
 
 	if (rss_conf->rss_hf == 0)
-		pf->rss_hf = 0;
+		return 0;
 
 	/* RSS hash configuration */
 	ice_rss_hash_set(pf, rss_conf->rss_hf);
@@ -5293,14 +4409,12 @@ ice_promisc_enable(struct rte_eth_dev *dev)
 	struct ice_pf *pf = ICE_DEV_PRIVATE_TO_PF(dev->data->dev_private);
 	struct ice_hw *hw = ICE_DEV_PRIVATE_TO_HW(dev->data->dev_private);
 	struct ice_vsi *vsi = pf->main_vsi;
-	int status, ret = 0;
-	ice_declare_bitmap(pmask, ICE_PROMISC_MAX);
-	ice_zero_bitmap(pmask, ICE_PROMISC_MAX);
+	enum ice_status status;
+	uint8_t pmask;
+	int ret = 0;
 
-	ice_set_bit(ICE_PROMISC_UCAST_RX, pmask);
-	ice_set_bit(ICE_PROMISC_UCAST_TX, pmask);
-	ice_set_bit(ICE_PROMISC_MCAST_RX, pmask);
-	ice_set_bit(ICE_PROMISC_MCAST_TX, pmask);
+	pmask = ICE_PROMISC_UCAST_RX | ICE_PROMISC_UCAST_TX |
+		ICE_PROMISC_MCAST_RX | ICE_PROMISC_MCAST_TX;
 
 	status = ice_set_vsi_promisc(hw, vsi->idx, pmask, 0);
 	switch (status) {
@@ -5322,19 +4436,12 @@ ice_promisc_disable(struct rte_eth_dev *dev)
 	struct ice_pf *pf = ICE_DEV_PRIVATE_TO_PF(dev->data->dev_private);
 	struct ice_hw *hw = ICE_DEV_PRIVATE_TO_HW(dev->data->dev_private);
 	struct ice_vsi *vsi = pf->main_vsi;
-	int status, ret = 0;
-	ice_declare_bitmap(pmask, ICE_PROMISC_MAX);
-	ice_zero_bitmap(pmask, ICE_PROMISC_MAX);
+	enum ice_status status;
+	uint8_t pmask;
+	int ret = 0;
 
-	if (dev->data->all_multicast == 1) {
-		ice_set_bit(ICE_PROMISC_UCAST_RX, pmask);
-		ice_set_bit(ICE_PROMISC_UCAST_TX, pmask);
-	} else {
-		ice_set_bit(ICE_PROMISC_UCAST_RX, pmask);
-		ice_set_bit(ICE_PROMISC_UCAST_TX, pmask);
-		ice_set_bit(ICE_PROMISC_MCAST_RX, pmask);
-		ice_set_bit(ICE_PROMISC_MCAST_TX, pmask);
-	}
+	pmask = ICE_PROMISC_UCAST_RX | ICE_PROMISC_UCAST_TX |
+		ICE_PROMISC_MCAST_RX | ICE_PROMISC_MCAST_TX;
 
 	status = ice_clear_vsi_promisc(hw, vsi->idx, pmask, 0);
 	if (status != ICE_SUCCESS) {
@@ -5351,12 +4458,11 @@ ice_allmulti_enable(struct rte_eth_dev *dev)
 	struct ice_pf *pf = ICE_DEV_PRIVATE_TO_PF(dev->data->dev_private);
 	struct ice_hw *hw = ICE_DEV_PRIVATE_TO_HW(dev->data->dev_private);
 	struct ice_vsi *vsi = pf->main_vsi;
-	int status, ret = 0;
-	ice_declare_bitmap(pmask, ICE_PROMISC_MAX);
-	ice_zero_bitmap(pmask, ICE_PROMISC_MAX);
+	enum ice_status status;
+	uint8_t pmask;
+	int ret = 0;
 
-	ice_set_bit(ICE_PROMISC_MCAST_RX, pmask);
-	ice_set_bit(ICE_PROMISC_MCAST_TX, pmask);
+	pmask = ICE_PROMISC_MCAST_RX | ICE_PROMISC_MCAST_TX;
 
 	status = ice_set_vsi_promisc(hw, vsi->idx, pmask, 0);
 
@@ -5379,15 +4485,14 @@ ice_allmulti_disable(struct rte_eth_dev *dev)
 	struct ice_pf *pf = ICE_DEV_PRIVATE_TO_PF(dev->data->dev_private);
 	struct ice_hw *hw = ICE_DEV_PRIVATE_TO_HW(dev->data->dev_private);
 	struct ice_vsi *vsi = pf->main_vsi;
-	int status, ret = 0;
-	ice_declare_bitmap(pmask, ICE_PROMISC_MAX);
-	ice_zero_bitmap(pmask, ICE_PROMISC_MAX);
+	enum ice_status status;
+	uint8_t pmask;
+	int ret = 0;
 
 	if (dev->data->promiscuous == 1)
 		return 0; /* must remain in all_multicast mode */
 
-	ice_set_bit(ICE_PROMISC_MCAST_RX, pmask);
-	ice_set_bit(ICE_PROMISC_MCAST_TX, pmask);
+	pmask = ICE_PROMISC_MCAST_RX | ICE_PROMISC_MCAST_TX;
 
 	status = ice_clear_vsi_promisc(hw, vsi->idx, pmask, 0);
 	if (status != ICE_SUCCESS) {
@@ -5402,19 +4507,19 @@ static int ice_rx_queue_intr_enable(struct rte_eth_dev *dev,
 				    uint16_t queue_id)
 {
 	struct rte_pci_device *pci_dev = ICE_DEV_TO_PCI(dev);
-	struct rte_intr_handle *intr_handle = pci_dev->intr_handle;
+	struct rte_intr_handle *intr_handle = &pci_dev->intr_handle;
 	struct ice_hw *hw = ICE_DEV_PRIVATE_TO_HW(dev->data->dev_private);
 	uint32_t val;
 	uint16_t msix_intr;
 
-	msix_intr = rte_intr_vec_list_index_get(intr_handle, queue_id);
+	msix_intr = intr_handle->intr_vec[queue_id];
 
 	val = GLINT_DYN_CTL_INTENA_M | GLINT_DYN_CTL_CLEARPBA_M |
 	      GLINT_DYN_CTL_ITR_INDX_M;
 	val &= ~GLINT_DYN_CTL_WB_ON_ITR_M;
 
 	ICE_WRITE_REG(hw, GLINT_DYN_CTL(msix_intr), val);
-	rte_intr_ack(pci_dev->intr_handle);
+	rte_intr_ack(&pci_dev->intr_handle);
 
 	return 0;
 }
@@ -5423,11 +4528,11 @@ static int ice_rx_queue_intr_disable(struct rte_eth_dev *dev,
 				     uint16_t queue_id)
 {
 	struct rte_pci_device *pci_dev = ICE_DEV_TO_PCI(dev);
-	struct rte_intr_handle *intr_handle = pci_dev->intr_handle;
+	struct rte_intr_handle *intr_handle = &pci_dev->intr_handle;
 	struct ice_hw *hw = ICE_DEV_PRIVATE_TO_HW(dev->data->dev_private);
 	uint16_t msix_intr;
 
-	msix_intr = rte_intr_vec_list_index_get(intr_handle, queue_id);
+	msix_intr = intr_handle->intr_vec[queue_id];
 
 	ICE_WRITE_REG(hw, GLINT_DYN_CTL(msix_intr), GLINT_DYN_CTL_WB_ON_ITR_M);
 
@@ -5452,12 +4557,10 @@ ice_fw_version_get(struct rte_eth_dev *dev, char *fw_version, size_t fw_size)
 			hw->flash.nvm.minor,
 			hw->flash.nvm.eetrack,
 			ver, build, patch);
-	if (ret < 0)
-		return -EINVAL;
 
 	/* add the size of '\0' */
 	ret += 1;
-	if (fw_size < (size_t)ret)
+	if (fw_size < (u32)ret)
 		return ret;
 	else
 		return 0;
@@ -5477,24 +4580,24 @@ ice_vsi_vlan_pvid_set(struct ice_vsi *vsi, struct ice_vsi_vlan_pvid_info *info)
 	}
 
 	if (info->on) {
-		vsi->info.port_based_inner_vlan = info->config.pvid;
+		vsi->info.pvid = info->config.pvid;
 		/**
 		 * If insert pvid is enabled, only tagged pkts are
 		 * allowed to be sent out.
 		 */
-		vlan_flags = ICE_AQ_VSI_INNER_VLAN_INSERT_PVID |
-			     ICE_AQ_VSI_INNER_VLAN_TX_MODE_ACCEPTUNTAGGED;
+		vlan_flags = ICE_AQ_VSI_PVLAN_INSERT_PVID |
+			     ICE_AQ_VSI_VLAN_MODE_UNTAGGED;
 	} else {
-		vsi->info.port_based_inner_vlan = 0;
+		vsi->info.pvid = 0;
 		if (info->config.reject.tagged == 0)
-			vlan_flags |= ICE_AQ_VSI_INNER_VLAN_TX_MODE_ACCEPTTAGGED;
+			vlan_flags |= ICE_AQ_VSI_VLAN_MODE_TAGGED;
 
 		if (info->config.reject.untagged == 0)
-			vlan_flags |= ICE_AQ_VSI_INNER_VLAN_TX_MODE_ACCEPTUNTAGGED;
+			vlan_flags |= ICE_AQ_VSI_VLAN_MODE_UNTAGGED;
 	}
-	vsi->info.inner_vlan_flags &= ~(ICE_AQ_VSI_INNER_VLAN_INSERT_PVID |
-				  ICE_AQ_VSI_INNER_VLAN_EMODE_M);
-	vsi->info.inner_vlan_flags |= vlan_flags;
+	vsi->info.vlan_flags &= ~(ICE_AQ_VSI_PVLAN_INSERT_PVID |
+				  ICE_AQ_VSI_VLAN_MODE_M);
+	vsi->info.vlan_flags |= vlan_flags;
 	memset(&ctxt, 0, sizeof(ctxt));
 	rte_memcpy(&ctxt.info, &vsi->info, sizeof(vsi->info));
 	ctxt.info.valid_sections =
@@ -5514,128 +4617,6 @@ ice_vsi_vlan_pvid_set(struct ice_vsi *vsi, struct ice_vsi_vlan_pvid_info *info)
 		rte_cpu_to_le_16(ICE_AQ_VSI_PROP_VLAN_VALID);
 
 	return ret;
-}
-
-/**
- * ice_vsi_set_outer_port_vlan - set the outer port VLAN and related settings
- * @vsi: VSI to configure
- * @vlan_info: packed u16 that contains the VLAN prio and ID
- * @tpid: TPID of the port VLAN
- *
- * Set the port VLAN prio, ID, and TPID.
- *
- * Enable VLAN pruning so the VSI doesn't receive any traffic that doesn't match
- * a VLAN prune rule. The caller should take care to add a VLAN prune rule that
- * matches the port VLAN ID and TPID.
- *
- * Tell hardware to strip outer VLAN tagged packets on receive and don't put
- * them in the receive descriptor. VSI(s) in port VLANs should not be aware of
- * the port VLAN ID or TPID they are assigned to.
- *
- * Tell hardware to prevent outer VLAN tag insertion on transmit and only allow
- * untagged outer packets from the transmit descriptor.
- *
- * Also, tell the hardware to insert the port VLAN on transmit.
- */
-static int
-ice_vsi_set_outer_port_vlan(struct ice_vsi *vsi, u16 vlan_info, u16 tpid)
-{
-	struct ice_hw *hw = ICE_VSI_TO_HW(vsi);
-	struct ice_vsi_ctx ctxt;
-	int status, err = 0;
-	u8 tag_type;
-
-	if (tpid_to_vsi_outer_vlan_type(tpid, &tag_type))
-		return -EINVAL;
-
-	memset(&ctxt, 0, sizeof(ctxt));
-
-	ctxt.info = vsi->info;
-
-	ctxt.info.sw_flags2 |= ICE_AQ_VSI_SW_FLAG_RX_VLAN_PRUNE_ENA;
-
-	ctxt.info.port_based_outer_vlan = rte_cpu_to_le_16(vlan_info);
-	ctxt.info.outer_vlan_flags =
-		(ICE_AQ_VSI_OUTER_VLAN_EMODE_SHOW <<
-		 ICE_AQ_VSI_OUTER_VLAN_EMODE_S) |
-		((tag_type << ICE_AQ_VSI_OUTER_TAG_TYPE_S) &
-		 ICE_AQ_VSI_OUTER_TAG_TYPE_M) |
-		ICE_AQ_VSI_OUTER_VLAN_BLOCK_TX_DESC |
-		(ICE_AQ_VSI_OUTER_VLAN_TX_MODE_ACCEPTUNTAGGED <<
-		 ICE_AQ_VSI_OUTER_VLAN_TX_MODE_S) |
-		ICE_AQ_VSI_OUTER_VLAN_PORT_BASED_INSERT;
-	ctxt.info.valid_sections =
-		rte_cpu_to_le_16(ICE_AQ_VSI_PROP_OUTER_TAG_VALID |
-			    ICE_AQ_VSI_PROP_SW_VALID);
-
-	status = ice_update_vsi(hw, vsi->idx, &ctxt, NULL);
-	if (status != ICE_SUCCESS) {
-		PMD_DRV_LOG(ERR,
-		"update VSI for setting outer port based VLAN failed, err %d",
-		status);
-		err = -EINVAL;
-	} else {
-		vsi->info.port_based_outer_vlan = ctxt.info.port_based_outer_vlan;
-		vsi->info.outer_vlan_flags = ctxt.info.outer_vlan_flags;
-		vsi->info.sw_flags2 = ctxt.info.sw_flags2;
-	}
-
-	return err;
-}
-
-/**
- * ice_vsi_dis_outer_insertion - disable outer VLAN insertion
- * @vsi: VSI to configure
- * @info: vlan pvid info
- *
- * Disable outer VLAN insertion via VSI context. This function should only be
- * used if DVM is supported.
- *
- * Only modify the outer VLAN insertion settings. The VLAN TPID and outer VLAN
- * settings are unmodified.
- *
- * This tells the hardware to not allow VLAN tagged packets in the transmit
- * descriptor. This enables software offloaded VLAN insertion and disables
- * hardware offloaded VLAN insertion.
- */
-static int ice_vsi_dis_outer_insertion(struct ice_vsi *vsi, struct ice_vsi_vlan_pvid_info *info)
-{
-	struct ice_hw *hw = ICE_VSI_TO_HW(vsi);
-	struct ice_vsi_ctx ctxt;
-	uint8_t vlan_flags = 0;
-	int status, err = 0;
-
-	memset(&ctxt, 0, sizeof(ctxt));
-
-	ctxt.info.valid_sections =
-		rte_cpu_to_le_16(ICE_AQ_VSI_PROP_OUTER_TAG_VALID);
-	ctxt.info.port_based_inner_vlan = 0;
-	/* clear current outer VLAN insertion settings */
-	ctxt.info.outer_vlan_flags = vsi->info.outer_vlan_flags &
-		~(ICE_AQ_VSI_OUTER_VLAN_PORT_BASED_INSERT |
-		  ICE_AQ_VSI_OUTER_VLAN_TX_MODE_M);
-	if (info->config.reject.tagged == 0)
-		vlan_flags |= ICE_AQ_VSI_OUTER_VLAN_TX_MODE_ACCEPTTAGGED;
-	if (info->config.reject.untagged == 0)
-		vlan_flags |= ICE_AQ_VSI_OUTER_VLAN_TX_MODE_ACCEPTUNTAGGED;
-	ctxt.info.outer_vlan_flags |=
-		ICE_AQ_VSI_OUTER_VLAN_BLOCK_TX_DESC |
-		((vlan_flags <<
-		  ICE_AQ_VSI_OUTER_VLAN_TX_MODE_S) &
-		 ICE_AQ_VSI_OUTER_VLAN_TX_MODE_M);
-
-	status = ice_update_vsi(hw, vsi->idx, &ctxt, NULL);
-	if (!status) {
-		PMD_DRV_LOG(ERR,
-			    "update VSI for disabling outer VLAN insertion failed, err %d",
-			    status);
-		err = -EINVAL;
-	} else {
-		vsi->info.outer_vlan_flags = ctxt.info.outer_vlan_flags;
-		vsi->info.port_based_inner_vlan = ctxt.info.port_based_inner_vlan;
-	}
-
-	return err;
 }
 
 static int
@@ -5658,13 +4639,6 @@ ice_vlan_pvid_set(struct rte_eth_dev *dev, uint16_t pvid, int on)
 			data->dev_conf.txmode.hw_vlan_reject_untagged;
 	}
 
-	if (ice_is_dvm_ena(&vsi->adapter->hw)) {
-		if (on)
-			return ice_vsi_set_outer_port_vlan(vsi, pvid, pf->outer_ethertype);
-		else
-			return ice_vsi_dis_outer_insertion(vsi, &info);
-	}
-
 	ret = ice_vsi_vlan_pvid_set(vsi, &info);
 	if (ret < 0) {
 		PMD_DRV_LOG(ERR, "Failed to set pvid.");
@@ -5672,76 +4646,6 @@ ice_vlan_pvid_set(struct rte_eth_dev *dev, uint16_t pvid, int on)
 	}
 
 	return 0;
-}
-
-static int ice_vsi_ena_outer_insertion(struct ice_vsi *vsi, uint16_t tpid)
-{
-	struct ice_hw *hw = ICE_VSI_TO_HW(vsi);
-	struct ice_vsi_ctx ctxt;
-	int status, err = 0;
-	u8 tag_type;
-	/* do not allow modifying VLAN stripping when a port VLAN is configured
-	 * on this VSI
-	 */
-	if (vsi->info.port_based_outer_vlan)
-		return 0;
-
-	if (tpid_to_vsi_outer_vlan_type(tpid, &tag_type))
-		return -EINVAL;
-
-	memset(&ctxt, 0, sizeof(ctxt));
-	ctxt.info.valid_sections =
-		rte_cpu_to_le_16(ICE_AQ_VSI_PROP_OUTER_TAG_VALID);
-	/* clear current outer VLAN insertion settings */
-	ctxt.info.outer_vlan_flags = vsi->info.outer_vlan_flags &
-		~(ICE_AQ_VSI_OUTER_VLAN_PORT_BASED_INSERT |
-		  ICE_AQ_VSI_OUTER_VLAN_BLOCK_TX_DESC |
-		  ICE_AQ_VSI_OUTER_VLAN_TX_MODE_M |
-		  ICE_AQ_VSI_OUTER_TAG_TYPE_M);
-	ctxt.info.outer_vlan_flags |=
-		((ICE_AQ_VSI_OUTER_VLAN_TX_MODE_ALL <<
-		  ICE_AQ_VSI_OUTER_VLAN_TX_MODE_S) &
-		 ICE_AQ_VSI_OUTER_VLAN_TX_MODE_M) |
-		((tag_type << ICE_AQ_VSI_OUTER_TAG_TYPE_S) &
-		 ICE_AQ_VSI_OUTER_TAG_TYPE_M);
-
-	status = ice_update_vsi(hw, vsi->idx, &ctxt, NULL);
-	if (status) {
-		PMD_DRV_LOG(ERR, "Update VSI failed to enable outer VLAN stripping");
-		err = -EIO;
-	} else {
-		vsi->info.outer_vlan_flags = ctxt.info.outer_vlan_flags;
-	}
-
-	return err;
-}
-
-static int
-ice_vlan_tpid_set(struct rte_eth_dev *dev,
-		   enum rte_vlan_type vlan_type,
-		   uint16_t tpid)
-{
-	struct ice_pf *pf = ICE_DEV_PRIVATE_TO_PF(dev->data->dev_private);
-	struct ice_hw *hw = ICE_DEV_PRIVATE_TO_HW(dev->data->dev_private);
-	struct ice_vsi *vsi = pf->main_vsi;
-	uint64_t qinq = dev->data->dev_conf.rxmode.offloads &
-		   RTE_ETH_RX_OFFLOAD_QINQ_STRIP;
-	int err = 0;
-
-	if ((vlan_type != RTE_ETH_VLAN_TYPE_INNER &&
-	     vlan_type != RTE_ETH_VLAN_TYPE_OUTER) ||
-	     (!qinq && vlan_type == RTE_ETH_VLAN_TYPE_INNER) ||
-		 !ice_is_supported_port_vlan_proto(hw, tpid)) {
-		PMD_DRV_LOG(ERR,
-			    "Unsupported vlan type.");
-		return -EINVAL;
-	}
-
-	err = ice_vsi_ena_outer_insertion(vsi, tpid);
-	if (!err)
-		pf->outer_ethertype = tpid;
-
-	return err;
 }
 
 static int
@@ -5757,8 +4661,8 @@ ice_get_eeprom(struct rte_eth_dev *dev,
 	       struct rte_dev_eeprom_info *eeprom)
 {
 	struct ice_hw *hw = ICE_DEV_PRIVATE_TO_HW(dev->data->dev_private);
+	enum ice_status status = ICE_SUCCESS;
 	uint8_t *data = eeprom->data;
-	int status;
 
 	eeprom->magic = hw->vendor_id | (hw->device_id << 16);
 
@@ -5776,161 +4680,6 @@ ice_get_eeprom(struct rte_eth_dev *dev,
 	if (status) {
 		PMD_DRV_LOG(ERR, "EEPROM read failed.");
 		return -EIO;
-	}
-
-	return 0;
-}
-
-static int
-ice_get_module_info(struct rte_eth_dev *dev,
-		    struct rte_eth_dev_module_info *modinfo)
-{
-	struct ice_hw *hw = ICE_DEV_PRIVATE_TO_HW(dev->data->dev_private);
-	u8 sff8472_comp = 0;
-	u8 sff8472_swap = 0;
-	u8 sff8636_rev = 0;
-	u8 value = 0;
-	int status;
-
-	status = ice_aq_sff_eeprom(hw, 0, ICE_I2C_EEPROM_DEV_ADDR, 0x00, 0x00,
-				   0, &value, 1, 0, NULL);
-	if (status)
-		return -EIO;
-
-	switch (value) {
-	case ICE_MODULE_TYPE_SFP:
-		status = ice_aq_sff_eeprom(hw, 0, ICE_I2C_EEPROM_DEV_ADDR,
-					   ICE_MODULE_SFF_8472_COMP, 0x00, 0,
-					   &sff8472_comp, 1, 0, NULL);
-		if (status)
-			return -EIO;
-		status = ice_aq_sff_eeprom(hw, 0, ICE_I2C_EEPROM_DEV_ADDR,
-					   ICE_MODULE_SFF_8472_SWAP, 0x00, 0,
-					   &sff8472_swap, 1, 0, NULL);
-		if (status)
-			return -EIO;
-
-		if (sff8472_swap & ICE_MODULE_SFF_ADDR_MODE) {
-			modinfo->type = ICE_MODULE_SFF_8079;
-			modinfo->eeprom_len = ICE_MODULE_SFF_8079_LEN;
-		} else if (sff8472_comp &&
-			   (sff8472_swap & ICE_MODULE_SFF_DIAG_CAPAB)) {
-			modinfo->type = ICE_MODULE_SFF_8472;
-			modinfo->eeprom_len = ICE_MODULE_SFF_8472_LEN;
-		} else {
-			modinfo->type = ICE_MODULE_SFF_8079;
-			modinfo->eeprom_len = ICE_MODULE_SFF_8079_LEN;
-		}
-		break;
-	case ICE_MODULE_TYPE_QSFP_PLUS:
-	case ICE_MODULE_TYPE_QSFP28:
-		status = ice_aq_sff_eeprom(hw, 0, ICE_I2C_EEPROM_DEV_ADDR,
-					   ICE_MODULE_REVISION_ADDR, 0x00, 0,
-					   &sff8636_rev, 1, 0, NULL);
-		if (status)
-			return -EIO;
-		/* Check revision compliance */
-		if (sff8636_rev > 0x02) {
-			/* Module is SFF-8636 compliant */
-			modinfo->type = ICE_MODULE_SFF_8636;
-			modinfo->eeprom_len = ICE_MODULE_QSFP_MAX_LEN;
-		} else {
-			modinfo->type = ICE_MODULE_SFF_8436;
-			modinfo->eeprom_len = ICE_MODULE_QSFP_MAX_LEN;
-		}
-		break;
-	default:
-		PMD_DRV_LOG(WARNING, "SFF Module Type not recognized.");
-		return -EINVAL;
-	}
-	return 0;
-}
-
-static int
-ice_get_module_eeprom(struct rte_eth_dev *dev,
-		      struct rte_dev_eeprom_info *info)
-{
-	struct ice_hw *hw = ICE_DEV_PRIVATE_TO_HW(dev->data->dev_private);
-#define SFF_READ_BLOCK_SIZE 8
-#define I2C_BUSY_TRY_TIMES 4
-#define I2C_USLEEP_MIN_TIME 1500
-#define I2C_USLEEP_MAX_TIME 2500
-	uint8_t value[SFF_READ_BLOCK_SIZE] = {0};
-	uint8_t addr = ICE_I2C_EEPROM_DEV_ADDR;
-	uint8_t *data = NULL;
-	bool is_sfp = false;
-	uint32_t i, j;
-	uint32_t offset = 0;
-	uint8_t page = 0;
-	int status;
-
-	if (!info || !info->length || !info->data)
-		return -EINVAL;
-
-	status = ice_aq_sff_eeprom(hw, 0, addr, offset, page, 0, value, 1, 0,
-				   NULL);
-	if (status)
-		return -EIO;
-
-	if (value[0] == ICE_MODULE_TYPE_SFP)
-		is_sfp = true;
-
-	data = info->data;
-	memset(data, 0, info->length);
-	for (i = 0; i < info->length; i += SFF_READ_BLOCK_SIZE) {
-		offset = i + info->offset;
-		page = 0;
-
-		/* Check if we need to access the other memory page */
-		if (is_sfp) {
-			if (offset >= ICE_MODULE_SFF_8079_LEN) {
-				offset -= ICE_MODULE_SFF_8079_LEN;
-				addr = ICE_I2C_EEPROM_DEV_ADDR2;
-			}
-		} else {
-			while (offset >= ICE_MODULE_SFF_8436_LEN) {
-				/* Compute memory page number and offset. */
-				offset -= ICE_MODULE_SFF_8436_LEN / 2;
-				page++;
-			}
-		}
-
-		/* Bit 2 of eeprom address 0x02 declares upper
-		 * pages are disabled on QSFP modules.
-		 * SFP modules only ever use page 0.
-		 */
-		if (page == 0 || !(data[0x2] & 0x4)) {
-			/* If i2c bus is busy due to slow page change or
-			 * link management access, call can fail.
-			 * This is normal. So we retry this a few times.
-			 */
-			for (j = 0; j < I2C_BUSY_TRY_TIMES; j++) {
-				status = ice_aq_sff_eeprom(hw, 0, addr, offset,
-							   page, !is_sfp, value,
-							   SFF_READ_BLOCK_SIZE,
-							   0, NULL);
-				PMD_DRV_LOG(DEBUG, "SFF %02X %02X %02X %X = "
-					"%02X%02X%02X%02X."
-					"%02X%02X%02X%02X (%X)",
-					addr, offset, page, is_sfp,
-					value[0], value[1],
-					value[2], value[3],
-					value[4], value[5],
-					value[6], value[7],
-					status);
-				if (status) {
-					usleep_range(I2C_USLEEP_MIN_TIME,
-						     I2C_USLEEP_MAX_TIME);
-					memset(value, 0, SFF_READ_BLOCK_SIZE);
-					continue;
-				}
-				break;
-			}
-
-			/* Make sure we have enough room for the new block */
-			if ((i + SFF_READ_BLOCK_SIZE) <= info->length)
-				memcpy(data + i, value, SFF_READ_BLOCK_SIZE);
-		}
 	}
 
 	return 0;
@@ -5966,16 +4715,10 @@ ice_stat_update_40(struct ice_hw *hw,
 		   uint64_t *stat)
 {
 	uint64_t new_data;
-	uint32_t lo_old, hi, lo;
 
-	do {
-		lo_old = ICE_READ_REG(hw, loreg);
-		hi = ICE_READ_REG(hw, hireg);
-		lo = ICE_READ_REG(hw, loreg);
-	} while (lo_old > lo);
-
-	new_data = (uint64_t)lo;
-	new_data |= (uint64_t)(hi & ICE_8_BIT_MASK) << ICE_32_BIT_WIDTH;
+	new_data = (uint64_t)ICE_READ_REG(hw, loreg);
+	new_data |= (uint64_t)(ICE_READ_REG(hw, hireg) & ICE_8_BIT_MASK) <<
+		    ICE_32_BIT_WIDTH;
 
 	if (!offset_loaded)
 		*offset = new_data;
@@ -5998,15 +4741,6 @@ ice_update_vsi_stats(struct ice_vsi *vsi)
 	struct ice_eth_stats *nes = &vsi->eth_stats;
 	struct ice_hw *hw = ICE_VSI_TO_HW(vsi);
 	int idx = rte_le_to_cpu_16(vsi->vsi_id);
-
-	/*
-	 * Unicast/multicast/broadcast counters include discarded packets. Received packets is
-	 * calculated by deducting discards from unicast/multicast/broadcast. To prevent a
-	 * potential underflow, read discards first to guarantee it is smaller than
-	 * unicast/multicast/broadcast.
-	 */
-	ice_stat_update_32(hw, GLV_RDPC(idx), vsi->offset_loaded,
-			   &oes->rx_discards, &nes->rx_discards);
 
 	ice_stat_update_40(hw, GLV_GORCH(idx), GLV_GORCL(idx),
 			   vsi->offset_loaded, &oes->rx_bytes,
@@ -6031,6 +4765,8 @@ ice_update_vsi_stats(struct ice_vsi *vsi)
 	nes->rx_bytes -= (nes->rx_unicast + nes->rx_multicast +
 			  nes->rx_broadcast) * RTE_ETHER_CRC_LEN;
 
+	ice_stat_update_32(hw, GLV_RDPC(idx), vsi->offset_loaded,
+			   &oes->rx_discards, &nes->rx_discards);
 	/* GLV_REPC not supported */
 	/* GLV_RMPC not supported */
 	ice_stat_update_32(hw, GLSWID_RUPP(idx), vsi->offset_loaded,
@@ -6367,8 +5103,6 @@ ice_stats_reset(struct rte_eth_dev *dev)
 	/* read the stats, reading current register values into offset */
 	ice_read_stats_registers(pf, hw);
 
-	memset(&pf->mbuf_stats, 0, sizeof(struct ice_mbuf_stats));
-
 	return 0;
 }
 
@@ -6377,22 +5111,9 @@ ice_xstats_calc_num(void)
 {
 	uint32_t num;
 
-	num = ICE_NB_ETH_XSTATS + ICE_NB_MBUF_XSTATS + ICE_NB_HW_PORT_XSTATS;
+	num = ICE_NB_ETH_XSTATS + ICE_NB_HW_PORT_XSTATS;
 
 	return num;
-}
-
-static void
-ice_update_mbuf_stats(struct rte_eth_dev *ethdev,
-		struct ice_mbuf_stats *mbuf_stats)
-{
-	uint16_t idx;
-	struct ice_tx_queue *txq;
-
-	for (idx = 0; idx < ethdev->data->nb_tx_queues; idx++) {
-		txq = ethdev->data->tx_queues[idx];
-		mbuf_stats->tx_pkt_errors += txq->mbuf_errors;
-	}
 }
 
 static int
@@ -6401,9 +5122,6 @@ ice_xstats_get(struct rte_eth_dev *dev, struct rte_eth_xstat *xstats,
 {
 	struct ice_pf *pf = ICE_DEV_PRIVATE_TO_PF(dev->data->dev_private);
 	struct ice_hw *hw = ICE_DEV_PRIVATE_TO_HW(dev->data->dev_private);
-	struct ice_adapter *adapter =
-		ICE_DEV_PRIVATE_TO_ADAPTER(dev->data->dev_private);
-	struct ice_mbuf_stats mbuf_stats = {0};
 	unsigned int i;
 	unsigned int count;
 	struct ice_hw_port_stats *hw_stats = &pf->stats;
@@ -6419,9 +5137,6 @@ ice_xstats_get(struct rte_eth_dev *dev, struct rte_eth_xstat *xstats,
 
 	count = 0;
 
-	if (adapter->devargs.mbuf_check)
-		ice_update_mbuf_stats(dev, &mbuf_stats);
-
 	/* Get stats from ice_eth_stats struct */
 	for (i = 0; i < ICE_NB_ETH_XSTATS; i++) {
 		xstats[count].value =
@@ -6431,15 +5146,7 @@ ice_xstats_get(struct rte_eth_dev *dev, struct rte_eth_xstat *xstats,
 		count++;
 	}
 
-	/* Get stats from ice_mbuf_stats struct */
-	for (i = 0; i < ICE_NB_MBUF_XSTATS; i++) {
-		xstats[count].value =
-			*(uint64_t *)((char *)&mbuf_stats + ice_mbuf_strings[i].offset);
-		xstats[count].id = count;
-		count++;
-	}
-
-	/* Get individual stats from ice_hw_port struct */
+	/* Get individiual stats from ice_hw_port struct */
 	for (i = 0; i < ICE_NB_HW_PORT_XSTATS; i++) {
 		xstats[count].value =
 			*(uint64_t *)((char *)hw_stats +
@@ -6470,14 +5177,7 @@ static int ice_xstats_get_names(__rte_unused struct rte_eth_dev *dev,
 		count++;
 	}
 
-	/* Get stats from ice_mbuf_stats struct */
-	for (i = 0; i < ICE_NB_MBUF_XSTATS; i++) {
-		strlcpy(xstats_names[count].name, ice_mbuf_strings[i].name,
-			sizeof(xstats_names[count].name));
-		count++;
-	}
-
-	/* Get individual stats from ice_hw_port struct */
+	/* Get individiual stats from ice_hw_port struct */
 	for (i = 0; i < ICE_NB_HW_PORT_XSTATS; i++) {
 		strlcpy(xstats_names[count].name, ice_hw_port_strings[i].name,
 			sizeof(xstats_names[count].name));
@@ -6488,14 +5188,30 @@ static int ice_xstats_get_names(__rte_unused struct rte_eth_dev *dev,
 }
 
 static int
-ice_dev_flow_ops_get(struct rte_eth_dev *dev,
-		     const struct rte_flow_ops **ops)
+ice_dev_filter_ctrl(struct rte_eth_dev *dev,
+		     enum rte_filter_type filter_type,
+		     enum rte_filter_op filter_op,
+		     void *arg)
 {
+	int ret = 0;
+
 	if (!dev)
 		return -EINVAL;
 
-	*ops = &ice_flow_ops;
-	return 0;
+	switch (filter_type) {
+	case RTE_ETH_FILTER_GENERIC:
+		if (filter_op != RTE_ETH_FILTER_GET)
+			return -EINVAL;
+		*(const void **)arg = &ice_flow_ops;
+		break;
+	default:
+		PMD_DRV_LOG(WARNING, "Filter type (%d) not supported",
+					filter_type);
+		ret = -EINVAL;
+		break;
+	}
+
+	return ret;
 }
 
 /* Add UDP tunneling port */
@@ -6505,18 +5221,13 @@ ice_dev_udp_tunnel_port_add(struct rte_eth_dev *dev,
 {
 	int ret = 0;
 	struct ice_hw *hw = ICE_DEV_PRIVATE_TO_HW(dev->data->dev_private);
-	struct ice_adapter *ad =
-		ICE_DEV_PRIVATE_TO_ADAPTER(dev->data->dev_private);
 
 	if (udp_tunnel == NULL)
 		return -EINVAL;
 
 	switch (udp_tunnel->prot_type) {
-	case RTE_ETH_TUNNEL_TYPE_VXLAN:
+	case RTE_TUNNEL_TYPE_VXLAN:
 		ret = ice_create_tunnel(hw, TNL_VXLAN, udp_tunnel->udp_port);
-		if (!ret && ad->psr != NULL)
-			ice_parser_vxlan_tunnel_set(ad->psr,
-					udp_tunnel->udp_port, true);
 		break;
 	default:
 		PMD_DRV_LOG(ERR, "Invalid tunnel type");
@@ -6534,18 +5245,13 @@ ice_dev_udp_tunnel_port_del(struct rte_eth_dev *dev,
 {
 	int ret = 0;
 	struct ice_hw *hw = ICE_DEV_PRIVATE_TO_HW(dev->data->dev_private);
-	struct ice_adapter *ad =
-		ICE_DEV_PRIVATE_TO_ADAPTER(dev->data->dev_private);
 
 	if (udp_tunnel == NULL)
 		return -EINVAL;
 
 	switch (udp_tunnel->prot_type) {
-	case RTE_ETH_TUNNEL_TYPE_VXLAN:
+	case RTE_TUNNEL_TYPE_VXLAN:
 		ret = ice_destroy_tunnel(hw, udp_tunnel->udp_port, 0);
-		if (!ret && ad->psr != NULL)
-			ice_parser_vxlan_tunnel_set(ad->psr,
-					udp_tunnel->udp_port, false);
 		break;
 	default:
 		PMD_DRV_LOG(ERR, "Invalid tunnel type");
@@ -6554,613 +5260,6 @@ ice_dev_udp_tunnel_port_del(struct rte_eth_dev *dev,
 	}
 
 	return ret;
-}
-
-/**
- * ice_ptp_write_init - Set PHC time to provided value
- * @hw: Hardware private structure
- *
- * Set the PHC time to CLOCK_REALTIME
- */
-static int ice_ptp_write_init(struct ice_hw *hw)
-{
-	uint64_t ns;
-	struct timespec sys_time;
-	clock_gettime(CLOCK_REALTIME, &sys_time);
-	ns = rte_timespec_to_ns(&sys_time);
-
-	return ice_ptp_init_time(hw, ns, true);
-}
-
-static int
-ice_timesync_enable(struct rte_eth_dev *dev)
-{
-	struct ice_hw *hw = ICE_DEV_PRIVATE_TO_HW(dev->data->dev_private);
-	struct ice_adapter *ad =
-			ICE_DEV_PRIVATE_TO_ADAPTER(dev->data->dev_private);
-	int ret;
-
-	if (dev->data->dev_started && !(dev->data->dev_conf.rxmode.offloads &
-	    RTE_ETH_RX_OFFLOAD_TIMESTAMP)) {
-		PMD_DRV_LOG(ERR, "Rx timestamp offload not configured");
-		return -1;
-	}
-
-	if (hw->func_caps.ts_func_info.src_tmr_owned) {
-		ret = ice_ptp_init_phc(hw);
-		if (ret) {
-			PMD_DRV_LOG(ERR, "Failed to initialize PHC");
-			return -1;
-		}
-
-		ret = ice_ptp_write_incval(hw, ICE_PTP_NOMINAL_INCVAL_E810, true);
-		if (ret) {
-			PMD_DRV_LOG(ERR,
-				"Failed to write PHC increment time value");
-			return -1;
-		}
-	}
-
-	if (!ice_ptp_lock(hw)) {
-		ice_debug(hw, ICE_DBG_PTP, "Failed to acquire PTP semaphore");
-		return ICE_ERR_NOT_READY;
-	}
-
-	ret = ice_ptp_write_init(hw);
-	ice_ptp_unlock(hw);
-	if (ret)
-		PMD_INIT_LOG(ERR, "Failed to set current system time to PHC timer");
-
-	ad->ptp_ena = 1;
-
-	return 0;
-}
-
-static int
-ice_timesync_read_rx_timestamp(struct rte_eth_dev *dev,
-			       struct timespec *timestamp, uint32_t flags)
-{
-	struct ice_hw *hw = ICE_DEV_PRIVATE_TO_HW(dev->data->dev_private);
-	struct ice_adapter *ad =
-			ICE_DEV_PRIVATE_TO_ADAPTER(dev->data->dev_private);
-	struct ice_rx_queue *rxq;
-	uint32_t ts_high;
-	uint64_t ts_ns;
-
-	rxq = dev->data->rx_queues[flags];
-
-	ts_high = rxq->time_high;
-	ts_ns = ice_tstamp_convert_32b_64b(hw, ad, 1, ts_high);
-	*timestamp = rte_ns_to_timespec(ts_ns);
-
-	return 0;
-}
-
-static int
-ice_timesync_read_tx_timestamp(struct rte_eth_dev *dev,
-			       struct timespec *timestamp)
-{
-	struct ice_hw *hw = ICE_DEV_PRIVATE_TO_HW(dev->data->dev_private);
-	struct ice_adapter *ad =
-			ICE_DEV_PRIVATE_TO_ADAPTER(dev->data->dev_private);
-	uint64_t ts_ns, tstamp, tstamp_ready = 0;
-	uint64_t end_time;
-	const uint64_t mask = 0xFFFFFFFF;
-	int ret;
-
-	/* Set the end time with a delay of 10 microseconds */
-	end_time = rte_get_timer_cycles() + (rte_get_timer_hz() / 100000);
-
-	do {
-		ret = ice_get_phy_tx_tstamp_ready(hw, ad->ptp_tx_block, &tstamp_ready);
-		if (ret) {
-			PMD_DRV_LOG(ERR, "Failed to get phy ready for timestamp");
-			return -1;
-		}
-
-		if ((tstamp_ready & BIT_ULL(0)) == 0 && rte_get_timer_cycles() > end_time) {
-			PMD_DRV_LOG(ERR, "Timeout to get phy ready for timestamp");
-			return -1;
-		}
-	} while ((tstamp_ready & BIT_ULL(0)) == 0);
-
-	ret = ice_read_phy_tstamp(hw, ad->ptp_tx_block, ad->ptp_tx_index, &tstamp);
-	if (ret || tstamp == 0) {
-		PMD_DRV_LOG(ERR, "Failed to read phy timestamp");
-		return -1;
-	}
-
-	ts_ns = ice_tstamp_convert_32b_64b(hw, ad, 1, (tstamp >> 8) & mask);
-	*timestamp = rte_ns_to_timespec(ts_ns);
-
-	return 0;
-}
-
-static int
-ice_timesync_adjust_time(struct rte_eth_dev *dev, int64_t delta)
-{
-	struct ice_hw *hw = ICE_DEV_PRIVATE_TO_HW(dev->data->dev_private);
-	uint8_t tmr_idx = hw->func_caps.ts_func_info.tmr_index_assoc;
-	uint32_t lo, lo2, hi;
-	uint64_t time, ns;
-	int ret;
-
-	if (delta > INT32_MAX || delta < INT32_MIN) {
-		lo = ICE_READ_REG(hw, GLTSYN_TIME_L(tmr_idx));
-		hi = ICE_READ_REG(hw, GLTSYN_TIME_H(tmr_idx));
-		lo2 = ICE_READ_REG(hw, GLTSYN_TIME_L(tmr_idx));
-
-		if (lo2 < lo) {
-			lo = ICE_READ_REG(hw, GLTSYN_TIME_L(tmr_idx));
-			hi = ICE_READ_REG(hw, GLTSYN_TIME_H(tmr_idx));
-		}
-
-		time = ((uint64_t)hi << 32) | lo;
-		ns = time + delta;
-
-		wr32(hw, GLTSYN_SHTIME_L(tmr_idx), ICE_LO_DWORD(ns));
-		wr32(hw, GLTSYN_SHTIME_H(tmr_idx), ICE_HI_DWORD(ns));
-		wr32(hw, GLTSYN_SHTIME_0(tmr_idx), 0);
-
-		ret = ice_ptp_init_time(hw, ns, true);
-		if (ret) {
-			PMD_DRV_LOG(ERR, "PTP init time failed, err %d", ret);
-			return -1;
-		}
-		return 0;
-	}
-
-	ret = ice_ptp_adj_clock(hw, delta, true);
-	if (ret) {
-		PMD_DRV_LOG(ERR, "PTP adj clock failed, err %d", ret);
-		return -1;
-	}
-
-	return 0;
-}
-
-static int
-ice_timesync_adjust_freq(struct rte_eth_dev *dev, int64_t ppm)
-{
-	struct ice_hw *hw = ICE_DEV_PRIVATE_TO_HW(dev->data->dev_private);
-	int64_t incval, diff = 0;
-	bool negative = false;
-	uint64_t div, rem;
-	uint64_t divisor = 1000000ULL << 16;
-	int shift;
-	int ret;
-
-	incval = ice_get_base_incval(hw, ICE_SRC_TMR_MODE_NANOSECONDS);
-
-	if (ppm < 0) {
-		negative = true;
-		ppm = -ppm;
-	}
-
-	/* can incval * ppm overflow ? */
-	if (log2(incval) + log2(ppm) > 62) {
-		rem = ppm % divisor;
-		div = ppm / divisor;
-		diff = div * incval;
-		ppm = rem;
-
-		shift = log2(incval) + log2(ppm) - 62;
-		if (shift > 0) {
-			/* drop precision */
-			ppm >>= shift;
-			divisor >>= shift;
-		}
-	}
-
-	if (divisor)
-		diff = diff + incval * ppm / divisor;
-
-	if (negative)
-		incval -= diff;
-	else
-		incval += diff;
-
-	ret = ice_ptp_write_incval_locked(hw, incval, true);
-	if (ret) {
-		PMD_DRV_LOG(ERR, "PTP failed to set incval, err %d", ret);
-		return -1;
-	}
-	return 0;
-}
-
-static int
-ice_timesync_write_time(struct rte_eth_dev *dev, const struct timespec *ts)
-{
-	struct ice_hw *hw = ICE_DEV_PRIVATE_TO_HW(dev->data->dev_private);
-	uint64_t ns;
-	int ret;
-
-	ns = rte_timespec_to_ns(ts);
-	ret = ice_ptp_init_time(hw, ns, true);
-	if (ret) {
-		PMD_DRV_LOG(ERR, "PTP init time failed, err %d", ret);
-		return -1;
-	}
-
-	return 0;
-}
-
-static int
-ice_timesync_read_time(struct rte_eth_dev *dev, struct timespec *ts)
-{
-	struct ice_hw *hw = ICE_DEV_PRIVATE_TO_HW(dev->data->dev_private);
-	uint8_t tmr_idx = hw->func_caps.ts_func_info.tmr_index_assoc;
-	uint32_t hi, lo, lo2;
-	uint64_t time;
-
-	lo = ICE_READ_REG(hw, GLTSYN_TIME_L(tmr_idx));
-	hi = ICE_READ_REG(hw, GLTSYN_TIME_H(tmr_idx));
-	lo2 = ICE_READ_REG(hw, GLTSYN_TIME_L(tmr_idx));
-
-	if (lo2 < lo) {
-		lo = ICE_READ_REG(hw, GLTSYN_TIME_L(tmr_idx));
-		hi = ICE_READ_REG(hw, GLTSYN_TIME_H(tmr_idx));
-	}
-
-	time = ((uint64_t)hi << 32) | lo;
-	*ts = rte_ns_to_timespec(time);
-
-	return 0;
-}
-
-static int
-ice_timesync_disable(struct rte_eth_dev *dev)
-{
-	struct ice_hw *hw = ICE_DEV_PRIVATE_TO_HW(dev->data->dev_private);
-	struct ice_adapter *ad =
-			ICE_DEV_PRIVATE_TO_ADAPTER(dev->data->dev_private);
-	uint8_t tmr_idx = hw->func_caps.ts_func_info.tmr_index_assoc;
-	uint64_t val;
-	uint8_t lport;
-
-	lport = hw->port_info->lport;
-
-	ice_clear_phy_tstamp(hw, lport, 0);
-
-	val = ICE_READ_REG(hw, GLTSYN_ENA(tmr_idx));
-	val &= ~GLTSYN_ENA_TSYN_ENA_M;
-	ICE_WRITE_REG(hw, GLTSYN_ENA(tmr_idx), val);
-
-	ICE_WRITE_REG(hw, GLTSYN_INCVAL_L(tmr_idx), 0);
-	ICE_WRITE_REG(hw, GLTSYN_INCVAL_H(tmr_idx), 0);
-
-	ad->ptp_ena = 0;
-
-	return 0;
-}
-
-static const uint32_t *
-ice_buffer_split_supported_hdr_ptypes_get(struct rte_eth_dev *dev __rte_unused,
-					  size_t *no_of_elements)
-{
-	/* Buffer split protocol header capability. */
-	static const uint32_t ptypes[] = {
-		/* Non tunneled */
-		RTE_PTYPE_L2_ETHER,
-		RTE_PTYPE_L2_ETHER | RTE_PTYPE_L3_IPV4_EXT_UNKNOWN,
-		RTE_PTYPE_L2_ETHER | RTE_PTYPE_L3_IPV4_EXT_UNKNOWN | RTE_PTYPE_L4_UDP,
-		RTE_PTYPE_L2_ETHER | RTE_PTYPE_L3_IPV4_EXT_UNKNOWN | RTE_PTYPE_L4_TCP,
-		RTE_PTYPE_L2_ETHER | RTE_PTYPE_L3_IPV4_EXT_UNKNOWN | RTE_PTYPE_L4_SCTP,
-		RTE_PTYPE_L2_ETHER | RTE_PTYPE_L3_IPV6_EXT_UNKNOWN,
-		RTE_PTYPE_L2_ETHER | RTE_PTYPE_L3_IPV6_EXT_UNKNOWN | RTE_PTYPE_L4_UDP,
-		RTE_PTYPE_L2_ETHER | RTE_PTYPE_L3_IPV6_EXT_UNKNOWN | RTE_PTYPE_L4_TCP,
-		RTE_PTYPE_L2_ETHER | RTE_PTYPE_L3_IPV6_EXT_UNKNOWN | RTE_PTYPE_L4_SCTP,
-
-		/* Tunneled */
-		RTE_PTYPE_TUNNEL_GRENAT,
-
-		RTE_PTYPE_TUNNEL_GRENAT | RTE_PTYPE_INNER_L2_ETHER,
-
-		RTE_PTYPE_TUNNEL_GRENAT | RTE_PTYPE_INNER_L2_ETHER |
-		RTE_PTYPE_INNER_L3_IPV4_EXT_UNKNOWN,
-		RTE_PTYPE_TUNNEL_GRENAT | RTE_PTYPE_INNER_L2_ETHER |
-		RTE_PTYPE_INNER_L3_IPV6_EXT_UNKNOWN,
-
-		RTE_PTYPE_TUNNEL_GRENAT | RTE_PTYPE_INNER_L2_ETHER |
-		RTE_PTYPE_INNER_L3_IPV4_EXT_UNKNOWN | RTE_PTYPE_INNER_L4_UDP,
-		RTE_PTYPE_TUNNEL_GRENAT | RTE_PTYPE_INNER_L2_ETHER |
-		RTE_PTYPE_INNER_L3_IPV4_EXT_UNKNOWN | RTE_PTYPE_INNER_L4_TCP,
-		RTE_PTYPE_TUNNEL_GRENAT | RTE_PTYPE_INNER_L2_ETHER |
-		RTE_PTYPE_INNER_L3_IPV4_EXT_UNKNOWN | RTE_PTYPE_INNER_L4_SCTP,
-
-		RTE_PTYPE_TUNNEL_GRENAT | RTE_PTYPE_INNER_L2_ETHER |
-		RTE_PTYPE_INNER_L3_IPV6_EXT_UNKNOWN | RTE_PTYPE_INNER_L4_UDP,
-		RTE_PTYPE_TUNNEL_GRENAT | RTE_PTYPE_INNER_L2_ETHER |
-		RTE_PTYPE_INNER_L3_IPV6_EXT_UNKNOWN | RTE_PTYPE_INNER_L4_TCP,
-		RTE_PTYPE_TUNNEL_GRENAT | RTE_PTYPE_INNER_L2_ETHER |
-		RTE_PTYPE_INNER_L3_IPV6_EXT_UNKNOWN | RTE_PTYPE_INNER_L4_SCTP,
-
-	};
-
-	*no_of_elements = RTE_DIM(ptypes);
-	return ptypes;
-}
-
-static unsigned int
-ice_fec_get_capa_num(struct ice_aqc_get_phy_caps_data *pcaps,
-			   struct rte_eth_fec_capa *speed_fec_capa)
-{
-	unsigned int num = 0;
-	int auto_fec = (pcaps->caps & ICE_AQC_PHY_EN_AUTO_FEC) ?
-		RTE_ETH_FEC_MODE_CAPA_MASK(AUTO) : 0;
-	int link_nofec = (pcaps->link_fec_options & ICE_AQC_PHY_FEC_DIS) ?
-		RTE_ETH_FEC_MODE_CAPA_MASK(NOFEC) : 0;
-
-	if (pcaps->eee_cap & ICE_AQC_PHY_EEE_EN_100BASE_TX) {
-		if (speed_fec_capa) {
-			speed_fec_capa[num].speed = RTE_ETH_SPEED_NUM_100M;
-			speed_fec_capa[num].capa = RTE_ETH_FEC_MODE_CAPA_MASK(NOFEC);
-		}
-		num++;
-	}
-
-	if (pcaps->eee_cap & (ICE_AQC_PHY_EEE_EN_1000BASE_T |
-		ICE_AQC_PHY_EEE_EN_1000BASE_KX)) {
-		if (speed_fec_capa) {
-			speed_fec_capa[num].speed = RTE_ETH_SPEED_NUM_1G;
-			speed_fec_capa[num].capa = RTE_ETH_FEC_MODE_CAPA_MASK(NOFEC);
-		}
-		num++;
-	}
-
-	if (pcaps->eee_cap & (ICE_AQC_PHY_EEE_EN_10GBASE_T |
-		ICE_AQC_PHY_EEE_EN_10GBASE_KR)) {
-		if (speed_fec_capa) {
-			speed_fec_capa[num].speed = RTE_ETH_SPEED_NUM_10G;
-			speed_fec_capa[num].capa = auto_fec | link_nofec;
-
-			if (pcaps->link_fec_options & ICE_AQC_PHY_FEC_10G_KR_40G_KR4_EN)
-				speed_fec_capa[num].capa |= RTE_ETH_FEC_MODE_CAPA_MASK(BASER);
-		}
-		num++;
-	}
-
-	if (pcaps->eee_cap & ICE_AQC_PHY_EEE_EN_25GBASE_KR) {
-		if (speed_fec_capa) {
-			speed_fec_capa[num].speed = RTE_ETH_SPEED_NUM_25G;
-			speed_fec_capa[num].capa = auto_fec | link_nofec;
-
-			if (pcaps->link_fec_options & ICE_AQC_PHY_FEC_25G_KR_CLAUSE74_EN)
-				speed_fec_capa[num].capa |= RTE_ETH_FEC_MODE_CAPA_MASK(BASER);
-
-			if (pcaps->link_fec_options & ICE_AQC_PHY_FEC_25G_RS_CLAUSE91_EN)
-				speed_fec_capa[num].capa |= RTE_ETH_FEC_MODE_CAPA_MASK(RS);
-		}
-		num++;
-	}
-
-	if (pcaps->eee_cap & ICE_AQC_PHY_EEE_EN_40GBASE_KR4) {
-		if (speed_fec_capa) {
-			speed_fec_capa[num].speed = RTE_ETH_SPEED_NUM_40G;
-			speed_fec_capa[num].capa = auto_fec | link_nofec;
-
-			if (pcaps->link_fec_options & ICE_AQC_PHY_FEC_10G_KR_40G_KR4_EN)
-				speed_fec_capa[num].capa |= RTE_ETH_FEC_MODE_CAPA_MASK(BASER);
-		}
-		num++;
-	}
-
-	if (pcaps->eee_cap & (ICE_AQC_PHY_EEE_EN_50GBASE_KR2 |
-		ICE_AQC_PHY_EEE_EN_50GBASE_KR_PAM4)) {
-		if (speed_fec_capa) {
-			speed_fec_capa[num].speed = RTE_ETH_SPEED_NUM_50G;
-			speed_fec_capa[num].capa = auto_fec | link_nofec;
-
-			if (pcaps->link_fec_options & ICE_AQC_PHY_FEC_25G_KR_CLAUSE74_EN)
-				speed_fec_capa[num].capa |= RTE_ETH_FEC_MODE_CAPA_MASK(BASER);
-
-			if (pcaps->link_fec_options & ICE_AQC_PHY_FEC_25G_RS_CLAUSE91_EN)
-				speed_fec_capa[num].capa |= RTE_ETH_FEC_MODE_CAPA_MASK(RS);
-		}
-		num++;
-	}
-
-	if (pcaps->eee_cap & (ICE_AQC_PHY_EEE_EN_100GBASE_KR4 |
-		ICE_AQC_PHY_EEE_EN_100GBASE_KR2_PAM4)) {
-		if (speed_fec_capa) {
-			speed_fec_capa[num].speed = RTE_ETH_SPEED_NUM_100G;
-			speed_fec_capa[num].capa = auto_fec | link_nofec;
-
-			if (pcaps->link_fec_options & ICE_AQC_PHY_FEC_25G_KR_CLAUSE74_EN)
-				speed_fec_capa[num].capa |= RTE_ETH_FEC_MODE_CAPA_MASK(BASER);
-
-			if (pcaps->link_fec_options & ICE_AQC_PHY_FEC_25G_RS_CLAUSE91_EN)
-				speed_fec_capa[num].capa |= RTE_ETH_FEC_MODE_CAPA_MASK(RS);
-		}
-		num++;
-	}
-
-	return num;
-}
-
-static int
-ice_fec_get_capability(struct rte_eth_dev *dev, struct rte_eth_fec_capa *speed_fec_capa,
-			   unsigned int num)
-{
-	struct ice_hw *hw = ICE_DEV_PRIVATE_TO_HW(dev->data->dev_private);
-	struct ice_aqc_get_phy_caps_data pcaps = {0};
-	unsigned int capa_num;
-	int ret;
-
-	ret = ice_aq_get_phy_caps(hw->port_info, false, ICE_AQC_REPORT_TOPO_CAP_MEDIA,
-				  &pcaps, NULL);
-	if (ret != ICE_SUCCESS) {
-		PMD_DRV_LOG(ERR, "Failed to get capability information: %d",
-				ret);
-		return -ENOTSUP;
-	}
-
-	/* first time to get capa_num */
-	capa_num = ice_fec_get_capa_num(&pcaps, NULL);
-	if (!speed_fec_capa || num < capa_num)
-		return capa_num;
-
-	return ice_fec_get_capa_num(&pcaps, speed_fec_capa);
-}
-
-static int
-ice_fec_get(struct rte_eth_dev *dev, uint32_t *fec_capa)
-{
-	struct ice_hw *hw = ICE_DEV_PRIVATE_TO_HW(dev->data->dev_private);
-	struct ice_pf *pf = ICE_DEV_PRIVATE_TO_PF(dev->data->dev_private);
-	bool enable_lse = dev->data->dev_conf.intr_conf.lsc ? true : false;
-	bool link_up;
-	u32 temp_fec_capa = RTE_ETH_FEC_MODE_CAPA_MASK(NOFEC);
-	struct ice_link_status link_status = {0};
-	struct ice_aqc_get_phy_caps_data pcaps = {0};
-	struct ice_port_info *pi = hw->port_info;
-	u8 fec_config;
-	int ret;
-
-	if (!pi)
-		return -ENOTSUP;
-
-	ret = ice_get_link_info_safe(pf, enable_lse, &link_status);
-	if (ret != ICE_SUCCESS) {
-		PMD_DRV_LOG(ERR, "Failed to get link information: %d",
-			ret);
-		return -ENOTSUP;
-	}
-
-	link_up = link_status.link_info & ICE_AQ_LINK_UP;
-
-	ret = ice_aq_get_phy_caps(pi, false, ICE_AQC_REPORT_TOPO_CAP_MEDIA,
-				  &pcaps, NULL);
-	if (ret != ICE_SUCCESS) {
-		PMD_DRV_LOG(ERR, "Failed to get capability information: %d",
-			ret);
-		return -ENOTSUP;
-	}
-
-	/* Get current FEC mode from port info */
-	if (link_up) {
-		switch (link_status.fec_info) {
-		case ICE_AQ_LINK_25G_KR_FEC_EN:
-			*fec_capa = RTE_ETH_FEC_MODE_CAPA_MASK(BASER);
-			break;
-		case ICE_AQ_LINK_25G_RS_528_FEC_EN:
-			/* fall-through */
-		case ICE_AQ_LINK_25G_RS_544_FEC_EN:
-			*fec_capa = RTE_ETH_FEC_MODE_CAPA_MASK(RS);
-			break;
-		default:
-			*fec_capa = RTE_ETH_FEC_MODE_CAPA_MASK(NOFEC);
-			break;
-		}
-		return 0;
-	}
-
-	if (pcaps.caps & ICE_AQC_PHY_EN_AUTO_FEC) {
-		*fec_capa = RTE_ETH_FEC_MODE_CAPA_MASK(AUTO);
-		return 0;
-	}
-
-	fec_config = pcaps.link_fec_options & ICE_AQC_PHY_FEC_MASK;
-
-	if (fec_config & (ICE_AQC_PHY_FEC_10G_KR_40G_KR4_EN |
-				ICE_AQC_PHY_FEC_25G_KR_CLAUSE74_EN |
-				ICE_AQC_PHY_FEC_10G_KR_40G_KR4_REQ |
-				ICE_AQC_PHY_FEC_25G_KR_REQ))
-		temp_fec_capa |= RTE_ETH_FEC_MODE_CAPA_MASK(BASER);
-
-	if (fec_config & (ICE_AQC_PHY_FEC_25G_RS_CLAUSE91_EN |
-				ICE_AQC_PHY_FEC_25G_RS_528_REQ |
-				ICE_AQC_PHY_FEC_25G_RS_544_REQ))
-		temp_fec_capa |= RTE_ETH_FEC_MODE_CAPA_MASK(RS);
-
-	*fec_capa = temp_fec_capa;
-	return 0;
-}
-
-static int
-ice_fec_set(struct rte_eth_dev *dev, uint32_t fec_capa)
-{
-	struct ice_hw *hw = ICE_DEV_PRIVATE_TO_HW(dev->data->dev_private);
-	struct ice_port_info *pi = hw->port_info;
-	struct ice_aqc_set_phy_cfg_data cfg = { 0 };
-	bool fec_auto = false, fec_kr = false, fec_rs = false;
-
-	if (!pi)
-		return -ENOTSUP;
-
-	if (fec_capa & ~(RTE_ETH_FEC_MODE_CAPA_MASK(AUTO) |
-			RTE_ETH_FEC_MODE_CAPA_MASK(BASER) |
-			RTE_ETH_FEC_MODE_CAPA_MASK(RS)))
-		return -EINVAL;
-	/* Copy the current user PHY configuration. The current user PHY
-	 * configuration is initialized during probe from PHY capabilities
-	 * software mode, and updated on set PHY configuration.
-	 */
-	memcpy(&cfg, &pi->phy.curr_user_phy_cfg, sizeof(cfg));
-
-	if (fec_capa & RTE_ETH_FEC_MODE_CAPA_MASK(AUTO))
-		fec_auto = true;
-
-	if (fec_capa & RTE_ETH_FEC_MODE_CAPA_MASK(BASER))
-		fec_kr = true;
-
-	if (fec_capa & RTE_ETH_FEC_MODE_CAPA_MASK(RS))
-		fec_rs = true;
-
-	if (fec_auto) {
-		if (fec_kr || fec_rs) {
-			if (fec_rs) {
-				cfg.link_fec_opt = ICE_AQC_PHY_FEC_25G_RS_CLAUSE91_EN |
-					ICE_AQC_PHY_FEC_25G_RS_528_REQ |
-					ICE_AQC_PHY_FEC_25G_RS_544_REQ;
-			}
-			if (fec_kr) {
-				cfg.link_fec_opt |= ICE_AQC_PHY_FEC_10G_KR_40G_KR4_EN |
-					ICE_AQC_PHY_FEC_25G_KR_CLAUSE74_EN |
-					ICE_AQC_PHY_FEC_10G_KR_40G_KR4_REQ |
-					ICE_AQC_PHY_FEC_25G_KR_REQ;
-			}
-		} else {
-			cfg.link_fec_opt = ICE_AQC_PHY_FEC_25G_RS_CLAUSE91_EN |
-				ICE_AQC_PHY_FEC_25G_RS_528_REQ |
-				ICE_AQC_PHY_FEC_25G_RS_544_REQ |
-				ICE_AQC_PHY_FEC_10G_KR_40G_KR4_EN |
-				ICE_AQC_PHY_FEC_25G_KR_CLAUSE74_EN |
-				ICE_AQC_PHY_FEC_10G_KR_40G_KR4_REQ |
-				ICE_AQC_PHY_FEC_25G_KR_REQ;
-		}
-	} else {
-		if (fec_kr ^ fec_rs) {
-			if (fec_rs) {
-				cfg.link_fec_opt = ICE_AQC_PHY_FEC_25G_RS_CLAUSE91_EN |
-					ICE_AQC_PHY_FEC_25G_RS_528_REQ |
-					ICE_AQC_PHY_FEC_25G_RS_544_REQ;
-			} else {
-				cfg.link_fec_opt = ICE_AQC_PHY_FEC_10G_KR_40G_KR4_EN |
-					ICE_AQC_PHY_FEC_25G_KR_CLAUSE74_EN |
-					ICE_AQC_PHY_FEC_10G_KR_40G_KR4_REQ |
-					ICE_AQC_PHY_FEC_25G_KR_REQ;
-			}
-		} else {
-			return -EINVAL;
-		}
-	}
-
-	/* Recovery of accidentally rewritten bit */
-	if (pi->phy.curr_user_phy_cfg.link_fec_opt &
-			ICE_AQC_PHY_FEC_DIS)
-		cfg.link_fec_opt |= ICE_AQC_PHY_FEC_DIS;
-
-	/* Proceed only if requesting different FEC mode */
-	if (pi->phy.curr_user_phy_cfg.link_fec_opt == cfg.link_fec_opt)
-		return 0;
-
-	cfg.caps |= ICE_AQ_PHY_ENA_AUTO_LINK_UPDT;
-
-	if (ice_aq_set_phy_cfg(pi->hw, pi, &cfg, NULL))
-		return -EAGAIN;
-
-	return 0;
 }
 
 static int
@@ -7194,25 +5293,18 @@ RTE_PMD_REGISTER_PCI(net_ice, rte_ice_pmd);
 RTE_PMD_REGISTER_PCI_TABLE(net_ice, pci_id_ice_map);
 RTE_PMD_REGISTER_KMOD_DEP(net_ice, "* igb_uio | uio_pci_generic | vfio-pci");
 RTE_PMD_REGISTER_PARAM_STRING(net_ice,
-			      ICE_HW_DEBUG_MASK_ARG "=0xXXX"
 			      ICE_PROTO_XTR_ARG "=[queue:]<vlan|ipv4|ipv6|ipv6_flow|tcp|ip_offset>"
 			      ICE_SAFE_MODE_SUPPORT_ARG "=<0|1>"
-			      ICE_DEFAULT_MAC_DISABLE "=<0|1>"
-			      ICE_DDP_FILENAME_ARG "=</path/to/file>"
-			      ICE_DDP_LOAD_SCHED_ARG "=<0|1>"
-			      ICE_TM_LEVELS_ARG "=<N>"
-			      ICE_RX_LOW_LATENCY_ARG "=<0|1>");
+			      ICE_PIPELINE_MODE_SUPPORT_ARG "=<0|1>");
 
-RTE_LOG_REGISTER_SUFFIX(ice_logtype_init, init, NOTICE);
-RTE_LOG_REGISTER_SUFFIX(ice_logtype_driver, driver, NOTICE);
-#ifdef RTE_ETHDEV_DEBUG_RX
-RTE_LOG_REGISTER_SUFFIX(ice_logtype_rx, rx, DEBUG);
+RTE_LOG_REGISTER(ice_logtype_init, pmd.net.ice.init, NOTICE);
+RTE_LOG_REGISTER(ice_logtype_driver, pmd.net.ice.driver, NOTICE);
+#ifdef RTE_LIBRTE_ICE_DEBUG_RX
+RTE_LOG_REGISTER(ice_logtype_rx, pmd.net.ice.rx, DEBUG);
 #endif
-#ifdef RTE_ETHDEV_DEBUG_TX
-RTE_LOG_REGISTER_SUFFIX(ice_logtype_tx, tx, DEBUG);
+#ifdef RTE_LIBRTE_ICE_DEBUG_TX
+RTE_LOG_REGISTER(ice_logtype_tx, pmd.net.ice.tx, DEBUG);
 #endif
-
-bool is_ice_supported(struct rte_eth_dev *dev)
-{
-	return !strcmp(dev->device->driver->name, rte_ice_pmd.driver.name);
-}
+#ifdef RTE_LIBRTE_ICE_DEBUG_TX_FREE
+RTE_LOG_REGISTER(ice_logtype_tx_free, pmd.net.ice.tx_free, DEBUG);
+#endif

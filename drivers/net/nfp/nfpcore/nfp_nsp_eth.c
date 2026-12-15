@@ -3,67 +3,102 @@
  * All rights reserved.
  */
 
-#include <nfp_platform.h>
-
-#include "nfp_logs.h"
+#include <stdio.h>
+#include <rte_common.h>
+#include <rte_byteorder.h>
+#include "nfp_cpp.h"
 #include "nfp_nsp.h"
+#include "nfp6000/nfp6000.h"
 
-#define NSP_ETH_NBI_PORT_COUNT          24
-#define NSP_ETH_MAX_COUNT               (2 * NSP_ETH_NBI_PORT_COUNT)
-#define NSP_ETH_TABLE_SIZE              (NSP_ETH_MAX_COUNT * sizeof(union eth_table_entry))
+#define GENMASK_ULL(h, l) \
+	(((~0ULL) - (1ULL << (l)) + 1) & \
+	 (~0ULL >> (64 - 1 - (h))))
 
-#define NSP_ETH_PORT_LANES              GENMASK_ULL(3, 0)
-#define NSP_ETH_PORT_INDEX              GENMASK_ULL(15, 8)
-#define NSP_ETH_PORT_LABEL              GENMASK_ULL(53, 48)
-#define NSP_ETH_PORT_PHYLABEL           GENMASK_ULL(59, 54)
-#define NSP_ETH_PORT_FEC_SUPP_BASER     RTE_BIT64(60)
-#define NSP_ETH_PORT_FEC_SUPP_RS        RTE_BIT64(61)
-#define NSP_ETH_PORT_SUPP_ANEG          RTE_BIT64(63)
+#define __bf_shf(x) (__builtin_ffsll(x) - 1)
 
-#define NSP_ETH_PORT_LANES_MASK         rte_cpu_to_le_64(NSP_ETH_PORT_LANES)
+#define FIELD_GET(_mask, _reg)						\
+	(__extension__ ({ \
+		typeof(_mask) _x = (_mask); \
+		(typeof(_x))(((_reg) & (_x)) >> __bf_shf(_x));	\
+	}))
 
-#define NSP_ETH_STATE_CONFIGURED        RTE_BIT64(0)
-#define NSP_ETH_STATE_ENABLED           RTE_BIT64(1)
-#define NSP_ETH_STATE_TX_ENABLED        RTE_BIT64(2)
-#define NSP_ETH_STATE_RX_ENABLED        RTE_BIT64(3)
-#define NSP_ETH_STATE_RATE              GENMASK_ULL(11, 8)
-#define NSP_ETH_STATE_INTERFACE         GENMASK_ULL(19, 12)
-#define NSP_ETH_STATE_MEDIA             GENMASK_ULL(21, 20)
-#define NSP_ETH_STATE_OVRD_CHNG         RTE_BIT64(22)
-#define NSP_ETH_STATE_ANEG              GENMASK_ULL(25, 23)
-#define NSP_ETH_STATE_FEC               GENMASK_ULL(27, 26)
-#define NSP_ETH_STATE_ACT_FEC           GENMASK_ULL(29, 28)
-#define NSP_ETH_STATE_TX_PAUSE          RTE_BIT64(31)
-#define NSP_ETH_STATE_RX_PAUSE          RTE_BIT64(32)
+#define FIELD_FIT(_mask, _val)						\
+	(__extension__ ({ \
+		typeof(_mask) _x = (_mask); \
+		!((((typeof(_x))_val) << __bf_shf(_x)) & ~(_x)); \
+	}))
 
-#define NSP_ETH_CTRL_CONFIGURED         RTE_BIT64(0)
-#define NSP_ETH_CTRL_ENABLED            RTE_BIT64(1)
-#define NSP_ETH_CTRL_TX_ENABLED         RTE_BIT64(2)
-#define NSP_ETH_CTRL_RX_ENABLED         RTE_BIT64(3)
-#define NSP_ETH_CTRL_SET_RATE           RTE_BIT64(4)
-#define NSP_ETH_CTRL_SET_LANES          RTE_BIT64(5)
-#define NSP_ETH_CTRL_SET_ANEG           RTE_BIT64(6)
-#define NSP_ETH_CTRL_SET_FEC            RTE_BIT64(7)
-#define NSP_ETH_CTRL_SET_IDMODE         RTE_BIT64(8)
-#define NSP_ETH_CTRL_SET_TX_PAUSE       RTE_BIT64(10)
-#define NSP_ETH_CTRL_SET_RX_PAUSE       RTE_BIT64(11)
+#define FIELD_PREP(_mask, _val)						\
+	(__extension__ ({ \
+		typeof(_mask) _x = (_mask); \
+		((typeof(_x))(_val) << __bf_shf(_x)) & (_x);	\
+	}))
+
+#define NSP_ETH_NBI_PORT_COUNT		24
+#define NSP_ETH_MAX_COUNT		(2 * NSP_ETH_NBI_PORT_COUNT)
+#define NSP_ETH_TABLE_SIZE		(NSP_ETH_MAX_COUNT *		\
+					 sizeof(union eth_table_entry))
+
+#define NSP_ETH_PORT_LANES		GENMASK_ULL(3, 0)
+#define NSP_ETH_PORT_INDEX		GENMASK_ULL(15, 8)
+#define NSP_ETH_PORT_LABEL		GENMASK_ULL(53, 48)
+#define NSP_ETH_PORT_PHYLABEL		GENMASK_ULL(59, 54)
+#define NSP_ETH_PORT_FEC_SUPP_BASER	BIT_ULL(60)
+#define NSP_ETH_PORT_FEC_SUPP_RS	BIT_ULL(61)
+
+#define NSP_ETH_PORT_LANES_MASK		rte_cpu_to_le_64(NSP_ETH_PORT_LANES)
+
+#define NSP_ETH_STATE_CONFIGURED	BIT_ULL(0)
+#define NSP_ETH_STATE_ENABLED		BIT_ULL(1)
+#define NSP_ETH_STATE_TX_ENABLED	BIT_ULL(2)
+#define NSP_ETH_STATE_RX_ENABLED	BIT_ULL(3)
+#define NSP_ETH_STATE_RATE		GENMASK_ULL(11, 8)
+#define NSP_ETH_STATE_INTERFACE		GENMASK_ULL(19, 12)
+#define NSP_ETH_STATE_MEDIA		GENMASK_ULL(21, 20)
+#define NSP_ETH_STATE_OVRD_CHNG		BIT_ULL(22)
+#define NSP_ETH_STATE_ANEG		GENMASK_ULL(25, 23)
+#define NSP_ETH_STATE_FEC		GENMASK_ULL(27, 26)
+
+#define NSP_ETH_CTRL_CONFIGURED		BIT_ULL(0)
+#define NSP_ETH_CTRL_ENABLED		BIT_ULL(1)
+#define NSP_ETH_CTRL_TX_ENABLED		BIT_ULL(2)
+#define NSP_ETH_CTRL_RX_ENABLED		BIT_ULL(3)
+#define NSP_ETH_CTRL_SET_RATE		BIT_ULL(4)
+#define NSP_ETH_CTRL_SET_LANES		BIT_ULL(5)
+#define NSP_ETH_CTRL_SET_ANEG		BIT_ULL(6)
+#define NSP_ETH_CTRL_SET_FEC		BIT_ULL(7)
 
 /* Which connector port. */
-#define PORT_TP                 0x00
-#define PORT_AUI                0x01
-#define PORT_MII                0x02
-#define PORT_FIBRE              0x03
-#define PORT_BNC                0x04
-#define PORT_DA                 0x05
-#define PORT_NONE               0xef
-#define PORT_OTHER              0xff
+#define PORT_TP			0x00
+#define PORT_AUI		0x01
+#define PORT_MII		0x02
+#define PORT_FIBRE		0x03
+#define PORT_BNC		0x04
+#define PORT_DA			0x05
+#define PORT_NONE		0xef
+#define PORT_OTHER		0xff
+
+#define SPEED_10		10
+#define SPEED_100		100
+#define SPEED_1000		1000
+#define SPEED_2500		2500
+#define SPEED_5000		5000
+#define SPEED_10000		10000
+#define SPEED_14000		14000
+#define SPEED_20000		20000
+#define SPEED_25000		25000
+#define SPEED_40000		40000
+#define SPEED_50000		50000
+#define SPEED_56000		56000
+#define SPEED_100000		100000
 
 enum nfp_eth_raw {
 	NSP_ETH_RAW_PORT = 0,
 	NSP_ETH_RAW_STATE,
 	NSP_ETH_RAW_MAC,
 	NSP_ETH_RAW_CONTROL,
-	NSP_ETH_NUM_RAW,
+
+	NSP_ETH_NUM_RAW
 };
 
 enum nfp_eth_rate {
@@ -79,7 +114,7 @@ union eth_table_entry {
 	struct {
 		uint64_t port;
 		uint64_t state;
-		uint8_t mac_addr[RTE_ETHER_ADDR_LEN];
+		uint8_t mac_addr[6];
 		uint8_t resv[2];
 		uint64_t control;
 	};
@@ -88,34 +123,34 @@ union eth_table_entry {
 
 static const struct {
 	enum nfp_eth_rate rate;
-	uint32_t speed;
+	unsigned int speed;
 } nsp_eth_rate_tbl[] = {
-	{ RATE_INVALID, RTE_ETH_SPEED_NUM_NONE, },
-	{ RATE_10M,     RTE_ETH_SPEED_NUM_10M, },
-	{ RATE_100M,    RTE_ETH_SPEED_NUM_100M, },
-	{ RATE_1G,      RTE_ETH_SPEED_NUM_1G, },
-	{ RATE_10G,     RTE_ETH_SPEED_NUM_10G, },
-	{ RATE_25G,     RTE_ETH_SPEED_NUM_25G, },
+	{ RATE_INVALID,	0, },
+	{ RATE_10M,	SPEED_10, },
+	{ RATE_100M,	SPEED_100, },
+	{ RATE_1G,	SPEED_1000, },
+	{ RATE_10G,	SPEED_10000, },
+	{ RATE_25G,	SPEED_25000, },
 };
 
-static uint32_t
+static unsigned int
 nfp_eth_rate2speed(enum nfp_eth_rate rate)
 {
-	uint32_t i;
+	int i;
 
-	for (i = 0; i < RTE_DIM(nsp_eth_rate_tbl); i++)
+	for (i = 0; i < (int)ARRAY_SIZE(nsp_eth_rate_tbl); i++)
 		if (nsp_eth_rate_tbl[i].rate == rate)
 			return nsp_eth_rate_tbl[i].speed;
 
 	return 0;
 }
 
-static enum nfp_eth_rate
-nfp_eth_speed2rate(uint32_t speed)
+static unsigned int
+nfp_eth_speed2rate(unsigned int speed)
 {
-	uint32_t i;
+	int i;
 
-	for (i = 0; i < RTE_DIM(nsp_eth_rate_tbl); i++)
+	for (i = 0; i < (int)ARRAY_SIZE(nsp_eth_rate_tbl); i++)
 		if (nsp_eth_rate_tbl[i].speed == speed)
 			return nsp_eth_rate_tbl[i].rate;
 
@@ -123,25 +158,21 @@ nfp_eth_speed2rate(uint32_t speed)
 }
 
 static void
-nfp_eth_copy_mac_reverse(uint8_t *dst,
-		const uint8_t *src)
+nfp_eth_copy_mac_reverse(uint8_t *dst, const uint8_t *src)
 {
-	uint32_t i;
+	int i;
 
-	for (i = 0; i < RTE_ETHER_ADDR_LEN; i++)
-		dst[RTE_ETHER_ADDR_LEN - i - 1] = src[i];
+	for (i = 0; i < (int)ETH_ALEN; i++)
+		dst[ETH_ALEN - i - 1] = src[i];
 }
 
 static void
-nfp_eth_port_translate(struct nfp_nsp *nsp,
-		const union eth_table_entry *src,
-		uint32_t index,
-		struct nfp_eth_table_port *dst)
+nfp_eth_port_translate(struct nfp_nsp *nsp, const union eth_table_entry *src,
+		       unsigned int index, struct nfp_eth_table_port *dst)
 {
-	uint32_t fec;
-	uint64_t port;
-	uint32_t rate;
-	uint64_t state;
+	unsigned int rate;
+	unsigned int fec;
+	uint64_t port, state;
 
 	port = rte_le_to_cpu_64(src->port);
 	state = rte_le_to_cpu_64(src->state);
@@ -162,7 +193,7 @@ nfp_eth_port_translate(struct nfp_nsp *nsp,
 	dst->interface = FIELD_GET(NSP_ETH_STATE_INTERFACE, state);
 	dst->media = FIELD_GET(NSP_ETH_STATE_MEDIA, state);
 
-	nfp_eth_copy_mac_reverse(&dst->mac_addr.addr_bytes[0], src->mac_addr);
+	nfp_eth_copy_mac_reverse(dst->mac_addr, src->mac_addr);
 
 	dst->label_port = FIELD_GET(NSP_ETH_PORT_PHYLABEL, port);
 	dst->label_subport = FIELD_GET(NSP_ETH_PORT_LABEL, port);
@@ -180,55 +211,36 @@ nfp_eth_port_translate(struct nfp_nsp *nsp,
 	dst->fec_modes_supported |= fec << NFP_FEC_BASER_BIT;
 	fec = FIELD_GET(NSP_ETH_PORT_FEC_SUPP_RS, port);
 	dst->fec_modes_supported |= fec << NFP_FEC_REED_SOLOMON_BIT;
-	if (dst->fec_modes_supported != 0)
+	if (dst->fec_modes_supported)
 		dst->fec_modes_supported |= NFP_FEC_AUTO | NFP_FEC_DISABLED;
 
-	dst->fec = FIELD_GET(NSP_ETH_STATE_FEC, state);
-	dst->act_fec = dst->fec;
-
-	if (nfp_nsp_get_abi_ver_minor(nsp) < 33)
-		return;
-
-	dst->act_fec = FIELD_GET(NSP_ETH_STATE_ACT_FEC, state);
-	dst->supp_aneg = FIELD_GET(NSP_ETH_PORT_SUPP_ANEG, port);
-
-	if (nfp_nsp_get_abi_ver_minor(nsp) < 37) {
-		dst->tx_pause_enabled = true;
-		dst->rx_pause_enabled = true;
-		return;
-	}
-
-	dst->tx_pause_enabled = FIELD_GET(NSP_ETH_STATE_TX_PAUSE, state);
-	dst->rx_pause_enabled = FIELD_GET(NSP_ETH_STATE_RX_PAUSE, state);
+	dst->fec = 1 << FIELD_GET(NSP_ETH_STATE_FEC, state);
 }
 
 static void
 nfp_eth_calc_port_geometry(struct nfp_eth_table *table)
 {
-	uint32_t i;
-	uint32_t j;
+	unsigned int i, j;
 
 	for (i = 0; i < table->count; i++) {
 		table->max_index = RTE_MAX(table->max_index,
-				table->ports[i].index);
+					   table->ports[i].index);
 
 		for (j = 0; j < table->count; j++) {
 			if (table->ports[i].label_port !=
-					table->ports[j].label_port)
+			    table->ports[j].label_port)
 				continue;
-
 			table->ports[i].port_lanes += table->ports[j].lanes;
 
 			if (i == j)
 				continue;
-
 			if (table->ports[i].label_subport ==
-					table->ports[j].label_subport)
-				PMD_DRV_LOG(DEBUG, "Port %d subport %d is a duplicate.",
-						table->ports[i].label_port,
-						table->ports[i].label_subport);
+			    table->ports[j].label_subport)
+				printf("Port %d subport %d is a duplicate\n",
+					 table->ports[i].label_port,
+					 table->ports[i].label_subport);
 
-			table->ports[i].is_split = true;
+			table->ports[i].is_split = 1;
 		}
 	}
 }
@@ -239,9 +251,6 @@ nfp_eth_calc_port_type(struct nfp_eth_table_port *entry)
 	if (entry->interface == NFP_INTERFACE_NONE) {
 		entry->port_type = PORT_NONE;
 		return;
-	} else if (entry->interface == NFP_INTERFACE_RJ45) {
-		entry->port_type = PORT_TP;
-		return;
 	}
 
 	if (entry->media == NFP_MEDIA_FIBRE)
@@ -251,56 +260,52 @@ nfp_eth_calc_port_type(struct nfp_eth_table_port *entry)
 }
 
 static struct nfp_eth_table *
-nfp_eth_read_ports_real(struct nfp_nsp *nsp)
+__nfp_eth_read_ports(struct nfp_nsp *nsp)
 {
-	int ret;
-	uint32_t i;
-	uint32_t j;
-	int cnt = 0;
-	uint32_t table_sz;
-	struct nfp_eth_table *table;
 	union eth_table_entry *entries;
+	struct nfp_eth_table *table;
+	uint32_t table_sz;
+	int i, j, ret, cnt = 0;
 
 	entries = malloc(NSP_ETH_TABLE_SIZE);
-	if (entries == NULL)
+	if (!entries)
 		return NULL;
 
 	memset(entries, 0, NSP_ETH_TABLE_SIZE);
 	ret = nfp_nsp_read_eth_table(nsp, entries, NSP_ETH_TABLE_SIZE);
 	if (ret < 0) {
-		PMD_DRV_LOG(ERR, "Reading port table failed %d.", ret);
+		printf("reading port table failed %d\n", ret);
 		goto err;
 	}
 
 	for (i = 0; i < NSP_ETH_MAX_COUNT; i++)
-		if ((entries[i].port & NSP_ETH_PORT_LANES_MASK) != 0)
+		if (entries[i].port & NSP_ETH_PORT_LANES_MASK)
 			cnt++;
 
-	/*
-	 * Some versions of flash will give us 0 instead of port count. For
+	/* Some versions of flash will give us 0 instead of port count. For
 	 * those that give a port count, verify it against the value calculated
 	 * above.
 	 */
-	if (ret != 0 && ret != cnt) {
-		PMD_DRV_LOG(ERR, "Table entry count (%d) unmatch entries present (%d).",
-				ret, cnt);
+	if (ret && ret != cnt) {
+		printf("table entry count (%d) unmatch entries present (%d)\n",
+		       ret, cnt);
 		goto err;
 	}
 
 	table_sz = sizeof(*table) + sizeof(struct nfp_eth_table_port) * cnt;
 	table = malloc(table_sz);
-	if (table == NULL)
+	if (!table)
 		goto err;
 
 	memset(table, 0, table_sz);
 	table->count = cnt;
-	for (i = 0, j = 0; i < NSP_ETH_MAX_COUNT; i++) {
-		if ((entries[i].port & NSP_ETH_PORT_LANES_MASK) != 0)
-			nfp_eth_port_translate(nsp, &entries[i], i, &table->ports[j++]);
-	}
+	for (i = 0, j = 0; i < NSP_ETH_MAX_COUNT; i++)
+		if (entries[i].port & NSP_ETH_PORT_LANES_MASK)
+			nfp_eth_port_translate(nsp, &entries[i], i,
+					       &table->ports[j++]);
 
 	nfp_eth_calc_port_geometry(table);
-	for (i = 0; i < table->count; i++)
+	for (i = 0; i < (int)table->count; i++)
 		nfp_eth_calc_port_type(&table->ports[i]);
 
 	free(entries);
@@ -312,63 +317,57 @@ err:
 	return NULL;
 }
 
-/**
- * Read the port information from the device.
+/*
+ * nfp_eth_read_ports() - retrieve port information
+ * @cpp:	NFP CPP handle
  *
- * Returned structure should be freed once no longer needed.
+ * Read the port information from the device.  Returned structure should
+ * be freed with kfree() once no longer needed.
  *
- * @param cpp
- *   NFP CPP handle
- *
- * @return
- *   Populated ETH table or NULL on error.
+ * Return: populated ETH table or NULL on error.
  */
 struct nfp_eth_table *
 nfp_eth_read_ports(struct nfp_cpp *cpp)
 {
-	struct nfp_nsp *nsp;
 	struct nfp_eth_table *ret;
+	struct nfp_nsp *nsp;
 
 	nsp = nfp_nsp_open(cpp);
-	if (nsp == NULL)
+	if (!nsp)
 		return NULL;
 
-	ret = nfp_eth_read_ports_real(nsp);
+	ret = __nfp_eth_read_ports(nsp);
 	nfp_nsp_close(nsp);
 
 	return ret;
 }
 
 struct nfp_nsp *
-nfp_eth_config_start(struct nfp_cpp *cpp,
-		uint32_t idx)
+nfp_eth_config_start(struct nfp_cpp *cpp, unsigned int idx)
 {
-	int ret;
-	struct nfp_nsp *nsp;
 	union eth_table_entry *entries;
+	struct nfp_nsp *nsp;
+	int ret;
 
 	entries = malloc(NSP_ETH_TABLE_SIZE);
-	if (entries == NULL) {
-		PMD_DRV_LOG(ERR, "Malloc entries failed.");
+	if (!entries)
 		return NULL;
-	}
 
 	memset(entries, 0, NSP_ETH_TABLE_SIZE);
 	nsp = nfp_nsp_open(cpp);
-	if (nsp == NULL) {
-		PMD_DRV_LOG(ERR, "NSP open failed.");
+	if (!nsp) {
 		free(entries);
 		return nsp;
 	}
 
 	ret = nfp_nsp_read_eth_table(nsp, entries, NSP_ETH_TABLE_SIZE);
 	if (ret < 0) {
-		PMD_DRV_LOG(ERR, "Reading port table failed %d.", ret);
+		printf("reading port table failed %d\n", ret);
 		goto err;
 	}
 
-	if ((entries[idx].port & NSP_ETH_PORT_LANES_MASK) == 0) {
-		PMD_DRV_LOG(ERR, "Trying to set port state on disabled port %d.", idx);
+	if (!(entries[idx].port & NSP_ETH_PORT_LANES_MASK)) {
+		printf("trying to set port state on disabled port %d\n", idx);
 		goto err;
 	}
 
@@ -392,25 +391,25 @@ nfp_eth_config_cleanup_end(struct nfp_nsp *nsp)
 	free(entries);
 }
 
-/**
+/*
+ * nfp_eth_config_commit_end() - perform recorded configuration changes
+ * @nsp:	NFP NSP handle returned from nfp_eth_config_start()
+ *
  * Perform the configuration which was requested with __nfp_eth_set_*()
- * helpers and recorded in @nsp state. If device was already configured
- * as requested or no __nfp_eth_set_*() operations were made, no NSP command
+ * helpers and recorded in @nsp state.  If device was already configured
+ * as requested or no __nfp_eth_set_*() operations were made no NSP command
  * will be performed.
  *
- * @param nsp
- *   NFP NSP handle returned from nfp_eth_config_start()
- *
- * @return
- *   - (0) Configuration successful
- *   - (1) No changes were needed
- *   - (-ERRNO) Configuration failed
+ * Return:
+ * 0 - configuration successful;
+ * 1 - no changes were needed;
+ * -ERRNO - configuration failed.
  */
 int
 nfp_eth_config_commit_end(struct nfp_nsp *nsp)
 {
-	int ret = 1;
 	union eth_table_entry *entries = nfp_nsp_config_entries(nsp);
+	int ret = 1;
 
 	if (nfp_nsp_config_modified(nsp)) {
 		ret = nfp_nsp_write_eth_table(nsp, entries, NSP_ETH_TABLE_SIZE);
@@ -422,34 +421,30 @@ nfp_eth_config_commit_end(struct nfp_nsp *nsp)
 	return ret;
 }
 
-/**
+/*
+ * nfp_eth_set_mod_enable() - set PHY module enable control bit
+ * @cpp:	NFP CPP handle
+ * @idx:	NFP chip-wide port index
+ * @enable:	Desired state
+ *
  * Enable or disable PHY module (this usually means setting the TX lanes
  * disable bits).
  *
- * @param cpp
- *   NFP CPP handle
- * @param idx
- *   NFP chip-wide port index
- * @param enable
- *   Desired state
- *
- * @return
- *   - (0) Configuration successful
- *   - (1) No changes were needed
- *   - (-ERRNO) Configuration failed
+ * Return:
+ * 0 - configuration successful;
+ * 1 - no changes were needed;
+ * -ERRNO - configuration failed.
  */
 int
-nfp_eth_set_mod_enable(struct nfp_cpp *cpp,
-		uint32_t idx,
-		bool enable)
+nfp_eth_set_mod_enable(struct nfp_cpp *cpp, unsigned int idx, int enable)
 {
-	uint64_t reg;
-	struct nfp_nsp *nsp;
 	union eth_table_entry *entries;
+	struct nfp_nsp *nsp;
+	uint64_t reg;
 
 	nsp = nfp_eth_config_start(cpp, idx);
-	if (nsp == NULL)
-		return -EIO;
+	if (!nsp)
+		return -1;
 
 	entries = nfp_nsp_config_entries(nsp);
 
@@ -461,38 +456,34 @@ nfp_eth_set_mod_enable(struct nfp_cpp *cpp,
 		reg |= FIELD_PREP(NSP_ETH_CTRL_ENABLED, enable);
 		entries[idx].control = rte_cpu_to_le_64(reg);
 
-		nfp_nsp_config_set_modified(nsp, true);
+		nfp_nsp_config_set_modified(nsp, 1);
 	}
 
 	return nfp_eth_config_commit_end(nsp);
 }
 
-/**
+/*
+ * nfp_eth_set_configured() - set PHY module configured control bit
+ * @cpp:	NFP CPP handle
+ * @idx:	NFP chip-wide port index
+ * @configed:	Desired state
+ *
  * Set the ifup/ifdown state on the PHY.
  *
- * @param cpp
- *   NFP CPP handle
- * @param idx
- *   NFP chip-wide port index
- * @param configured
- *   Desired state
- *
- * @return
- *   - (0) Configuration successful
- *   - (1) No changes were needed
- *   - (-ERRNO) Configuration failed
+ * Return:
+ * 0 - configuration successful;
+ * 1 - no changes were needed;
+ * -ERRNO - configuration failed.
  */
 int
-nfp_eth_set_configured(struct nfp_cpp *cpp,
-		uint32_t idx,
-		bool configured)
+nfp_eth_set_configured(struct nfp_cpp *cpp, unsigned int idx, int configed)
 {
-	uint64_t reg;
-	struct nfp_nsp *nsp;
 	union eth_table_entry *entries;
+	struct nfp_nsp *nsp;
+	uint64_t reg;
 
 	nsp = nfp_eth_config_start(cpp, idx);
-	if (nsp == NULL)
+	if (!nsp)
 		return -EIO;
 
 	/*
@@ -508,36 +499,33 @@ nfp_eth_set_configured(struct nfp_cpp *cpp,
 
 	/* Check if we are already in requested state */
 	reg = rte_le_to_cpu_64(entries[idx].state);
-	if (configured != (int)FIELD_GET(NSP_ETH_STATE_CONFIGURED, reg)) {
+	if (configed != (int)FIELD_GET(NSP_ETH_STATE_CONFIGURED, reg)) {
 		reg = rte_le_to_cpu_64(entries[idx].control);
 		reg &= ~NSP_ETH_CTRL_CONFIGURED;
-		reg |= FIELD_PREP(NSP_ETH_CTRL_CONFIGURED, configured);
+		reg |= FIELD_PREP(NSP_ETH_CTRL_CONFIGURED, configed);
 		entries[idx].control = rte_cpu_to_le_64(reg);
 
-		nfp_nsp_config_set_modified(nsp, true);
+		nfp_nsp_config_set_modified(nsp, 1);
 	}
 
 	return nfp_eth_config_commit_end(nsp);
 }
 
 static int
-nfp_eth_set_bit_config(struct nfp_nsp *nsp,
-		uint32_t raw_idx,
-		const uint64_t mask,
-		const uint32_t shift,
-		uint64_t val,
-		const uint64_t ctrl_bit)
+nfp_eth_set_bit_config(struct nfp_nsp *nsp, unsigned int raw_idx,
+		       const uint64_t mask, const unsigned int shift,
+		       unsigned int val, const uint64_t ctrl_bit)
 {
-	uint64_t reg;
-	uint32_t idx = nfp_nsp_config_idx(nsp);
 	union eth_table_entry *entries = nfp_nsp_config_entries(nsp);
+	unsigned int idx = nfp_nsp_config_idx(nsp);
+	uint64_t reg;
 
 	/*
 	 * Note: set features were added in ABI 0.14 but the error
-	 * codes were initially not populated correctly.
+	 *	 codes were initially not populated correctly.
 	 */
 	if (nfp_nsp_get_abi_ver_minor(nsp) < 17) {
-		PMD_DRV_LOG(ERR, "Set operations not supported, please update flash.");
+		printf("set operations not supported, please update flash\n");
 		return -EOPNOTSUPP;
 	}
 
@@ -552,87 +540,77 @@ nfp_eth_set_bit_config(struct nfp_nsp *nsp,
 
 	entries[idx].control |= rte_cpu_to_le_64(ctrl_bit);
 
-	nfp_nsp_config_set_modified(nsp, true);
+	nfp_nsp_config_set_modified(nsp, 1);
 
 	return 0;
 }
 
-#define NFP_ETH_SET_BIT_CONFIG(nsp, raw_idx, mask, val, ctrl_bit)      \
-	(__extension__ ({                                              \
-		typeof(mask) _x = (mask);                              \
+#define NFP_ETH_SET_BIT_CONFIG(nsp, raw_idx, mask, val, ctrl_bit)	\
+	(__extension__ ({ \
+		typeof(mask) _x = (mask); \
 		nfp_eth_set_bit_config(nsp, raw_idx, _x, __bf_shf(_x), \
-				val, ctrl_bit);                        \
+				       val, ctrl_bit);			\
 	}))
 
-/**
+/*
+ * __nfp_eth_set_aneg() - set PHY autonegotiation control bit
+ * @nsp:	NFP NSP handle returned from nfp_eth_config_start()
+ * @mode:	Desired autonegotiation mode
+ *
  * Allow/disallow PHY module to advertise/perform autonegotiation.
  * Will write to hwinfo overrides in the flash (persistent config).
  *
- * @param nsp
- *   NFP NSP handle returned from nfp_eth_config_start()
- * @param mode
- *   Desired autonegotiation mode
- *
- * @return
- *   0 or -ERRNO
+ * Return: 0 or -ERRNO.
  */
 int
-nfp_eth_set_aneg(struct nfp_nsp *nsp,
-		enum nfp_eth_aneg mode)
+__nfp_eth_set_aneg(struct nfp_nsp *nsp, enum nfp_eth_aneg mode)
 {
 	return NFP_ETH_SET_BIT_CONFIG(nsp, NSP_ETH_RAW_STATE,
-			NSP_ETH_STATE_ANEG, mode, NSP_ETH_CTRL_SET_ANEG);
+				      NSP_ETH_STATE_ANEG, mode,
+				      NSP_ETH_CTRL_SET_ANEG);
 }
 
-/**
+/*
+ * __nfp_eth_set_fec() - set PHY forward error correction control bit
+ * @nsp:	NFP NSP handle returned from nfp_eth_config_start()
+ * @mode:	Desired fec mode
+ *
  * Set the PHY module forward error correction mode.
  * Will write to hwinfo overrides in the flash (persistent config).
  *
- * @param nsp
- *   NFP NSP handle returned from nfp_eth_config_start()
- * @param mode
- *   Desired fec mode
- *
- * @return
- *   0 or -ERRNO
+ * Return: 0 or -ERRNO.
  */
 static int
-nfp_eth_set_fec_real(struct nfp_nsp *nsp,
-		enum nfp_eth_fec mode)
+__nfp_eth_set_fec(struct nfp_nsp *nsp, enum nfp_eth_fec mode)
 {
 	return NFP_ETH_SET_BIT_CONFIG(nsp, NSP_ETH_RAW_STATE,
-			NSP_ETH_STATE_FEC, mode, NSP_ETH_CTRL_SET_FEC);
+				      NSP_ETH_STATE_FEC, mode,
+				      NSP_ETH_CTRL_SET_FEC);
 }
 
-/**
- * Set PHY forward error correction control mode
+/*
+ * nfp_eth_set_fec() - set PHY forward error correction control mode
+ * @cpp:	NFP CPP handle
+ * @idx:	NFP chip-wide port index
+ * @mode:	Desired fec mode
  *
- * @param cpp
- *   NFP CPP handle
- * @param idx
- *   NFP chip-wide port index
- * @param mode
- *   Desired fec mode
- *
- * @return
- *   - (0) Configuration successful
- *   - (1) No changes were needed
- *   - (-ERRNO) Configuration failed
+ * Return:
+ * 0 - configuration successful;
+ * 1 - no changes were needed;
+ * -ERRNO - configuration failed.
  */
 int
-nfp_eth_set_fec(struct nfp_cpp *cpp,
-		uint32_t idx,
-		enum nfp_eth_fec mode)
+nfp_eth_set_fec(struct nfp_cpp *cpp, unsigned int idx, enum nfp_eth_fec mode)
 {
-	int err;
 	struct nfp_nsp *nsp;
+	int err;
 
 	nsp = nfp_eth_config_start(cpp, idx);
-	if (nsp == NULL)
+	if (!nsp)
 		return -EIO;
 
-	err = nfp_eth_set_fec_real(nsp, mode);
-	if (err != 0) {
+	err = __nfp_eth_set_fec(nsp, mode);
+	if (err) {
 		nfp_eth_config_cleanup_end(nsp);
 		return err;
 	}
@@ -640,135 +618,48 @@ nfp_eth_set_fec(struct nfp_cpp *cpp,
 	return nfp_eth_config_commit_end(nsp);
 }
 
-/**
- * Set lane speed.
- * Provided @speed value should be subport speed divided by number of
- * lanes this subport is spanning (i.e. 10000 for 40G, 25000 for 50G, etc.)
+/*
+ * __nfp_eth_set_speed() - set interface speed/rate
+ * @nsp:	NFP NSP handle returned from nfp_eth_config_start()
+ * @speed:	Desired speed (per lane)
+ *
+ * Set lane speed.  Provided @speed value should be subport speed divided
+ * by number of lanes this subport is spanning (i.e. 10000 for 40G, 25000 for
+ * 50G, etc.)
  * Will write to hwinfo overrides in the flash (persistent config).
  *
- * @param nsp
- *   NFP NSP handle returned from nfp_eth_config_start()
- * @param speed
- *   Desired speed (per lane)
- *
- * @return
- *   0 or -ERRNO
+ * Return: 0 or -ERRNO.
  */
 int
-nfp_eth_set_speed(struct nfp_nsp *nsp,
-		uint32_t speed)
+__nfp_eth_set_speed(struct nfp_nsp *nsp, unsigned int speed)
 {
 	enum nfp_eth_rate rate;
 
 	rate = nfp_eth_speed2rate(speed);
 	if (rate == RATE_INVALID) {
-		PMD_DRV_LOG(ERR, "Could not find matching lane rate for speed %u.", speed);
+		printf("could not find matching lane rate for speed %u\n",
+			 speed);
 		return -EINVAL;
 	}
 
 	return NFP_ETH_SET_BIT_CONFIG(nsp, NSP_ETH_RAW_STATE,
-			NSP_ETH_STATE_RATE, rate, NSP_ETH_CTRL_SET_RATE);
+				      NSP_ETH_STATE_RATE, rate,
+				      NSP_ETH_CTRL_SET_RATE);
 }
 
-/**
+/*
+ * __nfp_eth_set_split() - set interface lane split
+ * @nsp:	NFP NSP handle returned from nfp_eth_config_start()
+ * @lanes:	Desired lanes per port
+ *
  * Set number of lanes in the port.
  * Will write to hwinfo overrides in the flash (persistent config).
  *
- * @param nsp
- *   NFP NSP handle returned from nfp_eth_config_start()
- * @param lanes
- *   Desired lanes per port
- *
- * @return
- *   0 or -ERRNO
+ * Return: 0 or -ERRNO.
  */
 int
-nfp_eth_set_split(struct nfp_nsp *nsp,
-		uint32_t lanes)
+__nfp_eth_set_split(struct nfp_nsp *nsp, unsigned int lanes)
 {
-	return NFP_ETH_SET_BIT_CONFIG(nsp, NSP_ETH_RAW_PORT,
-			NSP_ETH_PORT_LANES, lanes, NSP_ETH_CTRL_SET_LANES);
-}
-
-/**
- * Set TX pause switch.
- *
- * @param nsp
- *    NFP NSP handle returned from nfp_eth_config_start()
- * @param tx_pause
- *   TX pause switch
- *
- * @return
- *   0 or -ERRNO
- */
-int
-nfp_eth_set_tx_pause(struct nfp_nsp *nsp,
-		bool tx_pause)
-{
-	if (nfp_nsp_get_abi_ver_minor(nsp) < 37) {
-		PMD_DRV_LOG(ERR, "Set frame pause operation not supported, please update flash.");
-		return -EOPNOTSUPP;
-	}
-
-	return NFP_ETH_SET_BIT_CONFIG(nsp, NSP_ETH_RAW_STATE,
-			NSP_ETH_STATE_TX_PAUSE, tx_pause, NSP_ETH_CTRL_SET_TX_PAUSE);
-}
-
-/**
- * Set RX pause switch.
- *
- * @param nsp
- *    NFP NSP handle returned from nfp_eth_config_start()
- * @param rx_pause
- *   RX pause switch
- *
- * @return
- *   0 or -ERRNO
- */
-int
-nfp_eth_set_rx_pause(struct nfp_nsp *nsp,
-		bool rx_pause)
-{
-	if (nfp_nsp_get_abi_ver_minor(nsp) < 37) {
-		PMD_DRV_LOG(ERR, "Set frame pause operation not supported, please update flash.");
-		return -EOPNOTSUPP;
-	}
-
-	return NFP_ETH_SET_BIT_CONFIG(nsp, NSP_ETH_RAW_STATE,
-			NSP_ETH_STATE_RX_PAUSE, rx_pause, NSP_ETH_CTRL_SET_RX_PAUSE);
-}
-
-int
-nfp_eth_set_idmode(struct nfp_cpp *cpp,
-		uint32_t idx,
-		bool is_on)
-{
-	uint64_t reg;
-	struct nfp_nsp *nsp;
-	union eth_table_entry *entries;
-
-	nsp = nfp_eth_config_start(cpp, idx);
-	if (nsp == NULL)
-		return -EIO;
-
-	/*
-	 * Older ABI versions did support this feature, however this has only
-	 * been reliable since ABI 32.
-	 */
-	if (nfp_nsp_get_abi_ver_minor(nsp) < 32) {
-		PMD_DRV_LOG(ERR, "Operation only supported on ABI 32 or newer.");
-		nfp_eth_config_cleanup_end(nsp);
-		return -ENOTSUP;
-	}
-
-	entries = nfp_nsp_config_entries(nsp);
-
-	reg = rte_le_to_cpu_64(entries[idx].control);
-	reg &= ~NSP_ETH_CTRL_SET_IDMODE;
-	reg |= FIELD_PREP(NSP_ETH_CTRL_SET_IDMODE, is_on);
-	entries[idx].control = rte_cpu_to_le_64(reg);
-
-	nfp_nsp_config_set_modified(nsp, 1);
-
-	return nfp_eth_config_commit_end(nsp);
+	return NFP_ETH_SET_BIT_CONFIG(nsp, NSP_ETH_RAW_PORT, NSP_ETH_PORT_LANES,
+				      lanes, NSP_ETH_CTRL_SET_LANES);
 }

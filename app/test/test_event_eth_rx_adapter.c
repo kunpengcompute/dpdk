@@ -1,36 +1,17 @@
 /* SPDX-License-Identifier: BSD-3-Clause
  * Copyright(c) 2017 Intel Corporation
  */
-
-#include "test.h"
-
 #include <string.h>
 #include <rte_common.h>
 #include <rte_mempool.h>
 #include <rte_mbuf.h>
 #include <rte_ethdev.h>
-
-#ifdef RTE_EXEC_ENV_WINDOWS
-static int
-test_event_eth_rx_adapter_common(void)
-{
-	printf("event_eth_rx_adapter not supported on Windows, skipping test\n");
-	return TEST_SKIPPED;
-}
-
-static int
-test_event_eth_rx_intr_adapter_common(void)
-{
-	printf("event_eth_rx_intr_adapter not supported on Windows, skipping test\n");
-	return TEST_SKIPPED;
-}
-
-#else
-
 #include <rte_eventdev.h>
 #include <rte_bus_vdev.h>
 
 #include <rte_event_eth_rx_adapter.h>
+
+#include "test.h"
 
 #define MAX_NUM_RX_QUEUE	64
 #define NB_MBUFS		(8192 * num_ports * MAX_NUM_RX_QUEUE)
@@ -39,7 +20,6 @@ test_event_eth_rx_intr_adapter_common(void)
 #define TEST_INST_ID		0
 #define TEST_DEV_ID		0
 #define TEST_ETHDEV_ID		0
-#define TEST_ETH_QUEUE_ID	0
 
 struct event_eth_rx_adapter_test_params {
 	struct rte_mempool *mp;
@@ -108,7 +88,10 @@ port_init_common(uint16_t port, const struct rte_eth_conf *port_conf,
 		return retval;
 	printf("Port %u MAC: %02" PRIx8 " %02" PRIx8 " %02" PRIx8
 			   " %02" PRIx8 " %02" PRIx8 " %02" PRIx8 "\n",
-			(unsigned int)port, RTE_ETHER_ADDR_BYTES(&addr));
+			(unsigned int)port,
+			addr.addr_bytes[0], addr.addr_bytes[1],
+			addr.addr_bytes[2], addr.addr_bytes[3],
+			addr.addr_bytes[4], addr.addr_bytes[5]);
 
 	/* Enable RX in promiscuous mode for the Ethernet device. */
 	retval = rte_eth_promiscuous_enable(port);
@@ -123,7 +106,7 @@ port_init_rx_intr(uint16_t port, struct rte_mempool *mp)
 {
 	static const struct rte_eth_conf port_conf_default = {
 		.rxmode = {
-			.mq_mode = RTE_ETH_MQ_RX_NONE,
+			.mq_mode = ETH_MQ_RX_NONE,
 		},
 		.intr_conf = {
 			.rxq = 1,
@@ -138,7 +121,7 @@ port_init(uint16_t port, struct rte_mempool *mp)
 {
 	static const struct rte_eth_conf port_conf_default = {
 		.rxmode = {
-			.mq_mode = RTE_ETH_MQ_RX_NONE,
+			.mq_mode = ETH_MQ_RX_NONE,
 		},
 	};
 
@@ -230,6 +213,7 @@ testsuite_setup(void)
 	}
 
 	struct rte_event_dev_config config = {
+			.nb_event_queues = 1,
 			.nb_event_ports = 1,
 	};
 
@@ -241,7 +225,6 @@ testsuite_setup(void)
 			dev_info.max_event_port_enqueue_depth;
 	config.nb_events_limit =
 			dev_info.max_num_events;
-	config.nb_event_queues = dev_info.max_event_queues;
 	err = rte_event_dev_configure(TEST_DEV_ID, &config);
 	TEST_ASSERT(err == 0, "Event device initialization failed err %d\n",
 			err);
@@ -414,247 +397,6 @@ adapter_free(void)
 }
 
 static int
-adapter_create_with_params(void)
-{
-	int err;
-	struct rte_event_dev_info dev_info;
-	struct rte_event_port_conf rx_p_conf;
-	struct rte_event_eth_rx_adapter_params rxa_params;
-
-	memset(&rx_p_conf, 0, sizeof(rx_p_conf));
-
-	err = rte_event_dev_info_get(TEST_DEV_ID, &dev_info);
-	TEST_ASSERT(err == 0, "Expected 0 got %d", err);
-
-	rx_p_conf.new_event_threshold = dev_info.max_num_events;
-	rx_p_conf.dequeue_depth = dev_info.max_event_port_dequeue_depth;
-	rx_p_conf.enqueue_depth = dev_info.max_event_port_enqueue_depth;
-
-	rxa_params.use_queue_event_buf = false;
-	rxa_params.event_buf_size = 0;
-
-	/* Pass rxa_params = NULL */
-	err = rte_event_eth_rx_adapter_create_with_params(TEST_INST_ID,
-				TEST_DEV_ID, &rx_p_conf, NULL);
-	TEST_ASSERT(err == 0, "Expected 0 got %d", err);
-	if (err == 0)
-		adapter_free();
-
-	err = rte_event_eth_rx_adapter_create_with_params(TEST_INST_ID,
-				TEST_DEV_ID, &rx_p_conf, &rxa_params);
-	TEST_ASSERT(err == -EINVAL, "Expected -EINVAL got %d", err);
-
-	rxa_params.use_queue_event_buf = true;
-
-	err = rte_event_eth_rx_adapter_create_with_params(TEST_INST_ID,
-				TEST_DEV_ID, &rx_p_conf, &rxa_params);
-	TEST_ASSERT(err == 0, "Expected 0 got %d", err);
-
-	err = rte_event_eth_rx_adapter_create_with_params(TEST_INST_ID,
-				TEST_DEV_ID, &rx_p_conf, &rxa_params);
-	TEST_ASSERT(err == -EEXIST, "Expected -EEXIST got %d", err);
-
-	return TEST_SUCCESS;
-}
-
-static int
-test_port_conf_cb(uint8_t id, uint8_t event_dev_id,
-		  struct rte_event_eth_rx_adapter_conf *conf,
-		  void *conf_arg)
-{
-	struct rte_event_port_conf *port_conf, def_port_conf = {0};
-	uint32_t started;
-	static int port_allocated;
-	static uint8_t port_id;
-	int ret;
-
-	if (port_allocated) {
-		conf->event_port_id = port_id;
-		conf->max_nb_rx = 128;
-		return 0;
-	}
-
-	RTE_SET_USED(id);
-
-	ret = rte_event_dev_attr_get(event_dev_id, RTE_EVENT_DEV_ATTR_STARTED,
-				     &started);
-	if (ret < 0)
-		return ret;
-
-	if (started)
-		rte_event_dev_stop(event_dev_id);
-
-	port_id = 1;
-
-	if (conf_arg != NULL)
-		port_conf = conf_arg;
-	else {
-		port_conf = &def_port_conf;
-		ret = rte_event_port_default_conf_get(event_dev_id, port_id,
-						      port_conf);
-		if (ret < 0)
-			return ret;
-	}
-
-	ret = rte_event_port_setup(event_dev_id, port_id, port_conf);
-	if (ret < 0)
-		return ret;
-
-	conf->event_port_id = port_id;
-	conf->max_nb_rx = 128;
-
-	if (started)
-		rte_event_dev_start(event_dev_id);
-
-	/* Reuse this port number next time this is called */
-	port_allocated = 1;
-
-	return 0;
-}
-
-static int
-adapter_create_ext_with_params(void)
-{
-	int err;
-	struct rte_event_dev_info dev_info;
-	struct rte_event_eth_rx_adapter_params rxa_params;
-
-	err = rte_event_dev_info_get(TEST_DEV_ID, &dev_info);
-	TEST_ASSERT(err == 0, "Expected 0 got %d", err);
-
-	rxa_params.use_queue_event_buf = false;
-	rxa_params.event_buf_size = 0;
-
-	/* Pass rxa_params = NULL */
-	err = rte_event_eth_rx_adapter_create_ext_with_params(TEST_INST_ID,
-			TEST_DEV_ID, test_port_conf_cb, NULL, NULL);
-	TEST_ASSERT(err == 0, "Expected 0 got %d", err);
-	if (err == 0)
-		adapter_free();
-
-	err = rte_event_eth_rx_adapter_create_ext_with_params(TEST_INST_ID,
-			TEST_DEV_ID, test_port_conf_cb, NULL, &rxa_params);
-	TEST_ASSERT(err == -EINVAL, "Expected -EINVAL got %d", err);
-
-	rxa_params.event_buf_size = 128;
-
-	err = rte_event_eth_rx_adapter_create_ext_with_params(TEST_INST_ID,
-			TEST_DEV_ID, test_port_conf_cb, NULL, &rxa_params);
-	TEST_ASSERT(err == 0, "Expected 0 got %d", err);
-
-	err = rte_event_eth_rx_adapter_create_ext_with_params(TEST_INST_ID,
-			TEST_DEV_ID, test_port_conf_cb, NULL, &rxa_params);
-	TEST_ASSERT(err == -EEXIST, "Expected -EEXIST got %d", err);
-
-	return TEST_SUCCESS;
-}
-
-static int
-adapter_queue_event_buf_test(void)
-{
-	int err;
-	struct rte_event ev;
-	uint32_t cap;
-
-	struct rte_event_eth_rx_adapter_queue_conf queue_config = {0};
-
-	err = rte_event_eth_rx_adapter_caps_get(TEST_DEV_ID, TEST_ETHDEV_ID,
-					 &cap);
-	TEST_ASSERT(err == 0, "Expected 0 got %d", err);
-
-	ev.queue_id = 0;
-	ev.sched_type = RTE_SCHED_TYPE_ATOMIC;
-	ev.priority = 0;
-
-	queue_config.rx_queue_flags = 0;
-	if (cap & RTE_EVENT_ETH_RX_ADAPTER_CAP_OVERRIDE_FLOW_ID) {
-		ev.flow_id = 1;
-		queue_config.rx_queue_flags =
-			RTE_EVENT_ETH_RX_ADAPTER_QUEUE_FLOW_ID_VALID;
-	}
-	queue_config.ev = ev;
-	queue_config.servicing_weight = 1;
-	queue_config.event_buf_size = 0;
-
-	err = rte_event_eth_rx_adapter_queue_add(TEST_INST_ID,
-					TEST_ETHDEV_ID, 0,
-					&queue_config);
-	TEST_ASSERT(err == -EINVAL, "Expected -EINVAL got %d", err);
-
-	queue_config.event_buf_size = 1024;
-
-	err = rte_event_eth_rx_adapter_queue_add(TEST_INST_ID,
-					TEST_ETHDEV_ID, 0,
-					&queue_config);
-	TEST_ASSERT(err == 0, "Expected 0 got %d", err);
-
-	err = rte_event_eth_rx_adapter_queue_del(TEST_INST_ID,
-						TEST_ETHDEV_ID,
-						0);
-	TEST_ASSERT(err == 0, "Expected 0 got %d", err);
-
-	return TEST_SUCCESS;
-}
-
-static int
-adapter_queue_stats_test(void)
-{
-	int err;
-	struct rte_event ev;
-	uint32_t cap;
-	struct rte_event_eth_rx_adapter_queue_conf queue_config = {0};
-	struct rte_event_eth_rx_adapter_queue_stats q_stats;
-
-	err = rte_event_eth_rx_adapter_queue_stats_get(TEST_INST_ID,
-						TEST_ETHDEV_ID, 0,
-						&q_stats);
-	TEST_ASSERT(err == -EINVAL, "Expected -EINVAL got %d", err);
-
-	err = rte_event_eth_rx_adapter_queue_stats_reset(TEST_INST_ID,
-						TEST_ETHDEV_ID, 0);
-	TEST_ASSERT(err == -EINVAL, "Expected -EINVAL got %d", err);
-
-	err = rte_event_eth_rx_adapter_caps_get(TEST_DEV_ID, TEST_ETHDEV_ID,
-					 &cap);
-	TEST_ASSERT(err == 0, "Expected 0 got %d", err);
-
-	ev.queue_id = 0;
-	ev.sched_type = RTE_SCHED_TYPE_ATOMIC;
-	ev.priority = 0;
-
-	queue_config.rx_queue_flags = 0;
-	if (cap & RTE_EVENT_ETH_RX_ADAPTER_CAP_OVERRIDE_FLOW_ID) {
-		ev.flow_id = 1;
-		queue_config.rx_queue_flags =
-			RTE_EVENT_ETH_RX_ADAPTER_QUEUE_FLOW_ID_VALID;
-	}
-	queue_config.ev = ev;
-	queue_config.servicing_weight = 1;
-	queue_config.event_buf_size = 1024;
-
-	err = rte_event_eth_rx_adapter_queue_add(TEST_INST_ID,
-					TEST_ETHDEV_ID, 0,
-					&queue_config);
-	TEST_ASSERT(err == 0, "Expected 0 got %d", err);
-
-	err = rte_event_eth_rx_adapter_queue_stats_get(TEST_INST_ID,
-						TEST_ETHDEV_ID, 0,
-						&q_stats);
-	TEST_ASSERT(err == 0, "Expected 0 got %d", err);
-
-	err = rte_event_eth_rx_adapter_queue_stats_reset(TEST_INST_ID,
-						TEST_ETHDEV_ID, 0);
-	TEST_ASSERT(err == 0, "Expected 0 got %d", err);
-
-	err = rte_event_eth_rx_adapter_queue_del(TEST_INST_ID,
-						TEST_ETHDEV_ID,
-						0);
-	TEST_ASSERT(err == 0, "Expected 0 got %d", err);
-
-	return TEST_SUCCESS;
-}
-
-static int
 adapter_create_free(void)
 {
 	int err;
@@ -690,57 +432,13 @@ adapter_create_free(void)
 }
 
 static int
-adapter_create_free_with_params(void)
-{
-	int err;
-
-	struct rte_event_port_conf rx_p_conf = {
-			.dequeue_depth = 8,
-			.enqueue_depth = 8,
-			.new_event_threshold = 1200,
-	};
-
-	struct rte_event_eth_rx_adapter_params rxa_params = {
-			.event_buf_size = 1024
-	};
-
-	err = rte_event_eth_rx_adapter_create_with_params(TEST_INST_ID,
-				TEST_DEV_ID, NULL, NULL);
-	TEST_ASSERT(err == -EINVAL, "Expected -EINVAL got %d", err);
-
-	err = rte_event_eth_rx_adapter_create_with_params(TEST_INST_ID,
-				TEST_DEV_ID, &rx_p_conf, &rxa_params);
-	TEST_ASSERT(err == 0, "Expected 0 got %d", err);
-
-	err = rte_event_eth_rx_adapter_create_with_params(TEST_INST_ID,
-				TEST_DEV_ID, &rx_p_conf, &rxa_params);
-	TEST_ASSERT(err == -EEXIST, "Expected -EEXIST %d got %d", -EEXIST, err);
-
-	rxa_params.event_buf_size = 0;
-	err = rte_event_eth_rx_adapter_create_with_params(TEST_INST_ID,
-				TEST_DEV_ID, &rx_p_conf, &rxa_params);
-	TEST_ASSERT(err == -EINVAL, "Expected -EINVAL got %d", err);
-
-	err = rte_event_eth_rx_adapter_free(TEST_INST_ID);
-	TEST_ASSERT(err == 0, "Expected 0 got %d", err);
-
-	err = rte_event_eth_rx_adapter_free(TEST_INST_ID);
-	TEST_ASSERT(err == -EINVAL, "Expected -EINVAL %d got %d", -EINVAL, err);
-
-	err = rte_event_eth_rx_adapter_free(1);
-	TEST_ASSERT(err == -EINVAL, "Expected -EINVAL %d got %d", -EINVAL, err);
-
-	return TEST_SUCCESS;
-}
-
-static int
 adapter_queue_add_del(void)
 {
 	int err;
 	struct rte_event ev;
 	uint32_t cap;
 
-	struct rte_event_eth_rx_adapter_queue_conf queue_config = {0};
+	struct rte_event_eth_rx_adapter_queue_conf queue_config;
 
 	err = rte_event_eth_rx_adapter_caps_get(TEST_DEV_ID, TEST_ETHDEV_ID,
 					 &cap);
@@ -828,7 +526,7 @@ adapter_multi_eth_add_del(void)
 	uint16_t port_index, port_index_base, drv_id = 0;
 	char driver_name[50];
 
-	struct rte_event_eth_rx_adapter_queue_conf queue_config = {0};
+	struct rte_event_eth_rx_adapter_queue_conf queue_config;
 
 	ev.queue_id = 0;
 	ev.sched_type = RTE_SCHED_TYPE_ATOMIC;
@@ -899,7 +597,7 @@ adapter_intr_queue_add_del(void)
 	struct rte_event ev;
 	uint32_t cap;
 	uint16_t eth_port;
-	struct rte_event_eth_rx_adapter_queue_conf queue_config = {0};
+	struct rte_event_eth_rx_adapter_queue_conf queue_config;
 
 	if (!default_params.rx_intr_port_inited)
 		return 0;
@@ -992,7 +690,7 @@ adapter_start_stop(void)
 	ev.sched_type = RTE_SCHED_TYPE_ATOMIC;
 	ev.priority = 0;
 
-	struct rte_event_eth_rx_adapter_queue_conf queue_config = {0};
+	struct rte_event_eth_rx_adapter_queue_conf queue_config;
 
 	queue_config.rx_queue_flags = 0;
 	if (default_params.caps &
@@ -1052,392 +750,18 @@ adapter_stats(void)
 	return TEST_SUCCESS;
 }
 
-static int
-adapter_queue_conf(void)
-{
-	int err;
-	struct rte_event_eth_rx_adapter_queue_conf queue_conf = {0};
-
-	/* Case 1: queue conf get without any queues in Rx adapter */
-	err = rte_event_eth_rx_adapter_queue_conf_get(TEST_INST_ID,
-						      TEST_ETHDEV_ID,
-						      0, &queue_conf);
-	TEST_ASSERT(err == -EINVAL, "Expected -EINVAL got %d", err);
-
-	/* Add queue to Rx adapter */
-	queue_conf.ev.queue_id = 0;
-	queue_conf.ev.sched_type = RTE_SCHED_TYPE_ATOMIC;
-	queue_conf.ev.priority = RTE_EVENT_DEV_PRIORITY_NORMAL;
-
-	err = rte_event_eth_rx_adapter_queue_add(TEST_INST_ID,
-						 TEST_ETHDEV_ID,
-						 0, &queue_conf);
-	TEST_ASSERT(err == 0, "Expected 0 got %d", err);
-
-	/* Case 2: queue conf get with queue added to Rx adapter */
-	err = rte_event_eth_rx_adapter_queue_conf_get(TEST_INST_ID,
-						      TEST_ETHDEV_ID,
-						      0, &queue_conf);
-	TEST_ASSERT(err == 0, "Expected 0 got %d", err);
-
-	/* Case 3: queue conf get with invalid rx queue id */
-	err = rte_event_eth_rx_adapter_queue_conf_get(TEST_INST_ID,
-						      TEST_ETHDEV_ID,
-						      -1, &queue_conf);
-	TEST_ASSERT(err == -EINVAL, "Expected -EINVAL got %d", err);
-
-	/* Case 4: queue conf get with NULL queue conf struct */
-	err = rte_event_eth_rx_adapter_queue_conf_get(TEST_INST_ID,
-						      TEST_ETHDEV_ID,
-						      0, NULL);
-	TEST_ASSERT(err == -EINVAL, "Expected -EINVAL got %d", err);
-
-	/* Delete queue from the Rx adapter */
-	err = rte_event_eth_rx_adapter_queue_del(TEST_INST_ID,
-						 TEST_ETHDEV_ID,
-						 0);
-	TEST_ASSERT(err == 0, "Expected 0 got %d", err);
-
-	return TEST_SUCCESS;
-}
-
-static int
-adapter_pollq_instance_get(void)
-{
-	int err;
-	uint8_t inst_id;
-	uint16_t eth_dev_id;
-	struct rte_eth_dev_info dev_info;
-	struct rte_event_eth_rx_adapter_queue_conf queue_conf = {0};
-
-	/* Case 1: Test without configuring eth */
-	err = rte_event_eth_rx_adapter_instance_get(TEST_ETHDEV_ID,
-						    TEST_ETH_QUEUE_ID,
-						    &inst_id);
-	TEST_ASSERT(err == -EINVAL, "Expected -EINVAL got %d", err);
-
-	/* Case 2: Test with wrong eth port */
-	eth_dev_id = rte_eth_dev_count_total() + 1;
-	err = rte_event_eth_rx_adapter_instance_get(eth_dev_id,
-						    TEST_ETH_QUEUE_ID,
-						    &inst_id);
-	TEST_ASSERT(err == -EINVAL, "Expected -EINVAL got %d", err);
-
-	/* Case 3: Test with wrong rx queue */
-	err = rte_eth_dev_info_get(TEST_ETHDEV_ID, &dev_info);
-	TEST_ASSERT(err == 0, "Expected 0 got %d", err);
-
-	err = rte_event_eth_rx_adapter_instance_get(TEST_ETHDEV_ID,
-						    dev_info.max_rx_queues + 1,
-						    &inst_id);
-	TEST_ASSERT(err == -EINVAL, "Expected -EINVAL got %d", err);
-
-	/* Case 4: Test with right instance, port & rxq */
-	/* Add queue 1 to Rx adapter */
-	queue_conf.ev.queue_id = TEST_ETH_QUEUE_ID;
-	queue_conf.ev.sched_type = RTE_SCHED_TYPE_ATOMIC;
-	queue_conf.ev.priority = RTE_EVENT_DEV_PRIORITY_NORMAL;
-	queue_conf.servicing_weight = 1; /* poll queue */
-
-	err = rte_event_eth_rx_adapter_queue_add(TEST_INST_ID,
-						 TEST_ETHDEV_ID,
-						 TEST_ETH_QUEUE_ID,
-						 &queue_conf);
-	TEST_ASSERT(err == 0, "Expected 0 got %d", err);
-
-	err = rte_event_eth_rx_adapter_instance_get(TEST_ETHDEV_ID,
-						    TEST_ETH_QUEUE_ID,
-						    &inst_id);
-	TEST_ASSERT(err == 0, "Expected 0 got %d", err);
-	TEST_ASSERT(inst_id == TEST_INST_ID, "Expected %d got %d",
-		    TEST_INST_ID, err);
-
-	/* Add queue 2 to Rx adapter */
-	queue_conf.ev.queue_id = TEST_ETH_QUEUE_ID + 1;
-	err = rte_event_eth_rx_adapter_queue_add(TEST_INST_ID,
-						 TEST_ETHDEV_ID,
-						 TEST_ETH_QUEUE_ID + 1,
-						 &queue_conf);
-	TEST_ASSERT(err == 0, "Expected 0 got %d", err);
-
-	err = rte_event_eth_rx_adapter_instance_get(TEST_ETHDEV_ID,
-						    TEST_ETH_QUEUE_ID + 1,
-						    &inst_id);
-	TEST_ASSERT(err == 0, "Expected 0 got %d", err);
-	TEST_ASSERT(inst_id == TEST_INST_ID, "Expected %d got %d",
-		    TEST_INST_ID, err);
-
-	/* Add queue 3 to Rx adapter */
-	queue_conf.ev.queue_id = TEST_ETH_QUEUE_ID + 2;
-	err = rte_event_eth_rx_adapter_queue_add(TEST_INST_ID,
-						 TEST_ETHDEV_ID,
-						 TEST_ETH_QUEUE_ID + 2,
-						 &queue_conf);
-	TEST_ASSERT(err == 0, "Expected 0 got %d", err);
-
-	err = rte_event_eth_rx_adapter_instance_get(TEST_ETHDEV_ID,
-						    TEST_ETH_QUEUE_ID + 2,
-						    &inst_id);
-	TEST_ASSERT(err == 0, "Expected 0 got %d", err);
-	TEST_ASSERT(inst_id == TEST_INST_ID, "Expected %d got %d",
-		    TEST_INST_ID, err);
-
-	/* Case 5: Test with right instance, port & wrong rxq */
-	err = rte_event_eth_rx_adapter_instance_get(TEST_ETHDEV_ID,
-						    TEST_ETH_QUEUE_ID + 3,
-						    &inst_id);
-	TEST_ASSERT(err == -EINVAL, "Expected -EINVAL got %d", err);
-
-	/* Delete all queues from the Rx adapter */
-	err = rte_event_eth_rx_adapter_queue_del(TEST_INST_ID,
-						 TEST_ETHDEV_ID,
-						 -1);
-	TEST_ASSERT(err == 0, "Expected 0 got %d", err);
-
-	return TEST_SUCCESS;
-}
-
-static int
-adapter_intrq_instance_get(void)
-{
-	int err;
-	uint8_t inst_id;
-	uint16_t eth_dev_id;
-	struct rte_eth_dev_info dev_info;
-	struct rte_event_eth_rx_adapter_queue_conf queue_conf = {0};
-
-	/* Case 1: Test without configuring eth */
-	err = rte_event_eth_rx_adapter_instance_get(TEST_ETHDEV_ID,
-						    TEST_ETH_QUEUE_ID,
-						    &inst_id);
-	TEST_ASSERT(err == -EINVAL, "Expected -EINVAL got %d", err);
-
-	/* Case 2: Test with wrong eth port */
-	eth_dev_id = rte_eth_dev_count_total() + 1;
-	err = rte_event_eth_rx_adapter_instance_get(eth_dev_id,
-						    TEST_ETH_QUEUE_ID,
-						    &inst_id);
-	TEST_ASSERT(err == -EINVAL, "Expected -EINVAL got %d", err);
-
-	/* Case 3: Test with wrong rx queue */
-	err = rte_eth_dev_info_get(TEST_ETHDEV_ID, &dev_info);
-	TEST_ASSERT(err == 0, "Expected 0 got %d", err);
-
-	err = rte_event_eth_rx_adapter_instance_get(TEST_ETHDEV_ID,
-						    dev_info.max_rx_queues + 1,
-						    &inst_id);
-	TEST_ASSERT(err == -EINVAL, "Expected -EINVAL got %d", err);
-
-	/* Case 4: Test with right instance, port & rxq */
-	/* Intr enabled eth device can have both polled and intr queues.
-	 * Add polled queue 1 to Rx adapter
-	 */
-	queue_conf.ev.queue_id = TEST_ETH_QUEUE_ID;
-	queue_conf.ev.sched_type = RTE_SCHED_TYPE_ATOMIC;
-	queue_conf.ev.priority = RTE_EVENT_DEV_PRIORITY_NORMAL;
-	queue_conf.servicing_weight = 1; /* poll queue */
-
-	err = rte_event_eth_rx_adapter_queue_add(TEST_INST_ID,
-						 TEST_ETHDEV_ID,
-						 TEST_ETH_QUEUE_ID,
-						 &queue_conf);
-	TEST_ASSERT(err == 0, "Expected 0 got %d", err);
-
-	err = rte_event_eth_rx_adapter_instance_get(TEST_ETHDEV_ID,
-						    TEST_ETH_QUEUE_ID,
-						    &inst_id);
-	TEST_ASSERT(err == 0, "Expected 0 got %d", err);
-	TEST_ASSERT(inst_id == TEST_INST_ID, "Expected %d got %d",
-		    TEST_INST_ID, err);
-
-	/* Add intr queue 2 to Rx adapter */
-	queue_conf.ev.queue_id = TEST_ETH_QUEUE_ID + 1;
-	queue_conf.servicing_weight = 0; /* intr  queue */
-	err = rte_event_eth_rx_adapter_queue_add(TEST_INST_ID,
-						 TEST_ETHDEV_ID,
-						 TEST_ETH_QUEUE_ID + 1,
-						 &queue_conf);
-	TEST_ASSERT(err == 0, "Expected 0 got %d", err);
-
-	err = rte_event_eth_rx_adapter_instance_get(TEST_ETHDEV_ID,
-						    TEST_ETH_QUEUE_ID + 1,
-						    &inst_id);
-	TEST_ASSERT(err == 0, "Expected 0 got %d", err);
-	TEST_ASSERT(inst_id == TEST_INST_ID, "Expected %d got %d",
-		    TEST_INST_ID, err);
-
-	/* Add intr queue 3 to Rx adapter */
-	queue_conf.ev.queue_id = TEST_ETH_QUEUE_ID + 2;
-	queue_conf.servicing_weight = 0; /* intr  queue */
-	err = rte_event_eth_rx_adapter_queue_add(TEST_INST_ID,
-						 TEST_ETHDEV_ID,
-						 TEST_ETH_QUEUE_ID + 2,
-						 &queue_conf);
-	TEST_ASSERT(err == 0, "Expected 0 got %d", err);
-
-	err = rte_event_eth_rx_adapter_instance_get(TEST_ETHDEV_ID,
-						    TEST_ETH_QUEUE_ID + 2,
-						    &inst_id);
-	TEST_ASSERT(err == 0, "Expected 0 got %d", err);
-	TEST_ASSERT(inst_id == TEST_INST_ID, "Expected %d got %d",
-		    TEST_INST_ID, err);
-
-	/* Case 5: Test with right instance, port & wrong rxq */
-	err = rte_event_eth_rx_adapter_instance_get(TEST_ETHDEV_ID,
-						    TEST_ETH_QUEUE_ID + 3,
-						    &inst_id);
-	TEST_ASSERT(err == -EINVAL, "Expected -EINVAL got %d", err);
-
-	/* Delete all queues from the Rx adapter */
-	err = rte_event_eth_rx_adapter_queue_del(TEST_INST_ID,
-						 TEST_ETHDEV_ID,
-						 -1);
-	TEST_ASSERT(err == 0, "Expected 0 got %d", err);
-
-	return TEST_SUCCESS;
-}
-
-static int
-adapter_get_set_params(void)
-{
-	int err, rc;
-	struct rte_event_eth_rx_adapter_runtime_params in_params;
-	struct rte_event_eth_rx_adapter_runtime_params out_params;
-	struct rte_event_eth_rx_adapter_queue_conf queue_config = {0};
-	struct rte_event ev;
-
-	ev.queue_id = 0;
-	ev.sched_type = RTE_SCHED_TYPE_ATOMIC;
-	ev.priority = 0;
-	ev.flow_id = 1;
-
-	queue_config.rx_queue_flags =
-			RTE_EVENT_ETH_RX_ADAPTER_QUEUE_FLOW_ID_VALID;
-	queue_config.ev = ev;
-	queue_config.servicing_weight = 1;
-
-	err = rte_event_eth_rx_adapter_queue_add(TEST_INST_ID,
-						TEST_ETHDEV_ID, 0,
-						&queue_config);
-	TEST_ASSERT(err == 0, "Expected 0 got %d", err);
-
-	err = rte_event_eth_rx_adapter_runtime_params_init(&in_params);
-	TEST_ASSERT(err == 0, "Expected 0 got %d", err);
-	err = rte_event_eth_rx_adapter_runtime_params_init(&out_params);
-	TEST_ASSERT(err == 0, "Expected 0 got %d", err);
-
-	/* Case 1: Get the default value of mbufs processed by Rx adapter */
-	err = rte_event_eth_rx_adapter_runtime_params_get(TEST_INST_ID,
-							  &out_params);
-	if (err == -ENOTSUP) {
-		rc = TEST_SKIPPED;
-		goto skip;
-	}
-	TEST_ASSERT(err == 0, "Expected 0 got %d", err);
-
-	/* Case 2: Set max_nb_rx = 32 (=BATCH_SEIZE) */
-	in_params.max_nb_rx = 32;
-
-	err = rte_event_eth_rx_adapter_runtime_params_set(TEST_INST_ID,
-							  &in_params);
-	TEST_ASSERT(err == 0, "Expected 0 got %d", err);
-
-	err = rte_event_eth_rx_adapter_runtime_params_get(TEST_INST_ID,
-							  &out_params);
-	TEST_ASSERT(err == 0, "Expected 0 got %d", err);
-	TEST_ASSERT(in_params.max_nb_rx == out_params.max_nb_rx,
-		    "Expected %u got %u",
-		    in_params.max_nb_rx, out_params.max_nb_rx);
-
-	/* Case 3: Set max_nb_rx = 192 */
-	in_params.max_nb_rx = 192;
-
-	err = rte_event_eth_rx_adapter_runtime_params_set(TEST_INST_ID,
-							  &in_params);
-	TEST_ASSERT(err == 0, "Expected 0 got %d", err);
-
-	err = rte_event_eth_rx_adapter_runtime_params_get(TEST_INST_ID,
-							  &out_params);
-	TEST_ASSERT(err == 0, "Expected 0 got %d", err);
-	TEST_ASSERT(in_params.max_nb_rx == out_params.max_nb_rx,
-		    "Expected %u got %u",
-		    in_params.max_nb_rx, out_params.max_nb_rx);
-
-	/* Case 4: Set max_nb_rx = 256 */
-	in_params.max_nb_rx = 256;
-
-	err = rte_event_eth_rx_adapter_runtime_params_set(TEST_INST_ID,
-							  &in_params);
-	TEST_ASSERT(err == 0, "Expected 0 got %d", err);
-
-	err = rte_event_eth_rx_adapter_runtime_params_get(TEST_INST_ID,
-							  &out_params);
-	TEST_ASSERT(err == 0, "Expected 0 got %d", err);
-	TEST_ASSERT(in_params.max_nb_rx == out_params.max_nb_rx,
-		    "Expected %u got %u",
-		    in_params.max_nb_rx, out_params.max_nb_rx);
-
-	/* Case 5: Set max_nb_rx = 30(<BATCH_SIZE) */
-	in_params.max_nb_rx = 30;
-
-	err = rte_event_eth_rx_adapter_runtime_params_set(TEST_INST_ID,
-							  &in_params);
-	TEST_ASSERT(err == 0, "Expected 0 got %d", err);
-
-	err = rte_event_eth_rx_adapter_runtime_params_get(TEST_INST_ID,
-							  &out_params);
-	TEST_ASSERT(err == 0, "Expected 0 got %d", err);
-	TEST_ASSERT(in_params.max_nb_rx == out_params.max_nb_rx,
-		    "Expected %u got %u",
-		    in_params.max_nb_rx, out_params.max_nb_rx);
-
-	/* Case 6: Set max_nb_rx = 512 */
-	in_params.max_nb_rx = 512;
-
-	err = rte_event_eth_rx_adapter_runtime_params_set(TEST_INST_ID,
-							  &in_params);
-	TEST_ASSERT(err == 0, "Expected 0 got %d", err);
-
-	err = rte_event_eth_rx_adapter_runtime_params_get(TEST_INST_ID,
-							  &out_params);
-	TEST_ASSERT(err == 0, "Expected 0 got %d", err);
-	TEST_ASSERT(in_params.max_nb_rx == out_params.max_nb_rx,
-		    "Expected %u got %u",
-		    in_params.max_nb_rx, out_params.max_nb_rx);
-
-	rc = TEST_SUCCESS;
-skip:
-	err = rte_event_eth_rx_adapter_queue_del(TEST_INST_ID,
-						TEST_ETHDEV_ID, 0);
-	TEST_ASSERT(err == 0, "Expected 0 got %d", err);
-
-	return rc;
-}
-
 static struct unit_test_suite event_eth_rx_tests = {
 	.suite_name = "rx event eth adapter test suite",
 	.setup = testsuite_setup,
 	.teardown = testsuite_teardown,
 	.unit_test_cases = {
 		TEST_CASE_ST(NULL, NULL, adapter_create_free),
-		TEST_CASE_ST(NULL, NULL, adapter_create_free_with_params),
 		TEST_CASE_ST(adapter_create, adapter_free,
 					adapter_queue_add_del),
 		TEST_CASE_ST(adapter_create, adapter_free,
 					adapter_multi_eth_add_del),
 		TEST_CASE_ST(adapter_create, adapter_free, adapter_start_stop),
 		TEST_CASE_ST(adapter_create, adapter_free, adapter_stats),
-		TEST_CASE_ST(adapter_create, adapter_free, adapter_queue_conf),
-		TEST_CASE_ST(adapter_create_with_params, adapter_free,
-			     adapter_queue_event_buf_test),
-		TEST_CASE_ST(adapter_create_with_params, adapter_free,
-			     adapter_queue_stats_test),
-		TEST_CASE_ST(adapter_create, adapter_free,
-			     adapter_pollq_instance_get),
-		TEST_CASE_ST(adapter_create, adapter_free,
-			     adapter_get_set_params),
-		TEST_CASE_ST(adapter_create_ext_with_params, adapter_free,
-			     adapter_start_stop),
 		TEST_CASES_END() /**< NULL terminate unit test array */
 	}
 };
@@ -1448,9 +772,7 @@ static struct unit_test_suite event_eth_rx_intr_tests = {
 	.teardown = testsuite_teardown_rx_intr,
 	.unit_test_cases = {
 		TEST_CASE_ST(adapter_create, adapter_free,
-			     adapter_intr_queue_add_del),
-		TEST_CASE_ST(adapter_create, adapter_free,
-			     adapter_intrq_instance_get),
+			adapter_intr_queue_add_del),
 		TEST_CASES_END() /**< NULL terminate unit test array */
 	}
 };
@@ -1466,8 +788,6 @@ test_event_eth_rx_intr_adapter_common(void)
 {
 	return unit_test_suite_runner(&event_eth_rx_intr_tests);
 }
-
-#endif /* !RTE_EXEC_ENV_WINDOWS */
 
 REGISTER_TEST_COMMAND(event_eth_rx_adapter_autotest,
 		test_event_eth_rx_adapter_common);

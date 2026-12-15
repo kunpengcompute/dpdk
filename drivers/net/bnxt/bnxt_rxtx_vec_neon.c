@@ -1,10 +1,10 @@
 /* SPDX-License-Identifier: BSD-3-Clause */
-/* Copyright(c) 2019-2023 Broadcom All rights reserved. */
+/* Copyright(c) 2019-2020 Broadcom All rights reserved. */
 
 #include <inttypes.h>
 #include <stdbool.h>
 
-#include <rte_bitops.h>
+#include <rte_bitmap.h>
 #include <rte_byteorder.h>
 #include <rte_malloc.h>
 #include <rte_memory.h>
@@ -27,11 +27,11 @@
 	uint32_t tmp, of;						       \
 									       \
 	of = vgetq_lane_u32((rss_flags), (pi)) |			       \
-		   rxr->ol_flags_table[vgetq_lane_u32((ol_idx), (pi))];	       \
+		   bnxt_ol_flags_table[vgetq_lane_u32((ol_idx), (pi))];	       \
 									       \
 	tmp = vgetq_lane_u32((errors), (pi));				       \
 	if (tmp)							       \
-		of |= rxr->ol_flags_err_table[tmp];			       \
+		of |= bnxt_ol_flags_err_table[tmp];			       \
 	(ol_flags) = of;						       \
 }
 
@@ -58,8 +58,7 @@
 
 static void
 descs_to_mbufs(uint32x4_t mm_rxcmp[4], uint32x4_t mm_rxcmp1[4],
-	       uint64x2_t mb_init, struct rte_mbuf **mbuf,
-	       struct bnxt_rx_ring_info *rxr)
+	       uint64x2_t mb_init, struct rte_mbuf **mbuf)
 {
 	const uint8x16_t shuf_msk = {
 		0xFF, 0xFF, 0xFF, 0xFF,    /* pkt_type (zeroes) */
@@ -71,7 +70,8 @@ descs_to_mbufs(uint32x4_t mm_rxcmp[4], uint32x4_t mm_rxcmp1[4],
 	const uint32x4_t flags_type_mask =
 		vdupq_n_u32(RX_PKT_CMPL_FLAGS_ITYPE_MASK);
 	const uint32x4_t flags2_mask1 =
-		vdupq_n_u32(CMPL_FLAGS2_VLAN_TUN_MSK);
+		vdupq_n_u32(RX_PKT_CMPL_FLAGS2_META_FORMAT_VLAN |
+			    RX_PKT_CMPL_FLAGS2_T_IP_CS_CALC);
 	const uint32x4_t flags2_mask2 =
 		vdupq_n_u32(RX_PKT_CMPL_FLAGS2_IP_TYPE);
 	const uint32x4_t rss_mask =
@@ -79,12 +79,9 @@ descs_to_mbufs(uint32x4_t mm_rxcmp[4], uint32x4_t mm_rxcmp1[4],
 	const uint32x4_t flags2_index_mask = vdupq_n_u32(0x1F);
 	const uint32x4_t flags2_error_mask = vdupq_n_u32(0x0F);
 	uint32x4_t flags_type, flags2, index, errors, rss_flags;
-	uint32x4_t tmp, ptype_idx, is_tunnel;
+	uint32x4_t tmp, ptype_idx;
 	uint64x2_t t0, t1;
 	uint32_t ol_flags;
-
-	/* Validate ptype table indexing at build time. */
-	bnxt_check_ptype_constants();
 
 	/* Compute packet type table indexes for four packets */
 	t0 = vreinterpretq_u64_u32(vzip1q_u32(mm_rxcmp[0], mm_rxcmp[1]));
@@ -92,9 +89,8 @@ descs_to_mbufs(uint32x4_t mm_rxcmp[4], uint32x4_t mm_rxcmp1[4],
 
 	flags_type = vreinterpretq_u32_u64(vcombine_u64(vget_low_u64(t0),
 							vget_low_u64(t1)));
-	ptype_idx = vshrq_n_u32(vandq_u32(flags_type, flags_type_mask),
-				RX_PKT_CMPL_FLAGS_ITYPE_SFT -
-				BNXT_PTYPE_TBL_TYPE_SFT);
+	ptype_idx =
+		vshrq_n_u32(vandq_u32(flags_type, flags_type_mask), 9);
 
 	t0 = vreinterpretq_u64_u32(vzip1q_u32(mm_rxcmp1[0], mm_rxcmp1[1]));
 	t1 = vreinterpretq_u64_u32(vzip1q_u32(mm_rxcmp1[2], mm_rxcmp1[3]));
@@ -103,13 +99,9 @@ descs_to_mbufs(uint32x4_t mm_rxcmp[4], uint32x4_t mm_rxcmp1[4],
 						    vget_low_u64(t1)));
 
 	ptype_idx = vorrq_u32(ptype_idx,
-			vshrq_n_u32(vandq_u32(flags2, flags2_mask1),
-				    RX_PKT_CMPL_FLAGS2_META_FORMAT_SFT -
-				    BNXT_PTYPE_TBL_VLAN_SFT));
+			vshrq_n_u32(vandq_u32(flags2, flags2_mask1), 2));
 	ptype_idx = vorrq_u32(ptype_idx,
-			vshrq_n_u32(vandq_u32(flags2, flags2_mask2),
-				    RX_PKT_CMPL_FLAGS2_IP_TYPE_SFT -
-				    BNXT_PTYPE_TBL_IP_VER_SFT));
+			vshrq_n_u32(vandq_u32(flags2, flags2_mask2), 7));
 
 	/* Extract RSS valid flags for four packets. */
 	rss_flags = vshrq_n_u32(vandq_u32(flags_type, rss_mask), 9);
@@ -124,14 +116,10 @@ descs_to_mbufs(uint32x4_t mm_rxcmp[4], uint32x4_t mm_rxcmp1[4],
 						    vget_low_u64(t1)));
 
 	/* Compute ol_flags and checksum error indexes for four packets. */
-	is_tunnel = vandq_u32(flags2, vdupq_n_u32(4));
-	is_tunnel = vshlq_n_u32(is_tunnel, 3);
 	errors = vandq_u32(vshrq_n_u32(errors, 4), flags2_error_mask);
 	errors = vandq_u32(errors, flags2);
 
 	index = vbicq_u32(flags2, errors);
-	errors = vorrq_u32(errors, vshrq_n_u32(is_tunnel, 1));
-	index = vorrq_u32(index, is_tunnel);
 
 	/* Update mbuf rearm_data for four packets. */
 	GET_OL_FLAGS(rss_flags, index, errors, 0, ol_flags);
@@ -158,8 +146,9 @@ descs_to_mbufs(uint32x4_t mm_rxcmp[4], uint32x4_t mm_rxcmp1[4],
 	vst1q_u32((uint32_t *)&mbuf[3]->rx_descriptor_fields1, tmp);
 }
 
-static uint16_t
-recv_burst_vec_neon(void *rx_queue, struct rte_mbuf **rx_pkts, uint16_t nb_pkts)
+uint16_t
+bnxt_recv_pkts_vec(void *rx_queue, struct rte_mbuf **rx_pkts,
+		   uint16_t nb_pkts)
 {
 	struct bnxt_rx_queue *rxq = rx_queue;
 	struct bnxt_cp_ring_info *cpr = rxq->cp_ring;
@@ -184,6 +173,9 @@ recv_burst_vec_neon(void *rx_queue, struct rte_mbuf **rx_pkts, uint16_t nb_pkts)
 	if (rxq->rxrearm_nb >= rxq->rx_free_thresh)
 		bnxt_rxq_rearm(rxq, rxr);
 
+	/* Return no more than RTE_BNXT_MAX_RX_BURST per call. */
+	nb_pkts = RTE_MIN(nb_pkts, RTE_BNXT_MAX_RX_BURST);
+
 	cons = raw_cons & (cp_ring_size - 1);
 	mbcons = (raw_cons / 2) & (rx_ring_size - 1);
 
@@ -200,67 +192,57 @@ recv_burst_vec_neon(void *rx_queue, struct rte_mbuf **rx_pkts, uint16_t nb_pkts)
 	 * maximum number of packets to receive to be a multiple of the per-
 	 * loop count.
 	 */
-	if (nb_pkts < BNXT_RX_DESCS_PER_LOOP_VEC128) {
-		desc_valid_mask >>=
-			16 * (BNXT_RX_DESCS_PER_LOOP_VEC128 - nb_pkts);
-	} else {
-		nb_pkts =
-			RTE_ALIGN_FLOOR(nb_pkts, BNXT_RX_DESCS_PER_LOOP_VEC128);
-	}
+	if (nb_pkts < RTE_BNXT_DESCS_PER_LOOP)
+		desc_valid_mask >>= 16 * (RTE_BNXT_DESCS_PER_LOOP - nb_pkts);
+	else
+		nb_pkts = RTE_ALIGN_FLOOR(nb_pkts, RTE_BNXT_DESCS_PER_LOOP);
 
 	/* Handle RX burst request */
-	for (i = 0; i < nb_pkts; i += BNXT_RX_DESCS_PER_LOOP_VEC128,
-				  cons += BNXT_RX_DESCS_PER_LOOP_VEC128 * 2,
-				  mbcons += BNXT_RX_DESCS_PER_LOOP_VEC128) {
-		uint32x4_t rxcmp1[BNXT_RX_DESCS_PER_LOOP_VEC128];
-		uint32x4_t rxcmp[BNXT_RX_DESCS_PER_LOOP_VEC128];
+	for (i = 0; i < nb_pkts; i += RTE_BNXT_DESCS_PER_LOOP,
+				  cons += RTE_BNXT_DESCS_PER_LOOP * 2,
+				  mbcons += RTE_BNXT_DESCS_PER_LOOP) {
+		uint32x4_t rxcmp1[RTE_BNXT_DESCS_PER_LOOP];
+		uint32x4_t rxcmp[RTE_BNXT_DESCS_PER_LOOP];
 		uint32x4_t info3_v;
 		uint64x2_t t0, t1;
 		uint32_t num_valid;
 
 		/* Copy four mbuf pointers to output array. */
 		t0 = vld1q_u64((void *)&rxr->rx_buf_ring[mbcons]);
+#ifdef RTE_ARCH_ARM64
 		t1 = vld1q_u64((void *)&rxr->rx_buf_ring[mbcons + 2]);
+#endif
 		vst1q_u64((void *)&rx_pkts[i], t0);
+#ifdef RTE_ARCH_ARM64
 		vst1q_u64((void *)&rx_pkts[i + 2], t1);
+#endif
 
 		/* Prefetch four descriptor pairs for next iteration. */
-		if (i + BNXT_RX_DESCS_PER_LOOP_VEC128 < nb_pkts) {
+		if (i + RTE_BNXT_DESCS_PER_LOOP < nb_pkts) {
 			rte_prefetch0(&cp_desc_ring[cons + 8]);
 			rte_prefetch0(&cp_desc_ring[cons + 12]);
 		}
 
 		/*
-		 * Load the four current descriptors into NEON registers.
-		 * IO barriers are used to ensure consistent state.
+		 * Load the four current descriptors into SSE registers in
+		 * reverse order to ensure consistent state.
 		 */
 		rxcmp1[3] = vld1q_u32((void *)&cpr->cp_desc_ring[cons + 7]);
-		rxcmp1[2] = vld1q_u32((void *)&cpr->cp_desc_ring[cons + 5]);
-		rxcmp1[1] = vld1q_u32((void *)&cpr->cp_desc_ring[cons + 3]);
-		rxcmp1[0] = vld1q_u32((void *)&cpr->cp_desc_ring[cons + 1]);
-
-		/* Use acquire fence to order loads of descriptor words. */
-		rte_atomic_thread_fence(rte_memory_order_acquire);
-		/* Reload lower 64b of descriptors to make it ordered after info3_v. */
-		rxcmp1[3] = vreinterpretq_u32_u64(vld1q_lane_u64
-				((void *)&cpr->cp_desc_ring[cons + 7],
-				vreinterpretq_u64_u32(rxcmp1[3]), 0));
-		rxcmp1[2] = vreinterpretq_u32_u64(vld1q_lane_u64
-				((void *)&cpr->cp_desc_ring[cons + 5],
-				vreinterpretq_u64_u32(rxcmp1[2]), 0));
-		rxcmp1[1] = vreinterpretq_u32_u64(vld1q_lane_u64
-				((void *)&cpr->cp_desc_ring[cons + 3],
-				vreinterpretq_u64_u32(rxcmp1[1]), 0));
-		rxcmp1[0] = vreinterpretq_u32_u64(vld1q_lane_u64
-				((void *)&cpr->cp_desc_ring[cons + 1],
-				vreinterpretq_u64_u32(rxcmp1[0]), 0));
-
+		rte_io_rmb();
 		rxcmp[3] = vld1q_u32((void *)&cpr->cp_desc_ring[cons + 6]);
+
+		rxcmp1[2] = vld1q_u32((void *)&cpr->cp_desc_ring[cons + 5]);
+		rte_io_rmb();
 		rxcmp[2] = vld1q_u32((void *)&cpr->cp_desc_ring[cons + 4]);
 
 		t1 = vreinterpretq_u64_u32(vzip2q_u32(rxcmp1[2], rxcmp1[3]));
 
+		rxcmp1[1] = vld1q_u32((void *)&cpr->cp_desc_ring[cons + 3]);
+		rte_io_rmb();
 		rxcmp[1] = vld1q_u32((void *)&cpr->cp_desc_ring[cons + 2]);
+
+		rxcmp1[0] = vld1q_u32((void *)&cpr->cp_desc_ring[cons + 1]);
+		rte_io_rmb();
 		rxcmp[0] = vld1q_u32((void *)&cpr->cp_desc_ring[cons + 0]);
 
 		t0 = vreinterpretq_u64_u32(vzip2q_u32(rxcmp1[0], rxcmp1[1]));
@@ -276,63 +258,54 @@ recv_burst_vec_neon(void *rx_queue, struct rte_mbuf **rx_pkts, uint16_t nb_pkts)
 		 * bits and count the number of set bits in order to determine
 		 * the number of valid descriptors.
 		 */
-		valid = vget_lane_u64(vreinterpret_u64_s16(vshr_n_s16
-				(vreinterpret_s16_u16(vshl_n_u16
-				(vqmovn_u32(info3_v), 15)), 15)), 0);
-
+		valid = vget_lane_u64(vreinterpret_u64_u16(vqmovn_u32(info3_v)),
+				      0);
 		/*
 		 * At this point, 'valid' is a 64-bit value containing four
-		 * 16-bit fields, each of which is either 0xffff or 0x0000.
-		 * Count the number of consecutive 1s from LSB in order to
-		 * determine the number of valid descriptors.
+		 * 16-bit fields, each of which is either 0x0001 or 0x0000.
+		 * Compute number of valid descriptors from the index of
+		 * the highest non-zero field.
 		 */
-		valid = ~(valid & desc_valid_mask);
-		if (valid == 0)
-			num_valid = 4;
-		else
-			num_valid = rte_ctz64(valid) / 16;
+		num_valid = (sizeof(uint64_t) / sizeof(uint16_t)) -
+				(__builtin_clzl(valid & desc_valid_mask) / 16);
 
-		if (num_valid == 0)
+		switch (num_valid) {
+		case 4:
+			rxr->rx_buf_ring[mbcons + 3] = NULL;
+			/* FALLTHROUGH */
+		case 3:
+			rxr->rx_buf_ring[mbcons + 2] = NULL;
+			/* FALLTHROUGH */
+		case 2:
+			rxr->rx_buf_ring[mbcons + 1] = NULL;
+			/* FALLTHROUGH */
+		case 1:
+			rxr->rx_buf_ring[mbcons + 0] = NULL;
 			break;
+		case 0:
+			goto out;
+		}
 
-		descs_to_mbufs(rxcmp, rxcmp1, mb_init, &rx_pkts[nb_rx_pkts],
-			       rxr);
+		descs_to_mbufs(rxcmp, rxcmp1, mb_init, &rx_pkts[nb_rx_pkts]);
 		nb_rx_pkts += num_valid;
 
-		if (num_valid < BNXT_RX_DESCS_PER_LOOP_VEC128)
+		if (num_valid < RTE_BNXT_DESCS_PER_LOOP)
 			break;
 	}
 
+out:
 	if (nb_rx_pkts) {
-		rxr->rx_raw_prod = RING_ADV(rxr->rx_raw_prod, nb_rx_pkts);
+		rxr->rx_prod =
+			RING_ADV(rxr->rx_ring_struct, rxr->rx_prod, nb_rx_pkts);
 
 		rxq->rxrearm_nb += nb_rx_pkts;
 		cpr->cp_raw_cons += 2 * nb_rx_pkts;
+		cpr->valid =
+			!!(cpr->cp_raw_cons & cpr->cp_ring_struct->ring_size);
 		bnxt_db_cq(cpr);
 	}
 
 	return nb_rx_pkts;
-}
-
-uint16_t
-bnxt_recv_pkts_vec(void *rx_queue, struct rte_mbuf **rx_pkts, uint16_t nb_pkts)
-{
-	uint16_t cnt = 0;
-
-	while (nb_pkts > RTE_BNXT_MAX_RX_BURST) {
-		uint16_t burst;
-
-		burst = recv_burst_vec_neon(rx_queue, rx_pkts + cnt,
-					    RTE_BNXT_MAX_RX_BURST);
-
-		cnt += burst;
-		nb_pkts -= burst;
-
-		if (burst < RTE_BNXT_MAX_RX_BURST)
-			return cnt;
-	}
-
-	return cnt + recv_burst_vec_neon(rx_queue, rx_pkts + cnt, nb_pkts);
 }
 
 static void
@@ -351,20 +324,21 @@ bnxt_handle_tx_cp_vec(struct bnxt_tx_queue *txq)
 		cons = RING_CMPL(ring_mask, raw_cons);
 		txcmp = (struct tx_cmpl *)&cp_desc_ring[cons];
 
-		if (!bnxt_cpr_cmp_valid(txcmp, raw_cons, ring_mask + 1))
+		if (!CMP_VALID(txcmp, raw_cons, cp_ring_struct))
 			break;
 
 		if (likely(CMP_TYPE(txcmp) == TX_CMPL_TYPE_TX_L2))
 			nb_tx_pkts += txcmp->opaque;
 		else
-			RTE_LOG_DP_LINE(ERR, BNXT,
-				   "Unhandled CMP type %02x",
+			RTE_LOG_DP(ERR, PMD,
+				   "Unhandled CMP type %02x\n",
 				   CMP_TYPE(txcmp));
 		raw_cons = NEXT_RAW_CMP(raw_cons);
 	} while (nb_tx_pkts < ring_mask);
 
+	cpr->valid = !!(raw_cons & cp_ring_struct->ring_size);
 	if (nb_tx_pkts) {
-		if (txq->offloads & RTE_ETH_TX_OFFLOAD_MBUF_FAST_FREE)
+		if (txq->offloads & DEV_TX_OFFLOAD_MBUF_FAST_FREE)
 			bnxt_tx_cmp_vec_fast(txq, nb_tx_pkts);
 		else
 			bnxt_tx_cmp_vec(txq, nb_tx_pkts);
@@ -379,10 +353,10 @@ bnxt_xmit_fixed_burst_vec(void *tx_queue, struct rte_mbuf **tx_pkts,
 {
 	struct bnxt_tx_queue *txq = tx_queue;
 	struct bnxt_tx_ring_info *txr = txq->tx_ring;
-	uint16_t tx_prod, tx_raw_prod = txr->tx_raw_prod;
+	uint16_t prod = txr->tx_prod;
 	struct rte_mbuf *tx_mbuf;
 	struct tx_bd_long *txbd = NULL;
-	struct rte_mbuf **tx_buf;
+	struct bnxt_sw_tx_bd *tx_buf;
 	uint16_t to_send;
 
 	nb_pkts = RTE_MIN(nb_pkts, bnxt_tx_avail(txq));
@@ -396,16 +370,16 @@ bnxt_xmit_fixed_burst_vec(void *tx_queue, struct rte_mbuf **tx_pkts,
 		tx_mbuf = *tx_pkts++;
 		rte_prefetch0(tx_mbuf);
 
-		tx_prod = RING_IDX(txr->tx_ring_struct, tx_raw_prod);
-		tx_buf = &txr->tx_buf_ring[tx_prod];
-		*tx_buf = tx_mbuf;
+		tx_buf = &txr->tx_buf_ring[prod];
+		tx_buf->mbuf = tx_mbuf;
+		tx_buf->nr_bds = 1;
 
-		txbd = &txr->tx_desc_ring[tx_prod];
+		txbd = &txr->tx_desc_ring[prod];
 		txbd->address = tx_mbuf->buf_iova + tx_mbuf->data_off;
 		txbd->len = tx_mbuf->data_len;
 		txbd->flags_type = bnxt_xmit_flags_len(tx_mbuf->data_len,
 						       TX_BD_FLAGS_NOCMPL);
-		tx_raw_prod = RING_NEXT(tx_raw_prod);
+		prod = RING_NEXT(txr->tx_ring_struct, prod);
 		to_send--;
 	}
 
@@ -416,9 +390,9 @@ bnxt_xmit_fixed_burst_vec(void *tx_queue, struct rte_mbuf **tx_pkts,
 	}
 
 	rte_compiler_barrier();
-	bnxt_db_write(&txr->tx_db, tx_raw_prod);
+	bnxt_db_write(&txr->tx_db, prod);
 
-	txr->tx_raw_prod = tx_raw_prod;
+	txr->tx_prod = prod;
 
 	return nb_pkts;
 }
@@ -432,7 +406,7 @@ bnxt_xmit_pkts_vec(void *tx_queue, struct rte_mbuf **tx_pkts,
 
 	/* Tx queue was stopped; wait for it to be restarted */
 	if (unlikely(!txq->tx_started)) {
-		PMD_DRV_LOG_LINE(DEBUG, "Tx q stopped;return");
+		PMD_DRV_LOG(DEBUG, "Tx q stopped;return\n");
 		return 0;
 	}
 

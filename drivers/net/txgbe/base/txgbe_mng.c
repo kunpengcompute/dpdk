@@ -1,6 +1,5 @@
 /* SPDX-License-Identifier: BSD-3-Clause
- * Copyright(c) 2015-2020 Beijing WangXun Technology Co., Ltd.
- * Copyright(c) 2010-2017 Intel Corporation
+ * Copyright(c) 2015-2020
  */
 
 #include "txgbe_type.h"
@@ -45,8 +44,10 @@ txgbe_hic_unlocked(struct txgbe_hw *hw, u32 *buffer, u32 length, u32 timeout)
 	u32 value, loop;
 	u16 i, dword_len;
 
+	DEBUGFUNC("txgbe_hic_unlocked");
+
 	if (!length || length > TXGBE_PMMBX_BSIZE) {
-		DEBUGOUT("Buffer length failure buffersize=%d.", length);
+		DEBUGOUT("Buffer length failure buffersize=%d.\n", length);
 		return TXGBE_ERR_HOST_INTERFACE_COMMAND;
 	}
 
@@ -58,7 +59,6 @@ txgbe_hic_unlocked(struct txgbe_hw *hw, u32 *buffer, u32 length, u32 timeout)
 
 	dword_len = length >> 2;
 
-	txgbe_flush(hw);
 	/* The device driver writes the relevant command block
 	 * into the ram area.
 	 */
@@ -77,13 +77,8 @@ txgbe_hic_unlocked(struct txgbe_hw *hw, u32 *buffer, u32 length, u32 timeout)
 		TXGBE_MNGMBXCTL_FWRDY, TXGBE_MNGMBXCTL_FWRDY,
 		&value, timeout, 1000);
 	if (!loop || !(value & TXGBE_MNGMBXCTL_FWACK)) {
-		DEBUGOUT("Command has failed with no status valid.");
+		DEBUGOUT("Command has failed with no status valid.\n");
 		return TXGBE_ERR_HOST_INTERFACE_COMMAND;
-	}
-
-	if ((rd32(hw, TXGBE_MNGMBX) & 0xff0000) >> 16 == 0x80) {
-		DEBUGOUT("It's unknown command.");
-		return TXGBE_ERR_MNG_ACCESS_FAILED;
 	}
 
 	return 0;
@@ -118,8 +113,10 @@ txgbe_host_interface_command(struct txgbe_hw *hw, u32 *buffer,
 	u32 bi;
 	u32 dword_len;
 
+	DEBUGFUNC("txgbe_host_interface_command");
+
 	if (length == 0 || length > TXGBE_PMMBX_BSIZE) {
-		DEBUGOUT("Buffer length failure buffersize=%d.", length);
+		DEBUGOUT("Buffer length failure buffersize=%d.\n", length);
 		return TXGBE_ERR_HOST_INTERFACE_COMMAND;
 	}
 
@@ -142,12 +139,26 @@ txgbe_host_interface_command(struct txgbe_hw *hw, u32 *buffer,
 	for (bi = 0; bi < dword_len; bi++)
 		buffer[bi] = rd32a(hw, TXGBE_MNGMBX, bi);
 
-	buf_len = resp->buf_len;
+	/*
+	 * If there is any thing in data position pull it in
+	 * Read Flash command requires reading buffer length from
+	 * two byes instead of one byte
+	 */
+	if (resp->cmd == 0x30) {
+		for (; bi < dword_len + 2; bi++)
+			buffer[bi] = rd32a(hw, TXGBE_MNGMBX, bi);
+
+		buf_len = (((u16)(resp->cmd_or_resp.ret_status) << 3)
+				  & 0xF00) | resp->buf_len;
+		hdr_size += (2 << 2);
+	} else {
+		buf_len = resp->buf_len;
+	}
 	if (!buf_len)
 		goto rel_out;
 
 	if (length < buf_len + hdr_size) {
-		DEBUGOUT("Buffer not large enough for reply message.");
+		DEBUGOUT("Buffer not large enough for reply message.\n");
 		err = TXGBE_ERR_HOST_INTERFACE_COMMAND;
 		goto rel_out;
 	}
@@ -250,66 +261,6 @@ s32 txgbe_hic_sr_write(struct txgbe_hw *hw, u32 addr, u8 *buf, int len)
 	return err;
 }
 
-s32 txgbe_close_notify(struct txgbe_hw *hw)
-{
-	u32 tmp;
-	s32 status;
-	struct txgbe_hic_write_shadow_ram buffer;
-
-	buffer.hdr.req.cmd = FW_DW_CLOSE_NOTIFY;
-	buffer.hdr.req.buf_lenh = 0;
-	buffer.hdr.req.buf_lenl = 0;
-	buffer.hdr.req.checksum = FW_DEFAULT_CHECKSUM;
-
-	/* one word */
-	buffer.length = 0;
-	buffer.address = 0;
-
-	status = txgbe_host_interface_command(hw, (u32 *)&buffer,
-					      sizeof(buffer),
-					      TXGBE_HI_COMMAND_TIMEOUT, false);
-	if (status)
-		return status;
-
-	tmp = rd32a(hw, TXGBE_MNGMBX, 1);
-	if (tmp == TXGBE_CHECKSUM_CAP_ST_PASS)
-		status = 0;
-	else
-		status = TXGBE_ERR_EEPROM_CHECKSUM;
-
-	return status;
-}
-
-s32 txgbe_open_notify(struct txgbe_hw *hw)
-{
-	u32 tmp;
-	s32 status;
-	struct txgbe_hic_write_shadow_ram buffer;
-
-	buffer.hdr.req.cmd = FW_DW_OPEN_NOTIFY;
-	buffer.hdr.req.buf_lenh = 0;
-	buffer.hdr.req.buf_lenl = 0;
-	buffer.hdr.req.checksum = FW_DEFAULT_CHECKSUM;
-
-	/* one word */
-	buffer.length = 0;
-	buffer.address = 0;
-
-	status = txgbe_host_interface_command(hw, (u32 *)&buffer,
-					      sizeof(buffer),
-					      TXGBE_HI_COMMAND_TIMEOUT, false);
-	if (status)
-		return status;
-
-	tmp = rd32a(hw, TXGBE_MNGMBX, 1);
-	if (tmp == TXGBE_CHECKSUM_CAP_ST_PASS)
-		status = 0;
-	else
-		status = TXGBE_ERR_EEPROM_CHECKSUM;
-
-	return status;
-}
-
 /**
  *  txgbe_hic_set_drv_ver - Sends driver version to firmware
  *  @hw: pointer to the HW structure
@@ -333,6 +284,7 @@ s32 txgbe_hic_set_drv_ver(struct txgbe_hw *hw, u8 maj, u8 min,
 	int i;
 	s32 ret_val = 0;
 
+	DEBUGFUNC("txgbe_hic_set_drv_ver");
 	UNREFERENCED_PARAMETER(len, driver_ver);
 
 	fw_cmd.hdr.cmd = FW_CEM_CMD_DRIVER_INFO;
@@ -384,6 +336,8 @@ txgbe_hic_reset(struct txgbe_hw *hw)
 	struct txgbe_hic_reset reset_cmd;
 	int i;
 	s32 err = 0;
+
+	DEBUGFUNC("\n");
 
 	reset_cmd.hdr.cmd = FW_RESET_CMD;
 	reset_cmd.hdr.buf_len = FW_RESET_LEN;
@@ -439,50 +393,4 @@ txgbe_mng_enabled(struct txgbe_hw *hw)
 	UNREFERENCED_PARAMETER(hw);
 	/* firmware does not control laser */
 	return false;
-}
-
-s32 txgbe_hic_get_lldp(struct txgbe_hw *hw)
-{
-	struct txgbe_hic_write_lldp buffer;
-	s32 err = 0;
-
-	buffer.hdr.cmd = FW_LLDP_GET_CMD;
-	buffer.hdr.buf_len = 0x1;
-	buffer.hdr.cmd_or_resp.cmd_resv = FW_CEM_CMD_RESERVED;
-	buffer.hdr.checksum = FW_DEFAULT_CHECKSUM;
-	buffer.func = hw->bus.lan_id;
-
-	err = txgbe_host_interface_command(hw, (u32 *)&buffer, sizeof(buffer),
-					   TXGBE_HI_COMMAND_TIMEOUT, true);
-	if (err)
-		return err;
-
-	if (buffer.hdr.cmd_or_resp.ret_status == FW_CEM_RESP_STATUS_SUCCESS) {
-		/* this field returns the status of LLDP */
-		if (buffer.func)
-			hw->lldp_enabled = true;
-		else
-			hw->lldp_enabled = false;
-	} else {
-		err = TXGBE_ERR_HOST_INTERFACE_COMMAND;
-	}
-
-	return err;
-}
-
-s32 txgbe_hic_set_lldp(struct txgbe_hw *hw, bool on)
-{
-	struct txgbe_hic_write_lldp buffer;
-
-	if (on)
-		buffer.hdr.cmd = FW_LLDP_SET_CMD_ON;
-	else
-		buffer.hdr.cmd = FW_LLDP_SET_CMD_OFF;
-	buffer.hdr.buf_len = 0x1;
-	buffer.hdr.cmd_or_resp.cmd_resv = FW_CEM_CMD_RESERVED;
-	buffer.hdr.checksum = FW_DEFAULT_CHECKSUM;
-	buffer.func = hw->bus.lan_id;
-
-	return txgbe_host_interface_command(hw, (u32 *)&buffer, sizeof(buffer),
-					    TXGBE_HI_COMMAND_TIMEOUT, false);
 }

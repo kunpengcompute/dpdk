@@ -1,5 +1,5 @@
 ..  SPDX-License-Identifier: BSD-3-Clause
-    Copyright(c) 2019-2021 Xilinx, Inc.
+    Copyright(c) 2019-2020 Xilinx, Inc.
     Copyright(c) 2016-2019 Solarflare Communications Inc.
 
     This software was jointly developed between OKTET Labs (under contract
@@ -16,48 +16,6 @@ SFC EFX PMD has support for the latest Linux and FreeBSD operating systems.
 
 More information can be found at `Solarflare Communications website
 <http://solarflare.com>`_.
-
-
-Supported NICs
---------------
-
-- Xilinx Adapters:
-
-   - Alveo SN1022 SmartNIC
-
-- Solarflare XtremeScale Adapters:
-
-   - Solarflare X2522 Dual Port SFP28 10/25GbE Adapter
-
-   - Solarflare X2541 Single Port QSFP28 10/25G/100G Adapter
-
-   - Solarflare X2542 Dual Port QSFP28 10/25G/100G Adapter
-
-- Solarflare Flareon [Ultra] Server Adapters:
-
-   - Solarflare SFN8522 Dual Port SFP+ Server Adapter
-
-   - Solarflare SFN8522M Dual Port SFP+ Server Adapter
-
-   - Solarflare SFN8042 Dual Port QSFP+ Server Adapter
-
-   - Solarflare SFN8542 Dual Port QSFP+ Server Adapter
-
-   - Solarflare SFN8722 Dual Port SFP+ OCP Server Adapter
-
-   - Solarflare SFN7002F Dual Port SFP+ Server Adapter
-
-   - Solarflare SFN7004F Quad Port SFP+ Server Adapter
-
-   - Solarflare SFN7042Q Dual Port QSFP+ Server Adapter
-
-   - Solarflare SFN7122F Dual Port SFP+ Server Adapter
-
-   - Solarflare SFN7124F Quad Port SFP+ Server Adapter
-
-   - Solarflare SFN7142Q Dual Port QSFP+ Server Adapter
-
-   - Solarflare SFN7322F Precision Time Synchronization Server Adapter
 
 
 Features
@@ -114,15 +72,7 @@ SFC EFX PMD has support for:
 
 - Loopback
 
-- Configurable Rx CRC stripping (if running firmware variant supports it and
-  if NIC is configured with single PF per port and without VFs, otherwise
-  always stripped)
-
 - SR-IOV PF
-
-- Port representors (see :ref: switch_representation)
-
-- VLAN stripping (if running firmware variant supports it)
 
 
 Non-supported Features
@@ -132,9 +82,13 @@ The features not yet supported include:
 
 - Priority-based flow control
 
+- Configurable RX CRC stripping (always stripped)
+
 - Header split on receive
 
 - VLAN filtering
+
+- VLAN stripping
 
 - LRO
 
@@ -236,11 +190,13 @@ Supported actions (***non-transfer*** rules):
 
 Supported pattern items (***transfer*** rules):
 
-- PORT_REPRESENTOR (cannot repeat; conflicts with other traffic source items)
-
-- REPRESENTED_PORT (cannot repeat; conflicts with other traffic source items)
-
 - PORT_ID (cannot repeat; conflicts with other traffic source items)
+
+- PHY_PORT (cannot repeat; conflicts with other traffic source items)
+
+- PF (cannot repeat; conflicts with other traffic source items)
+
+- VF (cannot repeat; conflicts with other traffic source items)
 
 - ETH
 
@@ -272,43 +228,17 @@ Supported actions (***transfer*** rules):
 
 - OF_VLAN_SET_PCP
 
-- SET_IPV4_DST
-
-- SET_IPV4_SRC
-
-- SET_MAC_DST
-
-- SET_MAC_SRC
-
-- SET_TP_DST
-
-- SET_TP_SRC
-
-- OF_DEC_NW_TTL
-
-- DEC_TTL
-
-- VXLAN_DECAP
-
-- VXLAN_ENCAP
-
 - FLAG
 
 - MARK
+
+- PHY_PORT
 
 - PF
 
 - VF
 
-- PORT_REPRESENTOR
-
-- REPRESENTED_PORT
-
 - PORT_ID
-
-- COUNT
-
-- INDIRECT
 
 - DROP
 
@@ -344,6 +274,48 @@ conditions is met:
 - The last item is TCP or UDP, and it's empty.
 
 
+Supported NICs
+--------------
+
+- Xilinx Adapters:
+
+   - Alveo SN1022 SmartNIC
+
+- Solarflare XtremeScale Adapters:
+
+   - Solarflare X2522 Dual Port SFP28 10/25GbE Adapter
+
+   - Solarflare X2541 Single Port QSFP28 10/25G/100G Adapter
+
+   - Solarflare X2542 Dual Port QSFP28 10/25G/100G Adapter
+
+- Solarflare Flareon [Ultra] Server Adapters:
+
+   - Solarflare SFN8522 Dual Port SFP+ Server Adapter
+
+   - Solarflare SFN8522M Dual Port SFP+ Server Adapter
+
+   - Solarflare SFN8042 Dual Port QSFP+ Server Adapter
+
+   - Solarflare SFN8542 Dual Port QSFP+ Server Adapter
+
+   - Solarflare SFN8722 Dual Port SFP+ OCP Server Adapter
+
+   - Solarflare SFN7002F Dual Port SFP+ Server Adapter
+
+   - Solarflare SFN7004F Quad Port SFP+ Server Adapter
+
+   - Solarflare SFN7042Q Dual Port QSFP+ Server Adapter
+
+   - Solarflare SFN7122F Dual Port SFP+ Server Adapter
+
+   - Solarflare SFN7124F Quad Port SFP+ Server Adapter
+
+   - Solarflare SFN7142Q Dual Port QSFP+ Server Adapter
+
+   - Solarflare SFN7322F Precision Time Synchronization Server Adapter
+
+
 Prerequisites
 -------------
 
@@ -359,12 +331,12 @@ Follow instructions from Solarflare Server Adapter User's Guide to
 update firmware and configure the adapter.
 
 
-Configuration
--------------
+Pre-Installation Configuration
+------------------------------
 
 
-Compilation Options
-~~~~~~~~~~~~~~~~~~~
+Build Options
+~~~~~~~~~~~~~
 
 The following build-time options may be enabled on build time using
 ``-Dc_args=`` meson argument (e.g.  ``-Dc_args=-DRTE_LIBRTE_SFC_EFX_DEBUG``).
@@ -376,7 +348,7 @@ Please note that enabling debugging options may affect system performance.
   Enable compilation of the extra run-time consistency checks.
 
 
-Runtime Configuration
+Per-Device Parameters
 ~~~~~~~~~~~~~~~~~~~~~
 
 The following per-device parameters can be passed via EAL PCI device
@@ -384,36 +356,6 @@ allow option like "-a 02:00.0,arg1=value1,...".
 
 Case-insensitive 1/y/yes/on or 0/n/no/off may be used to specify
 boolean parameters value.
-
-- ``class`` [net|vdpa] (default **net**)
-
-  Choose the mode of operation of ef100 device.
-  **net** device will work as network device and will be probed by net/sfc driver.
-  **vdpa** device will work as vdpa device and will be probed by vdpa/sfc driver.
-  If this parameter is not specified then ef100 device will operate as
-  network device.
-
-- ``switch_mode`` [legacy|switchdev] (see below for default)
-
-  In legacy mode, NIC firmware provides Ethernet virtual bridging (EVB) API
-  to configure switching inside NIC to deliver traffic to physical (PF) and
-  virtual (VF) PCI functions. PF driver is responsible to build the
-  infrastructure for VFs, and traffic goes to/from VF by default in accordance
-  with MAC address assigned, permissions and filters installed by VF drivers.
-  In switchdev mode VF traffic goes via port representor (if any) on PF, and
-  software virtual switch (for example, Open vSwitch) makes the decision.
-  Software virtual switch may install MAE rules to pass established traffic
-  flows via hardware and offload software datapath as the result.
-  Default is legacy, unless representors are specified, in which case switchdev
-  is chosen.
-
-- ``representor`` parameter [list]
-
-  Instantiate port representor Ethernet devices for specified Virtual
-  Functions list.
-
-  It is a standard parameter whose format is described in
-  :ref:`ethernet_device_standard_device_arguments`.
 
 - ``rx_datapath`` [auto|efx|ef10|ef10_essb] (default **auto**)
 

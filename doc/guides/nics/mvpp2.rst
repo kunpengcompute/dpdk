@@ -40,7 +40,7 @@ Features of the MVPP2 PMD are:
 - :ref:`Extended stats <extstats>`
 - RX flow control
 - Scattered TX frames
-- :ref:`QoS <extconf>`
+- :ref:`QoS <qossupport>`
 - :ref:`Flow API <flowapi>`
 - :ref:`Traffic metering and policing <mtrapi>`
 - :ref:`Traffic Management API <tmapi>`
@@ -91,7 +91,7 @@ Prerequisites
 
   .. code-block:: console
 
-     git clone https://github.com/MarvellEmbeddedProcessors/musdk-marvell.git -b musdk-release-SDK-10.3.5.0-PR2
+     git clone https://github.com/MarvellEmbeddedProcessors/musdk-marvell.git -b musdk-armada-18.09
 
   MUSDK is a light-weight library that provides direct access to Marvell's
   PPv2 (Packet Processor v2). Alternatively prebuilt MUSDK library can be
@@ -108,8 +108,8 @@ Prerequisites
   DPDK environment.
 
 
-Building MUSDK
---------------
+Building DPDK
+-------------
 
 Driver needs precompiled MUSDK library during compilation.
 
@@ -123,18 +123,14 @@ Driver needs precompiled MUSDK library during compilation.
 MUSDK will be installed to `usr/local` under current directory.
 For the detailed build instructions please consult ``doc/musdk_get_started.txt``.
 
+The path to the MUSDK installation directory needs to set in meson, shown in the
+command below.
 
-Building DPDK
--------------
-
-Add path to libmusdk.pc in PKG_CONFIG_PATH environment variable.
+For additional instructions regarding DPDK cross compilation please refer to :doc:`Cross compile DPDK for ARM64 <../linux_gsg/cross_build_dpdk_for_arm64>`.
 
 .. code-block:: console
 
-   export PKG_CONFIG_PATH=$<musdk_install_dir>/lib/pkgconfig/:$PKG_CONFIG_PATH
-
-   meson setup build --cross-file config/arm/arm64_armada_linux_gcc
-   ninja -C build
+   meson -Dlib_musdk_dir=/path/to/musdk build ninja -C build
 
 
 Usage Example
@@ -188,12 +184,12 @@ MVPP2 PMD supports the following extended statistics:
 	- ``tx_errors``: number of TX MAC errors
 
 
-.. _extconf:
+.. _qossupport:
 
-External Configuration
-----------------------
+QoS Configuration
+-----------------
 
-Several driver configuration (e.g. QoS) can be done through external configuration file. Path to the
+QoS configuration is done through external configuration file. Path to the
 file must be given as `cfg` in driver's vdev parameter list.
 
 Configuration syntax
@@ -208,17 +204,7 @@ Configuration syntax
    ebs = <ebs>
    cbs = <cbs>
 
-   [parser udf <udf_id>]
-   proto = <proto>
-   field = <field>
-   key = <key>
-   mask = <mask>
-   offset = <offset>
-
    [port <portnum> default]
-   start_hdr = <start_hdr>
-   forward_bad_frames = <forward_bad_frames>
-   fill_bpool_buffs = <fill_bpool_buffs>
    default_tc = <default_tc>
    mapping_priority = <mapping_priority>
 
@@ -249,25 +235,7 @@ Configuration syntax
 
 Where:
 
-- ``<udf_id>``: Logical UDF id.
-
-- ``<proto>``: Indicate the preceding hdr before the UDF header (`eth` or `udp`).
-
-- ``<field>``: Indicate the field of the <proto> hdr (`type` (eth) or `dport` (udp).
-
-- ``<key>``: UDF key in string format starting with '0x'.
-
-- ``<mask>``: UDF mask in string format starting with '0x'.
-
-- ``<offset>``: Starting UDF offset from the <proto> hdr.
-
 - ``<portnum>``: DPDK Port number (0..n).
-
-- ``<start_hdr>``: Indicate what is the start header mode (`none` (eth), `dsa`, `ext_dsa` or `custom`).
-
-- ``<forward_bad_frames>``: Indicate whether to forward or drop l2 bad packets (0 or 1).
-
-- ``<fill_bpool_buffs>``: Control the amount of refill buffers (default is 64).
 
 - ``<default_tc>``: Default traffic class (e.g. 0)
 
@@ -373,18 +341,6 @@ Configuration file example
    rate_limit = 10000
    burst_size = 2000
 
-Configuration file example with UDF
-^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
-
-.. code-block:: console
-
-   [parser udf 0]
-   proto = eth
-   field = type
-   key = 0x8842
-   mask = 0xffff
-   offset = 6
-
 Usage example
 ^^^^^^^^^^^^^
 
@@ -403,7 +359,7 @@ can be configured via generic flow API offered by DPDK.
 
 The :ref:`flow_isolated_mode` is supported.
 
-For an additional description please refer to DPDK :doc:`../prog_guide/ethdev/flow_offload`.
+For an additional description please refer to DPDK :doc:`../prog_guide/rte_flow`.
 
 Supported flow actions
 ~~~~~~~~~~~~~~~~~~~~~~
@@ -412,7 +368,6 @@ Following flow action items are supported by the driver:
 
 * DROP
 * QUEUE
-* METER
 
 Supported flow items
 ~~~~~~~~~~~~~~~~~~~~
@@ -572,15 +527,13 @@ Traffic metering and policing
 
 MVPP2 PMD supports DPDK traffic metering and policing that allows the following:
 
-#. Meter ingress traffic.
+1. Meter ingress traffic.
+2. Do policing.
+3. Gather statistics.
 
-#. Do policing.
+For an additional description please refer to DPDK :doc:`Traffic Metering and Policing API <../prog_guide/traffic_metering_and_policing>`.
 
-#. Gather statistics.
-
-For an additional description please refer to DPDK :doc:`../prog_guide/ethdev/traffic_metering_and_policing`.
-
-The policer objects defined by this feature can work with the default policer defined via config file as described in :ref:`QoS Support <extconf>`.
+The policer objects defined by this feature can work with the default policer defined via config file as described in :ref:`QoS Support <qossupport>`.
 
 Limitations
 ~~~~~~~~~~~
@@ -594,25 +547,25 @@ The following capabilities are not supported:
 Usage example
 ~~~~~~~~~~~~~
 
-#. Run testpmd user app:
+1. Run testpmd user app:
 
    .. code-block:: console
 
 		./dpdk-testpmd --vdev=eth_mvpp2,iface=eth0,iface=eth2 -c 6 -- -i -p 3 -a --txd 1024 --rxd 1024
 
-#. Create meter profile:
+2. Create meter profile:
 
    .. code-block:: console
 
 		testpmd> add port meter profile 0 0 srtcm_rfc2697 2000 256 256
 
-#. Create meter:
+3. Create meter:
 
    .. code-block:: console
 
 		testpmd> create port meter 0 0 0 yes d d d 0 1 0
 
-#. Create flow rule witch meter attached:
+4. Create flow rule witch meter attached:
 
    .. code-block:: console
 
@@ -630,13 +583,10 @@ Traffic Management API
 MVPP2 PMD supports generic DPDK Traffic Management API which allows to
 configure the following features:
 
-#. Hierarchical scheduling
-
-#. Traffic shaping
-
-#. Congestion management
-
-#. Packet marking
+1. Hierarchical scheduling
+2. Traffic shaping
+3. Congestion management
+4. Packet marking
 
 Internally TM is represented by a hierarchy (tree) of nodes.
 Node which has a parent is called a leaf whereas node without
@@ -658,7 +608,7 @@ of configured tx queues.
 After hierarchy is complete it can be committed.
 
 
-For an additional description please refer to DPDK :doc:`../prog_guide/ethdev/traffic_management`.
+For an additional description please refer to DPDK :doc:`Traffic Management API <../prog_guide/traffic_management>`.
 
 Limitations
 ~~~~~~~~~~~
@@ -674,22 +624,22 @@ The following capabilities are not supported:
 Usage example
 ~~~~~~~~~~~~~
 
-For a detailed usage description please refer to "Traffic Management" section in DPDK :doc:`../testpmd_app_ug/testpmd_funcs`.
+For a detailed usage description please refer to "Traffic Management" section in DPDK :doc:`Testpmd Runtime Functions <../testpmd_app_ug/testpmd_funcs>`.
 
-#. Run testpmd as follows:
+1. Run testpmd as follows:
 
    .. code-block:: console
 
 		./dpdk-testpmd --vdev=net_mrvl,iface=eth0,iface=eth2,cfg=./qos_config -c 7 -- \
 		-i -p 3 --disable-hw-vlan-strip --rxq 3 --txq 3 --txd 1024 --rxd 1024
 
-#. Stop all ports:
+2. Stop all ports:
 
    .. code-block:: console
 
 		testpmd> port stop all
 
-#. Add shaper profile:
+3. Add shaper profile:
 
    .. code-block:: console
 
@@ -703,7 +653,7 @@ For a detailed usage description please refer to "Traffic Management" section in
 		70000   - Bucket size in bytes.
 		0       - Packet length adjustment - ignored.
 
-#. Add non-leaf node for port 0:
+4. Add non-leaf node for port 0:
 
    .. code-block:: console
 
@@ -722,7 +672,7 @@ For a detailed usage description please refer to "Traffic Management" section in
 		 3  - Enable statistics for both number of transmitted packets and bytes.
 		 0  - Number of shared shapers.
 
-#. Add leaf node for tx queue 0:
+5. Add leaf node for tx queue 0:
 
    .. code-block:: console
 
@@ -742,7 +692,7 @@ For a detailed usage description please refer to "Traffic Management" section in
 		 1  - Enable statistics counter for number of transmitted packets.
 		 0  - Number of shared shapers.
 
-#. Add leaf node for tx queue 1:
+6. Add leaf node for tx queue 1:
 
    .. code-block:: console
 
@@ -762,7 +712,7 @@ For a detailed usage description please refer to "Traffic Management" section in
 		 1  - Enable statistics counter for number of transmitted packets.
 		 0  - Number of shared shapers.
 
-#. Add leaf node for tx queue 2:
+7. Add leaf node for tx queue 2:
 
    .. code-block:: console
 
@@ -782,18 +732,18 @@ For a detailed usage description please refer to "Traffic Management" section in
 		 1  - Enable statistics counter for number of transmitted packets.
 		 0  - Number of shared shapers.
 
-#. Commit hierarchy:
+8. Commit hierarchy:
 
    .. code-block:: console
 
 		testpmd> port tm hierarchy commit 0 no
 
-   Parameters have following meaning::
+  Parameters have following meaning::
 
 		0  - Id of a port.
 		no - Do not flush TM hierarchy if commit fails.
 
-#. Start all ports
+9. Start all ports
 
    .. code-block:: console
 
@@ -801,7 +751,7 @@ For a detailed usage description please refer to "Traffic Management" section in
 
 
 
-#. Enable forwarding
+10. Enable forwarding
 
    .. code-block:: console
 

@@ -1,5 +1,5 @@
 /* SPDX-License-Identifier: BSD-3-Clause
- * Copyright(c) 2014-2023 Broadcom
+ * Copyright(c) 2014-2018 Broadcom
  * All rights reserved.
  */
 
@@ -11,107 +11,6 @@
 #include "bnxt_hwrm.h"
 #include "bnxt_ring.h"
 #include "hsi_struct_def_dpdk.h"
-#include "tfc_vf2pf_msg.h"
-
-void bnxt_process_async_msg(struct bnxt *bp, struct tx_cmpl *cmpl)
-{
-	uint16_t type = cmpl->flags_type & TX_CMPL_TYPE_MASK;
-
-	switch (type) {
-	case HWRM_CMPL_TYPE_HWRM_DONE:
-		break;
-	case HWRM_ASYNC_EVENT_CMPL_TYPE_HWRM_ASYNC_EVENT:
-		bnxt_handle_async_event(bp, (struct cmpl_base *)cmpl);
-		break;
-	default:
-		PMD_DRV_LOG_LINE(ERR, "Port: %d Unhandled async message %x",
-				 bp->eth_dev->data->port_id, type);
-		break;
-	}
-}
-
-void bnxt_process_nq(struct bnxt *bp, struct bnxt_cp_ring_info *nqr,
-		     struct bnxt_cp_ring_info *rx_cpr)
-{
-	struct nqe_cn *nqcmps = (struct nqe_cn *)nqr->cp_desc_ring;
-	uint32_t ring_mask = nqr->cp_ring_struct->ring_mask;
-	uint32_t raw_cons = nqr->cp_raw_cons;
-	uint16_t nq_type, nqe_cnt = 0;
-	bool v_bit = nqr->valid;
-	uint32_t cons = RING_CMPL(ring_mask, raw_cons);
-
-	while (1) {
-		if (!CMPL_VALID(&nqcmps[cons], v_bit)) {
-			if (nqe_cnt) {
-				nqr->cp_raw_cons = raw_cons;
-				nqr->valid = v_bit;
-			}
-			return;
-		}
-
-		nq_type = NQ_CN_TYPE_MASK & nqcmps[cons].type;
-
-		if (CMP_TYPE((struct cmpl_base *)&nqcmps[cons]) != NQ_CN_TYPE_CQ_NOTIFICATION)
-			bnxt_process_async_msg(bp, (struct tx_cmpl *)&nqcmps[cons]);
-		else
-			rx_cpr->toggle = NQE_CN_TOGGLE((uint64_t)nqcmps[cons].type);
-
-		NEXT_CMPL(nqr, cons, v_bit, 1);
-		raw_cons++;
-		if (nq_type)
-			nqe_cnt++;
-	}
-}
-
-/* Arms/disarms the given NQ for Thor/Thor2, with P5+ represening the ASIC family  */
-void bnxt_arm_nq_p5p(struct bnxt_cp_ring_info *nqr, bool enable_irq)
-{
-	uint32_t raw_cons = nqr->cp_raw_cons;
-	uint64_t db_msg = 0;
-	uint32_t toggle = 0;
-
-	if (enable_irq == 1)
-		toggle = nqr->toggle;
-
-	db_msg = nqr->cp_db.db_key64 | (raw_cons & nqr->cp_db.db_ring_mask)
-		| DB_EPOCH(&nqr->cp_db, raw_cons) | DB_TOGGLE(toggle);
-
-	if (enable_irq)
-		db_msg |= DBR_TYPE_NQ_ARM;
-	else
-		db_msg |= DBR_TYPE_NQ_MASK;
-
-	rte_compiler_barrier();
-	rte_write64(db_msg, nqr->cp_db.doorbell);
-	rte_compiler_barrier();
-}
-
-/* Arms/disarms the given CQ for Thor/Thor2, with P5+ represening the ASIC family  */
-void bnxt_arm_rx_cq_p5p(struct bnxt_cp_ring_info *cpr, bool enable_irq)
-{
-	uint32_t raw_cons = cpr->cp_raw_cons;
-	uint64_t db_msg = 0;
-	uint32_t toggle = 0;
-
-	if (raw_cons == UINT32_MAX)
-		raw_cons = 0;
-
-	if (enable_irq == 1)
-		toggle = cpr->toggle;
-
-	db_msg = cpr->cp_db.db_key64 | (raw_cons & cpr->cp_db.db_ring_mask)
-		| DB_EPOCH(&cpr->cp_db, raw_cons) | DB_TOGGLE(toggle);
-
-	if (enable_irq)
-		db_msg |= DBR_TYPE_CQ_ARMALL;
-	else
-		db_msg |= DBR_TYPE_CQ;
-
-	rte_compiler_barrier();
-	rte_write64(db_msg, cpr->cp_db.doorbell);
-	rte_compiler_barrier();
-}
-
 
 void bnxt_wait_for_device_shutdown(struct bnxt *bp)
 {
@@ -147,66 +46,49 @@ void bnxt_wait_for_device_shutdown(struct bnxt *bp)
 	} while (timeout);
 }
 
-static void bnxt_handle_event_error_report(struct bnxt *bp,
-					   uint32_t data1,
-					   uint32_t data2)
-{
-	switch (BNXT_EVENT_ERROR_REPORT_TYPE(data1)) {
-	case HWRM_ASYNC_EVENT_CMPL_ERROR_REPORT_BASE_EVENT_DATA1_ERROR_TYPE_PAUSE_STORM:
-		PMD_DRV_LOG_LINE(WARNING, "Port:%d Pause Storm detected!",
-			    bp->eth_dev->data->port_id);
-		break;
-	case HWRM_ASYNC_EVENT_CMPL_ERROR_REPORT_BASE_EVENT_DATA1_ERROR_TYPE_DUAL_DATA_RATE_NOT_SUPPORTED:
-		PMD_DRV_LOG_LINE(WARNING, "Port:%d Speed change not supported with dual rate transceivers on this board",
-			    bp->eth_dev->data->port_id);
-		break;
-	default:
-		PMD_DRV_LOG_LINE(INFO, "FW reported unknown error type data1 %d"
-			    " data2: %d", data1, data2);
-		break;
-	}
-}
-
-void bnxt_handle_vf_cfg_change(void *arg)
-{
-	struct bnxt *bp = arg;
-	struct rte_eth_dev *eth_dev = bp->eth_dev;
-	int rc;
-
-	/* Free and recreate filters with default VLAN */
-	if (eth_dev->data->dev_started) {
-		rc = bnxt_dev_stop_op(eth_dev);
-		if (rc != 0) {
-			PMD_DRV_LOG_LINE(ERR, "Failed to stop Port:%u", eth_dev->data->port_id);
-			return;
-		}
-
-		rc = bnxt_dev_start_op(eth_dev);
-		if (rc != 0)
-			PMD_DRV_LOG_LINE(ERR, "Failed to start Port:%u", eth_dev->data->port_id);
-	}
-}
-
 static void
-bnxt_process_vf_flr(struct bnxt *bp, uint32_t data1)
+bnxt_process_default_vnic_change(struct bnxt *bp,
+				 struct hwrm_async_event_cmpl *async_cmp)
 {
-	uint16_t pfid, vfid;
-	int rc;
+	uint16_t vnic_state, vf_fid, vf_id;
+	struct bnxt_representor *vf_rep_bp;
+	struct rte_eth_dev *eth_dev;
+	bool vfr_found = false;
+	uint32_t event_data;
 
 	if (!BNXT_TRUFLOW_EN(bp))
 		return;
 
-	pfid = (data1 & HWRM_ASYNC_EVENT_CMPL_VF_FLR_EVENT_DATA1_PF_ID_MASK) >>
-		HWRM_ASYNC_EVENT_CMPL_VF_FLR_EVENT_DATA1_PF_ID_SFT;
-	vfid = (data1 & HWRM_ASYNC_EVENT_CMPL_VF_FLR_EVENT_DATA1_VF_ID_MASK) >>
-		HWRM_ASYNC_EVENT_CMPL_VF_FLR_EVENT_DATA1_VF_ID_SFT;
+	PMD_DRV_LOG(INFO, "Default vnic change async event received\n");
+	event_data = rte_le_to_cpu_32(async_cmp->event_data1);
 
-	PMD_DRV_LOG_LINE(INFO, "VF FLR async event received pfid: %u, vfid: %u",
-			 pfid, vfid);
+	vnic_state = (event_data & BNXT_DEFAULT_VNIC_STATE_MASK) >>
+			BNXT_DEFAULT_VNIC_STATE_SFT;
+	if (vnic_state != BNXT_DEFAULT_VNIC_ALLOC)
+		return;
 
-	rc = tfc_tbl_scope_func_reset(&bp->tfcp, vfid);
-	if (rc != 0)
-		PMD_DRV_LOG_LINE(ERR, "Failed to reset vf");
+	if (!bp->rep_info)
+		return;
+
+	vf_fid = (event_data & BNXT_DEFAULT_VNIC_CHANGE_VF_ID_MASK) >>
+			BNXT_DEFAULT_VNIC_CHANGE_VF_ID_SFT;
+	PMD_DRV_LOG(INFO, "async event received vf_id 0x%x\n", vf_fid);
+
+	for (vf_id = 0; vf_id < BNXT_MAX_VF_REPS; vf_id++) {
+		eth_dev = bp->rep_info[vf_id].vfr_eth_dev;
+		if (!eth_dev)
+			continue;
+		vf_rep_bp = eth_dev->data->dev_private;
+		if (vf_rep_bp &&
+		    vf_rep_bp->fw_fid == vf_fid) {
+			vfr_found = true;
+			break;
+		}
+	}
+	if (!vfr_found)
+		return;
+
+	bnxt_rep_dev_start_op(eth_dev);
 }
 
 /*
@@ -218,14 +100,8 @@ void bnxt_handle_async_event(struct bnxt *bp,
 	struct hwrm_async_event_cmpl *async_cmp =
 				(struct hwrm_async_event_cmpl *)cmp;
 	uint16_t event_id = rte_le_to_cpu_16(async_cmp->event_id);
-	uint16_t port_id = bp->eth_dev->data->port_id;
 	struct bnxt_error_recovery_info *info;
 	uint32_t event_data;
-	uint32_t data1, data2;
-	uint32_t status;
-
-	data1 = rte_le_to_cpu_32(async_cmp->event_data1);
-	data2 = rte_le_to_cpu_32(async_cmp->event_data2);
 
 	switch (event_id) {
 	case HWRM_ASYNC_EVENT_CMPL_EVENT_ID_LINK_STATUS_CHANGE:
@@ -233,28 +109,23 @@ void bnxt_handle_async_event(struct bnxt *bp,
 	case HWRM_ASYNC_EVENT_CMPL_EVENT_ID_LINK_SPEED_CFG_CHANGE:
 		/* FALLTHROUGH */
 		bnxt_link_update_op(bp->eth_dev, 0);
-		rte_eth_dev_callback_process(bp->eth_dev,
-			RTE_ETH_EVENT_INTR_LSC, NULL);
 		break;
 	case HWRM_ASYNC_EVENT_CMPL_EVENT_ID_PF_DRVR_UNLOAD:
-		PMD_DRV_LOG_LINE(INFO, "Async event: PF driver unloaded");
+		PMD_DRV_LOG(INFO, "Async event: PF driver unloaded\n");
 		break;
 	case HWRM_ASYNC_EVENT_CMPL_EVENT_ID_VF_CFG_CHANGE:
-		PMD_DRV_LOG_LINE(INFO, "Port %u: VF config change async event", port_id);
-		PMD_DRV_LOG_LINE(INFO, "event: data1 %#x data2 %#x", data1, data2);
+		PMD_DRV_LOG(INFO, "Async event: VF config changed\n");
 		bnxt_hwrm_func_qcfg(bp, NULL);
-		if (BNXT_VF(bp))
-			rte_eal_alarm_set(1, bnxt_handle_vf_cfg_change, (void *)bp);
 		break;
 	case HWRM_ASYNC_EVENT_CMPL_EVENT_ID_PORT_CONN_NOT_ALLOWED:
-		PMD_DRV_LOG_LINE(INFO, "Port conn async event");
+		PMD_DRV_LOG(INFO, "Port conn async event\n");
 		break;
 	case HWRM_ASYNC_EVENT_CMPL_EVENT_ID_RESET_NOTIFY:
 		/*
 		 * Avoid any rx/tx packet processing during firmware reset
 		 * operation.
 		 */
-		bnxt_stop_rxtx(bp->eth_dev);
+		bnxt_stop_rxtx(bp);
 
 		/* Ignore reset notify async events when stopping the port */
 		if (!bp->eth_dev->data->dev_started) {
@@ -262,12 +133,7 @@ void bnxt_handle_async_event(struct bnxt *bp,
 			return;
 		}
 
-		rte_eth_dev_callback_process(bp->eth_dev,
-					     RTE_ETH_EVENT_ERR_RECOVERING,
-					     NULL);
-
-		pthread_mutex_lock(&bp->err_recovery_lock);
-		event_data = data1;
+		event_data = rte_le_to_cpu_32(async_cmp->event_data1);
 		/* timestamp_lo/hi values are in units of 100ms */
 		bp->fw_reset_max_msecs = async_cmp->timestamp_hi ?
 			rte_le_to_cpu_16(async_cmp->timestamp_hi) * 100 :
@@ -277,18 +143,15 @@ void bnxt_handle_async_event(struct bnxt *bp,
 			BNXT_MIN_FW_READY_TIMEOUT;
 		if ((event_data & EVENT_DATA1_REASON_CODE_MASK) ==
 		    EVENT_DATA1_REASON_CODE_FW_EXCEPTION_FATAL) {
-			PMD_DRV_LOG_LINE(INFO,
-				    "Port %u: Firmware fatal reset event received",
-				    port_id);
+			PMD_DRV_LOG(INFO,
+				    "Firmware fatal reset event received\n");
 			bp->flags |= BNXT_FLAG_FATAL_ERROR;
 		} else {
-			PMD_DRV_LOG_LINE(INFO,
-				    "Port %u: Firmware non-fatal reset event received",
-				    port_id);
+			PMD_DRV_LOG(INFO,
+				    "Firmware non-fatal reset event received\n");
 		}
 
 		bp->flags |= BNXT_FLAG_FW_RESET;
-		pthread_mutex_unlock(&bp->err_recovery_lock);
 		rte_eal_alarm_set(US_PER_MS, bnxt_dev_reset_and_resume,
 				  (void *)bp);
 		break;
@@ -298,26 +161,24 @@ void bnxt_handle_async_event(struct bnxt *bp,
 		if (!info)
 			return;
 
-		event_data = data1 & EVENT_DATA1_FLAGS_MASK;
+		PMD_DRV_LOG(INFO, "Error recovery async event received\n");
 
-		if (event_data & EVENT_DATA1_FLAGS_RECOVERY_ENABLED) {
-			info->flags |= BNXT_FLAG_RECOVERY_ENABLED;
-		} else {
-			info->flags &= ~BNXT_FLAG_RECOVERY_ENABLED;
-			PMD_DRV_LOG_LINE(INFO, "Driver recovery watchdog is disabled");
-			return;
-		}
+		event_data = rte_le_to_cpu_32(async_cmp->event_data1) &
+				EVENT_DATA1_FLAGS_MASK;
 
 		if (event_data & EVENT_DATA1_FLAGS_MASTER_FUNC)
-			info->flags |= BNXT_FLAG_PRIMARY_FUNC;
+			info->flags |= BNXT_FLAG_MASTER_FUNC;
 		else
-			info->flags &= ~BNXT_FLAG_PRIMARY_FUNC;
+			info->flags &= ~BNXT_FLAG_MASTER_FUNC;
 
-		status = bnxt_read_fw_status_reg(bp, BNXT_FW_STATUS_REG);
-		PMD_DRV_LOG_LINE(INFO,
-			    "Port: %u Driver recovery watchdog, role: %s, FW status: 0x%x (%s)",
-			    port_id, bnxt_is_primary_func(bp) ? "primary" : "backup", status,
-			    (status == BNXT_FW_STATUS_HEALTHY) ? "healthy" : "unhealthy");
+		if (event_data & EVENT_DATA1_FLAGS_RECOVERY_ENABLED)
+			info->flags |= BNXT_FLAG_RECOVERY_ENABLED;
+		else
+			info->flags &= ~BNXT_FLAG_RECOVERY_ENABLED;
+
+		PMD_DRV_LOG(INFO, "recovery enabled(%d), master function(%d)\n",
+			    bnxt_is_recovery_enabled(bp),
+			    bnxt_is_master_func(bp));
 
 		if (bp->flags & BNXT_FLAG_FW_HEALTH_CHECK_SCHEDULED)
 			return;
@@ -330,30 +191,15 @@ void bnxt_handle_async_event(struct bnxt *bp,
 		bnxt_schedule_fw_health_check(bp);
 		break;
 	case HWRM_ASYNC_EVENT_CMPL_EVENT_ID_DEBUG_NOTIFICATION:
-		PMD_DRV_LOG_LINE(INFO, "Port: %u DNC event: data1 %#x data2 %#x",
-			    port_id, data1, data2);
+		PMD_DRV_LOG(INFO, "DNC event: evt_data1 %#x evt_data2 %#x\n",
+			    rte_le_to_cpu_32(async_cmp->event_data1),
+			    rte_le_to_cpu_32(async_cmp->event_data2));
 		break;
-	case HWRM_ASYNC_EVENT_CMPL_EVENT_ID_ECHO_REQUEST:
-		PMD_DRV_LOG_LINE(INFO,
-			    "Port %u: Received fw echo request: data1 %#x data2 %#x",
-			    port_id, data1, data2);
-		if (bp->recovery_info)
-			bnxt_hwrm_fw_echo_reply(bp, data1, data2);
-		break;
-	case HWRM_ASYNC_EVENT_CMPL_EVENT_ID_ERROR_REPORT:
-		bnxt_handle_event_error_report(bp, data1, data2);
-		break;
-	case HWRM_ASYNC_EVENT_CMPL_EVENT_ID_VF_FLR:
-		bnxt_process_vf_flr(bp, data1);
-		break;
-	case HWRM_ASYNC_EVENT_CMPL_EVENT_ID_RSS_CHANGE:
-		/* RSS change notification, re-read QCAPS */
-		PMD_DRV_LOG_LINE(INFO, "Async event: RSS change event [%#x, %#x]",
-				 data1, data2);
-		bnxt_hwrm_vnic_qcaps(bp);
+	case HWRM_ASYNC_EVENT_CMPL_EVENT_ID_DEFAULT_VNIC_CHANGE:
+		bnxt_process_default_vnic_change(bp, async_cmp);
 		break;
 	default:
-		PMD_DRV_LOG_LINE(DEBUG, "handle_async_event id = 0x%x", event_id);
+		PMD_DRV_LOG(DEBUG, "handle_async_event id = 0x%x\n", event_id);
 		break;
 	}
 }
@@ -369,7 +215,7 @@ void bnxt_handle_fwd_req(struct bnxt *bp, struct cmpl_base *cmpl)
 	int rc;
 
 	if (bp->pf->active_vfs <= 0) {
-		PMD_DRV_LOG_LINE(ERR, "Forwarded VF with no active VFs");
+		PMD_DRV_LOG(ERR, "Forwarded VF with no active VFs\n");
 		return;
 	}
 
@@ -388,8 +234,8 @@ void bnxt_handle_fwd_req(struct bnxt *bp, struct cmpl_base *cmpl)
 
 	if (fw_vf_id < bp->pf->first_vf_id ||
 	    fw_vf_id >= bp->pf->first_vf_id + bp->pf->active_vfs) {
-		PMD_DRV_LOG_LINE(ERR,
-		"FWD req's source_id 0x%x out of range 0x%x - 0x%x (%d %d)",
+		PMD_DRV_LOG(ERR,
+		"FWD req's source_id 0x%x out of range 0x%x - 0x%x (%d %d)\n",
 			fw_vf_id, bp->pf->first_vf_id,
 			(bp->pf->first_vf_id) + bp->pf->active_vfs - 1,
 			bp->pf->first_vf_id, bp->pf->active_vfs);
@@ -424,65 +270,11 @@ void bnxt_handle_fwd_req(struct bnxt *bp, struct cmpl_base *cmpl)
 			    HWRM_CFA_L2_SET_RX_MASK_INPUT_MASK_ANYVLAN_NONVLAN);
 		}
 
-		if (fwd_cmd->req_type == HWRM_OEM_CMD) {
-			struct hwrm_oem_cmd_input *oem_cmd = (void *)fwd_cmd;
-			struct hwrm_oem_cmd_output oem_out = { 0 };
-
-			if (oem_cmd->oem_id == 0x14e4 &&
-			    oem_cmd->naming_authority
-				== HWRM_OEM_CMD_INPUT_NAMING_AUTHORITY_PCI_SIG &&
-			    oem_cmd->message_family
-				== HWRM_OEM_CMD_INPUT_MESSAGE_FAMILY_TRUFLOW) {
-				uint32_t resp[18] = { 0 };
-				uint16_t oem_data_len = sizeof(oem_out.oem_data);
-				uint16_t resp_len = oem_data_len;
-
-				rc = tfc_oem_cmd_process(&bp->tfcp,
-							 oem_cmd->oem_data,
-							 resp,
-							 &resp_len);
-				if (rc) {
-					PMD_DRV_LOG_LINE(ERR,
-						"OEM cmd process error id 0x%x, name 0x%x, family 0x%x",
-						oem_cmd->oem_id,
-						oem_cmd->naming_authority,
-						oem_cmd->message_family);
-					goto reject;
-				}
-
-				oem_out.error_code = 0;
-				oem_out.req_type = oem_cmd->req_type;
-				oem_out.seq_id = oem_cmd->seq_id;
-				oem_out.resp_len = rte_cpu_to_le_16(sizeof(oem_out));
-				oem_out.oem_id = oem_cmd->oem_id;
-				oem_out.naming_authority = oem_cmd->naming_authority;
-				oem_out.message_family = oem_cmd->message_family;
-				memcpy(oem_out.oem_data, resp, resp_len);
-				oem_out.valid = 1;
-
-				rc = bnxt_hwrm_fwd_resp(bp, fw_vf_id, &oem_out, oem_out.resp_len,
-						oem_cmd->resp_addr, oem_cmd->cmpl_ring);
-				if (rc) {
-					PMD_DRV_LOG_LINE(ERR,
-							 "Failed to send HWRM_FWD_RESP VF 0x%x, type",
-							 fw_vf_id - bp->pf->first_vf_id);
-				}
-			} else {
-				PMD_DRV_LOG_LINE(ERR,
-						 "Unsupported OEM cmd id 0x%x, name 0x%x, family 0x%x",
-						 oem_cmd->oem_id, oem_cmd->naming_authority,
-						 oem_cmd->message_family);
-				goto reject;
-			}
-
-			return;
-		}
-
 		/* Forward */
 		rc = bnxt_hwrm_exec_fwd_resp(bp, fw_vf_id, fwd_cmd, req_len);
 		if (rc) {
-			PMD_DRV_LOG_LINE(ERR,
-				"Failed to send FWD req VF 0x%x, type 0x%x.",
+			PMD_DRV_LOG(ERR,
+				"Failed to send FWD req VF 0x%x, type 0x%x.\n",
 				fw_vf_id - bp->pf->first_vf_id,
 				rte_le_to_cpu_16(fwd_cmd->req_type));
 		}
@@ -492,8 +284,8 @@ void bnxt_handle_fwd_req(struct bnxt *bp, struct cmpl_base *cmpl)
 reject:
 	rc = bnxt_hwrm_reject_fwd_resp(bp, fw_vf_id, fwd_cmd, req_len);
 	if (rc) {
-		PMD_DRV_LOG_LINE(ERR,
-			"Failed to send REJECT req VF 0x%x, type 0x%x.",
+		PMD_DRV_LOG(ERR,
+			"Failed to send REJECT req VF 0x%x, type 0x%x.\n",
 			fw_vf_id - bp->pf->first_vf_id,
 			rte_le_to_cpu_16(fwd_cmd->req_type));
 	}
@@ -506,7 +298,7 @@ int bnxt_event_hwrm_resp_handler(struct bnxt *bp, struct cmpl_base *cmp)
 	bool evt = 0;
 
 	if (bp == NULL || cmp == NULL) {
-		PMD_DRV_LOG_LINE(ERR, "invalid NULL argument");
+		PMD_DRV_LOG(ERR, "invalid NULL argument\n");
 		return evt;
 	}
 
@@ -526,16 +318,16 @@ int bnxt_event_hwrm_resp_handler(struct bnxt *bp, struct cmpl_base *cmp)
 		break;
 	default:
 		/* Ignore any other events */
-		PMD_DRV_LOG_LINE(DEBUG, "Ignoring %02x completion", CMP_TYPE(cmp));
+		PMD_DRV_LOG(DEBUG, "Ignoring %02x completion\n", CMP_TYPE(cmp));
 		break;
 	}
 
 	return evt;
 }
 
-bool bnxt_is_primary_func(struct bnxt *bp)
+bool bnxt_is_master_func(struct bnxt *bp)
 {
-	if (bp->recovery_info->flags & BNXT_FLAG_PRIMARY_FUNC)
+	if (bp->recovery_info->flags & BNXT_FLAG_MASTER_FUNC)
 		return true;
 
 	return false;
@@ -552,17 +344,8 @@ bool bnxt_is_recovery_enabled(struct bnxt *bp)
 	return false;
 }
 
-void bnxt_stop_rxtx(struct rte_eth_dev *eth_dev)
+void bnxt_stop_rxtx(struct bnxt *bp)
 {
-	eth_dev->rx_pkt_burst = rte_eth_pkt_burst_dummy;
-	eth_dev->tx_pkt_burst = rte_eth_pkt_burst_dummy;
-
-	rte_eth_fp_ops[eth_dev->data->port_id].rx_pkt_burst =
-		eth_dev->rx_pkt_burst;
-	rte_eth_fp_ops[eth_dev->data->port_id].tx_pkt_burst =
-		eth_dev->tx_pkt_burst;
-	rte_mb();
-
-	/* Allow time for threads to exit the real burst functions. */
-	rte_delay_ms(100);
+	bp->eth_dev->rx_pkt_burst = &bnxt_dummy_recv_pkts;
+	bp->eth_dev->tx_pkt_burst = &bnxt_dummy_xmit_pkts;
 }

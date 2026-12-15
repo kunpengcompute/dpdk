@@ -1,7 +1,7 @@
 /* SPDX-License-Identifier: BSD-3-Clause
  *
  *   Copyright 2016 Freescale Semiconductor, Inc. All rights reserved.
- *   Copyright 2017-2020,2022-2024 NXP
+ *   Copyright 2017-2020 NXP
  *
  */
 /* System headers */
@@ -14,7 +14,6 @@
 #include <pthread.h>
 #include <sys/types.h>
 #include <sys/syscall.h>
-#include <sys/ioctl.h>
 
 #include <rte_string_fns.h>
 #include <rte_byteorder.h>
@@ -30,12 +29,11 @@
 #include <rte_eal.h>
 #include <rte_alarm.h>
 #include <rte_ether.h>
-#include <rte_kvargs.h>
-#include <ethdev_driver.h>
+#include <rte_ethdev_driver.h>
 #include <rte_malloc.h>
 #include <rte_ring.h>
 
-#include <bus_dpaa_driver.h>
+#include <rte_dpaa_bus.h>
 #include <rte_dpaa_logs.h>
 #include <dpaa_mempool.h>
 
@@ -51,42 +49,37 @@
 #include <process.h>
 #include <fmlib/fm_ext.h>
 
-#define DRIVER_IEEE1588        "drv_ieee1588"
-#define CHECK_INTERVAL         100  /* 100ms */
-#define MAX_REPEAT_TIME        90   /* 9s (90 * 100ms) in total */
-#define RTE_PRIORITY_103 103
-
 /* Supported Rx offloads */
 static uint64_t dev_rx_offloads_sup =
-		RTE_ETH_RX_OFFLOAD_SCATTER;
+		DEV_RX_OFFLOAD_JUMBO_FRAME |
+		DEV_RX_OFFLOAD_SCATTER;
 
 /* Rx offloads which cannot be disabled */
 static uint64_t dev_rx_offloads_nodis =
-		RTE_ETH_RX_OFFLOAD_IPV4_CKSUM |
-		RTE_ETH_RX_OFFLOAD_UDP_CKSUM |
-		RTE_ETH_RX_OFFLOAD_TCP_CKSUM |
-		RTE_ETH_RX_OFFLOAD_OUTER_IPV4_CKSUM |
-		RTE_ETH_RX_OFFLOAD_RSS_HASH;
+		DEV_RX_OFFLOAD_IPV4_CKSUM |
+		DEV_RX_OFFLOAD_UDP_CKSUM |
+		DEV_RX_OFFLOAD_TCP_CKSUM |
+		DEV_RX_OFFLOAD_OUTER_IPV4_CKSUM |
+		DEV_RX_OFFLOAD_RSS_HASH;
 
 /* Supported Tx offloads */
 static uint64_t dev_tx_offloads_sup =
-		RTE_ETH_TX_OFFLOAD_MT_LOCKFREE |
-		RTE_ETH_TX_OFFLOAD_MBUF_FAST_FREE;
+		DEV_TX_OFFLOAD_MT_LOCKFREE |
+		DEV_TX_OFFLOAD_MBUF_FAST_FREE;
 
 /* Tx offloads which cannot be disabled */
 static uint64_t dev_tx_offloads_nodis =
-		RTE_ETH_TX_OFFLOAD_IPV4_CKSUM |
-		RTE_ETH_TX_OFFLOAD_UDP_CKSUM |
-		RTE_ETH_TX_OFFLOAD_TCP_CKSUM |
-		RTE_ETH_TX_OFFLOAD_SCTP_CKSUM |
-		RTE_ETH_TX_OFFLOAD_OUTER_IPV4_CKSUM |
-		RTE_ETH_TX_OFFLOAD_MULTI_SEGS;
+		DEV_TX_OFFLOAD_IPV4_CKSUM |
+		DEV_TX_OFFLOAD_UDP_CKSUM |
+		DEV_TX_OFFLOAD_TCP_CKSUM |
+		DEV_TX_OFFLOAD_SCTP_CKSUM |
+		DEV_TX_OFFLOAD_OUTER_IPV4_CKSUM |
+		DEV_TX_OFFLOAD_MULTI_SEGS;
 
 /* Keep track of whether QMAN and BMAN have been globally initialized */
 static int is_global_init;
 static int fmc_q = 1;	/* Indicates the use of static fmc for distribution */
 static int default_q;	/* use default queue - FMC is not executed*/
-int dpaa_ieee_1588;	/* use to indicate if IEEE 1588 is enabled for the driver */
 /* At present we only allow up to 4 push mode queues as default - as each of
  * this queue need dedicated portal and we are short of portals.
  */
@@ -133,29 +126,11 @@ static const struct rte_dpaa_xstats_name_off dpaa_xstats_strings[] = {
 		offsetof(struct dpaa_if_stats, terr)},
 	{"tx_vlan_frame",
 		offsetof(struct dpaa_if_stats, tvlan)},
-	{"tx_undersized",
+	{"rx_undersized",
 		offsetof(struct dpaa_if_stats, tund)},
-	{"rx_frame_counter",
-		offsetof(struct dpaa_if_rx_bmi_stats, fmbm_rfrc)},
-	{"rx_bad_frames_count",
-		offsetof(struct dpaa_if_rx_bmi_stats, fmbm_rfbc)},
-	{"rx_large_frames_count",
-		offsetof(struct dpaa_if_rx_bmi_stats, fmbm_rlfc)},
-	{"rx_filter_frames_count",
-		offsetof(struct dpaa_if_rx_bmi_stats, fmbm_rffc)},
-	{"rx_frame_discard_count",
-		offsetof(struct dpaa_if_rx_bmi_stats, fmbm_rfdc)},
-	{"rx_frame_list_dma_err_count",
-		offsetof(struct dpaa_if_rx_bmi_stats, fmbm_rfldec)},
-	{"rx_out_of_buffer_discard",
-		offsetof(struct dpaa_if_rx_bmi_stats, fmbm_rodc)},
-	{"rx_buf_deallocate",
-		offsetof(struct dpaa_if_rx_bmi_stats, fmbm_rbdc)},
 };
 
 static struct rte_dpaa_driver rte_dpaa_pmd;
-int dpaa_valid_dev;
-struct rte_mempool *dpaa_tx_sg_pool;
 
 static int
 dpaa_eth_dev_info(struct rte_eth_dev *dev, struct rte_eth_dev_info *dev_info);
@@ -186,15 +161,11 @@ dpaa_mtu_set(struct rte_eth_dev *dev, uint16_t mtu)
 	uint32_t frame_size = mtu + RTE_ETHER_HDR_LEN + RTE_ETHER_CRC_LEN
 				+ VLAN_TAG_SIZE;
 	uint32_t buffsz = dev->data->min_rx_buf_size - RTE_PKTMBUF_HEADROOM;
-	struct fman_if *fif = dev->process_private;
 
 	PMD_INIT_FUNC_TRACE();
 
-	if (fif->is_shared_mac) {
-		DPAA_PMD_ERR("Cannot configure mtu from DPDK in VSP mode.");
-		return -ENOTSUP;
-	}
-
+	if (mtu < RTE_ETHER_MIN_MTU || frame_size > DPAA_MAX_RX_PKT_LEN)
+		return -EINVAL;
 	/*
 	 * Refuse mtu that requires the support of scattered packets
 	 * when this feature has not been enabled before.
@@ -213,6 +184,15 @@ dpaa_mtu_set(struct rte_eth_dev *dev, uint16_t mtu)
 		return -EINVAL;
 	}
 
+	if (frame_size > RTE_ETHER_MAX_LEN)
+		dev->data->dev_conf.rxmode.offloads |=
+						DEV_RX_OFFLOAD_JUMBO_FRAME;
+	else
+		dev->data->dev_conf.rxmode.offloads &=
+						~DEV_RX_OFFLOAD_JUMBO_FRAME;
+
+	dev->data->dev_conf.rxmode.max_rx_pkt_len = frame_size;
+
 	fman_if_set_maxfrm(dev->process_private, frame_size);
 
 	return 0;
@@ -224,52 +204,20 @@ dpaa_eth_dev_configure(struct rte_eth_dev *dev)
 	struct rte_eth_conf *eth_conf = &dev->data->dev_conf;
 	uint64_t rx_offloads = eth_conf->rxmode.offloads;
 	uint64_t tx_offloads = eth_conf->txmode.offloads;
-	struct dpaa_if *dpaa_intf = dev->data->dev_private;
 	struct rte_device *rdev = dev->device;
 	struct rte_eth_link *link = &dev->data->dev_link;
 	struct rte_dpaa_device *dpaa_dev;
 	struct fman_if *fif = dev->process_private;
 	struct __fman_if *__fif;
 	struct rte_intr_handle *intr_handle;
-	uint32_t max_rx_pktlen;
 	int speed, duplex;
-	int ret, rx_status, socket_fd;
-	struct ifreq ifr;
+	int ret;
 
 	PMD_INIT_FUNC_TRACE();
 
 	dpaa_dev = container_of(rdev, struct rte_dpaa_device, device);
-	intr_handle = dpaa_dev->intr_handle;
+	intr_handle = &dpaa_dev->intr_handle;
 	__fif = container_of(fif, struct __fman_if, __if);
-
-	/* Check if interface is enabled in case of shared MAC */
-	if (fif->is_shared_mac) {
-		rx_status = fman_if_get_rx_status(fif);
-		if (!rx_status) {
-			DPAA_PMD_ERR("%s Interface not enabled in kernel!",
-				     dpaa_intf->name);
-			return -EHOSTDOWN;
-		}
-
-		socket_fd = socket(AF_INET, SOCK_DGRAM, IPPROTO_IP);
-		if (socket_fd == -1) {
-			DPAA_PMD_ERR("Cannot open IF socket");
-			return -errno;
-		}
-		strncpy(ifr.ifr_name, dpaa_intf->name, IFNAMSIZ - 1);
-
-		if (ioctl(socket_fd, SIOCGIFMTU, &ifr) < 0) {
-			DPAA_PMD_ERR("Cannot get interface mtu");
-			close(socket_fd);
-			return -errno;
-		}
-
-		close(socket_fd);
-		DPAA_PMD_INFO("Using kernel configured mtu size(%u)",
-			     ifr.ifr_mtu);
-
-		eth_conf->rxmode.mtu = ifr.ifr_mtu;
-	}
 
 	/* Rx offloads which are enabled by default */
 	if (dev_rx_offloads_nodis & ~rx_offloads) {
@@ -287,59 +235,60 @@ dpaa_eth_dev_configure(struct rte_eth_dev *dev)
 		tx_offloads, dev_tx_offloads_nodis);
 	}
 
-	max_rx_pktlen = eth_conf->rxmode.mtu + RTE_ETHER_HDR_LEN +
-			RTE_ETHER_CRC_LEN + VLAN_TAG_SIZE;
-	if (max_rx_pktlen > DPAA_MAX_RX_PKT_LEN) {
-		DPAA_PMD_INFO("enabling jumbo override conf max len=%d "
-			"supported is %d",
-			max_rx_pktlen, DPAA_MAX_RX_PKT_LEN);
-		max_rx_pktlen = DPAA_MAX_RX_PKT_LEN;
+	if (rx_offloads & DEV_RX_OFFLOAD_JUMBO_FRAME) {
+		uint32_t max_len;
+
+		DPAA_PMD_DEBUG("enabling jumbo");
+
+		if (dev->data->dev_conf.rxmode.max_rx_pkt_len <=
+		    DPAA_MAX_RX_PKT_LEN)
+			max_len = dev->data->dev_conf.rxmode.max_rx_pkt_len;
+		else {
+			DPAA_PMD_INFO("enabling jumbo override conf max len=%d "
+				"supported is %d",
+				dev->data->dev_conf.rxmode.max_rx_pkt_len,
+				DPAA_MAX_RX_PKT_LEN);
+			max_len = DPAA_MAX_RX_PKT_LEN;
+		}
+
+		fman_if_set_maxfrm(dev->process_private, max_len);
+		dev->data->mtu = max_len
+			- RTE_ETHER_HDR_LEN - RTE_ETHER_CRC_LEN - VLAN_TAG_SIZE;
 	}
 
-	if (!fif->is_shared_mac && fif->mac_type != fman_offline_internal &&
-	    fif->mac_type != fman_onic)
-		fman_if_set_maxfrm(dev->process_private, max_rx_pktlen);
-
-	if (rx_offloads & RTE_ETH_RX_OFFLOAD_SCATTER) {
+	if (rx_offloads & DEV_RX_OFFLOAD_SCATTER) {
 		DPAA_PMD_DEBUG("enabling scatter mode");
 		fman_if_set_sg(dev->process_private, 1);
 		dev->data->scattered_rx = 1;
 	}
 
 	if (!(default_q || fmc_q)) {
-		ret = dpaa_fm_config(dev,
-			eth_conf->rx_adv_conf.rss_conf.rss_hf);
-		if (ret) {
+		if (dpaa_fm_config(dev,
+			eth_conf->rx_adv_conf.rss_conf.rss_hf)) {
 			dpaa_write_fm_config_to_file();
-			DPAA_PMD_ERR("FM port configuration: Failed(%d)", ret);
-			return ret;
+			DPAA_PMD_ERR("FM port configuration: Failed\n");
+			return -1;
 		}
 		dpaa_write_fm_config_to_file();
 	}
 
-	/* Disable interrupt support on offline port*/
-	if (fif->mac_type == fman_offline_internal ||
-	    fif->mac_type == fman_onic)
-		return 0;
-
 	/* if the interrupts were configured on this devices*/
-	if (intr_handle && rte_intr_fd_get(intr_handle)) {
+	if (intr_handle && intr_handle->fd) {
 		if (dev->data->dev_conf.intr_conf.lsc != 0)
 			rte_intr_callback_register(intr_handle,
 					   dpaa_interrupt_handler,
 					   (void *)dev);
 
-		ret = dpaa_intr_enable(__fif->node_name,
-				       rte_intr_fd_get(intr_handle));
+		ret = dpaa_intr_enable(__fif->node_name, intr_handle->fd);
 		if (ret) {
 			if (dev->data->dev_conf.intr_conf.lsc != 0) {
 				rte_intr_callback_unregister(intr_handle,
 					dpaa_interrupt_handler,
 					(void *)dev);
 				if (ret == EINVAL)
-					DPAA_PMD_ERR("Failed to enable interrupt: Not Supported");
+					printf("Failed to enable interrupt: Not Supported\n");
 				else
-					DPAA_PMD_ERR("Failed to enable interrupt");
+					printf("Failed to enable interrupt\n");
 			}
 			dev->data->dev_conf.intr_conf.lsc = 0;
 			dev->data->dev_flags &= ~RTE_ETH_DEV_INTR_LSC;
@@ -352,50 +301,50 @@ dpaa_eth_dev_configure(struct rte_eth_dev *dev)
 
 	/* Configure link only if link is UP*/
 	if (link->link_status) {
-		if (eth_conf->link_speeds == RTE_ETH_LINK_SPEED_AUTONEG) {
+		if (eth_conf->link_speeds == ETH_LINK_SPEED_AUTONEG) {
 			/* Start autoneg only if link is not in autoneg mode */
 			if (!link->link_autoneg)
 				dpaa_restart_link_autoneg(__fif->node_name);
-		} else if (eth_conf->link_speeds & RTE_ETH_LINK_SPEED_FIXED) {
-			switch (eth_conf->link_speeds &  RTE_ETH_LINK_SPEED_FIXED) {
-			case RTE_ETH_LINK_SPEED_10M_HD:
-				speed = RTE_ETH_SPEED_NUM_10M;
-				duplex = RTE_ETH_LINK_HALF_DUPLEX;
+		} else if (eth_conf->link_speeds & ETH_LINK_SPEED_FIXED) {
+			switch (eth_conf->link_speeds & ~ETH_LINK_SPEED_FIXED) {
+			case ETH_LINK_SPEED_10M_HD:
+				speed = ETH_SPEED_NUM_10M;
+				duplex = ETH_LINK_HALF_DUPLEX;
 				break;
-			case RTE_ETH_LINK_SPEED_10M:
-				speed = RTE_ETH_SPEED_NUM_10M;
-				duplex = RTE_ETH_LINK_FULL_DUPLEX;
+			case ETH_LINK_SPEED_10M:
+				speed = ETH_SPEED_NUM_10M;
+				duplex = ETH_LINK_FULL_DUPLEX;
 				break;
-			case RTE_ETH_LINK_SPEED_100M_HD:
-				speed = RTE_ETH_SPEED_NUM_100M;
-				duplex = RTE_ETH_LINK_HALF_DUPLEX;
+			case ETH_LINK_SPEED_100M_HD:
+				speed = ETH_SPEED_NUM_100M;
+				duplex = ETH_LINK_HALF_DUPLEX;
 				break;
-			case RTE_ETH_LINK_SPEED_100M:
-				speed = RTE_ETH_SPEED_NUM_100M;
-				duplex = RTE_ETH_LINK_FULL_DUPLEX;
+			case ETH_LINK_SPEED_100M:
+				speed = ETH_SPEED_NUM_100M;
+				duplex = ETH_LINK_FULL_DUPLEX;
 				break;
-			case RTE_ETH_LINK_SPEED_1G:
-				speed = RTE_ETH_SPEED_NUM_1G;
-				duplex = RTE_ETH_LINK_FULL_DUPLEX;
+			case ETH_LINK_SPEED_1G:
+				speed = ETH_SPEED_NUM_1G;
+				duplex = ETH_LINK_FULL_DUPLEX;
 				break;
-			case RTE_ETH_LINK_SPEED_2_5G:
-				speed = RTE_ETH_SPEED_NUM_2_5G;
-				duplex = RTE_ETH_LINK_FULL_DUPLEX;
+			case ETH_LINK_SPEED_2_5G:
+				speed = ETH_SPEED_NUM_2_5G;
+				duplex = ETH_LINK_FULL_DUPLEX;
 				break;
-			case RTE_ETH_LINK_SPEED_10G:
-				speed = RTE_ETH_SPEED_NUM_10G;
-				duplex = RTE_ETH_LINK_FULL_DUPLEX;
+			case ETH_LINK_SPEED_10G:
+				speed = ETH_SPEED_NUM_10G;
+				duplex = ETH_LINK_FULL_DUPLEX;
 				break;
 			default:
-				speed = RTE_ETH_SPEED_NUM_NONE;
-				duplex = RTE_ETH_LINK_FULL_DUPLEX;
+				speed = ETH_SPEED_NUM_NONE;
+				duplex = ETH_LINK_FULL_DUPLEX;
 				break;
 			}
 			/* Set link speed */
 			dpaa_update_link_speed(__fif->node_name, speed, duplex);
 		} else {
 			/* Manual autoneg - custom advertisement speed. */
-			DPAA_PMD_ERR("Custom Advertisement speeds not supported");
+			printf("Custom Advertisement speeds not supported\n");
 		}
 	}
 
@@ -403,7 +352,7 @@ dpaa_eth_dev_configure(struct rte_eth_dev *dev)
 }
 
 static const uint32_t *
-dpaa_supported_ptypes_get(struct rte_eth_dev *dev, size_t *no_of_elements)
+dpaa_supported_ptypes_get(struct rte_eth_dev *dev)
 {
 	static const uint32_t ptypes[] = {
 		RTE_PTYPE_L2_ETHER,
@@ -415,17 +364,15 @@ dpaa_supported_ptypes_get(struct rte_eth_dev *dev, size_t *no_of_elements)
 		RTE_PTYPE_L4_TCP,
 		RTE_PTYPE_L4_UDP,
 		RTE_PTYPE_L4_FRAG,
-		RTE_PTYPE_L4_SCTP,
-		RTE_PTYPE_TUNNEL_ESP,
-		RTE_PTYPE_TUNNEL_GRE,
+		RTE_PTYPE_L4_TCP,
+		RTE_PTYPE_L4_UDP,
+		RTE_PTYPE_L4_SCTP
 	};
 
 	PMD_INIT_FUNC_TRACE();
 
-	if (dev->rx_pkt_burst == dpaa_eth_queue_rx) {
-		*no_of_elements = RTE_DIM(ptypes);
+	if (dev->rx_pkt_burst == dpaa_eth_queue_rx)
 		return ptypes;
-	}
 	return NULL;
 }
 
@@ -439,15 +386,11 @@ static void dpaa_interrupt_handler(void *param)
 	int bytes_read;
 
 	dpaa_dev = container_of(rdev, struct rte_dpaa_device, device);
-	intr_handle = dpaa_dev->intr_handle;
+	intr_handle = &dpaa_dev->intr_handle;
 
-	if (rte_intr_fd_get(intr_handle) < 0)
-		return;
-
-	bytes_read = read(rte_intr_fd_get(intr_handle), &buf,
-			  sizeof(uint64_t));
+	bytes_read = read(intr_handle->fd, &buf, sizeof(uint64_t));
 	if (bytes_read < 0)
-		DPAA_PMD_ERR("Error reading eventfd");
+		DPAA_PMD_ERR("Error reading eventfd\n");
 	dpaa_eth_link_update(dev, 0);
 	rte_eth_dev_callback_process(dev, RTE_ETH_EVENT_INTR_LSC, NULL);
 }
@@ -455,8 +398,6 @@ static void dpaa_interrupt_handler(void *param)
 static int dpaa_eth_dev_start(struct rte_eth_dev *dev)
 {
 	struct dpaa_if *dpaa_intf = dev->data->dev_private;
-	struct fman_if *fif = dev->process_private;
-	uint16_t i;
 
 	PMD_INIT_FUNC_TRACE();
 
@@ -469,15 +410,7 @@ static int dpaa_eth_dev_start(struct rte_eth_dev *dev)
 	else
 		dev->tx_pkt_burst = dpaa_eth_queue_tx;
 
-	if (fif->mac_type != fman_onic) {
-		fman_if_bmi_stats_enable(fif);
-		fman_if_bmi_stats_reset(fif);
-		fman_if_enable_rx(fif);
-	}
-	for (i = 0; i < dev->data->nb_rx_queues; i++)
-		dev->data->rx_queue_state[i] = RTE_ETH_QUEUE_STATE_STARTED;
-	for (i = 0; i < dev->data->nb_tx_queues; i++)
-		dev->data->tx_queue_state[i] = RTE_ETH_QUEUE_STATE_STARTED;
+	fman_if_enable_rx(dev->process_private);
 
 	return 0;
 }
@@ -485,21 +418,13 @@ static int dpaa_eth_dev_start(struct rte_eth_dev *dev)
 static int dpaa_eth_dev_stop(struct rte_eth_dev *dev)
 {
 	struct fman_if *fif = dev->process_private;
-	uint16_t i;
 
 	PMD_INIT_FUNC_TRACE();
 	dev->data->dev_started = 0;
 
-	if (!fif->is_shared_mac) {
-		fman_if_bmi_stats_disable(fif);
+	if (!fif->is_shared_mac)
 		fman_if_disable_rx(fif);
-	}
 	dev->tx_pkt_burst = dpaa_eth_tx_drop_all;
-
-	for (i = 0; i < dev->data->nb_rx_queues; i++)
-		dev->data->rx_queue_state[i] = RTE_ETH_QUEUE_STATE_STOPPED;
-	for (i = 0; i < dev->data->nb_tx_queues; i++)
-		dev->data->tx_queue_state[i] = RTE_ETH_QUEUE_STATE_STOPPED;
 
 	return 0;
 }
@@ -513,7 +438,6 @@ static int dpaa_eth_dev_close(struct rte_eth_dev *dev)
 	struct rte_intr_handle *intr_handle;
 	struct rte_eth_link *link = &dev->data->dev_link;
 	struct dpaa_if *dpaa_intf = dev->data->dev_private;
-	struct qman_fq *fq;
 	int loop;
 	int ret;
 
@@ -523,96 +447,58 @@ static int dpaa_eth_dev_close(struct rte_eth_dev *dev)
 		return 0;
 
 	if (!dpaa_intf) {
-		DPAA_PMD_DEBUG("Already closed or not started");
-		return -ENOENT;
+		DPAA_PMD_WARN("Already closed or not started");
+		return -1;
 	}
 
 	/* DPAA FM deconfig */
 	if (!(default_q || fmc_q)) {
-		ret = dpaa_fm_deconfig(dpaa_intf, dev->process_private);
-		if (ret) {
-			DPAA_PMD_WARN("%s: FM deconfig failed(%d)",
-				dev->data->name, ret);
-		}
+		if (dpaa_fm_deconfig(dpaa_intf, dev->process_private))
+			DPAA_PMD_WARN("DPAA FM deconfig failed\n");
 	}
 
 	dpaa_dev = container_of(rdev, struct rte_dpaa_device, device);
-	intr_handle = dpaa_dev->intr_handle;
+	intr_handle = &dpaa_dev->intr_handle;
 	__fif = container_of(fif, struct __fman_if, __if);
 
 	ret = dpaa_eth_dev_stop(dev);
-	if (ret) {
-		DPAA_PMD_WARN("%s: stop device failed(%d)",
-			dev->data->name, ret);
-	}
-
-	if (fif->mac_type == fman_offline_internal ||
-	    fif->mac_type == fman_onic)
-		return 0;
 
 	/* Reset link to autoneg */
-	if (link->link_status && !link->link_autoneg) {
-		ret = dpaa_restart_link_autoneg(__fif->node_name);
-		if (ret) {
-			DPAA_PMD_WARN("%s: restart link failed(%d)",
-				dev->data->name, ret);
-		}
-	}
+	if (link->link_status && !link->link_autoneg)
+		dpaa_restart_link_autoneg(__fif->node_name);
 
-	if (intr_handle && rte_intr_fd_get(intr_handle) &&
+	if (intr_handle && intr_handle->fd &&
 	    dev->data->dev_conf.intr_conf.lsc != 0) {
-		ret = dpaa_intr_disable(__fif->node_name);
-		if (ret) {
-			DPAA_PMD_WARN("%s: disable interrupt failed(%d)",
-				dev->data->name, ret);
-		}
-		ret = rte_intr_callback_unregister(intr_handle,
-			dpaa_interrupt_handler, (void *)dev);
-		if (ret < 0) {
-			DPAA_PMD_WARN("%s: unregister interrupt failed(%d)",
-				dev->data->name, ret);
-		}
+		dpaa_intr_disable(__fif->node_name);
+		rte_intr_callback_unregister(intr_handle,
+					     dpaa_interrupt_handler,
+					     (void *)dev);
 	}
 
 	/* release configuration memory */
-	rte_free(dpaa_intf->fc_conf);
+	if (dpaa_intf->fc_conf)
+		rte_free(dpaa_intf->fc_conf);
 
 	/* Release RX congestion Groups */
 	if (dpaa_intf->cgr_rx) {
-		for (loop = 0; loop < dpaa_intf->nb_rx_queues; loop++) {
-			ret = qman_delete_cgr(&dpaa_intf->cgr_rx[loop]);
-			if (ret) {
-				DPAA_PMD_WARN("%s: delete rxq%d's cgr err(%d)",
-					dev->data->name, loop, ret);
-			}
-		}
-		rte_free(dpaa_intf->cgr_rx);
-		dpaa_intf->cgr_rx = NULL;
+		for (loop = 0; loop < dpaa_intf->nb_rx_queues; loop++)
+			qman_delete_cgr(&dpaa_intf->cgr_rx[loop]);
+
+		qman_release_cgrid_range(dpaa_intf->cgr_rx[loop].cgrid,
+					 dpaa_intf->nb_rx_queues);
 	}
 
+	rte_free(dpaa_intf->cgr_rx);
+	dpaa_intf->cgr_rx = NULL;
 	/* Release TX congestion Groups */
 	if (dpaa_intf->cgr_tx) {
-		for (loop = 0; loop < MAX_DPAA_CORES; loop++) {
-			ret = qman_delete_cgr(&dpaa_intf->cgr_tx[loop]);
-			if (ret) {
-				DPAA_PMD_WARN("%s: delete txq%d's cgr err(%d)",
-					dev->data->name, loop, ret);
-			}
-		}
+		for (loop = 0; loop < MAX_DPAA_CORES; loop++)
+			qman_delete_cgr(&dpaa_intf->cgr_tx[loop]);
+
+		qman_release_cgrid_range(dpaa_intf->cgr_tx[loop].cgrid,
+					 MAX_DPAA_CORES);
 		rte_free(dpaa_intf->cgr_tx);
 		dpaa_intf->cgr_tx = NULL;
-	}
-
-	/* Freeing queue specific portals */
-	for (loop = 0; loop < dpaa_intf->nb_rx_queues; loop++) {
-		if (!dpaa_intf->rx_queues)
-			break;
-
-		fq = &dpaa_intf->rx_queues[loop];
-		if (fq->qp_initialized) {
-			rte_dpaa_portal_fq_close(fq);
-			fq->qp_initialized = 0;
-		}
 	}
 
 	rte_free(dpaa_intf->rx_queues);
@@ -620,20 +506,6 @@ static int dpaa_eth_dev_close(struct rte_eth_dev *dev)
 
 	rte_free(dpaa_intf->tx_queues);
 	dpaa_intf->tx_queues = NULL;
-	if (dpaa_intf->port_handle) {
-		ret = dpaa_fm_deconfig(dpaa_intf, fif);
-		if (ret) {
-			DPAA_PMD_WARN("%s: FM deconfig failed(%d)",
-				dev->data->name, ret);
-		}
-	}
-	if (fif->num_profiles) {
-		ret = dpaa_port_vsp_cleanup(dpaa_intf, fif);
-		if (ret) {
-			DPAA_PMD_WARN("%s: cleanup VSP failed(%d)",
-				dev->data->name, ret);
-		}
-	}
 
 	return ret;
 }
@@ -663,11 +535,9 @@ dpaa_fw_version_get(struct rte_eth_dev *dev __rte_unused,
 
 	ret = snprintf(fw_version, fw_size, "SVR:%x-fman-v%x",
 		       svr_ver, fman_ip_rev);
-	if (ret < 0)
-		return -EINVAL;
-
 	ret += 1; /* add the size of '\0' */
-	if (fw_size < (size_t)ret)
+
+	if (fw_size < (uint32_t)ret)
 		return ret;
 	else
 		return 0;
@@ -687,38 +557,30 @@ static int dpaa_eth_dev_info(struct rte_eth_dev *dev,
 	dev_info->max_mac_addrs = DPAA_MAX_MAC_FILTER;
 	dev_info->max_hash_mac_addrs = 0;
 	dev_info->max_vfs = 0;
-	dev_info->max_vmdq_pools = RTE_ETH_16_POOLS;
+	dev_info->max_vmdq_pools = ETH_16_POOLS;
 	dev_info->flow_type_rss_offloads = DPAA_RSS_OFFLOAD_ALL;
 
 	if (fif->mac_type == fman_mac_1g) {
-		dev_info->speed_capa = RTE_ETH_LINK_SPEED_10M_HD
-					| RTE_ETH_LINK_SPEED_10M
-					| RTE_ETH_LINK_SPEED_100M_HD
-					| RTE_ETH_LINK_SPEED_100M
-					| RTE_ETH_LINK_SPEED_1G;
+		dev_info->speed_capa = ETH_LINK_SPEED_10M_HD
+					| ETH_LINK_SPEED_10M
+					| ETH_LINK_SPEED_100M_HD
+					| ETH_LINK_SPEED_100M
+					| ETH_LINK_SPEED_1G;
 	} else if (fif->mac_type == fman_mac_2_5g) {
-		dev_info->speed_capa = RTE_ETH_LINK_SPEED_10M_HD
-					| RTE_ETH_LINK_SPEED_10M
-					| RTE_ETH_LINK_SPEED_100M_HD
-					| RTE_ETH_LINK_SPEED_100M
-					| RTE_ETH_LINK_SPEED_1G
-					| RTE_ETH_LINK_SPEED_2_5G;
+		dev_info->speed_capa = ETH_LINK_SPEED_10M_HD
+					| ETH_LINK_SPEED_10M
+					| ETH_LINK_SPEED_100M_HD
+					| ETH_LINK_SPEED_100M
+					| ETH_LINK_SPEED_1G
+					| ETH_LINK_SPEED_2_5G;
 	} else if (fif->mac_type == fman_mac_10g) {
-		dev_info->speed_capa = RTE_ETH_LINK_SPEED_10M_HD
-					| RTE_ETH_LINK_SPEED_10M
-					| RTE_ETH_LINK_SPEED_100M_HD
-					| RTE_ETH_LINK_SPEED_100M
-					| RTE_ETH_LINK_SPEED_1G
-					| RTE_ETH_LINK_SPEED_2_5G
-					| RTE_ETH_LINK_SPEED_10G;
-	} else if (fif->mac_type == fman_offline_internal ||
-		   fif->mac_type == fman_onic) {
-		dev_info->speed_capa = RTE_ETH_LINK_SPEED_10M_HD
-					| RTE_ETH_LINK_SPEED_10M
-					| RTE_ETH_LINK_SPEED_100M_HD
-					| RTE_ETH_LINK_SPEED_100M
-					| RTE_ETH_LINK_SPEED_1G
-					| RTE_ETH_LINK_SPEED_2_5G;
+		dev_info->speed_capa = ETH_LINK_SPEED_10M_HD
+					| ETH_LINK_SPEED_10M
+					| ETH_LINK_SPEED_100M_HD
+					| ETH_LINK_SPEED_100M
+					| ETH_LINK_SPEED_1G
+					| ETH_LINK_SPEED_2_5G
+					| ETH_LINK_SPEED_10G;
 	} else {
 		DPAA_PMD_ERR("invalid link_speed: %s, %d",
 			     dpaa_intf->name, fif->mac_type);
@@ -751,12 +613,13 @@ dpaa_dev_rx_burst_mode_get(struct rte_eth_dev *dev,
 		uint64_t flags;
 		const char *output;
 	} rx_offload_map[] = {
-			{RTE_ETH_RX_OFFLOAD_SCATTER, " Scattered,"},
-			{RTE_ETH_RX_OFFLOAD_IPV4_CKSUM, " IPV4 csum,"},
-			{RTE_ETH_RX_OFFLOAD_UDP_CKSUM, " UDP csum,"},
-			{RTE_ETH_RX_OFFLOAD_TCP_CKSUM, " TCP csum,"},
-			{RTE_ETH_RX_OFFLOAD_OUTER_IPV4_CKSUM, " Outer IPV4 csum,"},
-			{RTE_ETH_RX_OFFLOAD_RSS_HASH, " RSS,"}
+			{DEV_RX_OFFLOAD_JUMBO_FRAME, " Jumbo frame,"},
+			{DEV_RX_OFFLOAD_SCATTER, " Scattered,"},
+			{DEV_RX_OFFLOAD_IPV4_CKSUM, " IPV4 csum,"},
+			{DEV_RX_OFFLOAD_UDP_CKSUM, " UDP csum,"},
+			{DEV_RX_OFFLOAD_TCP_CKSUM, " TCP csum,"},
+			{DEV_RX_OFFLOAD_OUTER_IPV4_CKSUM, " Outer IPV4 csum,"},
+			{DEV_RX_OFFLOAD_RSS_HASH, " RSS,"}
 	};
 
 	/* Update Rx offload info */
@@ -783,14 +646,14 @@ dpaa_dev_tx_burst_mode_get(struct rte_eth_dev *dev,
 		uint64_t flags;
 		const char *output;
 	} tx_offload_map[] = {
-			{RTE_ETH_TX_OFFLOAD_MT_LOCKFREE, " MT lockfree,"},
-			{RTE_ETH_TX_OFFLOAD_MBUF_FAST_FREE, " MBUF free disable,"},
-			{RTE_ETH_TX_OFFLOAD_IPV4_CKSUM, " IPV4 csum,"},
-			{RTE_ETH_TX_OFFLOAD_UDP_CKSUM, " UDP csum,"},
-			{RTE_ETH_TX_OFFLOAD_TCP_CKSUM, " TCP csum,"},
-			{RTE_ETH_TX_OFFLOAD_SCTP_CKSUM, " SCTP csum,"},
-			{RTE_ETH_TX_OFFLOAD_OUTER_IPV4_CKSUM, " Outer IPV4 csum,"},
-			{RTE_ETH_TX_OFFLOAD_MULTI_SEGS, " Scattered,"}
+			{DEV_TX_OFFLOAD_MT_LOCKFREE, " MT lockfree,"},
+			{DEV_TX_OFFLOAD_MBUF_FAST_FREE, " MBUF free disable,"},
+			{DEV_TX_OFFLOAD_IPV4_CKSUM, " IPV4 csum,"},
+			{DEV_TX_OFFLOAD_UDP_CKSUM, " UDP csum,"},
+			{DEV_TX_OFFLOAD_TCP_CKSUM, " TCP csum,"},
+			{DEV_TX_OFFLOAD_SCTP_CKSUM, " SCTP csum,"},
+			{DEV_TX_OFFLOAD_OUTER_IPV4_CKSUM, " Outer IPV4 csum,"},
+			{DEV_TX_OFFLOAD_MULTI_SEGS, " Scattered,"}
 	};
 
 	/* Update Tx offload info */
@@ -806,58 +669,43 @@ dpaa_dev_tx_burst_mode_get(struct rte_eth_dev *dev,
 }
 
 static int dpaa_eth_link_update(struct rte_eth_dev *dev,
-				int wait_to_complete)
+				int wait_to_complete __rte_unused)
 {
 	struct dpaa_if *dpaa_intf = dev->data->dev_private;
 	struct rte_eth_link *link = &dev->data->dev_link;
 	struct fman_if *fif = dev->process_private;
 	struct __fman_if *__fif = container_of(fif, struct __fman_if, __if);
 	int ret, ioctl_version;
-	uint8_t count;
 
 	PMD_INIT_FUNC_TRACE();
 
 	ioctl_version = dpaa_get_ioctl_version_number();
 
-	if (dev->data->dev_flags & RTE_ETH_DEV_INTR_LSC &&
-	    fif->mac_type != fman_offline_internal &&
-	    fif->mac_type != fman_onic) {
-		for (count = 0; count <= MAX_REPEAT_TIME; count++) {
-			ret = dpaa_get_link_status(__fif->node_name, link);
-			if (ret)
-				return ret;
-			if (link->link_status == RTE_ETH_LINK_DOWN &&
-			    wait_to_complete)
-				rte_delay_ms(CHECK_INTERVAL);
-			else
-				break;
-		}
+
+	if (dev->data->dev_flags & RTE_ETH_DEV_INTR_LSC) {
+		ret = dpaa_get_link_status(__fif->node_name, link);
+		if (ret)
+			return ret;
 	} else {
 		link->link_status = dpaa_intf->valid;
-		if (fif->mac_type == fman_offline_internal ||
-		    fif->mac_type == fman_onic) {
-			/*Max supported rate for O/H port is 3.75Mpps*/
-			link->link_speed = RTE_ETH_SPEED_NUM_2_5G;
-			link->link_duplex = RTE_ETH_LINK_FULL_DUPLEX;
-		}
 	}
 
 	if (ioctl_version < 2) {
-		link->link_duplex = RTE_ETH_LINK_FULL_DUPLEX;
-		link->link_autoneg = RTE_ETH_LINK_AUTONEG;
+		link->link_duplex = ETH_LINK_FULL_DUPLEX;
+		link->link_autoneg = ETH_LINK_AUTONEG;
 
 		if (fif->mac_type == fman_mac_1g)
-			link->link_speed = RTE_ETH_SPEED_NUM_1G;
+			link->link_speed = ETH_SPEED_NUM_1G;
 		else if (fif->mac_type == fman_mac_2_5g)
-			link->link_speed = RTE_ETH_SPEED_NUM_2_5G;
+			link->link_speed = ETH_SPEED_NUM_2_5G;
 		else if (fif->mac_type == fman_mac_10g)
-			link->link_speed = RTE_ETH_SPEED_NUM_10G;
+			link->link_speed = ETH_SPEED_NUM_10G;
 		else
 			DPAA_PMD_ERR("invalid link_speed: %s, %d",
 				     dpaa_intf->name, fif->mac_type);
 	}
 
-	DPAA_PMD_INFO("Port %d Link is %s", dev->data->port_id,
+	DPAA_PMD_INFO("Port %d Link is %s\n", dev->data->port_id,
 		      link->link_status ? "Up" : "Down");
 	return 0;
 }
@@ -876,7 +724,6 @@ static int dpaa_eth_stats_reset(struct rte_eth_dev *dev)
 	PMD_INIT_FUNC_TRACE();
 
 	fman_if_stats_reset(dev->process_private);
-	fman_if_bmi_stats_reset(dev->process_private);
 
 	return 0;
 }
@@ -885,9 +732,8 @@ static int
 dpaa_dev_xstats_get(struct rte_eth_dev *dev, struct rte_eth_xstat *xstats,
 		    unsigned int n)
 {
-	unsigned int i = 0, j, num = RTE_DIM(dpaa_xstats_strings);
+	unsigned int i = 0, num = RTE_DIM(dpaa_xstats_strings);
 	uint64_t values[sizeof(struct dpaa_if_stats) / 8];
-	unsigned int bmi_count = sizeof(struct dpaa_if_rx_bmi_stats) / 4;
 
 	if (n < num)
 		return num;
@@ -898,16 +744,10 @@ dpaa_dev_xstats_get(struct rte_eth_dev *dev, struct rte_eth_xstat *xstats,
 	fman_if_stats_get_all(dev->process_private, values,
 			      sizeof(struct dpaa_if_stats) / 8);
 
-	for (i = 0; i < num - (bmi_count - 1); i++) {
+	for (i = 0; i < num; i++) {
 		xstats[i].id = i;
 		xstats[i].value = values[dpaa_xstats_strings[i].offset / 8];
 	}
-	fman_if_bmi_stats_get_all(dev->process_private, values);
-	for (j = 0; i < num; i++, j++) {
-		xstats[i].id = i;
-		xstats[i].value = values[j];
-	}
-
 	return i;
 }
 
@@ -934,9 +774,8 @@ static int
 dpaa_xstats_get_by_id(struct rte_eth_dev *dev, const uint64_t *ids,
 		      uint64_t *values, unsigned int n)
 {
-	unsigned int i, j, stat_cnt = RTE_DIM(dpaa_xstats_strings);
+	unsigned int i, stat_cnt = RTE_DIM(dpaa_xstats_strings);
 	uint64_t values_copy[sizeof(struct dpaa_if_stats) / 8];
-	unsigned int bmi_count = sizeof(struct dpaa_if_rx_bmi_stats) / 4;
 
 	if (!ids) {
 		if (n < stat_cnt)
@@ -948,14 +787,9 @@ dpaa_xstats_get_by_id(struct rte_eth_dev *dev, const uint64_t *ids,
 		fman_if_stats_get_all(dev->process_private, values_copy,
 				      sizeof(struct dpaa_if_stats) / 8);
 
-		for (i = 0; i < stat_cnt - (bmi_count - 1); i++)
+		for (i = 0; i < stat_cnt; i++)
 			values[i] =
 				values_copy[dpaa_xstats_strings[i].offset / 8];
-
-		/* i continues from previous loop; BMI stats fill values[i..stat_cnt-1] */
-		fman_if_bmi_stats_get_all(dev->process_private, values_copy);
-		for (j = 0; i < stat_cnt; i++, j++)
-			values[i] = values_copy[j];
 
 		return stat_cnt;
 	}
@@ -975,8 +809,8 @@ dpaa_xstats_get_by_id(struct rte_eth_dev *dev, const uint64_t *ids,
 static int
 dpaa_xstats_get_names_by_id(
 	struct rte_eth_dev *dev,
-	const uint64_t *ids,
 	struct rte_eth_xstat_name *xstats_names,
+	const uint64_t *ids,
 	unsigned int limit)
 {
 	unsigned int i, stat_cnt = RTE_DIM(dpaa_xstats_strings);
@@ -999,15 +833,7 @@ dpaa_xstats_get_names_by_id(
 
 static int dpaa_eth_promiscuous_enable(struct rte_eth_dev *dev)
 {
-	struct fman_if *fif = dev->process_private;
-
 	PMD_INIT_FUNC_TRACE();
-
-	if (fif->mac_type == fman_onic) {
-		DPAA_PMD_INFO("Enable promiscuous mode not supported on ONIC "
-			      "port");
-		return 0;
-	}
 
 	fman_if_promiscuous_enable(dev->process_private);
 
@@ -1016,15 +842,7 @@ static int dpaa_eth_promiscuous_enable(struct rte_eth_dev *dev)
 
 static int dpaa_eth_promiscuous_disable(struct rte_eth_dev *dev)
 {
-	struct fman_if *fif = dev->process_private;
-
 	PMD_INIT_FUNC_TRACE();
-
-	if (fif->mac_type == fman_onic) {
-		DPAA_PMD_INFO("Disable promiscuous mode not supported on ONIC "
-			      "port");
-		return 0;
-	}
 
 	fman_if_promiscuous_disable(dev->process_private);
 
@@ -1033,14 +851,7 @@ static int dpaa_eth_promiscuous_disable(struct rte_eth_dev *dev)
 
 static int dpaa_eth_multicast_enable(struct rte_eth_dev *dev)
 {
-	struct fman_if *fif = dev->process_private;
-
 	PMD_INIT_FUNC_TRACE();
-
-	if (fif->mac_type == fman_onic) {
-		DPAA_PMD_INFO("Enable Multicast not supported on ONIC port");
-		return 0;
-	}
 
 	fman_if_set_mcast_filter_table(dev->process_private);
 
@@ -1049,14 +860,7 @@ static int dpaa_eth_multicast_enable(struct rte_eth_dev *dev)
 
 static int dpaa_eth_multicast_disable(struct rte_eth_dev *dev)
 {
-	struct fman_if *fif = dev->process_private;
-
 	PMD_INIT_FUNC_TRACE();
-
-	if (fif->mac_type == fman_onic) {
-		DPAA_PMD_INFO("Disable Multicast not supported on ONIC port");
-		return 0;
-	}
 
 	fman_if_reset_mcast_filter_table(dev->process_private);
 
@@ -1123,10 +927,9 @@ int dpaa_eth_rx_queue_setup(struct rte_eth_dev *dev, uint16_t queue_idx,
 	struct fman_if *fif = dev->process_private;
 	struct qman_fq *rxq = &dpaa_intf->rx_queues[queue_idx];
 	struct qm_mcc_initfq opts = {0};
-	u32 ch_id, flags = 0;
+	u32 flags = 0;
 	int ret;
 	u32 buffsz = rte_pktmbuf_data_room_size(mp) - RTE_PKTMBUF_HEADROOM;
-	uint32_t max_rx_pktlen;
 
 	PMD_INIT_FUNC_TRACE();
 
@@ -1162,37 +965,32 @@ int dpaa_eth_rx_queue_setup(struct rte_eth_dev *dev, uint16_t queue_idx,
 		}
 	}
 
-	if (dpaa_intf->bp_info && dpaa_intf->bp_info->bp &&
-	    dpaa_intf->bp_info->mp != mp) {
-		DPAA_PMD_WARN("Multiple pools on same interface not supported");
-		return -EINVAL;
-	}
-
-	max_rx_pktlen = dev->data->mtu + RTE_ETHER_HDR_LEN + RTE_ETHER_CRC_LEN +
-		VLAN_TAG_SIZE;
 	/* Max packet can fit in single buffer */
-	if (max_rx_pktlen <= buffsz) {
+	if (dev->data->dev_conf.rxmode.max_rx_pkt_len <= buffsz) {
 		;
 	} else if (dev->data->dev_conf.rxmode.offloads &
-			RTE_ETH_RX_OFFLOAD_SCATTER) {
-		if (max_rx_pktlen > buffsz * DPAA_SGT_MAX_ENTRIES) {
-			DPAA_PMD_ERR("Maximum Rx packet size %d too big to fit "
+			DEV_RX_OFFLOAD_SCATTER) {
+		if (dev->data->dev_conf.rxmode.max_rx_pkt_len >
+			buffsz * DPAA_SGT_MAX_ENTRIES) {
+			DPAA_PMD_ERR("max RxPkt size %d too big to fit "
 				"MaxSGlist %d",
-				max_rx_pktlen, buffsz * DPAA_SGT_MAX_ENTRIES);
+				dev->data->dev_conf.rxmode.max_rx_pkt_len,
+				buffsz * DPAA_SGT_MAX_ENTRIES);
 			rte_errno = EOVERFLOW;
 			return -rte_errno;
 		}
 	} else {
 		DPAA_PMD_WARN("The requested maximum Rx packet size (%u) is"
 		     " larger than a single mbuf (%u) and scattered"
-		     " mode has not been requested", max_rx_pktlen, buffsz);
+		     " mode has not been requested",
+		     dev->data->dev_conf.rxmode.max_rx_pkt_len,
+		     buffsz - RTE_PKTMBUF_HEADROOM);
 	}
 
 	dpaa_intf->bp_info = DPAA_MEMPOOL_TO_POOL_INFO(mp);
 
 	/* For shared interface, it's done in kernel, skip.*/
-	if (!fif->is_shared_mac && fif->mac_type != fman_offline_internal &&
-	    fif->mac_type != fman_onic)
+	if (!fif->is_shared_mac)
 		dpaa_fman_if_pool_setup(dev);
 
 	if (fif->num_profiles) {
@@ -1201,14 +999,14 @@ int dpaa_eth_rx_queue_setup(struct rte_eth_dev *dev, uint16_t queue_idx,
 		if (vsp_id >= 0) {
 			ret = dpaa_port_vsp_update(dpaa_intf, fmc_q, vsp_id,
 					DPAA_MEMPOOL_TO_POOL_INFO(mp)->bpid,
-					fif, buffsz + RTE_PKTMBUF_HEADROOM);
+					fif);
 			if (ret) {
 				DPAA_PMD_ERR("dpaa_port_vsp_update failed");
 				return ret;
 			}
 		} else {
 			DPAA_PMD_INFO("Base profile is associated to"
-				" RXQ fqid:%d", rxq->fqid);
+				" RXQ fqid:%d\r\n", rxq->fqid);
 			if (fif->is_shared_mac) {
 				DPAA_PMD_ERR("Fatal: Base profile is associated"
 					     " to shared interface on DPDK.");
@@ -1223,9 +1021,9 @@ int dpaa_eth_rx_queue_setup(struct rte_eth_dev *dev, uint16_t queue_idx,
 	}
 
 	dpaa_intf->valid = 1;
-	if (fif->mac_type != fman_onic)
-		DPAA_PMD_DEBUG("if:%s sg_on = %d, max_frm =%d", dpaa_intf->name,
-			       fman_if_get_sg_enable(fif), max_rx_pktlen);
+	DPAA_PMD_DEBUG("if:%s sg_on = %d, max_frm =%d", dpaa_intf->name,
+		fman_if_get_sg_enable(fif),
+		dev->data->dev_conf.rxmode.max_rx_pkt_len);
 	/* checking if push mode only, no error check for now */
 	if (!rxq->is_static &&
 	    dpaa_push_mode_max_queue > dpaa_push_queue_idx) {
@@ -1238,7 +1036,7 @@ int dpaa_eth_rx_queue_setup(struct rte_eth_dev *dev, uint16_t queue_idx,
 				   QM_FQCTRL_CTXASTASHING |
 				   QM_FQCTRL_PREFERINCACHE;
 		opts.fqd.context_a.stashing.exclusive = 0;
-		/* In multicore scenario stashing becomes a bottleneck on LS1046.
+		/* In muticore scenario stashing becomes a bottleneck on LS1046.
 		 * So do not enable stashing in this case
 		 */
 		if (dpaa_svr_family != SVR_LS1046A_FAMILY)
@@ -1249,9 +1047,7 @@ int dpaa_eth_rx_queue_setup(struct rte_eth_dev *dev, uint16_t queue_idx,
 						DPAA_IF_RX_CONTEXT_STASH;
 
 		/*Create a channel and associate given queue with the channel*/
-		qman_alloc_pool_range(&ch_id, 1, 1, 0);
-		rxq->ch_id = (u16)ch_id;
-
+		qman_alloc_pool_range((u32 *)&rxq->ch_id, 1, 1, 0);
 		opts.we_mask = opts.we_mask | QM_INITFQ_WE_DESTWQ;
 		opts.fqd.dest.channel = rxq->ch_id;
 		opts.fqd.dest.wq = DPAA_IF_RX_PRIORITY;
@@ -1287,38 +1083,26 @@ int dpaa_eth_rx_queue_setup(struct rte_eth_dev *dev, uint16_t queue_idx,
 		rxq->qp = qp;
 
 		/* Set up the device interrupt handler */
-		if (dev->intr_handle == NULL) {
+		if (!dev->intr_handle) {
 			struct rte_dpaa_device *dpaa_dev;
 			struct rte_device *rdev = dev->device;
 
 			dpaa_dev = container_of(rdev, struct rte_dpaa_device,
 						device);
-			dev->intr_handle = dpaa_dev->intr_handle;
-			if (rte_intr_vec_list_alloc(dev->intr_handle,
-					NULL, dpaa_push_mode_max_queue)) {
+			dev->intr_handle = &dpaa_dev->intr_handle;
+			dev->intr_handle->intr_vec = rte_zmalloc(NULL,
+					dpaa_push_mode_max_queue, 0);
+			if (!dev->intr_handle->intr_vec) {
 				DPAA_PMD_ERR("intr_vec alloc failed");
 				return -ENOMEM;
 			}
-			if (rte_intr_nb_efd_set(dev->intr_handle,
-					dpaa_push_mode_max_queue))
-				return -rte_errno;
-
-			if (rte_intr_max_intr_set(dev->intr_handle,
-					dpaa_push_mode_max_queue))
-				return -rte_errno;
+			dev->intr_handle->nb_efd = dpaa_push_mode_max_queue;
+			dev->intr_handle->max_intr = dpaa_push_mode_max_queue;
 		}
 
-		if (rte_intr_type_set(dev->intr_handle, RTE_INTR_HANDLE_EXT))
-			return -rte_errno;
-
-		if (rte_intr_vec_list_index_set(dev->intr_handle,
-						queue_idx, queue_idx + 1))
-			return -rte_errno;
-
-		if (rte_intr_efds_index_set(dev->intr_handle, queue_idx,
-						   q_fd))
-			return -rte_errno;
-
+		dev->intr_handle->type = RTE_INTR_HANDLE_EXT;
+		dev->intr_handle->intr_vec[queue_idx] = queue_idx + 1;
+		dev->intr_handle->efds[queue_idx] = q_fd;
 		rxq->q_fd = q_fd;
 	}
 	rxq->bp_array = rte_dpaa_bpid_info;
@@ -1331,19 +1115,15 @@ int dpaa_eth_rx_queue_setup(struct rte_eth_dev *dev, uint16_t queue_idx,
 		rxq->nb_desc = nb_desc;
 		/* Enable tail drop with cgr on this queue */
 		qm_cgr_cs_thres_set64(&cgr_opts.cgr.cs_thres, nb_desc, 0);
-		ret = qman_modify_cgr(&dpaa_intf->cgr_rx[queue_idx], 0, &cgr_opts);
+		ret = qman_modify_cgr(dpaa_intf->cgr_rx, 0, &cgr_opts);
 		if (ret) {
 			DPAA_PMD_WARN(
 				"rx taildrop modify fail on fqid %d (ret=%d)",
 				rxq->fqid, ret);
 		}
 	}
-
 	/* Enable main queue to receive error packets also by default */
-	if (fif->mac_type != fman_offline_internal &&
-	    fif->mac_type != fman_onic)
-		fman_if_set_err_fqid(fif, rxq->fqid);
-
+	fman_if_set_err_fqid(fif, rxq->fqid);
 	return 0;
 }
 
@@ -1359,12 +1139,11 @@ dpaa_eth_eventq_attach(const struct rte_eth_dev *dev,
 	struct qman_fq *rxq = &dpaa_intf->rx_queues[eth_rx_queue_id];
 	struct qm_mcc_initfq opts = {0};
 
-	if (dpaa_push_mode_max_queue) {
-		DPAA_PMD_WARN("PUSH mode q and EVENTDEV are not compatible");
-		DPAA_PMD_WARN("PUSH mode already enabled for first %d queues.",
+	if (dpaa_push_mode_max_queue)
+		DPAA_PMD_WARN("PUSH mode q and EVENTDEV are not compatible\n"
+			      "PUSH mode already enabled for first %d queues.\n"
+			      "To disable set DPAA_PUSH_QUEUES_NUMBER to 0\n",
 			      dpaa_push_mode_max_queue);
-		DPAA_PMD_WARN("To disable set DPAA_PUSH_QUEUES_NUMBER to 0");
-	}
 
 	dpaa_poll_queue_default_config(&opts);
 
@@ -1378,7 +1157,7 @@ dpaa_eth_eventq_attach(const struct rte_eth_dev *dev,
 		rxq->cb.dqrr_dpdk_cb = dpaa_rx_cb_atomic;
 		break;
 	case RTE_SCHED_TYPE_ORDERED:
-		DPAA_PMD_ERR("Ordered queue schedule type is not supported");
+		DPAA_PMD_ERR("Ordered queue schedule type is not supported\n");
 		return -1;
 	default:
 		opts.fqd.fq_ctrl |= QM_FQCTRL_AVOIDBLOCK;
@@ -1416,17 +1195,23 @@ int
 dpaa_eth_eventq_detach(const struct rte_eth_dev *dev,
 		int eth_rx_queue_id)
 {
-	struct qm_mcc_initfq opts = {0};
+	struct qm_mcc_initfq opts;
 	int ret;
 	u32 flags = 0;
 	struct dpaa_if *dpaa_intf = dev->data->dev_private;
 	struct qman_fq *rxq = &dpaa_intf->rx_queues[eth_rx_queue_id];
 
-	qman_retire_fq(rxq, NULL);
-	qman_oos_fq(rxq);
+	dpaa_poll_queue_default_config(&opts);
+
+	if (dpaa_intf->cgr_rx) {
+		opts.we_mask |= QM_INITFQ_WE_CGID;
+		opts.fqd.cgid = dpaa_intf->cgr_rx[eth_rx_queue_id].cgrid;
+		opts.fqd.fq_ctrl |= QM_FQCTRL_CGE;
+	}
+
 	ret = qman_init_fq(rxq, flags, &opts);
 	if (ret) {
-		DPAA_PMD_ERR("detach rx fqid %d failed with ret: %d",
+		DPAA_PMD_ERR("init rx fqid %d failed with ret: %d",
 			     rxq->fqid, ret);
 	}
 
@@ -1434,6 +1219,12 @@ dpaa_eth_eventq_detach(const struct rte_eth_dev *dev,
 	dev->data->rx_queues[eth_rx_queue_id] = NULL;
 
 	return 0;
+}
+
+static
+void dpaa_eth_rx_queue_release(void *rxq __rte_unused)
+{
+	PMD_INIT_FUNC_TRACE();
 }
 
 static
@@ -1469,17 +1260,23 @@ int dpaa_eth_tx_queue_setup(struct rte_eth_dev *dev, uint16_t queue_idx,
 	return 0;
 }
 
-static uint32_t
-dpaa_dev_rx_queue_count(void *rx_queue)
+static void dpaa_eth_tx_queue_release(void *txq __rte_unused)
 {
-	struct qman_fq *rxq = rx_queue;
+	PMD_INIT_FUNC_TRACE();
+}
+
+static uint32_t
+dpaa_dev_rx_queue_count(struct rte_eth_dev *dev, uint16_t rx_queue_id)
+{
+	struct dpaa_if *dpaa_intf = dev->data->dev_private;
+	struct qman_fq *rxq = &dpaa_intf->rx_queues[rx_queue_id];
 	u32 frm_cnt = 0;
 
 	PMD_INIT_FUNC_TRACE();
 
 	if (qman_query_fq_frm_cnt(rxq, &frm_cnt) == 0) {
-		DPAA_PMD_DEBUG("RX frame count for q(%p) is %u",
-			       rx_queue, frm_cnt);
+		DPAA_PMD_DEBUG("RX frame count for q(%d) is %u",
+			       rx_queue_id, frm_cnt);
 	}
 	return frm_cnt;
 }
@@ -1493,10 +1290,8 @@ static int dpaa_link_down(struct rte_eth_dev *dev)
 
 	__fif = container_of(fif, struct __fman_if, __if);
 
-	if (dev->data->dev_flags & RTE_ETH_DEV_INTR_LSC &&
-	    fif->mac_type != fman_offline_internal &&
-	    fif->mac_type != fman_onic)
-		dpaa_update_link_status(__fif->node_name, RTE_ETH_LINK_DOWN);
+	if (dev->data->dev_flags & RTE_ETH_DEV_INTR_LSC)
+		dpaa_update_link_status(__fif->node_name, ETH_LINK_DOWN);
 	else
 		return dpaa_eth_dev_stop(dev);
 	return 0;
@@ -1511,10 +1306,8 @@ static int dpaa_link_up(struct rte_eth_dev *dev)
 
 	__fif = container_of(fif, struct __fman_if, __if);
 
-	if (dev->data->dev_flags & RTE_ETH_DEV_INTR_LSC &&
-	    fif->mac_type != fman_offline_internal &&
-	    fif->mac_type != fman_onic)
-		dpaa_update_link_status(__fif->node_name, RTE_ETH_LINK_UP);
+	if (dev->data->dev_flags & RTE_ETH_DEV_INTR_LSC)
+		dpaa_update_link_status(__fif->node_name, ETH_LINK_UP);
 	else
 		dpaa_eth_dev_start(dev);
 	return 0;
@@ -1526,8 +1319,6 @@ dpaa_flow_ctrl_set(struct rte_eth_dev *dev,
 {
 	struct dpaa_if *dpaa_intf = dev->data->dev_private;
 	struct rte_eth_fc_conf *net_fc;
-	struct fman_if *fm_if = dev->process_private;
-	int ret;
 
 	PMD_INIT_FUNC_TRACE();
 
@@ -1546,31 +1337,19 @@ dpaa_flow_ctrl_set(struct rte_eth_dev *dev,
 		return -EINVAL;
 	}
 
-	if (fc_conf->mode == RTE_ETH_FC_NONE)
+	if (fc_conf->mode == RTE_FC_NONE) {
 		return 0;
-
-	if (fc_conf->mode != RTE_ETH_FC_TX_PAUSE &&
-		fc_conf->mode != RTE_ETH_FC_FULL)
-		goto save_fc;
-
-	ret = fman_if_set_fc_threshold(fm_if,
+	} else if (fc_conf->mode == RTE_FC_TX_PAUSE ||
+		 fc_conf->mode == RTE_FC_FULL) {
+		fman_if_set_fc_threshold(dev->process_private,
 					 fc_conf->high_water,
 					 fc_conf->low_water,
 					 dpaa_intf->bp_info->bpid);
-	if (ret) {
-		DPAA_PMD_ERR("Set %s's fc on bpid(%d) err(%d)",
-				dev->data->name, dpaa_intf->bp_info->bpid,
-				ret);
-	}
-	if (fc_conf->pause_time) {
-		ret = fman_if_set_fc_quanta(fm_if, fc_conf->pause_time);
-		if (ret) {
-			DPAA_PMD_ERR("Set %s's fc pause time err(%d)",
-				dev->data->name, ret);
-		}
+		if (fc_conf->pause_time)
+			fman_if_set_fc_quanta(dev->process_private,
+					      fc_conf->pause_time);
 	}
 
-save_fc:
 	/* Save the information in dpaa device */
 	net_fc->pause_time = fc_conf->pause_time;
 	net_fc->high_water = fc_conf->high_water;
@@ -1605,11 +1384,11 @@ dpaa_flow_ctrl_get(struct rte_eth_dev *dev,
 	}
 	ret = fman_if_get_fc_threshold(dev->process_private);
 	if (ret) {
-		fc_conf->mode = RTE_ETH_FC_TX_PAUSE;
+		fc_conf->mode = RTE_FC_TX_PAUSE;
 		fc_conf->pause_time =
 			fman_if_get_fc_quanta(dev->process_private);
 	} else {
-		fc_conf->mode = RTE_ETH_FC_NONE;
+		fc_conf->mode = RTE_FC_NONE;
 	}
 
 	return 0;
@@ -1622,19 +1401,8 @@ dpaa_dev_add_mac_addr(struct rte_eth_dev *dev,
 			     __rte_unused uint32_t pool)
 {
 	int ret;
-	struct fman_if *fif = dev->process_private;
 
 	PMD_INIT_FUNC_TRACE();
-
-	if (fif->mac_type == fman_offline_internal) {
-		DPAA_PMD_DEBUG("Add MAC Address not supported on O/H port");
-		return 0;
-	}
-
-	if (fif->mac_type == fman_onic) {
-		DPAA_PMD_INFO("Add MAC Address not supported on ONIC port");
-		return 0;
-	}
 
 	ret = fman_if_add_mac_addr(dev->process_private,
 				   addr->addr_bytes, index);
@@ -1648,19 +1416,7 @@ static void
 dpaa_dev_remove_mac_addr(struct rte_eth_dev *dev,
 			  uint32_t index)
 {
-	struct fman_if *fif = dev->process_private;
-
 	PMD_INIT_FUNC_TRACE();
-
-	if (fif->mac_type == fman_offline_internal) {
-		DPAA_PMD_DEBUG("Remove MAC Address not supported on O/H port");
-		return;
-	}
-
-	if (fif->mac_type == fman_onic) {
-		DPAA_PMD_INFO("Remove MAC Address not supported on ONIC port");
-		return;
-	}
 
 	fman_if_clear_mac_addr(dev->process_private, index);
 }
@@ -1670,19 +1426,8 @@ dpaa_dev_set_mac_addr(struct rte_eth_dev *dev,
 		       struct rte_ether_addr *addr)
 {
 	int ret;
-	struct fman_if *fif = dev->process_private;
 
 	PMD_INIT_FUNC_TRACE();
-
-	if (fif->mac_type == fman_offline_internal) {
-		DPAA_PMD_DEBUG("Set MAC Address not supported on O/H port");
-		return 0;
-	}
-
-	if (fif->mac_type == fman_onic) {
-		DPAA_PMD_INFO("Set MAC Address not supported on ONIC port");
-		return 0;
-	}
 
 	ret = fman_if_add_mac_addr(dev->process_private, addr->addr_bytes, 0);
 	if (ret)
@@ -1697,19 +1442,17 @@ dpaa_dev_rss_hash_update(struct rte_eth_dev *dev,
 {
 	struct rte_eth_dev_data *data = dev->data;
 	struct rte_eth_conf *eth_conf = &data->dev_conf;
-	int ret;
 
 	PMD_INIT_FUNC_TRACE();
 
 	if (!(default_q || fmc_q)) {
-		ret = dpaa_fm_config(dev, rss_conf->rss_hf);
-		if (ret) {
-			DPAA_PMD_ERR("FM port configuration: Failed(%d)", ret);
-			return ret;
+		if (dpaa_fm_config(dev, rss_conf->rss_hf)) {
+			DPAA_PMD_ERR("FM port configuration: Failed\n");
+			return -1;
 		}
 		eth_conf->rx_adv_conf.rss_conf.rss_hf = rss_conf->rss_hf;
 	} else {
-		DPAA_PMD_ERR("Function not supported");
+		DPAA_PMD_ERR("Function not supported\n");
 		return -ENOTSUP;
 	}
 	return 0;
@@ -1755,7 +1498,7 @@ static int dpaa_dev_queue_intr_disable(struct rte_eth_dev *dev,
 
 	temp1 = read(rxq->q_fd, &temp, sizeof(temp));
 	if (temp1 != sizeof(temp))
-		DPAA_PMD_DEBUG("read did not return anything");
+		DPAA_PMD_ERR("irq read error");
 
 	qman_fq_portal_thread_irq(rxq->qp);
 
@@ -1768,19 +1511,12 @@ dpaa_rxq_info_get(struct rte_eth_dev *dev, uint16_t queue_id,
 {
 	struct dpaa_if *dpaa_intf = dev->data->dev_private;
 	struct qman_fq *rxq;
-	int ret;
 
 	rxq = dev->data->rx_queues[queue_id];
 
 	qinfo->mp = dpaa_intf->bp_info->mp;
 	qinfo->scattered_rx = dev->data->scattered_rx;
 	qinfo->nb_desc = rxq->nb_desc;
-
-	/* Report the HW Rx buffer length to user */
-	ret = fman_if_get_maxfrm(dev->process_private);
-	if (ret > 0)
-		qinfo->rx_buf_size = ret;
-
 	qinfo->conf.rx_free_thresh = 1;
 	qinfo->conf.rx_drop_en = 1;
 	qinfo->conf.rx_deferred_start = 0;
@@ -1816,6 +1552,8 @@ static struct eth_dev_ops dpaa_devops = {
 
 	.rx_queue_setup		  = dpaa_eth_rx_queue_setup,
 	.tx_queue_setup		  = dpaa_eth_tx_queue_setup,
+	.rx_queue_release	  = dpaa_eth_rx_queue_release,
+	.tx_queue_release	  = dpaa_eth_tx_queue_release,
 	.rx_burst_mode_get	  = dpaa_dev_rx_burst_mode_get,
 	.tx_burst_mode_get	  = dpaa_dev_tx_burst_mode_get,
 	.rxq_info_get		  = dpaa_rxq_info_get,
@@ -1849,13 +1587,6 @@ static struct eth_dev_ops dpaa_devops = {
 	.rx_queue_intr_disable	  = dpaa_dev_queue_intr_disable,
 	.rss_hash_update	  = dpaa_dev_rss_hash_update,
 	.rss_hash_conf_get        = dpaa_dev_rss_hash_conf_get,
-	.timesync_enable	  = dpaa_timesync_enable,
-	.timesync_disable	  = dpaa_timesync_disable,
-	.timesync_read_time	  = dpaa_timesync_read_time,
-	.timesync_write_time	  = dpaa_timesync_write_time,
-	.timesync_adjust_time	  = dpaa_timesync_adjust_time,
-	.timesync_read_rx_timestamp = dpaa_timesync_read_rx_timestamp,
-	.timesync_read_tx_timestamp = dpaa_timesync_read_tx_timestamp,
 };
 
 static bool
@@ -1913,10 +1644,10 @@ static int dpaa_fc_set_default(struct dpaa_if *dpaa_intf,
 	fc_conf = dpaa_intf->fc_conf;
 	ret = fman_if_get_fc_threshold(fman_intf);
 	if (ret) {
-		fc_conf->mode = RTE_ETH_FC_TX_PAUSE;
+		fc_conf->mode = RTE_FC_TX_PAUSE;
 		fc_conf->pause_time = fman_if_get_fc_quanta(fman_intf);
 	} else {
-		fc_conf->mode = RTE_ETH_FC_NONE;
+		fc_conf->mode = RTE_FC_NONE;
 	}
 
 	return 0;
@@ -1982,17 +1713,6 @@ without_cgr:
 	return ret;
 }
 
-uint8_t fm_default_vsp_id(struct fman_if *fif)
-{
-	/* Avoid being same as base profile which could be used
-	 * for kernel interface of shared mac.
-	 */
-	if (fif->base_profile_id)
-		return 0;
-	else
-		return DPAA_DEFAULT_RXQ_VSP_ID;
-}
-
 /* Initialise a Tx FQ */
 static int dpaa_tx_queue_init(struct qman_fq *fq,
 			      struct fman_if *fman_intf,
@@ -2022,27 +1742,9 @@ static int dpaa_tx_queue_init(struct qman_fq *fq,
 	opts.fqd.dest.wq = DPAA_IF_TX_PRIORITY;
 	opts.fqd.fq_ctrl = QM_FQCTRL_PREFERINCACHE;
 	opts.fqd.context_b = 0;
-	if (dpaa_ieee_1588) {
-		opts.fqd.context_a.lo = 0;
-		opts.fqd.context_a.hi = fman_dealloc_bufs_mask_hi;
-	} else {
-		/* no tx-confirmation */
-		opts.fqd.context_a.lo = fman_dealloc_bufs_mask_lo;
-		opts.fqd.context_a.hi = DPAA_FQD_CTX_A_OVERRIDE_FQ |
-					fman_dealloc_bufs_mask_hi;
-	}
-
-	if (fman_ip_rev >= FMAN_V3)
-		/* Set B0V bit in contextA to set ASPID to 0 */
-		opts.fqd.context_a.hi |= DPAA_FQD_CTX_A_B0_FIELD_VALID;
-
-	if (fman_intf->mac_type == fman_offline_internal ||
-	    fman_intf->mac_type == fman_onic) {
-		opts.fqd.context_a.lo |= DPAA_FQD_CTX_A2_VSPE_BIT;
-		opts.fqd.context_b = fm_default_vsp_id(fman_intf) <<
-				     DPAA_FQD_CTX_B_SHIFT_BITS;
-	}
-
+	/* no tx-confirmation */
+	opts.fqd.context_a.hi = 0x80000000 | fman_dealloc_bufs_mask_hi;
+	opts.fqd.context_a.lo = 0 | fman_dealloc_bufs_mask_lo;
 	DPAA_PMD_DEBUG("init tx fq %p, fqid 0x%x", fq, fq->fqid);
 
 	if (cgr_tx) {
@@ -2061,7 +1763,7 @@ static int dpaa_tx_queue_init(struct qman_fq *fq,
 		opts.we_mask |= QM_INITFQ_WE_CGID;
 		opts.fqd.cgid = cgr_tx->cgrid;
 		opts.fqd.fq_ctrl |= QM_FQCTRL_CGE;
-		DPAA_PMD_DEBUG("Tx FQ tail drop enabled, threshold = %d",
+		DPAA_PMD_DEBUG("Tx FQ tail drop enabled, threshold = %d\n",
 				td_tx_threshold);
 	}
 without_cgr:
@@ -2071,32 +1773,9 @@ without_cgr:
 	return ret;
 }
 
-static int
-dpaa_tx_conf_queue_init(struct qman_fq *fq)
-{
-	struct qm_mcc_initfq opts = {0};
-	int ret;
-
-	PMD_INIT_FUNC_TRACE();
-
-	ret = qman_create_fq(0, QMAN_FQ_FLAG_DYNAMIC_FQID, fq);
-	if (ret) {
-		DPAA_PMD_ERR("create Tx_conf failed with ret: %d", ret);
-		return ret;
-	}
-
-	opts.we_mask = QM_INITFQ_WE_DESTWQ | QM_INITFQ_WE_FQCTRL;
-	opts.fqd.dest.wq = DPAA_IF_DEBUG_PRIORITY;
-	ret = qman_init_fq(fq, 0, &opts);
-	if (ret)
-		DPAA_PMD_ERR("init Tx_conf fqid %d failed with ret: %d",
-			fq->fqid, ret);
-	return ret;
-}
-
-#if defined(RTE_LIBRTE_DPAA_DEBUG_DRIVER)
-/* Initialise a DEBUG FQ ([rt]x_error, rx_default) */
-static int dpaa_def_queue_init(struct qman_fq *fq, uint32_t fqid)
+#ifdef RTE_LIBRTE_DPAA_DEBUG_DRIVER
+/* Initialise a DEBUG FQ ([rt]x_error, rx_default). */
+static int dpaa_debug_queue_init(struct qman_fq *fq, uint32_t fqid)
 {
 	struct qm_mcc_initfq opts = {0};
 	int ret;
@@ -2105,15 +1784,15 @@ static int dpaa_def_queue_init(struct qman_fq *fq, uint32_t fqid)
 
 	ret = qman_reserve_fqid(fqid);
 	if (ret) {
-		DPAA_PMD_ERR("Reserve fqid %d failed with ret: %d",
+		DPAA_PMD_ERR("Reserve debug fqid %d failed with ret: %d",
 			fqid, ret);
 		return -EINVAL;
 	}
 	/* "map" this Rx FQ to one of the interfaces Tx FQID */
-	DPAA_PMD_DEBUG("Creating fq %p, fqid %d", fq, fqid);
+	DPAA_PMD_DEBUG("Creating debug fq %p, fqid %d", fq, fqid);
 	ret = qman_create_fq(fqid, QMAN_FQ_FLAG_NO_ENQUEUE, fq);
 	if (ret) {
-		DPAA_PMD_ERR("create fqid %d failed with ret: %d",
+		DPAA_PMD_ERR("create debug fqid %d failed with ret: %d",
 			fqid, ret);
 		return ret;
 	}
@@ -2121,7 +1800,7 @@ static int dpaa_def_queue_init(struct qman_fq *fq, uint32_t fqid)
 	opts.fqd.dest.wq = DPAA_IF_DEBUG_PRIORITY;
 	ret = qman_init_fq(fq, 0, &opts);
 	if (ret)
-		DPAA_PMD_ERR("init fqid %d failed with ret: %d",
+		DPAA_PMD_ERR("init debug fqid %d failed with ret: %d",
 			    fqid, ret);
 	return ret;
 }
@@ -2160,78 +1839,6 @@ dpaa_dev_init_secondary(struct rte_eth_dev *eth_dev)
 	return 0;
 }
 
-#ifdef RTE_LIBRTE_DPAA_DEBUG_DRIVER
-static int
-dpaa_error_queue_init(struct dpaa_if *dpaa_intf,
-	struct fman_if *fman_intf)
-{
-	int i, ret;
-	struct qman_fq *err_queues = dpaa_intf->debug_queues;
-	uint32_t err_fqid = 0;
-
-	if (fman_intf->is_shared_mac) {
-		DPAA_PMD_DEBUG("Shared MAC's err queues are handled in kernel");
-		return 0;
-	}
-
-	for (i = 0; i < DPAA_DEBUG_FQ_MAX_NUM; i++) {
-		if (i == DPAA_DEBUG_FQ_RX_ERROR)
-			err_fqid = fman_intf->fqid_rx_err;
-		else if (i == DPAA_DEBUG_FQ_TX_ERROR)
-			err_fqid = fman_intf->fqid_tx_err;
-		else
-			continue;
-		ret = dpaa_def_queue_init(&err_queues[i], err_fqid);
-		if (ret) {
-			DPAA_PMD_ERR("DPAA %s ERROR queue init failed!",
-				i == DPAA_DEBUG_FQ_RX_ERROR ?
-				"RX" : "TX");
-			return ret;
-		}
-		err_queues[i].dpaa_intf = dpaa_intf;
-	}
-
-	return 0;
-}
-#endif
-
-static int
-check_devargs_handler(__rte_unused const char *key, const char *value,
-		      __rte_unused void *opaque)
-{
-	if (strcmp(value, "1"))
-		return -1;
-
-	return 0;
-}
-
-static int
-dpaa_get_devargs(struct rte_devargs *devargs, const char *key)
-{
-	struct rte_kvargs *kvlist;
-
-	if (!devargs)
-		return 0;
-
-	kvlist = rte_kvargs_parse(devargs->args, NULL);
-	if (!kvlist)
-		return 0;
-
-	if (!rte_kvargs_count(kvlist, key)) {
-		rte_kvargs_free(kvlist);
-		return 0;
-	}
-
-	if (rte_kvargs_process(kvlist, key,
-			       check_devargs_handler, NULL) < 0) {
-		rte_kvargs_free(kvlist);
-		return 0;
-	}
-	rte_kvargs_free(kvlist);
-
-	return 1;
-}
-
 /* Initialise a network interface */
 static int
 dpaa_dev_init(struct rte_eth_dev *eth_dev)
@@ -2249,10 +1856,6 @@ dpaa_dev_init(struct rte_eth_dev *eth_dev)
 	uint32_t dev_rx_fqids[DPAA_MAX_NUM_PCD_QUEUES];
 	int8_t dev_vspids[DPAA_MAX_NUM_PCD_QUEUES];
 	int8_t vsp_id = -1;
-	struct rte_device *dev = eth_dev->device;
-#ifdef RTE_LIBRTE_DPAA_DEBUG_DRIVER
-	char *penv;
-#endif
 
 	PMD_INIT_FUNC_TRACE();
 
@@ -2264,13 +1867,10 @@ dpaa_dev_init(struct rte_eth_dev *eth_dev)
 
 	dpaa_intf->name = dpaa_device->name;
 
-	/* save fman_if & cfg in the interface structure */
+	/* save fman_if & cfg in the interface struture */
 	eth_dev->process_private = fman_intf;
 	dpaa_intf->ifid = dev_id;
 	dpaa_intf->cfg = cfg;
-
-	if (dpaa_get_devargs(dev->devargs, DRIVER_IEEE1588))
-		dpaa_ieee_1588 = 1;
 
 	memset((char *)dev_rx_fqids, 0,
 		sizeof(uint32_t) * DPAA_MAX_NUM_PCD_QUEUES);
@@ -2290,11 +1890,6 @@ dpaa_dev_init(struct rte_eth_dev *eth_dev)
 			goto free_rx;
 		}
 		if (!num_rx_fqs) {
-			if (fman_intf->mac_type == fman_offline_internal ||
-			    fman_intf->mac_type == fman_onic) {
-				ret = -ENODEV;
-				goto free_rx;
-			}
 			DPAA_PMD_WARN("%s is not configured by FMC.",
 				dpaa_intf->name);
 		}
@@ -2306,8 +1901,8 @@ dpaa_dev_init(struct rte_eth_dev *eth_dev)
 	/* Each device can not have more than DPAA_MAX_NUM_PCD_QUEUES RX
 	 * queues.
 	 */
-	if (num_rx_fqs > DPAA_MAX_NUM_PCD_QUEUES) {
-		DPAA_PMD_ERR("Invalid number of RX queues(%d)", num_rx_fqs);
+	if (num_rx_fqs < 0 || num_rx_fqs > DPAA_MAX_NUM_PCD_QUEUES) {
+		DPAA_PMD_ERR("Invalid number of RX queues\n");
 		return -EINVAL;
 	}
 
@@ -2315,7 +1910,7 @@ dpaa_dev_init(struct rte_eth_dev *eth_dev)
 		dpaa_intf->rx_queues = rte_zmalloc(NULL,
 			sizeof(struct qman_fq) * num_rx_fqs, MAX_CACHELINE);
 		if (!dpaa_intf->rx_queues) {
-			DPAA_PMD_ERR("Failed to alloc mem for RX queues");
+			DPAA_PMD_ERR("Failed to alloc mem for RX queues\n");
 			return -ENOMEM;
 		}
 	} else {
@@ -2337,18 +1932,12 @@ dpaa_dev_init(struct rte_eth_dev *eth_dev)
 			td_tx_threshold = CGR_RX_PERFQ_THRESH;
 	}
 
-#ifdef RTE_LIBRTE_DPAA_DEBUG_DRIVER
-	penv = getenv("DPAA_DISPLAY_FRAME_AND_PARSER_RESULT");
-	if (penv)
-		dpaa_force_display_frame_set(atoi(penv));
-#endif
-
 	/* If congestion control is enabled globally*/
 	if (num_rx_fqs > 0 && td_threshold) {
 		dpaa_intf->cgr_rx = rte_zmalloc(NULL,
 			sizeof(struct qman_cgr) * num_rx_fqs, MAX_CACHELINE);
 		if (!dpaa_intf->cgr_rx) {
-			DPAA_PMD_ERR("Failed to alloc mem for cgr_rx");
+			DPAA_PMD_ERR("Failed to alloc mem for cgr_rx\n");
 			ret = -ENOMEM;
 			goto free_rx;
 		}
@@ -2367,7 +1956,7 @@ dpaa_dev_init(struct rte_eth_dev *eth_dev)
 		ret = qman_alloc_fqid_range(dev_rx_fqids, num_rx_fqs,
 					    num_rx_fqs, 0);
 		if (ret < 0) {
-			DPAA_PMD_ERR("Failed to alloc rx fqid's");
+			DPAA_PMD_ERR("Failed to alloc rx fqid's\n");
 			goto free_rx;
 		}
 	}
@@ -2397,15 +1986,7 @@ dpaa_dev_init(struct rte_eth_dev *eth_dev)
 	dpaa_intf->tx_queues = rte_zmalloc(NULL, sizeof(struct qman_fq) *
 		MAX_DPAA_CORES, MAX_CACHELINE);
 	if (!dpaa_intf->tx_queues) {
-		DPAA_PMD_ERR("Failed to alloc mem for TX queues");
-		ret = -ENOMEM;
-		goto free_rx;
-	}
-
-	dpaa_intf->tx_conf_queues = rte_zmalloc(NULL, sizeof(struct qman_fq) *
-		MAX_DPAA_CORES, MAX_CACHELINE);
-	if (!dpaa_intf->tx_conf_queues) {
-		DPAA_PMD_ERR("Failed to alloc mem for TX conf queues");
+		DPAA_PMD_ERR("Failed to alloc mem for TX queues\n");
 		ret = -ENOMEM;
 		goto free_rx;
 	}
@@ -2416,7 +1997,7 @@ dpaa_dev_init(struct rte_eth_dev *eth_dev)
 			sizeof(struct qman_cgr) * MAX_DPAA_CORES,
 			MAX_CACHELINE);
 		if (!dpaa_intf->cgr_tx) {
-			DPAA_PMD_ERR("Failed to alloc mem for cgr_tx");
+			DPAA_PMD_ERR("Failed to alloc mem for cgr_tx\n");
 			ret = -ENOMEM;
 			goto free_rx;
 		}
@@ -2443,28 +2024,30 @@ dpaa_dev_init(struct rte_eth_dev *eth_dev)
 		if (ret)
 			goto free_tx;
 		dpaa_intf->tx_queues[loop].dpaa_intf = dpaa_intf;
-
-		if (dpaa_ieee_1588) {
-			ret = dpaa_tx_conf_queue_init(&dpaa_intf->tx_conf_queues[loop]);
-			if (ret)
-				goto free_tx;
-
-			dpaa_intf->tx_conf_queues[loop].dpaa_intf = dpaa_intf;
-			dpaa_intf->tx_queues[loop].tx_conf_queue = &dpaa_intf->tx_conf_queues[loop];
-		}
 	}
 	dpaa_intf->nb_tx_queues = MAX_DPAA_CORES;
-#if defined(RTE_LIBRTE_DPAA_DEBUG_DRIVER)
-	ret = dpaa_error_queue_init(dpaa_intf, fman_intf);
-	if (ret)
+
+#ifdef RTE_LIBRTE_DPAA_DEBUG_DRIVER
+	ret = dpaa_debug_queue_init(&dpaa_intf->debug_queues
+			[DPAA_DEBUG_FQ_RX_ERROR], fman_intf->fqid_rx_err);
+	if (ret) {
+		DPAA_PMD_ERR("DPAA RX ERROR queue init failed!");
 		goto free_tx;
+	}
+	dpaa_intf->debug_queues[DPAA_DEBUG_FQ_RX_ERROR].dpaa_intf = dpaa_intf;
+	ret = dpaa_debug_queue_init(&dpaa_intf->debug_queues
+			[DPAA_DEBUG_FQ_TX_ERROR], fman_intf->fqid_tx_err);
+	if (ret) {
+		DPAA_PMD_ERR("DPAA TX ERROR queue init failed!");
+		goto free_tx;
+	}
+	dpaa_intf->debug_queues[DPAA_DEBUG_FQ_TX_ERROR].dpaa_intf = dpaa_intf;
 #endif
+
 	DPAA_PMD_DEBUG("All frame queues created");
 
 	/* Get the initial configuration for flow control */
-	if (fman_intf->mac_type != fman_offline_internal &&
-	    fman_intf->mac_type != fman_onic)
-		dpaa_fc_set_default(dpaa_intf, fman_intf);
+	dpaa_fc_set_default(dpaa_intf, fman_intf);
 
 	/* reset bpool list, initialize bpool dynamically */
 	list_for_each_entry_safe(bp, tmp_bp, &cfg->fman_if->bpool_list, node) {
@@ -2492,15 +2075,19 @@ dpaa_dev_init(struct rte_eth_dev *eth_dev)
 	/* copy the primary mac address */
 	rte_ether_addr_copy(&fman_intf->mac_addr, &eth_dev->data->mac_addrs[0]);
 
-	DPAA_PMD_INFO("net: dpaa: %s: " RTE_ETHER_ADDR_PRT_FMT,
-		      dpaa_device->name, RTE_ETHER_ADDR_BYTES(&fman_intf->mac_addr));
+	RTE_LOG(INFO, PMD, "net: dpaa: %s: %02x:%02x:%02x:%02x:%02x:%02x\n",
+		dpaa_device->name,
+		fman_intf->mac_addr.addr_bytes[0],
+		fman_intf->mac_addr.addr_bytes[1],
+		fman_intf->mac_addr.addr_bytes[2],
+		fman_intf->mac_addr.addr_bytes[3],
+		fman_intf->mac_addr.addr_bytes[4],
+		fman_intf->mac_addr.addr_bytes[5]);
 
-	if (!fman_intf->is_shared_mac &&
-	    fman_intf->mac_type != fman_offline_internal &&
-	    fman_intf->mac_type != fman_onic) {
+	if (!fman_intf->is_shared_mac) {
 		/* Configure error packet handling */
 		fman_if_receive_rx_errors(fman_intf,
-					  FM_FD_RX_STATUS_ERR_MASK);
+			FM_FD_RX_STATUS_ERR_MASK);
 		/* Disable RX mode */
 		fman_if_disable_rx(fman_intf);
 		/* Disable promiscuous mode */
@@ -2563,8 +2150,8 @@ rte_dpaa_probe(struct rte_dpaa_driver *dpaa_drv,
 		eth_dev->dev_ops = &dpaa_devops;
 
 		ret = dpaa_dev_init_secondary(eth_dev);
-		if (ret) {
-			DPAA_PMD_ERR("secondary dev init failed(%d)", ret);
+		if (ret != 0) {
+			RTE_LOG(ERR, PMD, "secondary dev init failed\n");
 			return ret;
 		}
 
@@ -2579,10 +2166,9 @@ rte_dpaa_probe(struct rte_dpaa_driver *dpaa_drv,
 		}
 
 		if (!(default_q || fmc_q)) {
-			ret = dpaa_fm_init();
-			if (ret) {
-				DPAA_PMD_ERR("FM init failed(%d)", ret);
-				return ret;
+			if (dpaa_fm_init()) {
+				DPAA_PMD_ERR("FM init failed\n");
+				return -1;
 			}
 		}
 
@@ -2590,7 +2176,7 @@ rte_dpaa_probe(struct rte_dpaa_driver *dpaa_drv,
 		if (dpaa_svr_family == SVR_LS1043A_FAMILY)
 			dpaa_push_mode_max_queue = 0;
 
-		/* if push mode queues to be enabled. Currently we are allowing
+		/* if push mode queues to be enabled. Currenly we are allowing
 		 * only one queue per thread.
 		 */
 		if (getenv("DPAA_PUSH_QUEUES_NUMBER")) {
@@ -2633,23 +2219,12 @@ rte_dpaa_probe(struct rte_dpaa_driver *dpaa_drv,
 	if (dpaa_drv->drv_flags & RTE_DPAA_DRV_INTR_LSC)
 		eth_dev->data->dev_flags |= RTE_ETH_DEV_INTR_LSC;
 
+	eth_dev->data->dev_flags |= RTE_ETH_DEV_AUTOFILL_QUEUE_XSTATS;
+
 	/* Invoke PMD device initialization function */
 	diag = dpaa_dev_init(eth_dev);
 	if (diag == 0) {
-		if (!dpaa_tx_sg_pool) {
-			dpaa_tx_sg_pool =
-				rte_pktmbuf_pool_create("dpaa_mbuf_tx_sg_pool",
-				DPAA_POOL_SIZE,
-				DPAA_POOL_CACHE_SIZE, 0,
-				DPAA_MAX_SGS * sizeof(struct qm_sg_entry),
-				rte_socket_id());
-			if (dpaa_tx_sg_pool == NULL) {
-				DPAA_PMD_ERR("SG pool creation failed");
-				return -ENOMEM;
-			}
-		}
 		rte_eth_dev_probing_finish(eth_dev);
-		dpaa_valid_dev++;
 		return 0;
 	}
 
@@ -2657,72 +2232,56 @@ rte_dpaa_probe(struct rte_dpaa_driver *dpaa_drv,
 	return diag;
 }
 
-/* Adding destructor for double check in case non-gracefully
- * exit.
- */
-RTE_FINI_PRIO(dpaa_finish, 103)
-{
-	struct dpaa_if *dpaa_intf;
-	int loop;
-	struct qman_fq *fq;
-	uint16_t portid;
-	struct rte_eth_dev *dev;
-
-	PMD_INIT_FUNC_TRACE();
-	/* For secondary, primary will do all the cleanup */
-	if (rte_eal_process_type() != RTE_PROC_PRIMARY)
-		return;
-
-	if (!is_global_init)
-		return;
-
-	if (!(default_q || fmc_q)) {
-			if (dpaa_fm_term())
-				DPAA_PMD_WARN("DPAA FM term failed");
-
-		DPAA_PMD_INFO("DPAA fman cleaned up");
-	}
-
-	RTE_ETH_FOREACH_DEV(portid) {
-		dev = &rte_eth_devices[portid];
-		if (strcmp(dev->device->driver->name,
-			rte_dpaa_pmd.driver.name))
-			continue;
-		dpaa_intf = dev->data->dev_private;
-		/* Freeing queue specific portals */
-		for (loop = 0; loop < dpaa_intf->nb_rx_queues; loop++) {
-			if (!dpaa_intf->rx_queues)
-				break;
-
-			fq = &dpaa_intf->rx_queues[loop];
-			if (fq->qp_initialized) {
-				rte_dpaa_portal_fq_close(fq);
-				fq->qp_initialized = 0;
-			}
-		}
-	}
-	is_global_init = 0;
-}
-
 static int
 rte_dpaa_remove(struct rte_dpaa_device *dpaa_dev)
 {
 	struct rte_eth_dev *eth_dev;
-	int ret = 0;
+	int ret;
 
 	PMD_INIT_FUNC_TRACE();
 
 	eth_dev = dpaa_dev->eth_dev;
-	ret = dpaa_eth_dev_close(eth_dev);
-	if (eth_dev->state !=  RTE_ETH_DEV_UNUSED) {
-		dpaa_eth_dev_close(eth_dev);
-		ret = rte_eth_dev_release_port(eth_dev);
-	}
-	dpaa_valid_dev--;
-	if (!dpaa_valid_dev)
-		rte_mempool_free(dpaa_tx_sg_pool);
+	dpaa_eth_dev_close(eth_dev);
+	ret = rte_eth_dev_release_port(eth_dev);
 
 	return ret;
+}
+
+static void __attribute__((destructor(102))) dpaa_finish(void)
+{
+	/* For secondary, primary will do all the cleanup */
+	if (rte_eal_process_type() != RTE_PROC_PRIMARY)
+		return;
+
+	if (!(default_q || fmc_q)) {
+		unsigned int i;
+
+		for (i = 0; i < RTE_MAX_ETHPORTS; i++) {
+			if (rte_eth_devices[i].dev_ops == &dpaa_devops) {
+				struct rte_eth_dev *dev = &rte_eth_devices[i];
+				struct dpaa_if *dpaa_intf =
+					dev->data->dev_private;
+				struct fman_if *fif =
+					dev->process_private;
+				if (dpaa_intf->port_handle)
+					if (dpaa_fm_deconfig(dpaa_intf, fif))
+						DPAA_PMD_WARN("DPAA FM "
+							"deconfig failed\n");
+				if (fif->num_profiles) {
+					if (dpaa_port_vsp_cleanup(dpaa_intf,
+								  fif))
+						DPAA_PMD_WARN("DPAA FM vsp cleanup failed\n");
+				}
+			}
+		}
+		if (is_global_init)
+			if (dpaa_fm_term())
+				DPAA_PMD_WARN("DPAA FM term failed\n");
+
+		is_global_init = 0;
+
+		DPAA_PMD_INFO("DPAA fman cleaned up");
+	}
 }
 
 static struct rte_dpaa_driver rte_dpaa_pmd = {
@@ -2733,6 +2292,4 @@ static struct rte_dpaa_driver rte_dpaa_pmd = {
 };
 
 RTE_PMD_REGISTER_DPAA(net_dpaa, rte_dpaa_pmd);
-RTE_PMD_REGISTER_PARAM_STRING(net_dpaa,
-		DRIVER_IEEE1588 "=<int>");
-RTE_LOG_REGISTER_DEFAULT(dpaa_logtype_pmd, NOTICE);
+RTE_LOG_REGISTER(dpaa_logtype_pmd, pmd.net.dpaa, NOTICE);

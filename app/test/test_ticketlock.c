@@ -9,6 +9,7 @@
 #include <sys/queue.h>
 #include <unistd.h>
 
+#include <rte_atomic.h>
 #include <rte_common.h>
 #include <rte_cycles.h>
 #include <rte_eal.h>
@@ -48,7 +49,7 @@ static rte_ticketlock_t tl_tab[RTE_MAX_LCORE];
 static rte_ticketlock_recursive_t tlr;
 static unsigned int count;
 
-static RTE_ATOMIC(uint32_t) synchro;
+static rte_atomic32_t synchro;
 
 static int
 test_ticketlock_per_core(__rte_unused void *arg)
@@ -95,8 +96,8 @@ test_ticketlock_recursive_per_core(__rte_unused void *arg)
 }
 
 static rte_ticketlock_t lk = RTE_TICKETLOCK_INITIALIZER;
-static alignas(RTE_CACHE_LINE_SIZE) uint64_t lcount;
-static alignas(RTE_CACHE_LINE_SIZE) uint64_t lcore_count[RTE_MAX_LCORE];
+static uint64_t lcount __rte_cache_aligned;
+static uint64_t lcore_count[RTE_MAX_LCORE] __rte_cache_aligned;
 static uint64_t time_cost[RTE_MAX_LCORE];
 
 #define MAX_LOOP 10000
@@ -111,8 +112,8 @@ load_loop_fn(void *func_param)
 
 	/* wait synchro for workers */
 	if (lcore != rte_get_main_lcore())
-		rte_wait_until_equal_32((uint32_t *)(uintptr_t)&synchro, 1,
-				rte_memory_order_relaxed);
+		while (rte_atomic32_read(&synchro) == 0)
+			;
 
 	begin = rte_rdtsc_precise();
 	while (lcore_count[lcore] < MAX_LOOP) {
@@ -154,11 +155,11 @@ test_ticketlock_perf(void)
 	printf("\nTest with lock on %u cores...\n", rte_lcore_count());
 
 	/* Clear synchro and start workers */
-	rte_atomic_store_explicit(&synchro, 0, rte_memory_order_relaxed);
+	rte_atomic32_set(&synchro, 0);
 	rte_eal_mp_remote_launch(load_loop_fn, &lock, SKIP_MAIN);
 
 	/* start synchro and launch test on main */
-	rte_atomic_store_explicit(&synchro, 1, rte_memory_order_relaxed);
+	rte_atomic32_set(&synchro, 1);
 	load_loop_fn(&lock);
 
 	rte_eal_mp_wait_lcore();
@@ -315,4 +316,4 @@ test_ticketlock(void)
 	return ret;
 }
 
-REGISTER_FAST_TEST(ticketlock_autotest, true, true, test_ticketlock);
+REGISTER_TEST_COMMAND(ticketlock_autotest, test_ticketlock);

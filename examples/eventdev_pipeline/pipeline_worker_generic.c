@@ -4,8 +4,6 @@
  * Copyright 2017 Cavium, Inc.
  */
 
-#include <stdlib.h>
-
 #include "pipeline_common.h"
 
 static __rte_always_inline int
@@ -18,7 +16,6 @@ worker_generic(void *arg)
 	uint8_t port_id = data->port_id;
 	size_t sent = 0, received = 0;
 	unsigned int lcore_id = rte_lcore_id();
-	uint16_t nb_rx = 0, nb_tx = 0;
 
 	while (!fdata->done) {
 
@@ -30,7 +27,8 @@ worker_generic(void *arg)
 			continue;
 		}
 
-		nb_rx = rte_event_dequeue_burst(dev_id, port_id, &ev, 1, 0);
+		const uint16_t nb_rx = rte_event_dequeue_burst(dev_id, port_id,
+				&ev, 1, 0);
 
 		if (nb_rx == 0) {
 			rte_pause();
@@ -38,12 +36,10 @@ worker_generic(void *arg)
 		}
 		received++;
 
-		/* The first worker stage does classification and sets txq. */
-		if (ev.queue_id == cdata.qid[0]) {
+		/* The first worker stage does classification */
+		if (ev.queue_id == cdata.qid[0])
 			ev.flow_id = ev.mbuf->hash.rss
 						% cdata.num_fids;
-			rte_event_eth_tx_adapter_txq_set(ev.mbuf, 0);
-		}
 
 		ev.queue_id = cdata.next_qid[ev.queue_id];
 		ev.op = RTE_EVENT_OP_FORWARD;
@@ -51,14 +47,11 @@ worker_generic(void *arg)
 
 		work();
 
-		do {
-			nb_tx = rte_event_enqueue_burst(dev_id, port_id, &ev,
-							1);
-		} while (!nb_tx && !fdata->done);
+		while (rte_event_enqueue_burst(dev_id, port_id, &ev, 1) != 1)
+			rte_pause();
 		sent++;
 	}
 
-	worker_cleanup(dev_id, port_id, &ev, nb_tx, nb_rx);
 	if (!cdata.quiet)
 		printf("  worker %u thread done. RX=%zu TX=%zu\n",
 				rte_lcore_id(), received, sent);
@@ -76,9 +69,10 @@ worker_generic_burst(void *arg)
 	uint8_t port_id = data->port_id;
 	size_t sent = 0, received = 0;
 	unsigned int lcore_id = rte_lcore_id();
-	uint16_t i, nb_rx = 0, nb_tx = 0;
 
 	while (!fdata->done) {
+		uint16_t i;
+
 		if (fdata->cap.scheduler)
 			fdata->cap.scheduler(lcore_id);
 
@@ -87,8 +81,8 @@ worker_generic_burst(void *arg)
 			continue;
 		}
 
-		nb_rx = rte_event_dequeue_burst(dev_id, port_id, events,
-						RTE_DIM(events), 0);
+		const uint16_t nb_rx = rte_event_dequeue_burst(dev_id, port_id,
+				events, RTE_DIM(events), 0);
 
 		if (nb_rx == 0) {
 			rte_pause();
@@ -98,12 +92,10 @@ worker_generic_burst(void *arg)
 
 		for (i = 0; i < nb_rx; i++) {
 
-			/* The first worker stage does classification and sets txq. */
-			if (events[i].queue_id == cdata.qid[0]) {
+			/* The first worker stage does classification */
+			if (events[i].queue_id == cdata.qid[0])
 				events[i].flow_id = events[i].mbuf->hash.rss
 							% cdata.num_fids;
-				rte_event_eth_tx_adapter_txq_set(events[i].mbuf, 0);
-			}
 
 			events[i].queue_id = cdata.next_qid[events[i].queue_id];
 			events[i].op = RTE_EVENT_OP_FORWARD;
@@ -111,15 +103,14 @@ worker_generic_burst(void *arg)
 
 			work();
 		}
-		nb_tx = rte_event_enqueue_burst(dev_id, port_id, events, nb_rx);
+		uint16_t nb_tx = rte_event_enqueue_burst(dev_id, port_id,
+				events, nb_rx);
 		while (nb_tx < nb_rx && !fdata->done)
 			nb_tx += rte_event_enqueue_burst(dev_id, port_id,
 							events + nb_tx,
 							nb_rx - nb_tx);
 		sent += nb_tx;
 	}
-
-	worker_cleanup(dev_id, port_id, events, nb_tx, nb_rx);
 
 	if (!cdata.quiet)
 		printf("  worker %u thread done. RX=%zu TX=%zu\n",
@@ -148,7 +139,6 @@ setup_eventdev_generic(struct worker_data *worker_data)
 			.dequeue_depth = cdata.worker_cq_depth,
 			.enqueue_depth = 64,
 			.new_event_threshold = 4096,
-			.event_port_cfg = RTE_EVENT_PORT_CFG_HINT_WORKER,
 	};
 	struct rte_event_queue_conf wkr_q_conf = {
 			.schedule_type = cdata.queue_type,
@@ -191,12 +181,6 @@ setup_eventdev_generic(struct worker_data *worker_data)
 			config.nb_event_port_enqueue_depth)
 		config.nb_event_port_enqueue_depth =
 				dev_info.max_event_port_enqueue_depth;
-
-	if (dev_info.event_dev_cap & RTE_EVENT_DEV_CAP_EVENT_PRESCHEDULE)
-		config.preschedule_type = RTE_EVENT_PRESCHEDULE;
-
-	if (dev_info.event_dev_cap & RTE_EVENT_DEV_CAP_EVENT_PRESCHEDULE_ADAPTIVE)
-		config.preschedule_type = RTE_EVENT_PRESCHEDULE_ADAPTIVE;
 
 	ret = rte_event_dev_configure(dev_id, &config);
 	if (ret < 0) {
@@ -299,13 +283,14 @@ port_init(uint8_t port, struct rte_mempool *mbuf_pool)
 	struct rte_eth_rxconf rx_conf;
 	static const struct rte_eth_conf port_conf_default = {
 		.rxmode = {
-			.mq_mode = RTE_ETH_MQ_RX_RSS,
+			.mq_mode = ETH_MQ_RX_RSS,
+			.max_rx_pkt_len = RTE_ETHER_MAX_LEN,
 		},
 		.rx_adv_conf = {
 			.rss_conf = {
-				.rss_hf = RTE_ETH_RSS_IP |
-					  RTE_ETH_RSS_TCP |
-					  RTE_ETH_RSS_UDP,
+				.rss_hf = ETH_RSS_IP |
+					  ETH_RSS_TCP |
+					  ETH_RSS_UDP,
 			}
 		}
 	};
@@ -327,12 +312,12 @@ port_init(uint8_t port, struct rte_mempool *mbuf_pool)
 		return retval;
 	}
 
-	if (dev_info.tx_offload_capa & RTE_ETH_TX_OFFLOAD_MBUF_FAST_FREE)
+	if (dev_info.tx_offload_capa & DEV_TX_OFFLOAD_MBUF_FAST_FREE)
 		port_conf.txmode.offloads |=
-			RTE_ETH_TX_OFFLOAD_MBUF_FAST_FREE;
+			DEV_TX_OFFLOAD_MBUF_FAST_FREE;
 
-	if (dev_info.rx_offload_capa & RTE_ETH_RX_OFFLOAD_RSS_HASH)
-		port_conf.rxmode.offloads |= RTE_ETH_RX_OFFLOAD_RSS_HASH;
+	if (dev_info.rx_offload_capa & DEV_RX_OFFLOAD_RSS_HASH)
+		port_conf.rxmode.offloads |= DEV_RX_OFFLOAD_RSS_HASH;
 
 	rx_conf = dev_info.default_rxconf;
 	rx_conf.offloads = port_conf.rxmode.offloads;
@@ -383,7 +368,10 @@ port_init(uint8_t port, struct rte_mempool *mbuf_pool)
 
 	printf("Port %u MAC: %02" PRIx8 " %02" PRIx8 " %02" PRIx8
 			" %02" PRIx8 " %02" PRIx8 " %02" PRIx8 "\n",
-			(unsigned int)port, RTE_ETHER_ADDR_BYTES(&addr));
+			(unsigned int)port,
+			addr.addr_bytes[0], addr.addr_bytes[1],
+			addr.addr_bytes[2], addr.addr_bytes[3],
+			addr.addr_bytes[4], addr.addr_bytes[5]);
 
 	/* Enable RX in promiscuous mode for the Ethernet device. */
 	retval = rte_eth_promiscuous_enable(port);
@@ -431,7 +419,6 @@ init_adapters(uint16_t nb_ports)
 		.dequeue_depth = cdata.worker_cq_depth,
 		.enqueue_depth = 64,
 		.new_event_threshold = 4096,
-		.event_port_cfg = RTE_EVENT_PORT_CFG_HINT_PRODUCER,
 	};
 
 	if (adptr_p_conf.new_event_threshold > dev_info.max_num_events)

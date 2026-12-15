@@ -4,8 +4,8 @@
  * All rights reserved.
  */
 
-#include "nfb.h"
 #include "nfb_tx.h"
+#include "nfb.h"
 
 int
 nfb_eth_tx_queue_start(struct rte_eth_dev *dev, uint16_t txq_id)
@@ -14,7 +14,7 @@ nfb_eth_tx_queue_start(struct rte_eth_dev *dev, uint16_t txq_id)
 	int ret;
 
 	if (txq->queue == NULL) {
-		NFB_LOG(ERR, "RX NDP queue is NULL");
+		RTE_LOG(ERR, PMD, "RX NDP queue is NULL!\n");
 		return -EINVAL;
 	}
 
@@ -35,7 +35,7 @@ nfb_eth_tx_queue_stop(struct rte_eth_dev *dev, uint16_t txq_id)
 	int ret;
 
 	if (txq->queue == NULL) {
-		NFB_LOG(ERR, "TX NDP queue is NULL");
+		RTE_LOG(ERR, PMD, "TX NDP queue is NULL!\n");
 		return -EINVAL;
 	}
 
@@ -53,7 +53,7 @@ nfb_eth_tx_queue_setup(struct rte_eth_dev *dev,
 	unsigned int socket_id,
 	const struct rte_eth_txconf *tx_conf __rte_unused)
 {
-	struct pmd_internals *internals = dev->process_private;
+	struct pmd_internals *internals = dev->data->dev_private;
 	int ret;
 	struct ndp_tx_queue *txq;
 
@@ -62,8 +62,8 @@ nfb_eth_tx_queue_setup(struct rte_eth_dev *dev,
 		RTE_CACHE_LINE_SIZE, socket_id);
 
 	if (txq == NULL) {
-		NFB_LOG(ERR, "rte_zmalloc_socket() failed for tx queue id %" PRIu16,
-			tx_queue_id);
+		RTE_LOG(ERR, PMD, "rte_zmalloc_socket() failed for tx queue id "
+			"%" PRIu16 "!\n", tx_queue_id);
 		return -ENOMEM;
 	}
 
@@ -102,13 +102,12 @@ nfb_eth_tx_queue_init(struct nfb_device *nfb,
 }
 
 void
-nfb_eth_tx_queue_release(struct rte_eth_dev *dev, uint16_t qid)
+nfb_eth_tx_queue_release(void *q)
 {
-	struct ndp_tx_queue *txq = dev->data->tx_queues[qid];
-
+	struct ndp_tx_queue *txq = (struct ndp_tx_queue *)q;
 	if (txq->queue != NULL) {
 		ndp_close_tx_queue(txq->queue);
-		txq->queue = NULL;
 		rte_free(txq);
+		txq->queue = NULL;
 	}
 }

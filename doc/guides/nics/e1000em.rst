@@ -8,9 +8,9 @@ The DPDK EM poll mode driver supports the following emulated devices:
 
 *   qemu-kvm emulated Intel® 82540EM Gigabit Ethernet Controller (qemu e1000 device)
 
-*   VMware emulated Intel® 82545EM Gigabit Ethernet Controller
+*   VMware* emulated Intel® 82545EM Gigabit Ethernet Controller
 
-*   VMware emulated Intel® 82574L Gigabit Ethernet Controller.
+*   VMware emulated Intel® 8274L Gigabit Ethernet Controller.
 
 Validated Hypervisors
 ---------------------
@@ -146,15 +146,10 @@ The following are known limitations:
     Therefore, rte_mbuf should be big enough to hold the whole packet.
     For example, to allow testpmd to receive jumbo frames, use the following:
 
-    dpdk-testpmd [options] -- --mbuf-size=<your-max-packet-size>
+    testpmd [options] -- --mbuf-size=<your-max-packet-size>
 
 #.  Qemu e1000 does not validate the checksum of incoming packets.
 
 #.  Qemu e1000 only supports one interrupt source, so link and Rx interrupt should be exclusive.
 
 #.  Qemu e1000 does not support interrupt auto-clear, application should disable interrupt immediately when woken up.
-
-Secondary Process Support
--------------------------
-
-Control plane operations are currently not supported in secondary processes.

@@ -5,16 +5,18 @@
 #include <stdint.h>
 #include <string.h>
 #include <stdio.h>
-#include <stdlib.h>
 #include <errno.h>
 #include <unistd.h>
 
-#include <ethdev_driver.h>
+#include <rte_ethdev_driver.h>
+#include <rte_ethdev_pci.h>
 #include <rte_memcpy.h>
 #include <rte_string_fns.h>
 #include <rte_memzone.h>
 #include <rte_malloc.h>
 #include <rte_branch_prediction.h>
+#include <rte_pci.h>
+#include <rte_bus_pci.h>
 #include <rte_ether.h>
 #include <rte_ip.h>
 #include <rte_arp.h>
@@ -22,30 +24,31 @@
 #include <rte_errno.h>
 #include <rte_cpuflags.h>
 #include <rte_vect.h>
+
 #include <rte_memory.h>
-#include <rte_eal_paging.h>
 #include <rte_eal.h>
-#include <dev_driver.h>
+#include <rte_dev.h>
 #include <rte_cycles.h>
 #include <rte_kvargs.h>
 
 #include "virtio_ethdev.h"
-#include "virtio.h"
+#include "virtio_pci.h"
 #include "virtio_logs.h"
 #include "virtqueue.h"
-#include "virtio_cvq.h"
 #include "virtio_rxtx.h"
-#include "virtio_rxtx_simple.h"
 #include "virtio_user/virtio_user_dev.h"
 
+static int eth_virtio_dev_uninit(struct rte_eth_dev *eth_dev);
 static int  virtio_dev_configure(struct rte_eth_dev *dev);
 static int  virtio_dev_start(struct rte_eth_dev *dev);
+static int  virtio_dev_stop(struct rte_eth_dev *dev);
 static int virtio_dev_promiscuous_enable(struct rte_eth_dev *dev);
 static int virtio_dev_promiscuous_disable(struct rte_eth_dev *dev);
 static int virtio_dev_allmulticast_enable(struct rte_eth_dev *dev);
 static int virtio_dev_allmulticast_disable(struct rte_eth_dev *dev);
 static uint32_t virtio_dev_speed_capa_get(uint32_t speed);
 static int virtio_dev_devargs_parse(struct rte_devargs *devargs,
+	int *vdpa,
 	uint32_t *speed,
 	int *vectorized);
 static int virtio_dev_info_get(struct rte_eth_dev *dev,
@@ -53,16 +56,6 @@ static int virtio_dev_info_get(struct rte_eth_dev *dev,
 static int virtio_dev_link_update(struct rte_eth_dev *dev,
 	int wait_to_complete);
 static int virtio_dev_vlan_offload_set(struct rte_eth_dev *dev, int mask);
-static int virtio_dev_rss_hash_update(struct rte_eth_dev *dev,
-		struct rte_eth_rss_conf *rss_conf);
-static int virtio_dev_rss_hash_conf_get(struct rte_eth_dev *dev,
-		struct rte_eth_rss_conf *rss_conf);
-static int virtio_dev_rss_reta_update(struct rte_eth_dev *dev,
-			 struct rte_eth_rss_reta_entry64 *reta_conf,
-			 uint16_t reta_size);
-static int virtio_dev_rss_reta_query(struct rte_eth_dev *dev,
-			 struct rte_eth_rss_reta_entry64 *reta_conf,
-			 uint16_t reta_size);
 
 static void virtio_set_hwaddr(struct virtio_hw *hw);
 static void virtio_get_hwaddr(struct virtio_hw *hw);
@@ -86,8 +79,6 @@ static int virtio_mac_addr_set(struct rte_eth_dev *dev,
 				struct rte_ether_addr *mac_addr);
 
 static int virtio_intr_disable(struct rte_eth_dev *dev);
-static int virtio_get_monitor_addr(void *rx_queue,
-				struct rte_power_monitor_cond *pmc);
 
 static int virtio_dev_queue_stats_mapping_set(
 	struct rte_eth_dev *eth_dev,
@@ -97,6 +88,15 @@ static int virtio_dev_queue_stats_mapping_set(
 
 static void virtio_notify_peers(struct rte_eth_dev *dev);
 static void virtio_ack_link_announce(struct rte_eth_dev *dev);
+
+/*
+ * The set of PCI devices this driver supports
+ */
+static const struct rte_pci_id pci_id_virtio_map[] = {
+	{ RTE_PCI_DEVICE(VIRTIO_PCI_VENDORID, VIRTIO_PCI_LEGACY_DEVICEID_NET) },
+	{ RTE_PCI_DEVICE(VIRTIO_PCI_VENDORID, VIRTIO_PCI_MODERN_DEVICEID_NET) },
+	{ .vendor_id = 0, /* sentinel */ },
+};
 
 struct rte_virtio_xstats_name_off {
 	char name[RTE_ETH_XSTATS_NAME_SIZE];
@@ -143,53 +143,238 @@ static const struct rte_virtio_xstats_name_off rte_virtio_txq_stat_strings[] = {
 
 struct virtio_hw_internal virtio_hw_internal[RTE_MAX_ETHPORTS];
 
-static int
-virtio_set_multiple_queues_rss(struct rte_eth_dev *dev, uint16_t nb_queues)
+static struct virtio_pmd_ctrl *
+virtio_send_command_packed(struct virtnet_ctl *cvq,
+			   struct virtio_pmd_ctrl *ctrl,
+			   int *dlen, int pkt_num)
 {
-	struct virtio_hw *hw = dev->data->dev_private;
-	struct virtio_pmd_ctrl ctrl;
-	struct virtio_net_ctrl_rss rss;
-	int dlen, ret;
+	struct virtqueue *vq = cvq->vq;
+	int head;
+	struct vring_packed_desc *desc = vq->vq_packed.ring.desc;
+	struct virtio_pmd_ctrl *result;
+	uint16_t flags;
+	int sum = 0;
+	int nb_descs = 0;
+	int k;
 
-	rss.hash_types = hw->rss_hash_types & VIRTIO_NET_HASH_TYPE_MASK;
-	RTE_BUILD_BUG_ON(!RTE_IS_POWER_OF_2(VIRTIO_NET_RSS_RETA_SIZE));
-	rss.indirection_table_mask = VIRTIO_NET_RSS_RETA_SIZE - 1;
-	rss.unclassified_queue = 0;
-	memcpy(rss.indirection_table, hw->rss_reta, VIRTIO_NET_RSS_RETA_SIZE * sizeof(uint16_t));
-	rss.max_tx_vq = nb_queues;
-	rss.hash_key_length = VIRTIO_NET_RSS_KEY_SIZE;
-	memcpy(rss.hash_key_data, hw->rss_key, VIRTIO_NET_RSS_KEY_SIZE);
-
-	ctrl.hdr.class = VIRTIO_NET_CTRL_MQ;
-	ctrl.hdr.cmd = VIRTIO_NET_CTRL_MQ_RSS_CONFIG;
-	memcpy(ctrl.data, &rss, sizeof(rss));
-
-	dlen = sizeof(rss);
-
-	ret = virtio_send_command(hw->cvq, &ctrl, &dlen, 1);
-	if (ret) {
-		PMD_INIT_LOG(ERR, "RSS multiqueue configured but send command failed");
-		return -EINVAL;
+	/*
+	 * Format is enforced in qemu code:
+	 * One TX packet for header;
+	 * At least one TX packet per argument;
+	 * One RX packet for ACK.
+	 */
+	head = vq->vq_avail_idx;
+	flags = vq->vq_packed.cached_flags;
+	desc[head].addr = cvq->virtio_net_hdr_mem;
+	desc[head].len = sizeof(struct virtio_net_ctrl_hdr);
+	vq->vq_free_cnt--;
+	nb_descs++;
+	if (++vq->vq_avail_idx >= vq->vq_nentries) {
+		vq->vq_avail_idx -= vq->vq_nentries;
+		vq->vq_packed.cached_flags ^= VRING_PACKED_DESC_F_AVAIL_USED;
 	}
 
-	return 0;
+	for (k = 0; k < pkt_num; k++) {
+		desc[vq->vq_avail_idx].addr = cvq->virtio_net_hdr_mem
+			+ sizeof(struct virtio_net_ctrl_hdr)
+			+ sizeof(ctrl->status) + sizeof(uint8_t) * sum;
+		desc[vq->vq_avail_idx].len = dlen[k];
+		desc[vq->vq_avail_idx].flags = VRING_DESC_F_NEXT |
+			vq->vq_packed.cached_flags;
+		sum += dlen[k];
+		vq->vq_free_cnt--;
+		nb_descs++;
+		if (++vq->vq_avail_idx >= vq->vq_nentries) {
+			vq->vq_avail_idx -= vq->vq_nentries;
+			vq->vq_packed.cached_flags ^=
+				VRING_PACKED_DESC_F_AVAIL_USED;
+		}
+	}
+
+	desc[vq->vq_avail_idx].addr = cvq->virtio_net_hdr_mem
+		+ sizeof(struct virtio_net_ctrl_hdr);
+	desc[vq->vq_avail_idx].len = sizeof(ctrl->status);
+	desc[vq->vq_avail_idx].flags = VRING_DESC_F_WRITE |
+		vq->vq_packed.cached_flags;
+	vq->vq_free_cnt--;
+	nb_descs++;
+	if (++vq->vq_avail_idx >= vq->vq_nentries) {
+		vq->vq_avail_idx -= vq->vq_nentries;
+		vq->vq_packed.cached_flags ^= VRING_PACKED_DESC_F_AVAIL_USED;
+	}
+
+	virtio_wmb(vq->hw->weak_barriers);
+	desc[head].flags = VRING_DESC_F_NEXT | flags;
+
+	virtio_wmb(vq->hw->weak_barriers);
+	virtqueue_notify(vq);
+
+	/* wait for used descriptors in virtqueue */
+	while (!desc_is_used(&desc[head], vq))
+		usleep(100);
+
+	virtio_rmb(vq->hw->weak_barriers);
+
+	/* now get used descriptors */
+	vq->vq_free_cnt += nb_descs;
+	vq->vq_used_cons_idx += nb_descs;
+	if (vq->vq_used_cons_idx >= vq->vq_nentries) {
+		vq->vq_used_cons_idx -= vq->vq_nentries;
+		vq->vq_packed.used_wrap_counter ^= 1;
+	}
+
+	PMD_INIT_LOG(DEBUG, "vq->vq_free_cnt=%d\n"
+			"vq->vq_avail_idx=%d\n"
+			"vq->vq_used_cons_idx=%d\n"
+			"vq->vq_packed.cached_flags=0x%x\n"
+			"vq->vq_packed.used_wrap_counter=%d\n",
+			vq->vq_free_cnt,
+			vq->vq_avail_idx,
+			vq->vq_used_cons_idx,
+			vq->vq_packed.cached_flags,
+			vq->vq_packed.used_wrap_counter);
+
+	result = cvq->virtio_net_hdr_mz->addr;
+	return result;
+}
+
+static struct virtio_pmd_ctrl *
+virtio_send_command_split(struct virtnet_ctl *cvq,
+			  struct virtio_pmd_ctrl *ctrl,
+			  int *dlen, int pkt_num)
+{
+	struct virtio_pmd_ctrl *result;
+	struct virtqueue *vq = cvq->vq;
+	uint32_t head, i;
+	int k, sum = 0;
+
+	head = vq->vq_desc_head_idx;
+
+	/*
+	 * Format is enforced in qemu code:
+	 * One TX packet for header;
+	 * At least one TX packet per argument;
+	 * One RX packet for ACK.
+	 */
+	vq->vq_split.ring.desc[head].flags = VRING_DESC_F_NEXT;
+	vq->vq_split.ring.desc[head].addr = cvq->virtio_net_hdr_mem;
+	vq->vq_split.ring.desc[head].len = sizeof(struct virtio_net_ctrl_hdr);
+	vq->vq_free_cnt--;
+	i = vq->vq_split.ring.desc[head].next;
+
+	for (k = 0; k < pkt_num; k++) {
+		vq->vq_split.ring.desc[i].flags = VRING_DESC_F_NEXT;
+		vq->vq_split.ring.desc[i].addr = cvq->virtio_net_hdr_mem
+			+ sizeof(struct virtio_net_ctrl_hdr)
+			+ sizeof(ctrl->status) + sizeof(uint8_t)*sum;
+		vq->vq_split.ring.desc[i].len = dlen[k];
+		sum += dlen[k];
+		vq->vq_free_cnt--;
+		i = vq->vq_split.ring.desc[i].next;
+	}
+
+	vq->vq_split.ring.desc[i].flags = VRING_DESC_F_WRITE;
+	vq->vq_split.ring.desc[i].addr = cvq->virtio_net_hdr_mem
+			+ sizeof(struct virtio_net_ctrl_hdr);
+	vq->vq_split.ring.desc[i].len = sizeof(ctrl->status);
+	vq->vq_free_cnt--;
+
+	vq->vq_desc_head_idx = vq->vq_split.ring.desc[i].next;
+
+	vq_update_avail_ring(vq, head);
+	vq_update_avail_idx(vq);
+
+	PMD_INIT_LOG(DEBUG, "vq->vq_queue_index = %d", vq->vq_queue_index);
+
+	virtqueue_notify(vq);
+
+	while (virtqueue_nused(vq) == 0)
+		usleep(100);
+
+	while (virtqueue_nused(vq)) {
+		uint32_t idx, desc_idx, used_idx;
+		struct vring_used_elem *uep;
+
+		used_idx = (uint32_t)(vq->vq_used_cons_idx
+				& (vq->vq_nentries - 1));
+		uep = &vq->vq_split.ring.used->ring[used_idx];
+		idx = (uint32_t) uep->id;
+		desc_idx = idx;
+
+		while (vq->vq_split.ring.desc[desc_idx].flags &
+				VRING_DESC_F_NEXT) {
+			desc_idx = vq->vq_split.ring.desc[desc_idx].next;
+			vq->vq_free_cnt++;
+		}
+
+		vq->vq_split.ring.desc[desc_idx].next = vq->vq_desc_head_idx;
+		vq->vq_desc_head_idx = idx;
+
+		vq->vq_used_cons_idx++;
+		vq->vq_free_cnt++;
+	}
+
+	PMD_INIT_LOG(DEBUG, "vq->vq_free_cnt=%d\nvq->vq_desc_head_idx=%d",
+			vq->vq_free_cnt, vq->vq_desc_head_idx);
+
+	result = cvq->virtio_net_hdr_mz->addr;
+	return result;
 }
 
 static int
-virtio_set_multiple_queues_auto(struct rte_eth_dev *dev, uint16_t nb_queues)
+virtio_send_command(struct virtnet_ctl *cvq, struct virtio_pmd_ctrl *ctrl,
+		    int *dlen, int pkt_num)
+{
+	virtio_net_ctrl_ack status = ~0;
+	struct virtio_pmd_ctrl *result;
+	struct virtqueue *vq;
+
+	ctrl->status = status;
+
+	if (!cvq || !cvq->vq) {
+		PMD_INIT_LOG(ERR, "Control queue is not supported.");
+		return -1;
+	}
+
+	rte_spinlock_lock(&cvq->lock);
+	vq = cvq->vq;
+
+	PMD_INIT_LOG(DEBUG, "vq->vq_desc_head_idx = %d, status = %d, "
+		"vq->hw->cvq = %p vq = %p",
+		vq->vq_desc_head_idx, status, vq->hw->cvq, vq);
+
+	if (vq->vq_free_cnt < pkt_num + 2 || pkt_num < 1) {
+		rte_spinlock_unlock(&cvq->lock);
+		return -1;
+	}
+
+	memcpy(cvq->virtio_net_hdr_mz->addr, ctrl,
+		sizeof(struct virtio_pmd_ctrl));
+
+	if (vtpci_packed_queue(vq->hw))
+		result = virtio_send_command_packed(cvq, ctrl, dlen, pkt_num);
+	else
+		result = virtio_send_command_split(cvq, ctrl, dlen, pkt_num);
+
+	rte_spinlock_unlock(&cvq->lock);
+	return result->status;
+}
+
+static int
+virtio_set_multiple_queues(struct rte_eth_dev *dev, uint16_t nb_queues)
 {
 	struct virtio_hw *hw = dev->data->dev_private;
 	struct virtio_pmd_ctrl ctrl;
-	int dlen;
+	int dlen[1];
 	int ret;
 
 	ctrl.hdr.class = VIRTIO_NET_CTRL_MQ;
 	ctrl.hdr.cmd = VIRTIO_NET_CTRL_MQ_VQ_PAIRS_SET;
 	memcpy(ctrl.data, &nb_queues, sizeof(uint16_t));
 
-	dlen = sizeof(uint16_t);
+	dlen[0] = sizeof(uint16_t);
 
-	ret = virtio_send_command(hw->cvq, &ctrl, &dlen, 1);
+	ret = virtio_send_command(hw->cvq, &ctrl, dlen, 1);
 	if (ret) {
 		PMD_INIT_LOG(ERR, "Multiqueue configured but send command "
 			  "failed, this is too late now...");
@@ -199,15 +384,10 @@ virtio_set_multiple_queues_auto(struct rte_eth_dev *dev, uint16_t nb_queues)
 	return 0;
 }
 
-static int
-virtio_set_multiple_queues(struct rte_eth_dev *dev, uint16_t nb_queues)
+static void
+virtio_dev_queue_release(void *queue __rte_unused)
 {
-	struct virtio_hw *hw = dev->data->dev_private;
-
-	if (virtio_with_feature(hw, VIRTIO_NET_F_RSS))
-		return virtio_set_multiple_queues_rss(dev, nb_queues);
-	else
-		return virtio_set_multiple_queues_auto(dev, nb_queues);
+	/* do nothing */
 }
 
 static uint16_t
@@ -215,76 +395,258 @@ virtio_get_nr_vq(struct virtio_hw *hw)
 {
 	uint16_t nr_vq = hw->max_queue_pairs * 2;
 
-	if (virtio_with_feature(hw, VIRTIO_NET_F_CTRL_VQ))
+	if (vtpci_with_feature(hw, VIRTIO_NET_F_CTRL_VQ))
 		nr_vq += 1;
 
 	return nr_vq;
 }
 
 static void
-virtio_control_queue_notify(struct virtqueue *vq, __rte_unused void *cookie)
+virtio_init_vring(struct virtqueue *vq)
 {
-	virtqueue_notify(vq);
+	int size = vq->vq_nentries;
+	uint8_t *ring_mem = vq->vq_ring_virt_mem;
+
+	PMD_INIT_FUNC_TRACE();
+
+	memset(ring_mem, 0, vq->vq_ring_size);
+
+	vq->vq_used_cons_idx = 0;
+	vq->vq_desc_head_idx = 0;
+	vq->vq_avail_idx = 0;
+	vq->vq_desc_tail_idx = (uint16_t)(vq->vq_nentries - 1);
+	vq->vq_free_cnt = vq->vq_nentries;
+	memset(vq->vq_descx, 0, sizeof(struct vq_desc_extra) * vq->vq_nentries);
+	if (vtpci_packed_queue(vq->hw)) {
+		vring_init_packed(&vq->vq_packed.ring, ring_mem,
+				  VIRTIO_PCI_VRING_ALIGN, size);
+		vring_desc_init_packed(vq, size);
+	} else {
+		struct vring *vr = &vq->vq_split.ring;
+
+		vring_init_split(vr, ring_mem, VIRTIO_PCI_VRING_ALIGN, size);
+		vring_desc_init_split(vr->desc, size);
+	}
+	/*
+	 * Disable device(host) interrupting guest
+	 */
+	virtqueue_disable_intr(vq);
 }
 
 static int
-virtio_init_queue(struct rte_eth_dev *dev, uint16_t queue_idx)
+virtio_init_queue(struct rte_eth_dev *dev, uint16_t vtpci_queue_idx)
 {
 	char vq_name[VIRTQUEUE_MAX_NAME_SZ];
-	unsigned int vq_size;
+	char vq_hdr_name[VIRTQUEUE_MAX_NAME_SZ];
+	const struct rte_memzone *mz = NULL, *hdr_mz = NULL;
+	unsigned int vq_size, size;
 	struct virtio_hw *hw = dev->data->dev_private;
+	struct virtnet_rx *rxvq = NULL;
+	struct virtnet_tx *txvq = NULL;
+	struct virtnet_ctl *cvq = NULL;
 	struct virtqueue *vq;
-	int queue_type = virtio_get_queue_type(hw, queue_idx);
+	size_t sz_hdr_mz = 0;
+	void *sw_ring = NULL;
+	int queue_type = virtio_get_queue_type(hw, vtpci_queue_idx);
 	int ret;
 	int numa_node = dev->device->numa_node;
 
 	PMD_INIT_LOG(INFO, "setting up queue: %u on NUMA node %d",
-			queue_idx, numa_node);
+			vtpci_queue_idx, numa_node);
 
 	/*
 	 * Read the virtqueue size from the Queue Size field
 	 * Always power of 2 and if 0 virtqueue does not exist
 	 */
-	vq_size = VIRTIO_OPS(hw)->get_queue_num(hw, queue_idx);
+	vq_size = VTPCI_OPS(hw)->get_queue_num(hw, vtpci_queue_idx);
 	PMD_INIT_LOG(DEBUG, "vq_size: %u", vq_size);
 	if (vq_size == 0) {
 		PMD_INIT_LOG(ERR, "virtqueue does not exist");
 		return -EINVAL;
 	}
 
-	if (!virtio_with_packed_queue(hw) && !rte_is_power_of_2(vq_size)) {
+	if (!vtpci_packed_queue(hw) && !rte_is_power_of_2(vq_size)) {
 		PMD_INIT_LOG(ERR, "split virtqueue size is not power of 2");
 		return -EINVAL;
 	}
 
-	snprintf(vq_name, sizeof(vq_name), "port%d_vq%d", dev->data->port_id, queue_idx);
+	snprintf(vq_name, sizeof(vq_name), "port%d_vq%d",
+		 dev->data->port_id, vtpci_queue_idx);
 
-	vq = virtqueue_alloc(hw, queue_idx, vq_size, queue_type, numa_node, vq_name);
-	if (!vq) {
-		PMD_INIT_LOG(ERR, "virtqueue init failed");
+	size = RTE_ALIGN_CEIL(sizeof(*vq) +
+				vq_size * sizeof(struct vq_desc_extra),
+				RTE_CACHE_LINE_SIZE);
+	if (queue_type == VTNET_TQ) {
+		/*
+		 * For each xmit packet, allocate a virtio_net_hdr
+		 * and indirect ring elements
+		 */
+		sz_hdr_mz = vq_size * sizeof(struct virtio_tx_region);
+	} else if (queue_type == VTNET_CQ) {
+		/* Allocate a page for control vq command, data and status */
+		sz_hdr_mz = PAGE_SIZE;
+	}
+
+	vq = rte_zmalloc_socket(vq_name, size, RTE_CACHE_LINE_SIZE,
+				numa_node);
+	if (vq == NULL) {
+		PMD_INIT_LOG(ERR, "can not allocate vq");
 		return -ENOMEM;
 	}
+	hw->vqs[vtpci_queue_idx] = vq;
 
-	hw->vqs[queue_idx] = vq;
-
-	if (queue_type == VTNET_CQ) {
-		hw->cvq = &vq->cq;
-		vq->cq.notify_queue = &virtio_control_queue_notify;
+	vq->hw = hw;
+	vq->vq_queue_index = vtpci_queue_idx;
+	vq->vq_nentries = vq_size;
+	if (vtpci_packed_queue(hw)) {
+		vq->vq_packed.used_wrap_counter = 1;
+		vq->vq_packed.cached_flags = VRING_PACKED_DESC_F_AVAIL;
+		vq->vq_packed.event_flags_shadow = 0;
+		if (queue_type == VTNET_RQ)
+			vq->vq_packed.cached_flags |= VRING_DESC_F_WRITE;
 	}
 
-	if (VIRTIO_OPS(hw)->setup_queue(hw, vq) < 0) {
+	/*
+	 * Reserve a memzone for vring elements
+	 */
+	size = vring_size(hw, vq_size, VIRTIO_PCI_VRING_ALIGN);
+	vq->vq_ring_size = RTE_ALIGN_CEIL(size, VIRTIO_PCI_VRING_ALIGN);
+	PMD_INIT_LOG(DEBUG, "vring_size: %d, rounded_vring_size: %d",
+		     size, vq->vq_ring_size);
+
+	mz = rte_memzone_reserve_aligned(vq_name, vq->vq_ring_size,
+			numa_node, RTE_MEMZONE_IOVA_CONTIG,
+			VIRTIO_PCI_VRING_ALIGN);
+	if (mz == NULL) {
+		if (rte_errno == EEXIST)
+			mz = rte_memzone_lookup(vq_name);
+		if (mz == NULL) {
+			ret = -ENOMEM;
+			goto fail_q_alloc;
+		}
+	}
+
+	memset(mz->addr, 0, mz->len);
+
+	vq->vq_ring_mem = mz->iova;
+	vq->vq_ring_virt_mem = mz->addr;
+	PMD_INIT_LOG(DEBUG, "vq->vq_ring_mem:      0x%" PRIx64,
+		     (uint64_t)mz->iova);
+	PMD_INIT_LOG(DEBUG, "vq->vq_ring_virt_mem: 0x%" PRIx64,
+		     (uint64_t)(uintptr_t)mz->addr);
+
+	virtio_init_vring(vq);
+
+	if (sz_hdr_mz) {
+		snprintf(vq_hdr_name, sizeof(vq_hdr_name), "port%d_vq%d_hdr",
+			 dev->data->port_id, vtpci_queue_idx);
+		hdr_mz = rte_memzone_reserve_aligned(vq_hdr_name, sz_hdr_mz,
+				numa_node, RTE_MEMZONE_IOVA_CONTIG,
+				RTE_CACHE_LINE_SIZE);
+		if (hdr_mz == NULL) {
+			if (rte_errno == EEXIST)
+				hdr_mz = rte_memzone_lookup(vq_hdr_name);
+			if (hdr_mz == NULL) {
+				ret = -ENOMEM;
+				goto fail_q_alloc;
+			}
+		}
+	}
+
+	if (queue_type == VTNET_RQ) {
+		size_t sz_sw = (RTE_PMD_VIRTIO_RX_MAX_BURST + vq_size) *
+			       sizeof(vq->sw_ring[0]);
+
+		sw_ring = rte_zmalloc_socket("sw_ring", sz_sw,
+				RTE_CACHE_LINE_SIZE, numa_node);
+		if (!sw_ring) {
+			PMD_INIT_LOG(ERR, "can not allocate RX soft ring");
+			ret = -ENOMEM;
+			goto fail_q_alloc;
+		}
+
+		vq->sw_ring = sw_ring;
+		rxvq = &vq->rxq;
+		rxvq->vq = vq;
+		rxvq->port_id = dev->data->port_id;
+		rxvq->mz = mz;
+	} else if (queue_type == VTNET_TQ) {
+		txvq = &vq->txq;
+		txvq->vq = vq;
+		txvq->port_id = dev->data->port_id;
+		txvq->mz = mz;
+		txvq->virtio_net_hdr_mz = hdr_mz;
+		txvq->virtio_net_hdr_mem = hdr_mz->iova;
+	} else if (queue_type == VTNET_CQ) {
+		cvq = &vq->cq;
+		cvq->vq = vq;
+		cvq->mz = mz;
+		cvq->virtio_net_hdr_mz = hdr_mz;
+		cvq->virtio_net_hdr_mem = hdr_mz->iova;
+		memset(cvq->virtio_net_hdr_mz->addr, 0, PAGE_SIZE);
+
+		hw->cvq = cvq;
+	}
+
+	/* For virtio_user case (that is when hw->virtio_user_dev is not NULL),
+	 * we use virtual address. And we need properly set _offset_, please see
+	 * VIRTIO_MBUF_DATA_DMA_ADDR in virtqueue.h for more information.
+	 */
+	if (!hw->virtio_user_dev)
+		vq->offset = offsetof(struct rte_mbuf, buf_iova);
+	else {
+		vq->vq_ring_mem = (uintptr_t)mz->addr;
+		vq->offset = offsetof(struct rte_mbuf, buf_addr);
+		if (queue_type == VTNET_TQ)
+			txvq->virtio_net_hdr_mem = (uintptr_t)hdr_mz->addr;
+		else if (queue_type == VTNET_CQ)
+			cvq->virtio_net_hdr_mem = (uintptr_t)hdr_mz->addr;
+	}
+
+	if (queue_type == VTNET_TQ) {
+		struct virtio_tx_region *txr;
+		unsigned int i;
+
+		txr = hdr_mz->addr;
+		memset(txr, 0, vq_size * sizeof(*txr));
+		for (i = 0; i < vq_size; i++) {
+			/* first indirect descriptor is always the tx header */
+			if (!vtpci_packed_queue(hw)) {
+				struct vring_desc *start_dp = txr[i].tx_indir;
+				vring_desc_init_split(start_dp,
+						      RTE_DIM(txr[i].tx_indir));
+				start_dp->addr = txvq->virtio_net_hdr_mem
+					+ i * sizeof(*txr)
+					+ offsetof(struct virtio_tx_region,
+						   tx_hdr);
+				start_dp->len = hw->vtnet_hdr_size;
+				start_dp->flags = VRING_DESC_F_NEXT;
+			} else {
+				struct vring_packed_desc *start_dp =
+					txr[i].tx_packed_indir;
+				vring_desc_init_indirect_packed(start_dp,
+				      RTE_DIM(txr[i].tx_packed_indir));
+				start_dp->addr = txvq->virtio_net_hdr_mem
+					+ i * sizeof(*txr)
+					+ offsetof(struct virtio_tx_region,
+						   tx_hdr);
+				start_dp->len = hw->vtnet_hdr_size;
+			}
+		}
+	}
+
+	if (VTPCI_OPS(hw)->setup_queue(hw, vq) < 0) {
 		PMD_INIT_LOG(ERR, "setup_queue failed");
-		ret = -EINVAL;
-		goto clean_vq;
+		return -EINVAL;
 	}
 
 	return 0;
 
-clean_vq:
-	if (queue_type == VTNET_CQ)
-		hw->cvq = NULL;
-	virtqueue_free(vq);
-	hw->vqs[queue_idx] = NULL;
+fail_q_alloc:
+	rte_free(sw_ring);
+	rte_memzone_free(hdr_mz);
+	rte_memzone_free(mz);
+	rte_free(vq);
 
 	return ret;
 }
@@ -294,6 +656,7 @@ virtio_free_queues(struct virtio_hw *hw)
 {
 	uint16_t nr_vq = virtio_get_nr_vq(hw);
 	struct virtqueue *vq;
+	int queue_type;
 	uint16_t i;
 
 	if (hw->vqs == NULL)
@@ -303,7 +666,20 @@ virtio_free_queues(struct virtio_hw *hw)
 		vq = hw->vqs[i];
 		if (!vq)
 			continue;
-		virtqueue_free(vq);
+
+		queue_type = virtio_get_queue_type(hw, i);
+		if (queue_type == VTNET_RQ) {
+			rte_free(vq->sw_ring);
+			rte_memzone_free(vq->rxq.mz);
+		} else if (queue_type == VTNET_TQ) {
+			rte_memzone_free(vq->txq.mz);
+			rte_memzone_free(vq->txq.virtio_net_hdr_mz);
+		} else {
+			rte_memzone_free(vq->cq.mz);
+			rte_memzone_free(vq->cq.virtio_net_hdr_mz);
+		}
+
+		rte_free(vq);
 		hw->vqs[i] = NULL;
 	}
 
@@ -338,21 +714,11 @@ virtio_alloc_queues(struct rte_eth_dev *dev)
 
 static void virtio_queues_unbind_intr(struct rte_eth_dev *dev);
 
-static void
-virtio_free_rss(struct virtio_hw *hw)
-{
-	rte_free(hw->rss_key);
-	hw->rss_key = NULL;
-
-	rte_free(hw->rss_reta);
-	hw->rss_reta = NULL;
-}
-
-int
+static int
 virtio_dev_close(struct rte_eth_dev *dev)
 {
 	struct virtio_hw *hw = dev->data->dev_private;
-	struct rte_eth_intr_conf *intr_conf = &dev->data->dev_conf.intr_conf;
+	struct rte_intr_conf *intr_conf = &dev->data->dev_conf.intr_conf;
 
 	PMD_INIT_LOG(DEBUG, "virtio_dev_close");
 	if (rte_eal_process_type() != RTE_PROC_PRIMARY)
@@ -360,26 +726,37 @@ virtio_dev_close(struct rte_eth_dev *dev)
 
 	if (!hw->opened)
 		return 0;
-	hw->opened = 0;
+	hw->opened = false;
 
 	/* reset the NIC */
 	if (dev->data->dev_flags & RTE_ETH_DEV_INTR_LSC)
-		VIRTIO_OPS(hw)->set_config_irq(hw, VIRTIO_MSI_NO_VECTOR);
+		VTPCI_OPS(hw)->set_config_irq(hw, VIRTIO_MSI_NO_VECTOR);
 	if (intr_conf->rxq)
 		virtio_queues_unbind_intr(dev);
 
 	if (intr_conf->lsc || intr_conf->rxq) {
 		virtio_intr_disable(dev);
 		rte_intr_efd_disable(dev->intr_handle);
-		rte_intr_vec_list_free(dev->intr_handle);
+		rte_free(dev->intr_handle->intr_vec);
+		dev->intr_handle->intr_vec = NULL;
 	}
 
-	virtio_reset(hw);
+	vtpci_reset(hw);
 	virtio_dev_free_mbufs(dev);
 	virtio_free_queues(hw);
-	virtio_free_rss(hw);
 
-	return VIRTIO_OPS(hw)->dev_close(hw);
+#ifdef RTE_VIRTIO_USER
+	if (hw->virtio_user_dev)
+		virtio_user_dev_uninit(hw->virtio_user_dev);
+	else
+#endif
+	if (dev->device) {
+		rte_pci_unmap_device(RTE_ETH_DEV_TO_PCI(dev));
+		if (!hw->modern)
+			rte_pci_ioport_unmap(VTPCI_IO(hw));
+	}
+
+	return 0;
 }
 
 static int
@@ -390,7 +767,7 @@ virtio_dev_promiscuous_enable(struct rte_eth_dev *dev)
 	int dlen[1];
 	int ret;
 
-	if (!virtio_with_feature(hw, VIRTIO_NET_F_CTRL_RX)) {
+	if (!vtpci_with_feature(hw, VIRTIO_NET_F_CTRL_RX)) {
 		PMD_INIT_LOG(INFO, "host does not support rx control");
 		return -ENOTSUP;
 	}
@@ -417,7 +794,7 @@ virtio_dev_promiscuous_disable(struct rte_eth_dev *dev)
 	int dlen[1];
 	int ret;
 
-	if (!virtio_with_feature(hw, VIRTIO_NET_F_CTRL_RX)) {
+	if (!vtpci_with_feature(hw, VIRTIO_NET_F_CTRL_RX)) {
 		PMD_INIT_LOG(INFO, "host does not support rx control");
 		return -ENOTSUP;
 	}
@@ -444,7 +821,7 @@ virtio_dev_allmulticast_enable(struct rte_eth_dev *dev)
 	int dlen[1];
 	int ret;
 
-	if (!virtio_with_feature(hw, VIRTIO_NET_F_CTRL_RX)) {
+	if (!vtpci_with_feature(hw, VIRTIO_NET_F_CTRL_RX)) {
 		PMD_INIT_LOG(INFO, "host does not support rx control");
 		return -ENOTSUP;
 	}
@@ -471,7 +848,7 @@ virtio_dev_allmulticast_disable(struct rte_eth_dev *dev)
 	int dlen[1];
 	int ret;
 
-	if (!virtio_with_feature(hw, VIRTIO_NET_F_CTRL_RX)) {
+	if (!vtpci_with_feature(hw, VIRTIO_NET_F_CTRL_RX)) {
 		PMD_INIT_LOG(INFO, "host does not support rx control");
 		return -ENOTSUP;
 	}
@@ -488,59 +865,6 @@ virtio_dev_allmulticast_disable(struct rte_eth_dev *dev)
 	}
 
 	return 0;
-}
-
-uint16_t
-virtio_rx_mem_pool_buf_size(struct rte_mempool *mp)
-{
-	return rte_pktmbuf_data_room_size(mp) - RTE_PKTMBUF_HEADROOM;
-}
-
-bool
-virtio_rx_check_scatter(uint16_t max_rx_pkt_len, uint16_t rx_buf_size,
-			bool rx_scatter_enabled, const char **error)
-{
-	if (!rx_scatter_enabled && max_rx_pkt_len > rx_buf_size) {
-		*error = "Rx scatter is disabled and RxQ mbuf pool object size is too small";
-		return false;
-	}
-
-	return true;
-}
-
-static bool
-virtio_check_scatter_on_all_rx_queues(struct rte_eth_dev *dev,
-				      uint16_t frame_size)
-{
-	struct virtio_hw *hw = dev->data->dev_private;
-	struct virtnet_rx *rxvq;
-	struct virtqueue *vq;
-	unsigned int qidx;
-	uint16_t buf_size;
-	const char *error;
-
-	if (hw->vqs == NULL)
-		return true;
-
-	for (qidx = 0; qidx < hw->max_queue_pairs; qidx++) {
-		vq = hw->vqs[2 * qidx + VTNET_SQ_RQ_QUEUE_IDX];
-		if (vq == NULL)
-			continue;
-
-		rxvq = &vq->rxq;
-		if (rxvq->mpool == NULL)
-			continue;
-		buf_size = virtio_rx_mem_pool_buf_size(rxvq->mpool);
-
-		if (!virtio_rx_check_scatter(frame_size, buf_size,
-					     hw->rx_ol_scatter, &error)) {
-			PMD_INIT_LOG(ERR, "MTU check for RxQ %u failed: %s",
-				     qidx, error);
-			return false;
-		}
-	}
-
-	return true;
 }
 
 #define VLAN_TAG_LEN           4    /* 802.3ac tag (not DMA'd) */
@@ -560,14 +884,6 @@ virtio_mtu_set(struct rte_eth_dev *dev, uint16_t mtu)
 			RTE_ETHER_MIN_MTU, max_frame_size - ether_hdr_len);
 		return -EINVAL;
 	}
-
-	if (!virtio_check_scatter_on_all_rx_queues(dev, frame_size)) {
-		PMD_INIT_LOG(ERR, "MTU vs Rx scatter and Rx buffers check failed");
-		return -EINVAL;
-	}
-
-	hw->max_rx_pkt_len = frame_size;
-
 	return 0;
 }
 
@@ -576,7 +892,7 @@ virtio_dev_rx_queue_intr_enable(struct rte_eth_dev *dev, uint16_t queue_id)
 {
 	struct virtio_hw *hw = dev->data->dev_private;
 	struct virtnet_rx *rxvq = dev->data->rx_queues[queue_id];
-	struct virtqueue *vq = virtnet_rxq_to_vq(rxvq);
+	struct virtqueue *vq = rxvq->vq;
 
 	virtqueue_enable_intr(vq);
 	virtio_mb(hw->weak_barriers);
@@ -587,27 +903,9 @@ static int
 virtio_dev_rx_queue_intr_disable(struct rte_eth_dev *dev, uint16_t queue_id)
 {
 	struct virtnet_rx *rxvq = dev->data->rx_queues[queue_id];
-	struct virtqueue *vq = virtnet_rxq_to_vq(rxvq);
+	struct virtqueue *vq = rxvq->vq;
 
 	virtqueue_disable_intr(vq);
-	return 0;
-}
-
-static int
-virtio_dev_priv_dump(struct rte_eth_dev *dev, FILE *f)
-{
-	struct virtio_hw *hw = dev->data->dev_private;
-
-	fprintf(f, "guest_features: 0x%" PRIx64 "\n", hw->guest_features);
-	fprintf(f, "vtnet_hdr_size: %u\n", hw->vtnet_hdr_size);
-	fprintf(f, "use_vec: rx-%u tx-%u\n", hw->use_vec_rx, hw->use_vec_tx);
-	fprintf(f, "use_inorder: rx-%u tx-%u\n", hw->use_inorder_rx, hw->use_inorder_tx);
-	fprintf(f, "intr_lsc: %u\n", hw->intr_lsc);
-	fprintf(f, "max_mtu: %u\n", hw->max_mtu);
-	fprintf(f, "max_rx_pkt_len: %zu\n", hw->max_rx_pkt_len);
-	fprintf(f, "max_queue_pairs: %u\n", hw->max_queue_pairs);
-	fprintf(f, "req_guest_features: 0x%" PRIx64 "\n", hw->req_guest_features);
-
 	return 0;
 }
 
@@ -635,19 +933,15 @@ static const struct eth_dev_ops virtio_eth_dev_ops = {
 	.rx_queue_setup          = virtio_dev_rx_queue_setup,
 	.rx_queue_intr_enable    = virtio_dev_rx_queue_intr_enable,
 	.rx_queue_intr_disable   = virtio_dev_rx_queue_intr_disable,
+	.rx_queue_release        = virtio_dev_queue_release,
 	.tx_queue_setup          = virtio_dev_tx_queue_setup,
-	.rss_hash_update         = virtio_dev_rss_hash_update,
-	.rss_hash_conf_get       = virtio_dev_rss_hash_conf_get,
-	.reta_update             = virtio_dev_rss_reta_update,
-	.reta_query              = virtio_dev_rss_reta_query,
+	.tx_queue_release        = virtio_dev_queue_release,
 	/* collect stats per queue */
 	.queue_stats_mapping_set = virtio_dev_queue_stats_mapping_set,
 	.vlan_filter_set         = virtio_vlan_filter_set,
 	.mac_addr_add            = virtio_mac_addr_add,
 	.mac_addr_remove         = virtio_mac_addr_remove,
 	.mac_addr_set            = virtio_mac_addr_set,
-	.get_monitor_addr        = virtio_get_monitor_addr,
-	.eth_dev_priv_dump       = virtio_dev_priv_dump,
 };
 
 /*
@@ -840,7 +1134,7 @@ virtio_dev_stats_reset(struct rte_eth_dev *dev)
 static void
 virtio_set_hwaddr(struct virtio_hw *hw)
 {
-	virtio_write_dev_config(hw,
+	vtpci_write_dev_config(hw,
 			offsetof(struct virtio_net_config, mac),
 			&hw->mac_addr, RTE_ETHER_ADDR_LEN);
 }
@@ -848,8 +1142,8 @@ virtio_set_hwaddr(struct virtio_hw *hw)
 static void
 virtio_get_hwaddr(struct virtio_hw *hw)
 {
-	if (virtio_with_feature(hw, VIRTIO_NET_F_MAC)) {
-		virtio_read_dev_config(hw,
+	if (vtpci_with_feature(hw, VIRTIO_NET_F_MAC)) {
+		vtpci_read_dev_config(hw,
 			offsetof(struct virtio_net_config, mac),
 			&hw->mac_addr, RTE_ETHER_ADDR_LEN);
 	} else {
@@ -866,7 +1160,7 @@ virtio_mac_table_set(struct virtio_hw *hw,
 	struct virtio_pmd_ctrl ctrl;
 	int err, len[2];
 
-	if (!virtio_with_feature(hw, VIRTIO_NET_F_CTRL_MAC_ADDR)) {
+	if (!vtpci_with_feature(hw, VIRTIO_NET_F_CTRL_MAC_ADDR)) {
 		PMD_DRV_LOG(INFO, "host does not support mac table");
 		return -1;
 	}
@@ -913,8 +1207,6 @@ virtio_mac_addr_add(struct rte_eth_dev *dev, struct rte_ether_addr *mac_addr,
 		struct virtio_net_ctrl_mac *tbl
 			= rte_is_multicast_ether_addr(addr) ? mc : uc;
 
-		if (rte_is_zero_ether_addr(addr))
-			break;
 		memcpy(&tbl->macs[tbl->entries++], addr, RTE_ETHER_ADDR_LEN);
 	}
 
@@ -963,7 +1255,7 @@ virtio_mac_addr_set(struct rte_eth_dev *dev, struct rte_ether_addr *mac_addr)
 	memcpy(hw->mac_addr, mac_addr, RTE_ETHER_ADDR_LEN);
 
 	/* Use atomic update if available */
-	if (virtio_with_feature(hw, VIRTIO_NET_F_CTRL_MAC_ADDR)) {
+	if (vtpci_with_feature(hw, VIRTIO_NET_F_CTRL_MAC_ADDR)) {
 		struct virtio_pmd_ctrl ctrl;
 		int len = RTE_ETHER_ADDR_LEN;
 
@@ -974,63 +1266,10 @@ virtio_mac_addr_set(struct rte_eth_dev *dev, struct rte_ether_addr *mac_addr)
 		return virtio_send_command(hw->cvq, &ctrl, &len, 1);
 	}
 
-	if (!virtio_with_feature(hw, VIRTIO_NET_F_MAC))
+	if (!vtpci_with_feature(hw, VIRTIO_NET_F_MAC))
 		return -ENOTSUP;
 
 	virtio_set_hwaddr(hw);
-	return 0;
-}
-
-#define CLB_VAL_IDX 0
-#define CLB_MSK_IDX 1
-#define CLB_MATCH_IDX 2
-static int
-virtio_monitor_callback(const uint64_t value,
-		const uint64_t opaque[RTE_POWER_MONITOR_OPAQUE_SZ])
-{
-	const uint64_t m = opaque[CLB_MSK_IDX];
-	const uint64_t v = opaque[CLB_VAL_IDX];
-	const uint64_t c = opaque[CLB_MATCH_IDX];
-
-	if (c)
-		return (value & m) == v ? -1 : 0;
-	else
-		return (value & m) == v ? 0 : -1;
-}
-
-static int
-virtio_get_monitor_addr(void *rx_queue, struct rte_power_monitor_cond *pmc)
-{
-	struct virtnet_rx *rxvq = rx_queue;
-	struct virtqueue *vq = virtnet_rxq_to_vq(rxvq);
-	struct virtio_hw *hw;
-
-	if (vq == NULL)
-		return -EINVAL;
-
-	hw = vq->hw;
-	if (virtio_with_packed_queue(hw)) {
-		struct vring_packed_desc *desc;
-		desc = vq->vq_packed.ring.desc;
-		pmc->addr = &desc[vq->vq_used_cons_idx].flags;
-		if (vq->vq_packed.used_wrap_counter)
-			pmc->opaque[CLB_VAL_IDX] =
-						VRING_PACKED_DESC_F_AVAIL_USED;
-		else
-			pmc->opaque[CLB_VAL_IDX] = 0;
-		pmc->opaque[CLB_MSK_IDX] = VRING_PACKED_DESC_F_AVAIL_USED;
-		pmc->opaque[CLB_MATCH_IDX] = 1;
-		pmc->size = sizeof(desc[vq->vq_used_cons_idx].flags);
-	} else {
-		pmc->addr = &vq->vq_split.ring.used->idx;
-		pmc->opaque[CLB_VAL_IDX] = vq->vq_used_cons_idx
-					& (vq->vq_nentries - 1);
-		pmc->opaque[CLB_MSK_IDX] = vq->vq_nentries - 1;
-		pmc->opaque[CLB_MATCH_IDX] = 0;
-		pmc->size = sizeof(vq->vq_split.ring.used->idx);
-	}
-	pmc->fn = virtio_monitor_callback;
-
 	return 0;
 }
 
@@ -1041,7 +1280,7 @@ virtio_vlan_filter_set(struct rte_eth_dev *dev, uint16_t vlan_id, int on)
 	struct virtio_pmd_ctrl ctrl;
 	int len;
 
-	if (!virtio_with_feature(hw, VIRTIO_NET_F_CTRL_VLAN))
+	if (!vtpci_with_feature(hw, VIRTIO_NET_F_CTRL_VLAN))
 		return -ENOTSUP;
 
 	ctrl.hdr.class = VIRTIO_NET_CTRL_VLAN;
@@ -1060,8 +1299,8 @@ virtio_intr_unmask(struct rte_eth_dev *dev)
 	if (rte_intr_ack(dev->intr_handle) < 0)
 		return -1;
 
-	if (VIRTIO_OPS(hw)->intr_detect)
-		VIRTIO_OPS(hw)->intr_detect(hw);
+	if (!hw->virtio_user_dev)
+		hw->use_msix = vtpci_msix_detect(RTE_ETH_DEV_TO_PCI(dev));
 
 	return 0;
 }
@@ -1074,8 +1313,8 @@ virtio_intr_enable(struct rte_eth_dev *dev)
 	if (rte_intr_enable(dev->intr_handle) < 0)
 		return -1;
 
-	if (VIRTIO_OPS(hw)->intr_detect)
-		VIRTIO_OPS(hw)->intr_detect(hw);
+	if (!hw->virtio_user_dev)
+		hw->use_msix = vtpci_msix_detect(RTE_ETH_DEV_TO_PCI(dev));
 
 	return 0;
 }
@@ -1088,14 +1327,14 @@ virtio_intr_disable(struct rte_eth_dev *dev)
 	if (rte_intr_disable(dev->intr_handle) < 0)
 		return -1;
 
-	if (VIRTIO_OPS(hw)->intr_detect)
-		VIRTIO_OPS(hw)->intr_detect(hw);
+	if (!hw->virtio_user_dev)
+		hw->use_msix = vtpci_msix_detect(RTE_ETH_DEV_TO_PCI(dev));
 
 	return 0;
 }
 
 static int
-virtio_ethdev_negotiate_features(struct virtio_hw *hw, uint64_t req_features)
+virtio_negotiate_features(struct virtio_hw *hw, uint64_t req_features)
 {
 	uint64_t host_features;
 
@@ -1104,7 +1343,7 @@ virtio_ethdev_negotiate_features(struct virtio_hw *hw, uint64_t req_features)
 		req_features);
 
 	/* Read device(host) feature bits */
-	host_features = VIRTIO_OPS(hw)->get_features(hw);
+	host_features = VTPCI_OPS(hw)->get_features(hw);
 	PMD_INIT_LOG(DEBUG, "host_features before negotiate = %" PRIx64,
 		host_features);
 
@@ -1112,7 +1351,7 @@ virtio_ethdev_negotiate_features(struct virtio_hw *hw, uint64_t req_features)
 	if (host_features & req_features & (1ULL << VIRTIO_NET_F_MTU)) {
 		struct virtio_net_config config;
 
-		virtio_read_dev_config(hw,
+		vtpci_read_dev_config(hw,
 			offsetof(struct virtio_net_config, mtu),
 			&config.mtu, sizeof(config.mtu));
 
@@ -1125,18 +1364,21 @@ virtio_ethdev_negotiate_features(struct virtio_hw *hw, uint64_t req_features)
 	 * guest feature bits.
 	 */
 	hw->guest_features = req_features;
-	hw->guest_features = virtio_negotiate_features(hw, host_features);
+	hw->guest_features = vtpci_negotiate_features(hw, host_features);
 	PMD_INIT_LOG(DEBUG, "features after negotiate = %" PRIx64,
 		hw->guest_features);
 
-	if (VIRTIO_OPS(hw)->features_ok(hw) < 0)
+	if (hw->modern && !vtpci_with_feature(hw, VIRTIO_F_VERSION_1)) {
+		PMD_INIT_LOG(ERR,
+			"VIRTIO_F_VERSION_1 features is not enabled.");
 		return -1;
+	}
 
-	if (virtio_with_feature(hw, VIRTIO_F_VERSION_1)) {
-		virtio_set_status(hw, VIRTIO_CONFIG_STATUS_FEATURES_OK);
-
-		if (!(virtio_get_status(hw) & VIRTIO_CONFIG_STATUS_FEATURES_OK)) {
-			PMD_INIT_LOG(ERR, "Failed to set FEATURES_OK status!");
+	if (hw->modern || hw->virtio_user_dev) {
+		vtpci_set_status(hw, VIRTIO_CONFIG_STATUS_FEATURES_OK);
+		if (!(vtpci_get_status(hw) & VIRTIO_CONFIG_STATUS_FEATURES_OK)) {
+			PMD_INIT_LOG(ERR,
+				"failed to set FEATURES_OK status!");
 			return -1;
 		}
 	}
@@ -1144,6 +1386,57 @@ virtio_ethdev_negotiate_features(struct virtio_hw *hw, uint64_t req_features)
 	hw->req_guest_features = req_features;
 
 	return 0;
+}
+
+int
+virtio_dev_pause(struct rte_eth_dev *dev)
+{
+	struct virtio_hw *hw = dev->data->dev_private;
+
+	rte_spinlock_lock(&hw->state_lock);
+
+	if (hw->started == 0) {
+		/* Device is just stopped. */
+		rte_spinlock_unlock(&hw->state_lock);
+		return -1;
+	}
+	hw->started = 0;
+	/*
+	 * Prevent the worker threads from touching queues to avoid contention,
+	 * 1 ms should be enough for the ongoing Tx function to finish.
+	 */
+	rte_delay_ms(1);
+	return 0;
+}
+
+/*
+ * Recover hw state to let the worker threads continue.
+ */
+void
+virtio_dev_resume(struct rte_eth_dev *dev)
+{
+	struct virtio_hw *hw = dev->data->dev_private;
+
+	hw->started = 1;
+	rte_spinlock_unlock(&hw->state_lock);
+}
+
+/*
+ * Should be called only after device is paused.
+ */
+int
+virtio_inject_pkts(struct rte_eth_dev *dev, struct rte_mbuf **tx_pkts,
+		int nb_pkts)
+{
+	struct virtio_hw *hw = dev->data->dev_private;
+	struct virtnet_tx *txvq = dev->data->tx_queues[0];
+	int ret;
+
+	hw->inject_pkts = tx_pkts;
+	ret = dev->tx_pkt_burst(txvq, tx_pkts, nb_pkts);
+	hw->inject_pkts = NULL;
+
+	return ret;
 }
 
 static void
@@ -1167,28 +1460,14 @@ virtio_notify_peers(struct rte_eth_dev *dev)
 		return;
 	}
 
-	rte_spinlock_lock(&hw->state_lock);
-	if (hw->started == 0) {
-		/* If virtio port just stopped, no need to send RARP */
+	/* If virtio port just stopped, no need to send RARP */
+	if (virtio_dev_pause(dev) < 0) {
 		rte_pktmbuf_free(rarp_mbuf);
-		goto out;
+		return;
 	}
-	hw->started = 0;
 
-	/*
-	 * Prevent the worker threads from touching queues to avoid contention,
-	 * 1 ms should be enough for the ongoing Tx function to finish.
-	 */
-	rte_delay_ms(1);
-
-	hw->inject_pkts = &rarp_mbuf;
-	dev->tx_pkt_burst(dev->data->tx_queues[0], &rarp_mbuf, 1);
-	hw->inject_pkts = NULL;
-
-	hw->started = 1;
-
-out:
-	rte_spinlock_unlock(&hw->state_lock);
+	virtio_inject_pkts(dev, &rarp_mbuf, 1);
+	virtio_dev_resume(dev);
 }
 
 static void
@@ -1217,20 +1496,20 @@ virtio_interrupt_handler(void *param)
 	uint16_t status;
 
 	/* Read interrupt status which clears interrupt */
-	isr = virtio_get_isr(hw);
+	isr = vtpci_isr(hw);
 	PMD_DRV_LOG(INFO, "interrupt status = %#x", isr);
 
 	if (virtio_intr_unmask(dev) < 0)
 		PMD_DRV_LOG(ERR, "interrupt enable failed");
 
-	if (isr & VIRTIO_ISR_CONFIG) {
+	if (isr & VIRTIO_PCI_ISR_CONFIG) {
 		if (virtio_dev_link_update(dev, 0) == 0)
 			rte_eth_dev_callback_process(dev,
 						     RTE_ETH_EVENT_INTR_LSC,
 						     NULL);
 
-		if (virtio_with_feature(hw, VIRTIO_NET_F_STATUS)) {
-			virtio_read_dev_config(hw,
+		if (vtpci_with_feature(hw, VIRTIO_NET_F_STATUS)) {
+			vtpci_read_dev_config(hw,
 				offsetof(struct virtio_net_config, status),
 				&status, sizeof(status));
 			if (status & VIRTIO_NET_S_ANNOUNCE) {
@@ -1249,7 +1528,7 @@ set_rxtx_funcs(struct rte_eth_dev *eth_dev)
 	struct virtio_hw *hw = eth_dev->data->dev_private;
 
 	eth_dev->tx_pkt_prepare = virtio_xmit_pkts_prepare;
-	if (virtio_with_packed_queue(hw)) {
+	if (vtpci_packed_queue(hw)) {
 		PMD_INIT_LOG(INFO,
 			"virtio: using packed ring %s Tx path on port %u",
 			hw->use_vec_tx ? "vectorized" : "standard",
@@ -1270,14 +1549,14 @@ set_rxtx_funcs(struct rte_eth_dev *eth_dev)
 		}
 	}
 
-	if (virtio_with_packed_queue(hw)) {
+	if (vtpci_packed_queue(hw)) {
 		if (hw->use_vec_rx) {
 			PMD_INIT_LOG(INFO,
 				"virtio: using packed ring vectorized Rx path on port %u",
 				eth_dev->data->port_id);
 			eth_dev->rx_pkt_burst =
 				&virtio_recv_pkts_packed_vec;
-		} else if (virtio_with_feature(hw, VIRTIO_NET_F_MRG_RXBUF)) {
+		} else if (vtpci_with_feature(hw, VIRTIO_NET_F_MRG_RXBUF)) {
 			PMD_INIT_LOG(INFO,
 				"virtio: using packed ring mergeable buffer Rx path on port %u",
 				eth_dev->data->port_id);
@@ -1299,7 +1578,7 @@ set_rxtx_funcs(struct rte_eth_dev *eth_dev)
 				"virtio: using inorder Rx path on port %u",
 				eth_dev->data->port_id);
 			eth_dev->rx_pkt_burst =	&virtio_recv_pkts_inorder;
-		} else if (virtio_with_feature(hw, VIRTIO_NET_F_MRG_RXBUF)) {
+		} else if (vtpci_with_feature(hw, VIRTIO_NET_F_MRG_RXBUF)) {
 			PMD_INIT_LOG(INFO,
 				"virtio: using mergeable buffer Rx path on port %u",
 				eth_dev->data->port_id);
@@ -1325,10 +1604,8 @@ virtio_queues_bind_intr(struct rte_eth_dev *dev)
 
 	PMD_INIT_LOG(INFO, "queue/interrupt binding");
 	for (i = 0; i < dev->data->nb_rx_queues; ++i) {
-		if (rte_intr_vec_list_index_set(dev->intr_handle, i,
-						       i + 1))
-			return -rte_errno;
-		if (VIRTIO_OPS(hw)->set_queue_irq(hw, hw->vqs[i * 2], i + 1) ==
+		dev->intr_handle->intr_vec[i] = i + 1;
+		if (VTPCI_OPS(hw)->set_queue_irq(hw, hw->vqs[i * 2], i + 1) ==
 						 VIRTIO_MSI_NO_VECTOR) {
 			PMD_DRV_LOG(ERR, "failed to set queue vector");
 			return -EBUSY;
@@ -1346,7 +1623,7 @@ virtio_queues_unbind_intr(struct rte_eth_dev *dev)
 
 	PMD_INIT_LOG(INFO, "queue/interrupt unbinding");
 	for (i = 0; i < dev->data->nb_rx_queues; ++i)
-		VIRTIO_OPS(hw)->set_queue_irq(hw,
+		VTPCI_OPS(hw)->set_queue_irq(hw,
 					     hw->vqs[i * VTNET_CQ],
 					     VIRTIO_MSI_NO_VECTOR);
 }
@@ -1355,36 +1632,35 @@ static int
 virtio_configure_intr(struct rte_eth_dev *dev)
 {
 	struct virtio_hw *hw = dev->data->dev_private;
-	int ret;
 
 	if (!rte_intr_cap_multiple(dev->intr_handle)) {
 		PMD_INIT_LOG(ERR, "Multiple intr vector not supported");
 		return -ENOTSUP;
 	}
 
-	ret = rte_intr_efd_enable(dev->intr_handle, dev->data->nb_rx_queues);
-	if (ret < 0) {
+	if (rte_intr_efd_enable(dev->intr_handle, dev->data->nb_rx_queues)) {
 		PMD_INIT_LOG(ERR, "Fail to create eventfd");
-		return ret;
+		return -1;
 	}
 
-	ret = rte_intr_vec_list_alloc(dev->intr_handle, "intr_vec",
-				      hw->max_queue_pairs);
-	if (ret < 0) {
-		PMD_INIT_LOG(ERR, "Failed to allocate %u rxq vectors",
-			     hw->max_queue_pairs);
-		return ret;
+	if (!dev->intr_handle->intr_vec) {
+		dev->intr_handle->intr_vec =
+			rte_zmalloc("intr_vec",
+				    hw->max_queue_pairs * sizeof(int), 0);
+		if (!dev->intr_handle->intr_vec) {
+			PMD_INIT_LOG(ERR, "Failed to allocate %u rxq vectors",
+				     hw->max_queue_pairs);
+			return -ENOMEM;
+		}
 	}
 
-	if (dev->data->dev_flags & RTE_ETH_DEV_INTR_LSC) {
-		/* Re-register callback to update max_intr */
-		rte_intr_callback_unregister(dev->intr_handle,
-					     virtio_interrupt_handler,
-					     dev);
-		rte_intr_callback_register(dev->intr_handle,
-					   virtio_interrupt_handler,
-					   dev);
-	}
+	/* Re-register callback to update max_intr */
+	rte_intr_callback_unregister(dev->intr_handle,
+				     virtio_interrupt_handler,
+				     dev);
+	rte_intr_callback_register(dev->intr_handle,
+				   virtio_interrupt_handler,
+				   dev);
 
 	/* DO NOT try to remove this! This function will enable msix, or QEMU
 	 * will encounter SIGSEGV when DRIVER_OK is sent.
@@ -1394,373 +1670,16 @@ virtio_configure_intr(struct rte_eth_dev *dev)
 	 */
 	if (virtio_intr_enable(dev) < 0) {
 		PMD_DRV_LOG(ERR, "interrupt enable failed");
-		return -EINVAL;
+		return -1;
 	}
 
-	ret = virtio_queues_bind_intr(dev);
-	if (ret < 0) {
+	if (virtio_queues_bind_intr(dev) < 0) {
 		PMD_INIT_LOG(ERR, "Failed to bind queue/interrupt");
-		return ret;
+		return -1;
 	}
 
 	return 0;
 }
-
-static void
-virtio_get_speed_duplex(struct rte_eth_dev *eth_dev,
-			struct rte_eth_link *link)
-{
-	struct virtio_hw *hw = eth_dev->data->dev_private;
-	struct virtio_net_config *config;
-	struct virtio_net_config local_config;
-
-	config = &local_config;
-	virtio_read_dev_config(hw,
-		offsetof(struct virtio_net_config, speed),
-		&config->speed, sizeof(config->speed));
-	virtio_read_dev_config(hw,
-		offsetof(struct virtio_net_config, duplex),
-		&config->duplex, sizeof(config->duplex));
-	hw->speed = config->speed;
-	hw->duplex = config->duplex;
-	if (link != NULL) {
-		link->link_duplex = hw->duplex;
-		link->link_speed  = hw->speed;
-	}
-	PMD_INIT_LOG(DEBUG, "link speed = %d, duplex = %d",
-		     hw->speed, hw->duplex);
-}
-
-static uint64_t
-ethdev_to_virtio_rss_offloads(uint64_t ethdev_hash_types)
-{
-	uint64_t virtio_hash_types = 0;
-
-	if (ethdev_hash_types & (RTE_ETH_RSS_IPV4 | RTE_ETH_RSS_FRAG_IPV4 |
-				RTE_ETH_RSS_NONFRAG_IPV4_OTHER))
-		virtio_hash_types |= VIRTIO_NET_HASH_TYPE_IPV4;
-
-	if (ethdev_hash_types & RTE_ETH_RSS_NONFRAG_IPV4_TCP)
-		virtio_hash_types |= VIRTIO_NET_HASH_TYPE_TCPV4;
-
-	if (ethdev_hash_types & RTE_ETH_RSS_NONFRAG_IPV4_UDP)
-		virtio_hash_types |= VIRTIO_NET_HASH_TYPE_UDPV4;
-
-	if (ethdev_hash_types & (RTE_ETH_RSS_IPV6 | RTE_ETH_RSS_FRAG_IPV6 |
-				RTE_ETH_RSS_NONFRAG_IPV6_OTHER))
-		virtio_hash_types |= VIRTIO_NET_HASH_TYPE_IPV6;
-
-	if (ethdev_hash_types & RTE_ETH_RSS_NONFRAG_IPV6_TCP)
-		virtio_hash_types |= VIRTIO_NET_HASH_TYPE_TCPV6;
-
-	if (ethdev_hash_types & RTE_ETH_RSS_NONFRAG_IPV6_UDP)
-		virtio_hash_types |= VIRTIO_NET_HASH_TYPE_UDPV6;
-
-	if (ethdev_hash_types & RTE_ETH_RSS_IPV6_EX)
-		virtio_hash_types |= VIRTIO_NET_HASH_TYPE_IP_EX;
-
-	if (ethdev_hash_types & RTE_ETH_RSS_IPV6_TCP_EX)
-		virtio_hash_types |= VIRTIO_NET_HASH_TYPE_TCP_EX;
-
-	if (ethdev_hash_types & RTE_ETH_RSS_IPV6_UDP_EX)
-		virtio_hash_types |= VIRTIO_NET_HASH_TYPE_UDP_EX;
-
-	return virtio_hash_types;
-}
-
-static uint64_t
-virtio_to_ethdev_rss_offloads(uint64_t virtio_hash_types)
-{
-	uint64_t rss_offloads = 0;
-
-	if (virtio_hash_types & VIRTIO_NET_HASH_TYPE_IPV4)
-		rss_offloads |= RTE_ETH_RSS_IPV4 | RTE_ETH_RSS_FRAG_IPV4 |
-			RTE_ETH_RSS_NONFRAG_IPV4_OTHER;
-
-	if (virtio_hash_types & VIRTIO_NET_HASH_TYPE_TCPV4)
-		rss_offloads |= RTE_ETH_RSS_NONFRAG_IPV4_TCP;
-
-	if (virtio_hash_types & VIRTIO_NET_HASH_TYPE_UDPV4)
-		rss_offloads |= RTE_ETH_RSS_NONFRAG_IPV4_UDP;
-
-	if (virtio_hash_types & VIRTIO_NET_HASH_TYPE_IPV6)
-		rss_offloads |= RTE_ETH_RSS_IPV6 | RTE_ETH_RSS_FRAG_IPV6 |
-			RTE_ETH_RSS_NONFRAG_IPV6_OTHER;
-
-	if (virtio_hash_types & VIRTIO_NET_HASH_TYPE_TCPV6)
-		rss_offloads |= RTE_ETH_RSS_NONFRAG_IPV6_TCP;
-
-	if (virtio_hash_types & VIRTIO_NET_HASH_TYPE_UDPV6)
-		rss_offloads |= RTE_ETH_RSS_NONFRAG_IPV6_UDP;
-
-	if (virtio_hash_types & VIRTIO_NET_HASH_TYPE_IP_EX)
-		rss_offloads |= RTE_ETH_RSS_IPV6_EX;
-
-	if (virtio_hash_types & VIRTIO_NET_HASH_TYPE_TCP_EX)
-		rss_offloads |= RTE_ETH_RSS_IPV6_TCP_EX;
-
-	if (virtio_hash_types & VIRTIO_NET_HASH_TYPE_UDP_EX)
-		rss_offloads |= RTE_ETH_RSS_IPV6_UDP_EX;
-
-	return rss_offloads;
-}
-
-static int
-virtio_dev_get_rss_config(struct virtio_hw *hw, uint32_t *rss_hash_types)
-{
-	struct virtio_net_config local_config;
-	struct virtio_net_config *config = &local_config;
-
-	virtio_read_dev_config(hw,
-			offsetof(struct virtio_net_config, rss_max_key_size),
-			&config->rss_max_key_size,
-			sizeof(config->rss_max_key_size));
-	if (config->rss_max_key_size < VIRTIO_NET_RSS_KEY_SIZE) {
-		PMD_INIT_LOG(ERR, "Invalid device RSS max key size (%u)",
-				config->rss_max_key_size);
-		return -EINVAL;
-	}
-
-	virtio_read_dev_config(hw,
-			offsetof(struct virtio_net_config,
-				rss_max_indirection_table_length),
-			&config->rss_max_indirection_table_length,
-			sizeof(config->rss_max_indirection_table_length));
-	if (config->rss_max_indirection_table_length < VIRTIO_NET_RSS_RETA_SIZE) {
-		PMD_INIT_LOG(ERR, "Invalid device RSS max reta size (%u)",
-				config->rss_max_indirection_table_length);
-		return -EINVAL;
-	}
-
-	virtio_read_dev_config(hw,
-			offsetof(struct virtio_net_config, supported_hash_types),
-			&config->supported_hash_types,
-			sizeof(config->supported_hash_types));
-	if ((config->supported_hash_types & VIRTIO_NET_HASH_TYPE_MASK) == 0) {
-		PMD_INIT_LOG(ERR, "Invalid device RSS hash types (0x%x)",
-				config->supported_hash_types);
-		return -EINVAL;
-	}
-
-	*rss_hash_types = config->supported_hash_types & VIRTIO_NET_HASH_TYPE_MASK;
-
-	PMD_INIT_LOG(DEBUG, "Device RSS config:");
-	PMD_INIT_LOG(DEBUG, "\t-Max key size: %u", config->rss_max_key_size);
-	PMD_INIT_LOG(DEBUG, "\t-Max reta size: %u", config->rss_max_indirection_table_length);
-	PMD_INIT_LOG(DEBUG, "\t-Supported hash types: 0x%x", *rss_hash_types);
-
-	return 0;
-}
-
-static int
-virtio_dev_rss_hash_update(struct rte_eth_dev *dev,
-		struct rte_eth_rss_conf *rss_conf)
-{
-	struct virtio_hw *hw = dev->data->dev_private;
-	char old_rss_key[VIRTIO_NET_RSS_KEY_SIZE];
-	uint32_t old_hash_types;
-	uint16_t nb_queues;
-	int ret;
-
-	if (!virtio_with_feature(hw, VIRTIO_NET_F_RSS))
-		return -ENOTSUP;
-
-	if (rss_conf->rss_hf & ~virtio_to_ethdev_rss_offloads(VIRTIO_NET_HASH_TYPE_MASK))
-		return -EINVAL;
-
-	old_hash_types = hw->rss_hash_types;
-	hw->rss_hash_types = ethdev_to_virtio_rss_offloads(rss_conf->rss_hf);
-
-	if (rss_conf->rss_key && rss_conf->rss_key_len) {
-		if (rss_conf->rss_key_len != VIRTIO_NET_RSS_KEY_SIZE) {
-			PMD_INIT_LOG(ERR, "Driver only supports %u RSS key length",
-					VIRTIO_NET_RSS_KEY_SIZE);
-			ret = -EINVAL;
-			goto restore_types;
-		}
-		memcpy(old_rss_key, hw->rss_key, VIRTIO_NET_RSS_KEY_SIZE);
-		memcpy(hw->rss_key, rss_conf->rss_key, VIRTIO_NET_RSS_KEY_SIZE);
-	}
-
-	nb_queues = RTE_MAX(dev->data->nb_rx_queues, dev->data->nb_tx_queues);
-	ret = virtio_set_multiple_queues_rss(dev, nb_queues);
-	if (ret < 0) {
-		PMD_INIT_LOG(ERR, "Failed to apply new RSS config to the device");
-		goto restore_key;
-	}
-
-	return 0;
-restore_key:
-	if (rss_conf->rss_key && rss_conf->rss_key_len)
-		memcpy(hw->rss_key, old_rss_key, VIRTIO_NET_RSS_KEY_SIZE);
-restore_types:
-	hw->rss_hash_types = old_hash_types;
-
-	return ret;
-}
-
-static int
-virtio_dev_rss_hash_conf_get(struct rte_eth_dev *dev,
-		struct rte_eth_rss_conf *rss_conf)
-{
-	struct virtio_hw *hw = dev->data->dev_private;
-
-	if (!virtio_with_feature(hw, VIRTIO_NET_F_RSS))
-		return -ENOTSUP;
-
-	if (rss_conf->rss_key && rss_conf->rss_key_len >= VIRTIO_NET_RSS_KEY_SIZE)
-		memcpy(rss_conf->rss_key, hw->rss_key, VIRTIO_NET_RSS_KEY_SIZE);
-	rss_conf->rss_key_len = VIRTIO_NET_RSS_KEY_SIZE;
-	rss_conf->rss_hf = virtio_to_ethdev_rss_offloads(hw->rss_hash_types);
-
-	return 0;
-}
-
-static int virtio_dev_rss_reta_update(struct rte_eth_dev *dev,
-			 struct rte_eth_rss_reta_entry64 *reta_conf,
-			 uint16_t reta_size)
-{
-	struct virtio_hw *hw = dev->data->dev_private;
-	uint16_t nb_queues;
-	uint16_t old_reta[VIRTIO_NET_RSS_RETA_SIZE];
-	int idx, pos, i, ret;
-
-	if (!virtio_with_feature(hw, VIRTIO_NET_F_RSS))
-		return -ENOTSUP;
-
-	if (reta_size != VIRTIO_NET_RSS_RETA_SIZE)
-		return -EINVAL;
-
-	memcpy(old_reta, hw->rss_reta, sizeof(old_reta));
-
-	for (i = 0; i < reta_size; i++) {
-		idx = i / RTE_ETH_RETA_GROUP_SIZE;
-		pos = i % RTE_ETH_RETA_GROUP_SIZE;
-
-		if (((reta_conf[idx].mask >> pos) & 0x1) == 0)
-			continue;
-
-		hw->rss_reta[i] = reta_conf[idx].reta[pos];
-	}
-
-	nb_queues = RTE_MAX(dev->data->nb_rx_queues, dev->data->nb_tx_queues);
-	ret = virtio_set_multiple_queues_rss(dev, nb_queues);
-	if (ret < 0) {
-		PMD_INIT_LOG(ERR, "Failed to apply new RETA to the device");
-		memcpy(hw->rss_reta, old_reta, sizeof(old_reta));
-	}
-
-	hw->rss_rx_queues = dev->data->nb_rx_queues;
-
-	return ret;
-}
-
-static int virtio_dev_rss_reta_query(struct rte_eth_dev *dev,
-			 struct rte_eth_rss_reta_entry64 *reta_conf,
-			 uint16_t reta_size)
-{
-	struct virtio_hw *hw = dev->data->dev_private;
-	int idx, i;
-
-	if (!virtio_with_feature(hw, VIRTIO_NET_F_RSS))
-		return -ENOTSUP;
-
-	if (reta_size != VIRTIO_NET_RSS_RETA_SIZE)
-		return -EINVAL;
-
-	for (i = 0; i < reta_size; i++) {
-		idx = i / RTE_ETH_RETA_GROUP_SIZE;
-		reta_conf[idx].reta[i % RTE_ETH_RETA_GROUP_SIZE] = hw->rss_reta[i];
-	}
-
-	return 0;
-}
-
-/*
- * As default RSS hash key, it uses the default key of the
- * Intel IXGBE devices. It can be updated by the application
- * with any 40B key value.
- */
-static uint8_t rss_intel_key[VIRTIO_NET_RSS_KEY_SIZE] = {
-	0x6D, 0x5A, 0x56, 0xDA, 0x25, 0x5B, 0x0E, 0xC2,
-	0x41, 0x67, 0x25, 0x3D, 0x43, 0xA3, 0x8F, 0xB0,
-	0xD0, 0xCA, 0x2B, 0xCB, 0xAE, 0x7B, 0x30, 0xB4,
-	0x77, 0xCB, 0x2D, 0xA3, 0x80, 0x30, 0xF2, 0x0C,
-	0x6A, 0x42, 0xB7, 0x3B, 0xBE, 0xAC, 0x01, 0xFA,
-};
-
-static int
-virtio_dev_rss_init(struct rte_eth_dev *eth_dev)
-{
-	struct virtio_hw *hw = eth_dev->data->dev_private;
-	uint16_t nb_rx_queues = eth_dev->data->nb_rx_queues;
-	struct rte_eth_rss_conf *rss_conf;
-	int ret, i;
-
-	if (!nb_rx_queues) {
-		PMD_INIT_LOG(ERR, "Cannot init RSS if no Rx queues");
-		return -EINVAL;
-	}
-
-	rss_conf = &eth_dev->data->dev_conf.rx_adv_conf.rss_conf;
-
-	ret = virtio_dev_get_rss_config(hw, &hw->rss_hash_types);
-	if (ret)
-		return ret;
-
-	if (rss_conf->rss_hf) {
-		/*  Ensure requested hash types are supported by the device */
-		if (rss_conf->rss_hf & ~virtio_to_ethdev_rss_offloads(hw->rss_hash_types))
-			return -EINVAL;
-
-		hw->rss_hash_types = ethdev_to_virtio_rss_offloads(rss_conf->rss_hf);
-	}
-
-	if (!hw->rss_key) {
-		/* Setup default RSS key if not already setup by the user */
-		hw->rss_key = rte_malloc_socket("rss_key",
-				VIRTIO_NET_RSS_KEY_SIZE, 0,
-				eth_dev->device->numa_node);
-		if (!hw->rss_key) {
-			PMD_INIT_LOG(ERR, "Failed to allocate RSS key");
-			return -ENOMEM;
-		}
-	}
-
-	if (rss_conf->rss_key && rss_conf->rss_key_len) {
-		if (rss_conf->rss_key_len != VIRTIO_NET_RSS_KEY_SIZE) {
-			PMD_INIT_LOG(ERR, "Driver only supports %u RSS key length",
-					VIRTIO_NET_RSS_KEY_SIZE);
-			return -EINVAL;
-		}
-		memcpy(hw->rss_key, rss_conf->rss_key, VIRTIO_NET_RSS_KEY_SIZE);
-	} else {
-		memcpy(hw->rss_key, rss_intel_key, VIRTIO_NET_RSS_KEY_SIZE);
-	}
-
-	if (!hw->rss_reta) {
-		/* Setup default RSS reta if not already setup by the user */
-		hw->rss_reta = rte_zmalloc_socket("rss_reta",
-				VIRTIO_NET_RSS_RETA_SIZE * sizeof(uint16_t), 0,
-				eth_dev->device->numa_node);
-		if (!hw->rss_reta) {
-			PMD_INIT_LOG(ERR, "Failed to allocate RSS reta");
-			return -ENOMEM;
-		}
-
-		hw->rss_rx_queues = 0;
-	}
-
-	/* Re-initialize the RSS reta if the number of RX queues has changed */
-	if (hw->rss_rx_queues != nb_rx_queues) {
-		for (i = 0; i < VIRTIO_NET_RSS_RETA_SIZE; i++)
-			hw->rss_reta[i] = i % nb_rx_queues;
-		hw->rss_rx_queues = nb_rx_queues;
-	}
-
-	return 0;
-}
-
 #define DUPLEX_UNKNOWN   0xff
 /* reset device and renegotiate features if needed */
 static int
@@ -1769,10 +1688,11 @@ virtio_init_device(struct rte_eth_dev *eth_dev, uint64_t req_features)
 	struct virtio_hw *hw = eth_dev->data->dev_private;
 	struct virtio_net_config *config;
 	struct virtio_net_config local_config;
+	struct rte_pci_device *pci_dev = NULL;
 	int ret;
 
 	/* Reset the device although not necessary at startup */
-	virtio_reset(hw);
+	vtpci_reset(hw);
 
 	if (hw->vqs) {
 		virtio_dev_free_mbufs(eth_dev);
@@ -1780,25 +1700,31 @@ virtio_init_device(struct rte_eth_dev *eth_dev, uint64_t req_features)
 	}
 
 	/* Tell the host we've noticed this device. */
-	virtio_set_status(hw, VIRTIO_CONFIG_STATUS_ACK);
+	vtpci_set_status(hw, VIRTIO_CONFIG_STATUS_ACK);
 
 	/* Tell the host we've known how to drive the device. */
-	virtio_set_status(hw, VIRTIO_CONFIG_STATUS_DRIVER);
-	if (virtio_ethdev_negotiate_features(hw, req_features) < 0)
-		return -EINVAL;
+	vtpci_set_status(hw, VIRTIO_CONFIG_STATUS_DRIVER);
+	if (virtio_negotiate_features(hw, req_features) < 0)
+		return -1;
 
-	hw->weak_barriers = !virtio_with_feature(hw, VIRTIO_F_ORDER_PLATFORM);
+	hw->weak_barriers = !vtpci_with_feature(hw, VIRTIO_F_ORDER_PLATFORM);
+
+	if (!hw->virtio_user_dev)
+		pci_dev = RTE_ETH_DEV_TO_PCI(eth_dev);
 
 	/* If host does not support both status and MSI-X then disable LSC */
-	if (virtio_with_feature(hw, VIRTIO_NET_F_STATUS) && hw->intr_lsc)
+	if (vtpci_with_feature(hw, VIRTIO_NET_F_STATUS) &&
+	    hw->use_msix != VIRTIO_MSIX_NONE)
 		eth_dev->data->dev_flags |= RTE_ETH_DEV_INTR_LSC;
 	else
 		eth_dev->data->dev_flags &= ~RTE_ETH_DEV_INTR_LSC;
 
+	eth_dev->data->dev_flags |= RTE_ETH_DEV_AUTOFILL_QUEUE_XSTATS;
+
 	/* Setting up rx_header size for the device */
-	if (virtio_with_feature(hw, VIRTIO_NET_F_MRG_RXBUF) ||
-	    virtio_with_feature(hw, VIRTIO_F_VERSION_1) ||
-	    virtio_with_packed_queue(hw))
+	if (vtpci_with_feature(hw, VIRTIO_NET_F_MRG_RXBUF) ||
+	    vtpci_with_feature(hw, VIRTIO_F_VERSION_1) ||
+	    vtpci_with_feature(hw, VIRTIO_F_RING_PACKED))
 		hw->vtnet_hdr_size = sizeof(struct virtio_net_hdr_mrg_rxbuf);
 	else
 		hw->vtnet_hdr_size = sizeof(struct virtio_net_hdr);
@@ -1808,27 +1734,36 @@ virtio_init_device(struct rte_eth_dev *eth_dev, uint64_t req_features)
 	rte_ether_addr_copy((struct rte_ether_addr *)hw->mac_addr,
 			&eth_dev->data->mac_addrs[0]);
 	PMD_INIT_LOG(DEBUG,
-		     "PORT MAC: " RTE_ETHER_ADDR_PRT_FMT,
+		     "PORT MAC: %02X:%02X:%02X:%02X:%02X:%02X",
 		     hw->mac_addr[0], hw->mac_addr[1], hw->mac_addr[2],
 		     hw->mac_addr[3], hw->mac_addr[4], hw->mac_addr[5]);
 
-	hw->get_speed_via_feat = hw->speed == RTE_ETH_SPEED_NUM_UNKNOWN &&
-			     virtio_with_feature(hw, VIRTIO_NET_F_SPEED_DUPLEX);
-	if (hw->get_speed_via_feat)
-		virtio_get_speed_duplex(eth_dev, NULL);
+	if (hw->speed == ETH_SPEED_NUM_UNKNOWN) {
+		if (vtpci_with_feature(hw, VIRTIO_NET_F_SPEED_DUPLEX)) {
+			config = &local_config;
+			vtpci_read_dev_config(hw,
+				offsetof(struct virtio_net_config, speed),
+				&config->speed, sizeof(config->speed));
+			vtpci_read_dev_config(hw,
+				offsetof(struct virtio_net_config, duplex),
+				&config->duplex, sizeof(config->duplex));
+			hw->speed = config->speed;
+			hw->duplex = config->duplex;
+		}
+	}
 	if (hw->duplex == DUPLEX_UNKNOWN)
-		hw->duplex = RTE_ETH_LINK_FULL_DUPLEX;
+		hw->duplex = ETH_LINK_FULL_DUPLEX;
 	PMD_INIT_LOG(DEBUG, "link speed = %d, duplex = %d",
 		hw->speed, hw->duplex);
-	if (virtio_with_feature(hw, VIRTIO_NET_F_CTRL_VQ)) {
+	if (vtpci_with_feature(hw, VIRTIO_NET_F_CTRL_VQ)) {
 		config = &local_config;
 
-		virtio_read_dev_config(hw,
+		vtpci_read_dev_config(hw,
 			offsetof(struct virtio_net_config, mac),
 			&config->mac, sizeof(config->mac));
 
-		if (virtio_with_feature(hw, VIRTIO_NET_F_STATUS)) {
-			virtio_read_dev_config(hw,
+		if (vtpci_with_feature(hw, VIRTIO_NET_F_STATUS)) {
+			vtpci_read_dev_config(hw,
 				offsetof(struct virtio_net_config, status),
 				&config->status, sizeof(config->status));
 		} else {
@@ -1837,22 +1772,21 @@ virtio_init_device(struct rte_eth_dev *eth_dev, uint64_t req_features)
 			config->status = 0;
 		}
 
-		if (virtio_with_feature(hw, VIRTIO_NET_F_MQ) ||
-				virtio_with_feature(hw, VIRTIO_NET_F_RSS)) {
-			virtio_read_dev_config(hw,
+		if (vtpci_with_feature(hw, VIRTIO_NET_F_MQ)) {
+			vtpci_read_dev_config(hw,
 				offsetof(struct virtio_net_config, max_virtqueue_pairs),
 				&config->max_virtqueue_pairs,
 				sizeof(config->max_virtqueue_pairs));
 		} else {
 			PMD_INIT_LOG(DEBUG,
-				     "Neither VIRTIO_NET_F_MQ nor VIRTIO_NET_F_RSS are supported");
+				     "VIRTIO_NET_F_MQ is not supported");
 			config->max_virtqueue_pairs = 1;
 		}
 
 		hw->max_queue_pairs = config->max_virtqueue_pairs;
 
-		if (virtio_with_feature(hw, VIRTIO_NET_F_MTU)) {
-			virtio_read_dev_config(hw,
+		if (vtpci_with_feature(hw, VIRTIO_NET_F_MTU)) {
+			vtpci_read_dev_config(hw,
 				offsetof(struct virtio_net_config, mtu),
 				&config->mtu,
 				sizeof(config->mtu));
@@ -1865,7 +1799,7 @@ virtio_init_device(struct rte_eth_dev *eth_dev, uint64_t req_features)
 			if (config->mtu < RTE_ETHER_MIN_MTU) {
 				PMD_INIT_LOG(ERR, "invalid max MTU value (%u)",
 						config->mtu);
-				return -EINVAL;
+				return -1;
 			}
 
 			hw->max_mtu = config->mtu;
@@ -1877,18 +1811,11 @@ virtio_init_device(struct rte_eth_dev *eth_dev, uint64_t req_features)
 				VLAN_TAG_LEN - hw->vtnet_hdr_size;
 		}
 
-		hw->rss_hash_types = 0;
-		if (virtio_with_feature(hw, VIRTIO_NET_F_RSS)) {
-			ret = virtio_dev_rss_init(eth_dev);
-			if (ret < 0)
-				return ret;
-		}
-
 		PMD_INIT_LOG(DEBUG, "config->max_virtqueue_pairs=%d",
 				config->max_virtqueue_pairs);
 		PMD_INIT_LOG(DEBUG, "config->status=%d", config->status);
 		PMD_INIT_LOG(DEBUG,
-				"PORT MAC: " RTE_ETHER_ADDR_PRT_FMT,
+				"PORT MAC: %02X:%02X:%02X:%02X:%02X:%02X",
 				config->mac[0], config->mac[1],
 				config->mac[2], config->mac[3],
 				config->mac[4], config->mac[5]);
@@ -1904,25 +1831,67 @@ virtio_init_device(struct rte_eth_dev *eth_dev, uint64_t req_features)
 		return ret;
 
 	if (eth_dev->data->dev_conf.intr_conf.rxq) {
-		ret = virtio_configure_intr(eth_dev);
-		if (ret < 0) {
+		if (virtio_configure_intr(eth_dev) < 0) {
 			PMD_INIT_LOG(ERR, "failed to configure interrupt");
 			virtio_free_queues(hw);
-			return ret;
+			return -1;
 		}
 	}
 
-	if (eth_dev->data->dev_flags & RTE_ETH_DEV_INTR_LSC)
-		/* Enable vector (0) for Link State Interrupt */
-		if (VIRTIO_OPS(hw)->set_config_irq(hw, 0) ==
-				VIRTIO_MSI_NO_VECTOR) {
-			PMD_DRV_LOG(ERR, "failed to set config vector");
-			return -EBUSY;
-		}
+	vtpci_reinit_complete(hw);
 
-	virtio_reinit_complete(hw);
+	if (pci_dev)
+		PMD_INIT_LOG(DEBUG, "port %d vendorID=0x%x deviceID=0x%x",
+			eth_dev->data->port_id, pci_dev->id.vendor_id,
+			pci_dev->id.device_id);
 
 	return 0;
+}
+
+/*
+ * Remap the PCI device again (IO port map for legacy device and
+ * memory map for modern device), so that the secondary process
+ * could have the PCI initiated correctly.
+ */
+static int
+virtio_remap_pci(struct rte_pci_device *pci_dev, struct virtio_hw *hw)
+{
+	if (hw->modern) {
+		/*
+		 * We don't have to re-parse the PCI config space, since
+		 * rte_pci_map_device() makes sure the mapped address
+		 * in secondary process would equal to the one mapped in
+		 * the primary process: error will be returned if that
+		 * requirement is not met.
+		 *
+		 * That said, we could simply reuse all cap pointers
+		 * (such as dev_cfg, common_cfg, etc.) parsed from the
+		 * primary process, which is stored in shared memory.
+		 */
+		if (rte_pci_map_device(pci_dev)) {
+			PMD_INIT_LOG(DEBUG, "failed to map pci device!");
+			return -1;
+		}
+	} else {
+		if (rte_pci_ioport_map(pci_dev, 0, VTPCI_IO(hw)) < 0)
+			return -1;
+	}
+
+	return 0;
+}
+
+static void
+virtio_set_vtpci_ops(struct virtio_hw *hw)
+{
+#ifdef RTE_VIRTIO_USER
+	if (hw->virtio_user_dev)
+		VTPCI_OPS(hw) = &virtio_user_ops;
+	else
+#endif
+	if (hw->modern)
+		VTPCI_OPS(hw) = &modern_ops;
+	else
+		VTPCI_OPS(hw) = &legacy_ops;
 }
 
 /*
@@ -1933,7 +1902,7 @@ int
 eth_virtio_dev_init(struct rte_eth_dev *eth_dev)
 {
 	struct virtio_hw *hw = eth_dev->data->dev_private;
-	uint32_t speed = RTE_ETH_SPEED_NUM_UNKNOWN;
+	uint32_t speed = ETH_SPEED_NUM_UNKNOWN;
 	int vectorized = 0;
 	int ret;
 
@@ -1947,17 +1916,25 @@ eth_virtio_dev_init(struct rte_eth_dev *eth_dev)
 	}
 
 	eth_dev->dev_ops = &virtio_eth_dev_ops;
+	eth_dev->rx_descriptor_done = virtio_dev_rx_queue_done;
 
 	if (rte_eal_process_type() == RTE_PROC_SECONDARY) {
+		if (!hw->virtio_user_dev) {
+			ret = virtio_remap_pci(RTE_ETH_DEV_TO_PCI(eth_dev), hw);
+			if (ret)
+				return ret;
+		}
+
+		virtio_set_vtpci_ops(hw);
 		set_rxtx_funcs(eth_dev);
+
 		return 0;
 	}
-
-	ret = virtio_dev_devargs_parse(eth_dev->device->devargs, &speed, &vectorized);
+	ret = virtio_dev_devargs_parse(eth_dev->device->devargs,
+		 NULL, &speed, &vectorized);
 	if (ret < 0)
 		return ret;
 	hw->speed = speed;
-	hw->duplex = DUPLEX_UNKNOWN;
 
 	/* Allocate memory for storing MAC addresses */
 	eth_dev->data->mac_addrs = rte_zmalloc("virtio",
@@ -1969,12 +1946,17 @@ eth_virtio_dev_init(struct rte_eth_dev *eth_dev)
 		return -ENOMEM;
 	}
 
-	rte_spinlock_init(&hw->state_lock);
-
-	if (vectorized) {
-		hw->use_vec_rx = 1;
-		hw->use_vec_tx = 1;
+	hw->port_id = eth_dev->data->port_id;
+	/* For virtio_user case the hw->virtio_user_dev is populated by
+	 * virtio_user_eth_dev_alloc() before eth_virtio_dev_init() is called.
+	 */
+	if (!hw->virtio_user_dev) {
+		ret = vtpci_init(RTE_ETH_DEV_TO_PCI(eth_dev), hw);
+		if (ret)
+			goto err_vtpci_init;
 	}
+
+	rte_spinlock_init(&hw->state_lock);
 
 	/* reset device and negotiate default features */
 	ret = virtio_init_device(eth_dev, VIRTIO_PMD_DEFAULT_GUEST_FEATURES);
@@ -1982,50 +1964,85 @@ eth_virtio_dev_init(struct rte_eth_dev *eth_dev)
 		goto err_virtio_init;
 
 	if (vectorized) {
-		if (!virtio_with_packed_queue(hw)) {
-			hw->use_vec_tx = 0;
+		if (!vtpci_packed_queue(hw)) {
+			hw->use_vec_rx = 1;
 		} else {
-#if !defined(CC_AVX512_SUPPORT) && !defined(RTE_ARCH_ARM)
-			hw->use_vec_rx = 0;
-			hw->use_vec_tx = 0;
+#if !defined(CC_AVX512_SUPPORT)
 			PMD_DRV_LOG(INFO,
 				"building environment do not support packed ring vectorized");
+#else
+			hw->use_vec_rx = 1;
+			hw->use_vec_tx = 1;
 #endif
 		}
 	}
 
-	hw->opened = 1;
+	hw->opened = true;
 
 	return 0;
 
 err_virtio_init:
+	if (!hw->virtio_user_dev) {
+		rte_pci_unmap_device(RTE_ETH_DEV_TO_PCI(eth_dev));
+		if (!hw->modern)
+			rte_pci_ioport_unmap(VTPCI_IO(hw));
+	}
+err_vtpci_init:
 	rte_free(eth_dev->data->mac_addrs);
 	eth_dev->data->mac_addrs = NULL;
 	return ret;
 }
 
+static int
+eth_virtio_dev_uninit(struct rte_eth_dev *eth_dev)
+{
+	int ret;
+	PMD_INIT_FUNC_TRACE();
+
+	if (rte_eal_process_type() == RTE_PROC_SECONDARY)
+		return 0;
+
+	ret = virtio_dev_stop(eth_dev);
+	virtio_dev_close(eth_dev);
+
+	PMD_INIT_LOG(DEBUG, "dev_uninit completed");
+
+	return ret;
+}
+
+
+static int vdpa_check_handler(__rte_unused const char *key,
+		const char *value, void *ret_val)
+{
+	if (strcmp(value, "1") == 0)
+		*(int *)ret_val = 1;
+	else
+		*(int *)ret_val = 0;
+
+	return 0;
+}
+
+
 static uint32_t
 virtio_dev_speed_capa_get(uint32_t speed)
 {
 	switch (speed) {
-	case RTE_ETH_SPEED_NUM_10G:
-		return RTE_ETH_LINK_SPEED_10G;
-	case RTE_ETH_SPEED_NUM_20G:
-		return RTE_ETH_LINK_SPEED_20G;
-	case RTE_ETH_SPEED_NUM_25G:
-		return RTE_ETH_LINK_SPEED_25G;
-	case RTE_ETH_SPEED_NUM_40G:
-		return RTE_ETH_LINK_SPEED_40G;
-	case RTE_ETH_SPEED_NUM_50G:
-		return RTE_ETH_LINK_SPEED_50G;
-	case RTE_ETH_SPEED_NUM_56G:
-		return RTE_ETH_LINK_SPEED_56G;
-	case RTE_ETH_SPEED_NUM_100G:
-		return RTE_ETH_LINK_SPEED_100G;
-	case RTE_ETH_SPEED_NUM_200G:
-		return RTE_ETH_LINK_SPEED_200G;
-	case RTE_ETH_SPEED_NUM_400G:
-		return RTE_ETH_LINK_SPEED_400G;
+	case ETH_SPEED_NUM_10G:
+		return ETH_LINK_SPEED_10G;
+	case ETH_SPEED_NUM_20G:
+		return ETH_LINK_SPEED_20G;
+	case ETH_SPEED_NUM_25G:
+		return ETH_LINK_SPEED_25G;
+	case ETH_SPEED_NUM_40G:
+		return ETH_LINK_SPEED_40G;
+	case ETH_SPEED_NUM_50G:
+		return ETH_LINK_SPEED_50G;
+	case ETH_SPEED_NUM_56G:
+		return ETH_LINK_SPEED_56G;
+	case ETH_SPEED_NUM_100G:
+		return ETH_LINK_SPEED_100G;
+	case ETH_SPEED_NUM_200G:
+		return ETH_LINK_SPEED_200G;
 	default:
 		return 0;
 	}
@@ -2034,9 +2051,6 @@ virtio_dev_speed_capa_get(uint32_t speed)
 static int vectorized_check_handler(__rte_unused const char *key,
 		const char *value, void *ret_val)
 {
-	if (value == NULL || ret_val == NULL)
-		return -EINVAL;
-
 	if (strcmp(value, "1") == 0)
 		*(int *)ret_val = 1;
 	else
@@ -2046,7 +2060,9 @@ static int vectorized_check_handler(__rte_unused const char *key,
 }
 
 #define VIRTIO_ARG_SPEED      "speed"
+#define VIRTIO_ARG_VDPA       "vdpa"
 #define VIRTIO_ARG_VECTORIZED "vectorized"
+
 
 static int
 link_speed_handler(const char *key __rte_unused,
@@ -2066,7 +2082,8 @@ link_speed_handler(const char *key __rte_unused,
 
 
 static int
-virtio_dev_devargs_parse(struct rte_devargs *devargs, uint32_t *speed, int *vectorized)
+virtio_dev_devargs_parse(struct rte_devargs *devargs, int *vdpa,
+	uint32_t *speed, int *vectorized)
 {
 	struct rte_kvargs *kvlist;
 	int ret = 0;
@@ -2079,7 +2096,18 @@ virtio_dev_devargs_parse(struct rte_devargs *devargs, uint32_t *speed, int *vect
 		PMD_INIT_LOG(ERR, "error when parsing param");
 		return 0;
 	}
-
+	if (vdpa && rte_kvargs_count(kvlist, VIRTIO_ARG_VDPA) == 1) {
+		/* vdpa mode selected when there's a key-value pair:
+		 * vdpa=1
+		 */
+		ret = rte_kvargs_process(kvlist, VIRTIO_ARG_VDPA,
+				vdpa_check_handler, vdpa);
+		if (ret < 0) {
+			PMD_INIT_LOG(ERR, "Failed to parse %s",
+				VIRTIO_ARG_VDPA);
+			goto exit;
+		}
+	}
 	if (speed && rte_kvargs_count(kvlist, VIRTIO_ARG_SPEED) == 1) {
 		ret = rte_kvargs_process(kvlist,
 					VIRTIO_ARG_SPEED,
@@ -2108,20 +2136,67 @@ exit:
 	return ret;
 }
 
-static uint8_t
-rx_offload_enabled(struct virtio_hw *hw)
+static int eth_virtio_pci_probe(struct rte_pci_driver *pci_drv __rte_unused,
+	struct rte_pci_device *pci_dev)
 {
-	return virtio_with_feature(hw, VIRTIO_NET_F_GUEST_CSUM) ||
-		virtio_with_feature(hw, VIRTIO_NET_F_GUEST_TSO4) ||
-		virtio_with_feature(hw, VIRTIO_NET_F_GUEST_TSO6);
+	int vdpa = 0;
+	int ret = 0;
+
+	ret = virtio_dev_devargs_parse(pci_dev->device.devargs, &vdpa, NULL,
+		NULL);
+	if (ret < 0) {
+		PMD_INIT_LOG(ERR, "devargs parsing is failed");
+		return ret;
+	}
+	/* virtio pmd skips probe if device needs to work in vdpa mode */
+	if (vdpa == 1)
+		return 1;
+
+	return rte_eth_dev_pci_generic_probe(pci_dev, sizeof(struct virtio_hw),
+		eth_virtio_dev_init);
 }
 
-static uint8_t
+static int eth_virtio_pci_remove(struct rte_pci_device *pci_dev)
+{
+	int ret;
+
+	ret = rte_eth_dev_pci_generic_remove(pci_dev, eth_virtio_dev_uninit);
+	/* Port has already been released by close. */
+	if (ret == -ENODEV)
+		ret = 0;
+	return ret;
+}
+
+static struct rte_pci_driver rte_virtio_pmd = {
+	.driver = {
+		.name = "net_virtio",
+	},
+	.id_table = pci_id_virtio_map,
+	.drv_flags = 0,
+	.probe = eth_virtio_pci_probe,
+	.remove = eth_virtio_pci_remove,
+};
+
+RTE_INIT(rte_virtio_pmd_init)
+{
+	rte_eal_iopl_init();
+	rte_pci_register(&rte_virtio_pmd);
+}
+
+static bool
+rx_offload_enabled(struct virtio_hw *hw)
+{
+	return vtpci_with_feature(hw, VIRTIO_NET_F_GUEST_CSUM) ||
+		vtpci_with_feature(hw, VIRTIO_NET_F_GUEST_TSO4) ||
+		vtpci_with_feature(hw, VIRTIO_NET_F_GUEST_TSO6);
+}
+
+static bool
 tx_offload_enabled(struct virtio_hw *hw)
 {
-	return virtio_with_feature(hw, VIRTIO_NET_F_CSUM) ||
-		virtio_with_feature(hw, VIRTIO_NET_F_HOST_TSO4) ||
-		virtio_with_feature(hw, VIRTIO_NET_F_HOST_TSO6);
+	return vtpci_with_feature(hw, VIRTIO_NET_F_CSUM) ||
+		vtpci_with_feature(hw, VIRTIO_NET_F_HOST_TSO4) ||
+		vtpci_with_feature(hw, VIRTIO_NET_F_HOST_TSO6);
 }
 
 /*
@@ -2144,14 +2219,14 @@ virtio_dev_configure(struct rte_eth_dev *dev)
 	PMD_INIT_LOG(DEBUG, "configure");
 	req_features = VIRTIO_PMD_DEFAULT_GUEST_FEATURES;
 
-	if (rxmode->mq_mode != RTE_ETH_MQ_RX_NONE && rxmode->mq_mode != RTE_ETH_MQ_RX_RSS) {
+	if (rxmode->mq_mode != ETH_MQ_RX_NONE) {
 		PMD_DRV_LOG(ERR,
 			"Unsupported Rx multi queue mode %d",
 			rxmode->mq_mode);
 		return -EINVAL;
 	}
 
-	if (txmode->mq_mode != RTE_ETH_MQ_TX_NONE) {
+	if (txmode->mq_mode != ETH_MQ_TX_NONE) {
 		PMD_DRV_LOG(ERR,
 			"Unsupported Tx multi queue mode %d",
 			txmode->mq_mode);
@@ -2164,28 +2239,23 @@ virtio_dev_configure(struct rte_eth_dev *dev)
 			return ret;
 	}
 
-	if (rxmode->mq_mode == RTE_ETH_MQ_RX_RSS)
-		req_features |= (1ULL << VIRTIO_NET_F_RSS);
-
-	if (rxmode->mtu > hw->max_mtu)
+	if (rxmode->max_rx_pkt_len > hw->max_mtu + ether_hdr_len)
 		req_features &= ~(1ULL << VIRTIO_NET_F_MTU);
 
-	hw->max_rx_pkt_len = ether_hdr_len + rxmode->mtu;
-
-	if (rx_offloads & (RTE_ETH_RX_OFFLOAD_UDP_CKSUM |
-			   RTE_ETH_RX_OFFLOAD_TCP_CKSUM))
+	if (rx_offloads & (DEV_RX_OFFLOAD_UDP_CKSUM |
+			   DEV_RX_OFFLOAD_TCP_CKSUM))
 		req_features |= (1ULL << VIRTIO_NET_F_GUEST_CSUM);
 
-	if (rx_offloads & RTE_ETH_RX_OFFLOAD_TCP_LRO)
+	if (rx_offloads & DEV_RX_OFFLOAD_TCP_LRO)
 		req_features |=
 			(1ULL << VIRTIO_NET_F_GUEST_TSO4) |
 			(1ULL << VIRTIO_NET_F_GUEST_TSO6);
 
-	if (tx_offloads & (RTE_ETH_TX_OFFLOAD_UDP_CKSUM |
-			   RTE_ETH_TX_OFFLOAD_TCP_CKSUM))
+	if (tx_offloads & (DEV_TX_OFFLOAD_UDP_CKSUM |
+			   DEV_TX_OFFLOAD_TCP_CKSUM))
 		req_features |= (1ULL << VIRTIO_NET_F_CSUM);
 
-	if (tx_offloads & RTE_ETH_TX_OFFLOAD_TCP_TSO)
+	if (tx_offloads & DEV_TX_OFFLOAD_TCP_TSO)
 		req_features |=
 			(1ULL << VIRTIO_NET_F_HOST_TSO4) |
 			(1ULL << VIRTIO_NET_F_HOST_TSO6);
@@ -2197,46 +2267,31 @@ virtio_dev_configure(struct rte_eth_dev *dev)
 			return ret;
 	}
 
-	/* if queues are not allocated, reinit the device */
-	if (hw->vqs == NULL) {
-		ret = virtio_init_device(dev, hw->req_guest_features);
-		if (ret < 0)
-			return ret;
-	}
-
-	if ((rxmode->mq_mode & RTE_ETH_MQ_RX_RSS_FLAG) &&
-			!virtio_with_feature(hw, VIRTIO_NET_F_RSS)) {
-		PMD_DRV_LOG(ERR, "RSS support requested but not supported by the device");
-		return -ENOTSUP;
-	}
-
-	if ((rx_offloads & (RTE_ETH_RX_OFFLOAD_UDP_CKSUM |
-			    RTE_ETH_RX_OFFLOAD_TCP_CKSUM)) &&
-		!virtio_with_feature(hw, VIRTIO_NET_F_GUEST_CSUM)) {
+	if ((rx_offloads & (DEV_RX_OFFLOAD_UDP_CKSUM |
+			    DEV_RX_OFFLOAD_TCP_CKSUM)) &&
+		!vtpci_with_feature(hw, VIRTIO_NET_F_GUEST_CSUM)) {
 		PMD_DRV_LOG(ERR,
 			"rx checksum not available on this host");
 		return -ENOTSUP;
 	}
 
-	if ((rx_offloads & RTE_ETH_RX_OFFLOAD_TCP_LRO) &&
-		(!virtio_with_feature(hw, VIRTIO_NET_F_GUEST_TSO4) ||
-		 !virtio_with_feature(hw, VIRTIO_NET_F_GUEST_TSO6))) {
+	if ((rx_offloads & DEV_RX_OFFLOAD_TCP_LRO) &&
+		(!vtpci_with_feature(hw, VIRTIO_NET_F_GUEST_TSO4) ||
+		 !vtpci_with_feature(hw, VIRTIO_NET_F_GUEST_TSO6))) {
 		PMD_DRV_LOG(ERR,
 			"Large Receive Offload not available on this host");
 		return -ENOTSUP;
 	}
 
 	/* start control queue */
-	if (virtio_with_feature(hw, VIRTIO_NET_F_CTRL_VQ))
+	if (vtpci_with_feature(hw, VIRTIO_NET_F_CTRL_VQ))
 		virtio_dev_cq_start(dev);
 
-	if (rx_offloads & RTE_ETH_RX_OFFLOAD_VLAN_STRIP)
+	if (rx_offloads & DEV_RX_OFFLOAD_VLAN_STRIP)
 		hw->vlan_strip = 1;
 
-	hw->rx_ol_scatter = (rx_offloads & RTE_ETH_RX_OFFLOAD_SCATTER);
-
-	if ((rx_offloads & RTE_ETH_RX_OFFLOAD_VLAN_FILTER) &&
-			!virtio_with_feature(hw, VIRTIO_NET_F_CTRL_VLAN)) {
+	if ((rx_offloads & DEV_RX_OFFLOAD_VLAN_FILTER)
+	    && !vtpci_with_feature(hw, VIRTIO_NET_F_CTRL_VLAN)) {
 		PMD_DRV_LOG(ERR,
 			    "vlan filtering not available on this host");
 		return -ENOTSUP;
@@ -2245,24 +2300,21 @@ virtio_dev_configure(struct rte_eth_dev *dev)
 	hw->has_tx_offload = tx_offload_enabled(hw);
 	hw->has_rx_offload = rx_offload_enabled(hw);
 
-	if (virtio_with_packed_queue(hw)) {
+	if (dev->data->dev_flags & RTE_ETH_DEV_INTR_LSC)
+		/* Enable vector (0) for Link State Intrerrupt */
+		if (VTPCI_OPS(hw)->set_config_irq(hw, 0) ==
+				VIRTIO_MSI_NO_VECTOR) {
+			PMD_DRV_LOG(ERR, "failed to set config vector");
+			return -EBUSY;
+		}
+
+	if (vtpci_packed_queue(hw)) {
 #if defined(RTE_ARCH_X86_64) && defined(CC_AVX512_SUPPORT)
 		if ((hw->use_vec_rx || hw->use_vec_tx) &&
 		    (!rte_cpu_get_flag_enabled(RTE_CPUFLAG_AVX512F) ||
-		     !virtio_with_feature(hw, VIRTIO_F_IN_ORDER) ||
-		     !virtio_with_feature(hw, VIRTIO_F_VERSION_1) ||
+		     !vtpci_with_feature(hw, VIRTIO_F_IN_ORDER) ||
+		     !vtpci_with_feature(hw, VIRTIO_F_VERSION_1) ||
 		     rte_vect_get_max_simd_bitwidth() < RTE_VECT_SIMD_512)) {
-			PMD_DRV_LOG(INFO,
-				"disabled packed ring vectorized path for requirements not met");
-			hw->use_vec_rx = 0;
-			hw->use_vec_tx = 0;
-		}
-#elif defined(RTE_ARCH_ARM)
-		if ((hw->use_vec_rx || hw->use_vec_tx) &&
-		    (!rte_cpu_get_flag_enabled(RTE_CPUFLAG_NEON) ||
-		     !virtio_with_feature(hw, VIRTIO_F_IN_ORDER) ||
-		     !virtio_with_feature(hw, VIRTIO_F_VERSION_1) ||
-		     rte_vect_get_max_simd_bitwidth() < RTE_VECT_SIMD_128)) {
 			PMD_DRV_LOG(INFO,
 				"disabled packed ring vectorized path for requirements not met");
 			hw->use_vec_rx = 0;
@@ -2274,20 +2326,20 @@ virtio_dev_configure(struct rte_eth_dev *dev)
 #endif
 
 		if (hw->use_vec_rx) {
-			if (virtio_with_feature(hw, VIRTIO_NET_F_MRG_RXBUF)) {
+			if (vtpci_with_feature(hw, VIRTIO_NET_F_MRG_RXBUF)) {
 				PMD_DRV_LOG(INFO,
 					"disabled packed ring vectorized rx for mrg_rxbuf enabled");
 				hw->use_vec_rx = 0;
 			}
 
-			if (rx_offloads & RTE_ETH_RX_OFFLOAD_TCP_LRO) {
+			if (rx_offloads & DEV_RX_OFFLOAD_TCP_LRO) {
 				PMD_DRV_LOG(INFO,
 					"disabled packed ring vectorized rx for TCP_LRO enabled");
 				hw->use_vec_rx = 0;
 			}
 		}
 	} else {
-		if (virtio_with_feature(hw, VIRTIO_F_IN_ORDER)) {
+		if (vtpci_with_feature(hw, VIRTIO_F_IN_ORDER)) {
 			hw->use_inorder_tx = 1;
 			hw->use_inorder_rx = 1;
 			hw->use_vec_rx = 0;
@@ -2301,16 +2353,16 @@ virtio_dev_configure(struct rte_eth_dev *dev)
 				hw->use_vec_rx = 0;
 			}
 #endif
-			if (virtio_with_feature(hw, VIRTIO_NET_F_MRG_RXBUF)) {
+			if (vtpci_with_feature(hw, VIRTIO_NET_F_MRG_RXBUF)) {
 				PMD_DRV_LOG(INFO,
 					"disabled split ring vectorized rx for mrg_rxbuf enabled");
 				hw->use_vec_rx = 0;
 			}
 
-			if (rx_offloads & (RTE_ETH_RX_OFFLOAD_UDP_CKSUM |
-					   RTE_ETH_RX_OFFLOAD_TCP_CKSUM |
-					   RTE_ETH_RX_OFFLOAD_TCP_LRO |
-					   RTE_ETH_RX_OFFLOAD_VLAN_STRIP)) {
+			if (rx_offloads & (DEV_RX_OFFLOAD_UDP_CKSUM |
+					   DEV_RX_OFFLOAD_TCP_CKSUM |
+					   DEV_RX_OFFLOAD_TCP_LRO |
+					   DEV_RX_OFFLOAD_VLAN_STRIP)) {
 				PMD_DRV_LOG(INFO,
 					"disabled split ring vectorized rx for offloading enabled");
 				hw->use_vec_rx = 0;
@@ -2332,7 +2384,8 @@ static int
 virtio_dev_start(struct rte_eth_dev *dev)
 {
 	uint16_t nb_queues, i;
-	struct virtqueue *vq;
+	struct virtnet_rx *rxvq;
+	struct virtnet_tx *txvq __rte_unused;
 	struct virtio_hw *hw = dev->data->dev_private;
 	int ret;
 
@@ -2356,7 +2409,7 @@ virtio_dev_start(struct rte_eth_dev *dev)
 		}
 	}
 
-	/* Enable uio/vfio intr/eventfd mapping: although we already did that
+	/* Enable uio/vfio intr/eventfd mapping: althrough we already did that
 	 * in device configure, but it could be unmapped  when device is
 	 * stopped.
 	 */
@@ -2386,41 +2439,34 @@ virtio_dev_start(struct rte_eth_dev *dev)
 			return -EINVAL;
 	}
 
-	PMD_INIT_LOG(DEBUG, "nb_queues=%u (port=%u)", nb_queues,
-		     dev->data->port_id);
+	PMD_INIT_LOG(DEBUG, "nb_queues=%d", nb_queues);
 
 	for (i = 0; i < dev->data->nb_rx_queues; i++) {
-		vq = virtnet_rxq_to_vq(dev->data->rx_queues[i]);
+		rxvq = dev->data->rx_queues[i];
 		/* Flush the old packets */
-		virtqueue_rxvq_flush(vq);
-		virtqueue_notify(vq);
+		virtqueue_rxvq_flush(rxvq->vq);
+		virtqueue_notify(rxvq->vq);
 	}
 
 	for (i = 0; i < dev->data->nb_tx_queues; i++) {
-		vq = virtnet_txq_to_vq(dev->data->tx_queues[i]);
-		virtqueue_notify(vq);
+		txvq = dev->data->tx_queues[i];
+		virtqueue_notify(txvq->vq);
 	}
 
-	PMD_INIT_LOG(DEBUG, "Notified backend at initialization (port=%u)",
-		     dev->data->port_id);
+	PMD_INIT_LOG(DEBUG, "Notified backend at initialization");
 
 	for (i = 0; i < dev->data->nb_rx_queues; i++) {
-		vq = virtnet_rxq_to_vq(dev->data->rx_queues[i]);
-		VIRTQUEUE_DUMP(vq);
+		rxvq = dev->data->rx_queues[i];
+		VIRTQUEUE_DUMP(rxvq->vq);
 	}
 
 	for (i = 0; i < dev->data->nb_tx_queues; i++) {
-		vq = virtnet_txq_to_vq(dev->data->tx_queues[i]);
-		VIRTQUEUE_DUMP(vq);
+		txvq = dev->data->tx_queues[i];
+		VIRTQUEUE_DUMP(txvq->vq);
 	}
 
 	set_rxtx_funcs(dev);
-	hw->started = 1;
-
-	for (i = 0; i < dev->data->nb_rx_queues; i++)
-		dev->data->rx_queue_state[i] = RTE_ETH_QUEUE_STATE_STARTED;
-	for (i = 0; i < dev->data->nb_tx_queues; i++)
-		dev->data->tx_queue_state[i] = RTE_ETH_QUEUE_STATE_STARTED;
+	hw->started = true;
 
 	/* Initialize Link state */
 	virtio_dev_link_update(dev, 0);
@@ -2473,45 +2519,15 @@ static void virtio_dev_free_mbufs(struct rte_eth_dev *dev)
 	PMD_INIT_LOG(DEBUG, "%d mbufs freed", mbuf_num);
 }
 
-static void
-virtio_tx_completed_cleanup(struct rte_eth_dev *dev)
-{
-	struct virtio_hw *hw = dev->data->dev_private;
-	struct virtqueue *vq;
-	int qidx;
-	void (*xmit_cleanup)(struct virtqueue *vq, uint16_t nb_used);
-
-	if (virtio_with_packed_queue(hw)) {
-		if (hw->use_vec_tx)
-			xmit_cleanup = &virtio_xmit_cleanup_inorder_packed;
-		else if (virtio_with_feature(hw, VIRTIO_F_IN_ORDER))
-			xmit_cleanup = &virtio_xmit_cleanup_inorder_packed;
-		else
-			xmit_cleanup = &virtio_xmit_cleanup_normal_packed;
-	} else {
-		if (hw->use_inorder_tx)
-			xmit_cleanup = &virtio_xmit_cleanup_inorder;
-		else
-			xmit_cleanup = &virtio_xmit_cleanup;
-	}
-
-	for (qidx = 0; qidx < hw->max_queue_pairs; qidx++) {
-		vq = hw->vqs[2 * qidx + VTNET_SQ_TQ_QUEUE_IDX];
-		if (vq != NULL)
-			xmit_cleanup(vq, virtqueue_nused(vq));
-	}
-}
-
 /*
  * Stop device: disable interrupt and mark link down
  */
-int
+static int
 virtio_dev_stop(struct rte_eth_dev *dev)
 {
 	struct virtio_hw *hw = dev->data->dev_private;
 	struct rte_eth_link link;
-	struct rte_eth_intr_conf *intr_conf = &dev->data->dev_conf.intr_conf;
-	uint16_t i;
+	struct rte_intr_conf *intr_conf = &dev->data->dev_conf.intr_conf;
 
 	PMD_INIT_LOG(DEBUG, "stop");
 	dev->data->dev_started = 0;
@@ -2519,9 +2535,7 @@ virtio_dev_stop(struct rte_eth_dev *dev)
 	rte_spinlock_lock(&hw->state_lock);
 	if (!hw->started)
 		goto out_unlock;
-	hw->started = 0;
-
-	virtio_tx_completed_cleanup(dev);
+	hw->started = false;
 
 	if (intr_conf->lsc || intr_conf->rxq) {
 		virtio_intr_disable(dev);
@@ -2539,11 +2553,6 @@ virtio_dev_stop(struct rte_eth_dev *dev)
 out_unlock:
 	rte_spinlock_unlock(&hw->state_lock);
 
-	for (i = 0; i < dev->data->nb_rx_queues; i++)
-		dev->data->rx_queue_state[i] = RTE_ETH_QUEUE_STATE_STOPPED;
-	for (i = 0; i < dev->data->nb_tx_queues; i++)
-		dev->data->tx_queue_state[i] = RTE_ETH_QUEUE_STATE_STOPPED;
-
 	return 0;
 }
 
@@ -2557,32 +2566,28 @@ virtio_dev_link_update(struct rte_eth_dev *dev, __rte_unused int wait_to_complet
 	memset(&link, 0, sizeof(link));
 	link.link_duplex = hw->duplex;
 	link.link_speed  = hw->speed;
-	link.link_autoneg = RTE_ETH_LINK_AUTONEG;
+	link.link_autoneg = ETH_LINK_AUTONEG;
 
 	if (!hw->started) {
-		link.link_status = RTE_ETH_LINK_DOWN;
-		link.link_speed = RTE_ETH_SPEED_NUM_NONE;
-	} else if (virtio_with_feature(hw, VIRTIO_NET_F_STATUS)) {
+		link.link_status = ETH_LINK_DOWN;
+		link.link_speed = ETH_SPEED_NUM_NONE;
+	} else if (vtpci_with_feature(hw, VIRTIO_NET_F_STATUS)) {
 		PMD_INIT_LOG(DEBUG, "Get link status from hw");
-		virtio_read_dev_config(hw,
+		vtpci_read_dev_config(hw,
 				offsetof(struct virtio_net_config, status),
 				&status, sizeof(status));
 		if ((status & VIRTIO_NET_S_LINK_UP) == 0) {
-			link.link_status = RTE_ETH_LINK_DOWN;
-			link.link_speed = RTE_ETH_SPEED_NUM_NONE;
+			link.link_status = ETH_LINK_DOWN;
+			link.link_speed = ETH_SPEED_NUM_NONE;
 			PMD_INIT_LOG(DEBUG, "Port %d is down",
 				     dev->data->port_id);
 		} else {
-			link.link_status = RTE_ETH_LINK_UP;
-			if (hw->get_speed_via_feat)
-				virtio_get_speed_duplex(dev, &link);
+			link.link_status = ETH_LINK_UP;
 			PMD_INIT_LOG(DEBUG, "Port %d is up",
 				     dev->data->port_id);
 		}
 	} else {
-		link.link_status = RTE_ETH_LINK_UP;
-		if (hw->get_speed_via_feat)
-			virtio_get_speed_duplex(dev, &link);
+		link.link_status = ETH_LINK_UP;
 	}
 
 	return rte_eth_linkstatus_set(dev, &link);
@@ -2595,9 +2600,9 @@ virtio_dev_vlan_offload_set(struct rte_eth_dev *dev, int mask)
 	struct virtio_hw *hw = dev->data->dev_private;
 	uint64_t offloads = rxmode->offloads;
 
-	if (mask & RTE_ETH_VLAN_FILTER_MASK) {
-		if ((offloads & RTE_ETH_RX_OFFLOAD_VLAN_FILTER) &&
-				!virtio_with_feature(hw, VIRTIO_NET_F_CTRL_VLAN)) {
+	if (mask & ETH_VLAN_FILTER_MASK) {
+		if ((offloads & DEV_RX_OFFLOAD_VLAN_FILTER) &&
+				!vtpci_with_feature(hw, VIRTIO_NET_F_CTRL_VLAN)) {
 
 			PMD_DRV_LOG(NOTICE,
 				"vlan filtering not available on this host");
@@ -2606,8 +2611,8 @@ virtio_dev_vlan_offload_set(struct rte_eth_dev *dev, int mask)
 		}
 	}
 
-	if (mask & RTE_ETH_VLAN_STRIP_MASK)
-		hw->vlan_strip = !!(offloads & RTE_ETH_RX_OFFLOAD_VLAN_STRIP);
+	if (mask & ETH_VLAN_STRIP_MASK)
+		hw->vlan_strip = !!(offloads & DEV_RX_OFFLOAD_VLAN_STRIP);
 
 	return 0;
 }
@@ -2616,7 +2621,6 @@ static int
 virtio_dev_info_get(struct rte_eth_dev *dev, struct rte_eth_dev_info *dev_info)
 {
 	uint64_t tso_mask, host_features;
-	uint32_t rss_hash_types = 0;
 	struct virtio_hw *hw = dev->data->dev_private;
 	dev_info->speed_capa = virtio_dev_speed_capa_get(hw->speed);
 
@@ -2627,75 +2631,33 @@ virtio_dev_info_get(struct rte_eth_dev *dev, struct rte_eth_dev_info *dev_info)
 	dev_info->min_rx_bufsize = VIRTIO_MIN_RX_BUFSIZE;
 	dev_info->max_rx_pktlen = VIRTIO_MAX_RX_PKTLEN;
 	dev_info->max_mac_addrs = VIRTIO_MAX_MAC_ADDRS;
-	dev_info->max_mtu = hw->max_mtu;
 
-	host_features = VIRTIO_OPS(hw)->get_features(hw);
-	dev_info->rx_offload_capa = RTE_ETH_RX_OFFLOAD_VLAN_STRIP;
-	if (host_features & (1ULL << VIRTIO_NET_F_MRG_RXBUF))
-		dev_info->rx_offload_capa |= RTE_ETH_RX_OFFLOAD_SCATTER;
+	host_features = VTPCI_OPS(hw)->get_features(hw);
+	dev_info->rx_offload_capa = DEV_RX_OFFLOAD_VLAN_STRIP;
+	dev_info->rx_offload_capa |= DEV_RX_OFFLOAD_JUMBO_FRAME;
 	if (host_features & (1ULL << VIRTIO_NET_F_GUEST_CSUM)) {
 		dev_info->rx_offload_capa |=
-			RTE_ETH_RX_OFFLOAD_TCP_CKSUM |
-			RTE_ETH_RX_OFFLOAD_UDP_CKSUM;
+			DEV_RX_OFFLOAD_TCP_CKSUM |
+			DEV_RX_OFFLOAD_UDP_CKSUM;
 	}
 	if (host_features & (1ULL << VIRTIO_NET_F_CTRL_VLAN))
-		dev_info->rx_offload_capa |= RTE_ETH_RX_OFFLOAD_VLAN_FILTER;
+		dev_info->rx_offload_capa |= DEV_RX_OFFLOAD_VLAN_FILTER;
 	tso_mask = (1ULL << VIRTIO_NET_F_GUEST_TSO4) |
 		(1ULL << VIRTIO_NET_F_GUEST_TSO6);
 	if ((host_features & tso_mask) == tso_mask)
-		dev_info->rx_offload_capa |= RTE_ETH_RX_OFFLOAD_TCP_LRO;
+		dev_info->rx_offload_capa |= DEV_RX_OFFLOAD_TCP_LRO;
 
-	dev_info->tx_offload_capa = RTE_ETH_TX_OFFLOAD_MULTI_SEGS |
-				    RTE_ETH_TX_OFFLOAD_VLAN_INSERT;
+	dev_info->tx_offload_capa = DEV_TX_OFFLOAD_MULTI_SEGS |
+				    DEV_TX_OFFLOAD_VLAN_INSERT;
 	if (host_features & (1ULL << VIRTIO_NET_F_CSUM)) {
 		dev_info->tx_offload_capa |=
-			RTE_ETH_TX_OFFLOAD_UDP_CKSUM |
-			RTE_ETH_TX_OFFLOAD_TCP_CKSUM;
+			DEV_TX_OFFLOAD_UDP_CKSUM |
+			DEV_TX_OFFLOAD_TCP_CKSUM;
 	}
 	tso_mask = (1ULL << VIRTIO_NET_F_HOST_TSO4) |
 		(1ULL << VIRTIO_NET_F_HOST_TSO6);
 	if ((host_features & tso_mask) == tso_mask)
-		dev_info->tx_offload_capa |= RTE_ETH_TX_OFFLOAD_TCP_TSO;
-
-	if (host_features & (1ULL << VIRTIO_NET_F_RSS)) {
-		virtio_dev_get_rss_config(hw, &rss_hash_types);
-		dev_info->hash_key_size = VIRTIO_NET_RSS_KEY_SIZE;
-		dev_info->reta_size = VIRTIO_NET_RSS_RETA_SIZE;
-		dev_info->flow_type_rss_offloads =
-			virtio_to_ethdev_rss_offloads(rss_hash_types);
-	} else {
-		dev_info->hash_key_size = 0;
-		dev_info->reta_size = 0;
-		dev_info->flow_type_rss_offloads = 0;
-	}
-
-	if (host_features & (1ULL << VIRTIO_F_RING_PACKED)) {
-		/*
-		 * According to 2.7 Packed Virtqueues,
-		 * 2.7.10.1 Structure Size and Alignment:
-		 * The Queue Size value does not have to be a power of 2.
-		 */
-		dev_info->rx_desc_lim.nb_max = UINT16_MAX;
-		dev_info->tx_desc_lim.nb_max = UINT16_MAX;
-	} else {
-		/*
-		 * According to 2.6 Split Virtqueues:
-		 * Queue Size value is always a power of 2. The maximum Queue
-		 * Size value is 32768.
-		 */
-		dev_info->rx_desc_lim.nb_max = 32768;
-		dev_info->tx_desc_lim.nb_max = 32768;
-	}
-	/*
-	 * Actual minimum is not the same for virtqueues of different kinds,
-	 * but to avoid tangling the code with separate branches, rely on
-	 * default thresholds since desc number must be at least of their size.
-	 */
-	dev_info->rx_desc_lim.nb_min = RTE_MAX(DEFAULT_RX_FREE_THRESH,
-					       RTE_VIRTIO_VPMD_RX_REARM_THRESH);
-	dev_info->tx_desc_lim.nb_min = DEFAULT_TX_FREE_THRESH;
-	dev_info->rx_desc_lim.nb_align = 1;
-	dev_info->tx_desc_lim.nb_align = 1;
+		dev_info->tx_offload_capa |= DEV_TX_OFFLOAD_TCP_TSO;
 
 	return 0;
 }
@@ -2711,5 +2673,8 @@ __rte_unused uint8_t is_rx)
 	return 0;
 }
 
-RTE_LOG_REGISTER_SUFFIX(virtio_logtype_init, init, NOTICE);
-RTE_LOG_REGISTER_SUFFIX(virtio_logtype_driver, driver, NOTICE);
+RTE_PMD_EXPORT_NAME(net_virtio, __COUNTER__);
+RTE_PMD_REGISTER_PCI_TABLE(net_virtio, pci_id_virtio_map);
+RTE_PMD_REGISTER_KMOD_DEP(net_virtio, "* igb_uio | uio_pci_generic | vfio-pci");
+RTE_LOG_REGISTER(virtio_logtype_init, pmd.net.virtio.init, NOTICE);
+RTE_LOG_REGISTER(virtio_logtype_driver, pmd.net.virtio.driver, NOTICE);

@@ -19,7 +19,6 @@
 #include <rte_spinlock.h>
 #include <rte_cycles.h>
 #include <rte_log.h>
-#include <rte_thread.h>
 
 typedef uint8_t   u8;
 typedef int8_t    s8;
@@ -81,11 +80,14 @@ typedef uint64_t  dma_addr_t;
 
 #define PTR_ALIGN(p, a)		((typeof(p))ALIGN((unsigned long)(p), (a)))
 
-extern int hinic_logtype;
-#define RTE_LOGTYPE_NET_HINIC hinic_logtype
+/* Reported driver name. */
+#define HINIC_DRIVER_NAME "net_hinic"
 
-#define PMD_DRV_LOG(level, ...) \
-	RTE_LOG_LINE(level, NET_HINIC, __VA_ARGS__)
+extern int hinic_logtype;
+
+#define PMD_DRV_LOG(level, fmt, args...) \
+	rte_log(RTE_LOG_ ## level, hinic_logtype, \
+		HINIC_DRIVER_NAME": " fmt "\n", ##args)
 
 /* common definition */
 #ifndef ETH_ALEN
@@ -169,7 +171,6 @@ static inline u32 readl(const volatile void *addr)
 #else
 #define CLOCK_TYPE CLOCK_MONOTONIC
 #endif
-#define HINIC_MUTEX_TIMEOUT  10
 
 static inline unsigned long clock_gettime_ms(void)
 {
@@ -199,10 +200,15 @@ static inline u16 ilog2(u32 n)
 }
 
 static inline int hinic_mutex_init(pthread_mutex_t *pthreadmutex,
-					__rte_unused const pthread_mutexattr_t *mattr)
+					const pthread_mutexattr_t *mattr)
 {
-	rte_thread_mutex_init_shared(pthreadmutex);
-	return 0;
+	int err;
+
+	err = pthread_mutex_init(pthreadmutex, mattr);
+	if (unlikely(err))
+		PMD_DRV_LOG(ERR, "Fail to initialize mutex, error: %d", err);
+
+	return err;
 }
 
 static inline int hinic_mutex_destroy(pthread_mutex_t *pthreadmutex)
@@ -219,14 +225,24 @@ static inline int hinic_mutex_destroy(pthread_mutex_t *pthreadmutex)
 static inline int hinic_mutex_lock(pthread_mutex_t *pthreadmutex)
 {
 	int err;
-	struct timespec tout;
 
-	(void)clock_gettime(CLOCK_TYPE, &tout);
-
-	tout.tv_sec += HINIC_MUTEX_TIMEOUT;
-	err = pthread_mutex_timedlock(pthreadmutex, &tout);
-	if (err)
-		PMD_DRV_LOG(ERR, "Mutex lock failed. (ErrorNo=%d)", err);
+	err = pthread_mutex_lock(pthreadmutex);
+	if (!err) {
+		return err;
+	} else if (err == EOWNERDEAD) {
+		PMD_DRV_LOG(ERR, "Mutex lock failed. (ErrorNo=%d)", errno);
+#if defined(__GLIBC__)
+#if __GLIBC_PREREQ(2, 12)
+		(void)pthread_mutex_consistent(pthreadmutex);
+#else
+		(void)pthread_mutex_consistent_np(pthreadmutex);
+#endif
+#else
+		(void)pthread_mutex_consistent(pthreadmutex);
+#endif
+	} else {
+		PMD_DRV_LOG(ERR, "Mutex lock failed. (ErrorNo=%d)", errno);
+	}
 
 	return err;
 }

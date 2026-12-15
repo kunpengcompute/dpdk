@@ -12,7 +12,7 @@ struct kasumi_test_data {
 	} key;
 
 	struct {
-		alignas(16) uint8_t data[64];
+		uint8_t data[64] __rte_aligned(16);
 		unsigned int len;
 	} cipher_iv;
 

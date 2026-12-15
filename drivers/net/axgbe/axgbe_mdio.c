@@ -80,10 +80,31 @@ static void axgbe_an_clear_interrupts_all(struct axgbe_port *pdata)
 	axgbe_an37_clear_interrupts(pdata);
 }
 
+static void axgbe_an73_enable_kr_training(struct axgbe_port *pdata)
+{
+	unsigned int reg;
 
+	reg = XMDIO_READ(pdata, MDIO_MMD_PMAPMD, MDIO_PMA_10GBR_PMD_CTRL);
+
+	reg |= AXGBE_KR_TRAINING_ENABLE;
+	XMDIO_WRITE(pdata, MDIO_MMD_PMAPMD, MDIO_PMA_10GBR_PMD_CTRL, reg);
+}
+
+static void axgbe_an73_disable_kr_training(struct axgbe_port *pdata)
+{
+	unsigned int reg;
+
+	reg = XMDIO_READ(pdata, MDIO_MMD_PMAPMD, MDIO_PMA_10GBR_PMD_CTRL);
+
+	reg &= ~AXGBE_KR_TRAINING_ENABLE;
+	XMDIO_WRITE(pdata, MDIO_MMD_PMAPMD, MDIO_PMA_10GBR_PMD_CTRL, reg);
+}
 
 static void axgbe_kr_mode(struct axgbe_port *pdata)
 {
+	/* Enable KR training */
+	axgbe_an73_enable_kr_training(pdata);
+
 	/* Set MAC to 10G speed */
 	pdata->hw_if.set_speed(pdata, SPEED_10000);
 
@@ -93,6 +114,9 @@ static void axgbe_kr_mode(struct axgbe_port *pdata)
 
 static void axgbe_kx_2500_mode(struct axgbe_port *pdata)
 {
+	/* Disable KR training */
+	axgbe_an73_disable_kr_training(pdata);
+
 	/* Set MAC to 2.5G speed */
 	pdata->hw_if.set_speed(pdata, SPEED_2500);
 
@@ -102,6 +126,9 @@ static void axgbe_kx_2500_mode(struct axgbe_port *pdata)
 
 static void axgbe_kx_1000_mode(struct axgbe_port *pdata)
 {
+	/* Disable KR training */
+	axgbe_an73_disable_kr_training(pdata);
+
 	/* Set MAC to 1G speed */
 	pdata->hw_if.set_speed(pdata, SPEED_1000);
 
@@ -115,6 +142,8 @@ static void axgbe_sfi_mode(struct axgbe_port *pdata)
 	if (pdata->kr_redrv)
 		return axgbe_kr_mode(pdata);
 
+	/* Disable KR training */
+	axgbe_an73_disable_kr_training(pdata);
 
 	/* Set MAC to 10G speed */
 	pdata->hw_if.set_speed(pdata, SPEED_10000);
@@ -125,6 +154,8 @@ static void axgbe_sfi_mode(struct axgbe_port *pdata)
 
 static void axgbe_x_mode(struct axgbe_port *pdata)
 {
+	/* Disable KR training */
+	axgbe_an73_disable_kr_training(pdata);
 
 	/* Set MAC to 1G speed */
 	pdata->hw_if.set_speed(pdata, SPEED_1000);
@@ -135,6 +166,8 @@ static void axgbe_x_mode(struct axgbe_port *pdata)
 
 static void axgbe_sgmii_1000_mode(struct axgbe_port *pdata)
 {
+	/* Disable KR training */
+	axgbe_an73_disable_kr_training(pdata);
 
 	/* Set MAC to 1G speed */
 	pdata->hw_if.set_speed(pdata, SPEED_1000);
@@ -143,20 +176,13 @@ static void axgbe_sgmii_1000_mode(struct axgbe_port *pdata)
 	pdata->phy_if.phy_impl.set_mode(pdata, AXGBE_MODE_SGMII_1000);
 }
 
-static void axgbe_sgmii_10_mode(struct axgbe_port *pdata)
-{
-	/* Set MAC to 10M speed */
-	pdata->hw_if.set_speed(pdata, SPEED_10);
-
-	/* Call PHY implementation support to complete rate change */
-	pdata->phy_if.phy_impl.set_mode(pdata, AXGBE_MODE_SGMII_10);
-}
-
 static void axgbe_sgmii_100_mode(struct axgbe_port *pdata)
 {
+	/* Disable KR training */
+	axgbe_an73_disable_kr_training(pdata);
 
-	/* Set MAC to 100M speed */
-	pdata->hw_if.set_speed(pdata, SPEED_100);
+	/* Set MAC to 1G speed */
+	pdata->hw_if.set_speed(pdata, SPEED_1000);
 
 	/* Call PHY implementation support to complete rate change */
 	pdata->phy_if.phy_impl.set_mode(pdata, AXGBE_MODE_SGMII_100);
@@ -185,9 +211,6 @@ static void axgbe_change_mode(struct axgbe_port *pdata,
 	case AXGBE_MODE_KR:
 		axgbe_kr_mode(pdata);
 		break;
-	case AXGBE_MODE_SGMII_10:
-		axgbe_sgmii_10_mode(pdata);
-		break;
 	case AXGBE_MODE_SGMII_100:
 		axgbe_sgmii_100_mode(pdata);
 		break;
@@ -203,7 +226,7 @@ static void axgbe_change_mode(struct axgbe_port *pdata,
 	case AXGBE_MODE_UNKNOWN:
 		break;
 	default:
-		PMD_DRV_LOG_LINE(ERR, "invalid operation mode requested (%u)", mode);
+		PMD_DRV_LOG(ERR, "invalid operation mode requested (%u)\n", mode);
 	}
 }
 
@@ -212,14 +235,13 @@ static void axgbe_switch_mode(struct axgbe_port *pdata)
 	axgbe_change_mode(pdata, pdata->phy_if.phy_impl.switch_mode(pdata));
 }
 
-static bool axgbe_set_mode(struct axgbe_port *pdata,
+static void axgbe_set_mode(struct axgbe_port *pdata,
 			   enum axgbe_mode mode)
 {
 	if (mode == axgbe_cur_mode(pdata))
-		return false;
+		return;
 
 	axgbe_change_mode(pdata, mode);
-	return true;
 }
 
 static bool axgbe_use_mode(struct axgbe_port *pdata,
@@ -262,12 +284,6 @@ static void axgbe_an73_set(struct axgbe_port *pdata, bool enable,
 {
 	unsigned int reg;
 
-	/* Disable KR training for now */
-	reg = XMDIO_READ(pdata, MDIO_MMD_PMAPMD, MDIO_PMA_10GBR_PMD_CTRL);
-	reg &= ~AXGBE_KR_TRAINING_ENABLE;
-	XMDIO_WRITE(pdata, MDIO_MMD_PMAPMD, MDIO_PMA_10GBR_PMD_CTRL, reg);
-
-	/* Update AN settings */
 	reg = XMDIO_READ(pdata, MDIO_MMD_AN, MDIO_CTRL1);
 	reg &= ~MDIO_AN_CTRL1_ENABLE;
 
@@ -285,7 +301,7 @@ static void axgbe_an73_restart(struct axgbe_port *pdata)
 	axgbe_an73_enable_interrupts(pdata);
 	axgbe_an73_set(pdata, true, true);
 
-	PMD_DRV_LOG_LINE(DEBUG, "CL73 AN enabled/restarted");
+	PMD_DRV_LOG(DEBUG, "CL73 AN enabled/restarted\n");
 }
 
 static void axgbe_an73_disable(struct axgbe_port *pdata)
@@ -294,7 +310,7 @@ static void axgbe_an73_disable(struct axgbe_port *pdata)
 	axgbe_an73_disable_interrupts(pdata);
 	pdata->an_start = 0;
 
-	PMD_DRV_LOG_LINE(DEBUG, "CL73 AN disabled");
+	PMD_DRV_LOG(DEBUG, "CL73 AN disabled\n");
 }
 
 static void axgbe_an_restart(struct axgbe_port *pdata)
@@ -363,18 +379,20 @@ static enum axgbe_an axgbe_an73_tx_training(struct axgbe_port *pdata,
 	XMDIO_WRITE(pdata, MDIO_MMD_PMAPMD, MDIO_PMA_10GBR_FECCTRL, reg);
 
 	/* Start KR training */
-	if (pdata->phy_if.phy_impl.kr_training_pre)
-		pdata->phy_if.phy_impl.kr_training_pre(pdata);
-
 	reg = XMDIO_READ(pdata, MDIO_MMD_PMAPMD, MDIO_PMA_10GBR_PMD_CTRL);
-	reg |= AXGBE_KR_TRAINING_ENABLE;
-	reg |= AXGBE_KR_TRAINING_START;
-	XMDIO_WRITE(pdata, MDIO_MMD_PMAPMD, MDIO_PMA_10GBR_PMD_CTRL, reg);
-	pdata->kr_start_time = rte_get_timer_cycles();
+	if (reg & AXGBE_KR_TRAINING_ENABLE) {
+		if (pdata->phy_if.phy_impl.kr_training_pre)
+			pdata->phy_if.phy_impl.kr_training_pre(pdata);
 
-	PMD_DRV_LOG_LINE(DEBUG, "KR training initiated");
-	if (pdata->phy_if.phy_impl.kr_training_post)
-		pdata->phy_if.phy_impl.kr_training_post(pdata);
+		reg |= AXGBE_KR_TRAINING_START;
+		XMDIO_WRITE(pdata, MDIO_MMD_PMAPMD, MDIO_PMA_10GBR_PMD_CTRL,
+			    reg);
+
+		PMD_DRV_LOG(DEBUG, "KR training initiated\n");
+
+		if (pdata->phy_if.phy_impl.kr_training_post)
+			pdata->phy_if.phy_impl.kr_training_post(pdata);
+	}
 
 	return AXGBE_AN_PAGE_RECEIVED;
 }
@@ -455,8 +473,8 @@ static enum axgbe_an axgbe_an73_page_received(struct axgbe_port *pdata)
 
 			pdata->an_start = rte_get_timer_cycles();
 
-			PMD_DRV_LOG_LINE(NOTICE,
-				    "CL73 AN timed out, resetting state");
+			PMD_DRV_LOG(NOTICE,
+				    "CL73 AN timed out, resetting state\n");
 		}
 	}
 
@@ -501,7 +519,6 @@ static enum axgbe_an axgbe_an73_incompat_link(struct axgbe_port *pdata)
 
 	axgbe_an_disable(pdata);
 	axgbe_switch_mode(pdata);
-	pdata->an_result = AXGBE_AN_READY;
 	axgbe_an_restart(pdata);
 
 	return AXGBE_AN_INCOMPAT_LINK;
@@ -548,7 +565,7 @@ next_int:
 		pdata->an_state = AXGBE_AN_ERROR;
 	}
 
-	PMD_DRV_LOG_LINE(DEBUG, "CL73 AN : %s",
+	PMD_DRV_LOG(DEBUG, "CL73 AN : %s\n",
 		    axgbe_state_as_string(pdata->an_state));
 
 again:
@@ -580,9 +597,9 @@ again:
 		pdata->an_int = 0;
 		axgbe_an73_clear_interrupts(pdata);
 		pdata->eth_dev->data->dev_link.link_status =
-			RTE_ETH_LINK_DOWN;
+			ETH_LINK_DOWN;
 	} else if (pdata->an_state == AXGBE_AN_ERROR) {
-		PMD_DRV_LOG_LINE(ERR, "error during auto-negotiation, state=%u",
+		PMD_DRV_LOG(ERR, "error during auto-negotiation, state=%u\n",
 			    cur_state);
 		pdata->an_int = 0;
 		axgbe_an73_clear_interrupts(pdata);
@@ -597,7 +614,7 @@ again:
 		if (pdata->phy_if.phy_impl.an_post)
 			pdata->phy_if.phy_impl.an_post(pdata);
 
-		PMD_DRV_LOG_LINE(DEBUG, "CL73 AN result: %s",
+		PMD_DRV_LOG(DEBUG, "CL73 AN result: %s\n",
 			    axgbe_state_as_string(pdata->an_result));
 	}
 
@@ -641,7 +658,7 @@ static void axgbe_an37_state_machine(struct axgbe_port *pdata)
 	}
 
 	if (pdata->an_state == AXGBE_AN_ERROR) {
-		PMD_DRV_LOG_LINE(ERR, "error during auto-negotiation, state=%u",
+		PMD_DRV_LOG(ERR, "error during auto-negotiation, state=%u\n",
 			    cur_state);
 		pdata->an_int = 0;
 		axgbe_an37_clear_interrupts(pdata);
@@ -703,7 +720,7 @@ static void axgbe_an37_isr(struct axgbe_port *pdata)
 
 static void axgbe_an_isr(struct axgbe_port *pdata)
 {
-	PMD_DRV_LOG_LINE(DEBUG, "AN interrupt received");
+	PMD_DRV_LOG(DEBUG, "AN interrupt received\n");
 
 	switch (pdata->an_mode) {
 	case AXGBE_AN_MODE_CL73:
@@ -813,7 +830,7 @@ static void axgbe_an73_init(struct axgbe_port *pdata)
 
 	XMDIO_WRITE(pdata, MDIO_MMD_AN, MDIO_AN_ADVERTISE, reg);
 
-	PMD_DRV_LOG_LINE(DEBUG, "CL73 AN initialized");
+	PMD_DRV_LOG(DEBUG, "CL73 AN initialized\n");
 }
 
 static void axgbe_an_init(struct axgbe_port *pdata)
@@ -865,7 +882,7 @@ static int axgbe_phy_config_fixed(struct axgbe_port *pdata)
 {
 	enum axgbe_mode mode;
 
-	PMD_DRV_LOG_LINE(DEBUG, "fixed PHY configuration");
+	PMD_DRV_LOG(DEBUG, "fixed PHY configuration\n");
 
 	/* Disable auto-negotiation */
 	axgbe_an_disable(pdata);
@@ -876,7 +893,6 @@ static int axgbe_phy_config_fixed(struct axgbe_port *pdata)
 	case AXGBE_MODE_KX_1000:
 	case AXGBE_MODE_KX_2500:
 	case AXGBE_MODE_KR:
-	case AXGBE_MODE_SGMII_10:
 	case AXGBE_MODE_SGMII_100:
 	case AXGBE_MODE_SGMII_1000:
 	case AXGBE_MODE_X:
@@ -896,53 +912,47 @@ static int axgbe_phy_config_fixed(struct axgbe_port *pdata)
 	return 0;
 }
 
-static int __axgbe_phy_config_aneg(struct axgbe_port *pdata, bool set_mode)
+static int __axgbe_phy_config_aneg(struct axgbe_port *pdata)
 {
 	int ret;
 
-	pthread_mutex_lock(&pdata->an_mutex);
 	rte_bit_relaxed_set32(AXGBE_LINK_INIT, &pdata->dev_state);
 	pdata->link_check = rte_get_timer_cycles();
 
 	ret = pdata->phy_if.phy_impl.an_config(pdata);
 	if (ret)
-		goto out;
+		return ret;
 
 	if (pdata->phy.autoneg != AUTONEG_ENABLE) {
 		ret = axgbe_phy_config_fixed(pdata);
 		if (ret || !pdata->kr_redrv)
-			goto out;
-		PMD_DRV_LOG_LINE(DEBUG, "AN redriver support");
+			return ret;
+		PMD_DRV_LOG(DEBUG, "AN redriver support\n");
 	} else {
-		PMD_DRV_LOG_LINE(DEBUG, "AN PHY configuration");
+		PMD_DRV_LOG(DEBUG, "AN PHY configuration\n");
 	}
 
 	/* Disable auto-negotiation interrupt */
-	rte_intr_disable(pdata->pci_dev->intr_handle);
+	rte_intr_disable(&pdata->pci_dev->intr_handle);
 
 	/* Start auto-negotiation in a supported mode */
-	if (set_mode) {
-		if (axgbe_use_mode(pdata, AXGBE_MODE_KR)) {
-			axgbe_set_mode(pdata, AXGBE_MODE_KR);
-		} else if (axgbe_use_mode(pdata, AXGBE_MODE_KX_2500)) {
-			axgbe_set_mode(pdata, AXGBE_MODE_KX_2500);
-		} else if (axgbe_use_mode(pdata, AXGBE_MODE_KX_1000)) {
-			axgbe_set_mode(pdata, AXGBE_MODE_KX_1000);
-		} else if (axgbe_use_mode(pdata, AXGBE_MODE_SFI)) {
-			axgbe_set_mode(pdata, AXGBE_MODE_SFI);
-		} else if (axgbe_use_mode(pdata, AXGBE_MODE_X)) {
-			axgbe_set_mode(pdata, AXGBE_MODE_X);
-		} else if (axgbe_use_mode(pdata, AXGBE_MODE_SGMII_1000)) {
-			axgbe_set_mode(pdata, AXGBE_MODE_SGMII_1000);
-		} else if (axgbe_use_mode(pdata, AXGBE_MODE_SGMII_100)) {
-			axgbe_set_mode(pdata, AXGBE_MODE_SGMII_100);
-		} else if (axgbe_use_mode(pdata, AXGBE_MODE_SGMII_10)) {
-			axgbe_set_mode(pdata, AXGBE_MODE_SGMII_10);
-		} else {
-			rte_intr_enable(pdata->pci_dev->intr_handle);
-			ret = -EINVAL;
-			goto out;
-		}
+	if (axgbe_use_mode(pdata, AXGBE_MODE_KR)) {
+		axgbe_set_mode(pdata, AXGBE_MODE_KR);
+	} else if (axgbe_use_mode(pdata, AXGBE_MODE_KX_2500)) {
+		axgbe_set_mode(pdata, AXGBE_MODE_KX_2500);
+	} else if (axgbe_use_mode(pdata, AXGBE_MODE_KX_1000)) {
+		axgbe_set_mode(pdata, AXGBE_MODE_KX_1000);
+	} else if (axgbe_use_mode(pdata, AXGBE_MODE_SFI)) {
+		axgbe_set_mode(pdata, AXGBE_MODE_SFI);
+	} else if (axgbe_use_mode(pdata, AXGBE_MODE_X)) {
+		axgbe_set_mode(pdata, AXGBE_MODE_X);
+	} else if (axgbe_use_mode(pdata, AXGBE_MODE_SGMII_1000)) {
+		axgbe_set_mode(pdata, AXGBE_MODE_SGMII_1000);
+	} else if (axgbe_use_mode(pdata, AXGBE_MODE_SGMII_100)) {
+		axgbe_set_mode(pdata, AXGBE_MODE_SGMII_100);
+	} else {
+		rte_intr_enable(&pdata->pci_dev->intr_handle);
+		return -EINVAL;
 	}
 
 	/* Disable and stop any in progress auto-negotiation */
@@ -954,13 +964,22 @@ static int __axgbe_phy_config_aneg(struct axgbe_port *pdata, bool set_mode)
 	pdata->kx_state = AXGBE_RX_BPA;
 
 	/* Re-enable auto-negotiation interrupt */
-	rte_intr_enable(pdata->pci_dev->intr_handle);
+	rte_intr_enable(&pdata->pci_dev->intr_handle);
 	axgbe_an37_enable_interrupts(pdata);
 
 	axgbe_an_init(pdata);
 	axgbe_an_restart(pdata);
 
-out:
+	return 0;
+}
+
+static int axgbe_phy_config_aneg(struct axgbe_port *pdata)
+{
+	int ret;
+
+	pthread_mutex_lock(&pdata->an_mutex);
+
+	ret = __axgbe_phy_config_aneg(pdata);
 	if (ret)
 		rte_bit_relaxed_set32(AXGBE_LINK_ERR, &pdata->dev_state);
 	else
@@ -969,16 +988,6 @@ out:
 	pthread_mutex_unlock(&pdata->an_mutex);
 
 	return ret;
-}
-
-static int axgbe_phy_config_aneg(struct axgbe_port *pdata)
-{
-	return __axgbe_phy_config_aneg(pdata, true);
-}
-
-static int axgbe_phy_reconfig_aneg(struct axgbe_port *pdata)
-{
-	return __axgbe_phy_config_aneg(pdata, false);
 }
 
 static bool axgbe_phy_aneg_done(struct axgbe_port *pdata)
@@ -990,35 +999,12 @@ static void axgbe_check_link_timeout(struct axgbe_port *pdata)
 {
 	unsigned long link_timeout;
 	unsigned long ticks;
-	unsigned long kr_time;
-	int wait;
 
 	link_timeout = pdata->link_check + (AXGBE_LINK_TIMEOUT *
 					    2 *  rte_get_timer_hz());
 	ticks = rte_get_timer_cycles();
 	if (time_after(ticks, link_timeout)) {
-		if ((axgbe_cur_mode(pdata) == AXGBE_MODE_KR) &&
-		    pdata->phy.autoneg == AUTONEG_ENABLE) {
-			/* AN restart should not happen while KR training is in progress.
-			 * The while loop ensures no AN restart during KR training,
-			 * waits up to 500ms and AN restart is triggered only if KR
-			 * training is failed.
-			 */
-			wait = AXGBE_KR_TRAINING_WAIT_ITER;
-			while (wait--) {
-				kr_time = pdata->kr_start_time +
-					  msecs_to_timer_cycles(AXGBE_AN_MS_TIMEOUT);
-				ticks = rte_get_timer_cycles();
-				if (time_after(ticks, kr_time))
-					break;
-				/* AN restart is not required, if AN result is COMPLETE */
-				if (pdata->an_result == AXGBE_AN_COMPLETE)
-					return;
-				rte_delay_us(10500);
-			}
-		}
-
-		PMD_DRV_LOG_LINE(NOTICE, "AN link timeout");
+		PMD_DRV_LOG(NOTICE, "AN link timeout\n");
 		axgbe_phy_config_aneg(pdata);
 	}
 }
@@ -1028,7 +1014,7 @@ static enum axgbe_mode axgbe_phy_status_aneg(struct axgbe_port *pdata)
 	return pdata->phy_if.phy_impl.an_outcome(pdata);
 }
 
-static bool axgbe_phy_status_result(struct axgbe_port *pdata)
+static void axgbe_phy_status_result(struct axgbe_port *pdata)
 {
 	enum axgbe_mode mode;
 
@@ -1040,9 +1026,6 @@ static bool axgbe_phy_status_result(struct axgbe_port *pdata)
 		mode = axgbe_phy_status_aneg(pdata);
 
 	switch (mode) {
-	case AXGBE_MODE_SGMII_10:
-		pdata->phy.speed = SPEED_10;
-		break;
 	case AXGBE_MODE_SGMII_100:
 		pdata->phy.speed = SPEED_100;
 		break;
@@ -1065,13 +1048,7 @@ static bool axgbe_phy_status_result(struct axgbe_port *pdata)
 
 	pdata->phy.duplex = DUPLEX_FULL;
 
-	if (!axgbe_set_mode(pdata, mode))
-		return false;
-
-	if (pdata->an_again)
-		axgbe_phy_reconfig_aneg(pdata);
-
-	return true;
+	axgbe_set_mode(pdata, mode);
 }
 
 static int autoneg_time_out(unsigned long autoneg_start_time)
@@ -1106,7 +1083,7 @@ static void axgbe_phy_status(struct axgbe_port *pdata)
 							     &an_restart);
 	if (an_restart) {
 		axgbe_phy_config_aneg(pdata);
-		goto adjust_link;
+		return;
 	}
 
 	if (pdata->phy.link) {
@@ -1138,10 +1115,7 @@ static void axgbe_phy_status(struct axgbe_port *pdata)
 				return;
 			}
 		}
-
-		if (axgbe_phy_status_result(pdata))
-			return;
-
+		axgbe_phy_status_result(pdata);
 		if (rte_bit_relaxed_get32(AXGBE_LINK_INIT, &pdata->dev_state))
 			rte_bit_relaxed_clear32(AXGBE_LINK_INIT,
 						&pdata->dev_state);
@@ -1161,7 +1135,7 @@ adjust_link:
 
 static void axgbe_phy_stop(struct axgbe_port *pdata)
 {
-	PMD_DRV_LOG_LINE(DEBUG, "stopping PHY");
+	PMD_DRV_LOG(DEBUG, "stopping PHY\n");
 	if (!pdata->phy_started)
 		return;
 	/* Indicate the PHY is down */
@@ -1177,7 +1151,7 @@ static int axgbe_phy_start(struct axgbe_port *pdata)
 {
 	int ret;
 
-	PMD_DRV_LOG_LINE(DEBUG, "starting PHY");
+	PMD_DRV_LOG(DEBUG, "starting PHY\n");
 
 	ret = pdata->phy_if.phy_impl.start(pdata);
 	if (ret)
@@ -1199,8 +1173,6 @@ static int axgbe_phy_start(struct axgbe_port *pdata)
 		axgbe_sgmii_1000_mode(pdata);
 	} else if (axgbe_use_mode(pdata, AXGBE_MODE_SGMII_100)) {
 		axgbe_sgmii_100_mode(pdata);
-	} else if (axgbe_use_mode(pdata, AXGBE_MODE_SGMII_10)) {
-		axgbe_sgmii_10_mode(pdata);
 	} else {
 		ret = -EINVAL;
 		goto err_stop;
@@ -1248,8 +1220,6 @@ static int axgbe_phy_best_advertised_speed(struct axgbe_port *pdata)
 		return SPEED_1000;
 	else if (pdata->phy.advertising & ADVERTISED_100baseT_Full)
 		return SPEED_100;
-	else if (pdata->phy.advertising & ADVERTISED_10baseT_Full)
-		return SPEED_10;
 
 	return SPEED_UNKNOWN;
 }

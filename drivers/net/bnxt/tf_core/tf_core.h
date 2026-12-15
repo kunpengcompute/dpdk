@@ -1,5 +1,5 @@
 /* SPDX-License-Identifier: BSD-3-Clause
- * Copyright(c) 2019-2023 Broadcom
+ * Copyright(c) 2019-2020 Broadcom
  * All rights reserved.
  */
 
@@ -10,7 +10,7 @@
 #include <stdlib.h>
 #include <stdbool.h>
 #include <stdio.h>
-#include "hcapi_cfa_defs.h"
+#include "hcapi/hcapi_cfa_defs.h"
 #include "tf_project.h"
 
 /**
@@ -21,15 +21,10 @@
 
 /********** BEGIN Truflow Core DEFINITIONS **********/
 
-/**
- * \cond DO_NOT_DOCUMENT
- */
+
 #define TF_KILOBYTE  1024
 #define TF_MEGABYTE  (1024 * 1024)
 
-/**
- * \endcond
- */
 /**
  * direction
  */
@@ -49,69 +44,22 @@ enum tf_mem {
 };
 
 /**
- * External memory control channel type
- */
-enum tf_ext_mem_chan_type {
-	/**
-	 * Direct memory write(Wh+/SR)
-	 */
-	TF_EXT_MEM_CHAN_TYPE_DIRECT = 0,
-	/**
-	 * Ring interface MPC
-	 */
-	TF_EXT_MEM_CHAN_TYPE_RING_IF,
-	/**
-	 * Use HWRM message to firmware
-	 */
-	TF_EXT_MEM_CHAN_TYPE_FW,
-	/**
-	 * Use ring_if message to firmware
-	 */
-	TF_EXT_MEM_CHAN_TYPE_RING_IF_FW,
-	TF_EXT_MEM_CHAN_TYPE_MAX
-};
-
-/**
- * WC TCAM number of slice per row that devices supported
- */
-enum tf_wc_num_slice {
-	TF_WC_TCAM_1_SLICE_PER_ROW = 1,
-	TF_WC_TCAM_2_SLICE_PER_ROW = 2,
-	TF_WC_TCAM_4_SLICE_PER_ROW = 4,
-	TF_WC_TCAM_8_SLICE_PER_ROW = 8,
-};
-
-/**
- * Bank identifier
- */
-enum tf_sram_bank_id {
-	TF_SRAM_BANK_ID_0,		/**< SRAM Bank 0 id */
-	TF_SRAM_BANK_ID_1,		/**< SRAM Bank 1 id */
-	TF_SRAM_BANK_ID_2,		/**< SRAM Bank 2 id */
-	TF_SRAM_BANK_ID_3,		/**< SRAM Bank 3 id */
-	TF_SRAM_BANK_ID_MAX		/**< SRAM Bank index limit */
-};
-
-/**
  * EEM record AR helper
  *
  * Helper to handle the Action Record Pointer in the EEM Record Entry.
  *
  * Convert absolute offset to action record pointer in EEM record entry
  * Convert action record pointer in EEM record entry to absolute offset
- * \cond DO_NOT_DOCUMENT
  */
 #define TF_ACT_REC_OFFSET_2_PTR(offset) ((offset) >> 4)
 #define TF_ACT_REC_PTR_2_OFFSET(offset) ((offset) << 4)
 
-/**
+
+/*
  * Helper Macros
  */
 #define TF_BITS_2_BYTES(num_bits) (((num_bits) + 7) / 8)
 
-/**
- * \endcond
- */
 /********** BEGIN API FUNCTION PROTOTYPES/PARAMETERS **********/
 
 /**
@@ -122,10 +70,6 @@ enum tf_sram_bank_id {
  * @ref tf_attach_session
  *
  * @ref tf_close_session
- *
- * @ref tf_get_session_info
- *
- * @ref tf_get_session_info
  */
 
 /**
@@ -157,8 +101,6 @@ enum tf_sram_bank_id {
  * TruFlow session. Session ID is constructed from the passed in
  * ctrl_chan_name in tf_open_session() together with an allocated
  * fw_session_id. Done by TruFlow on tf_open_session().
- *
- * \cond DO_NOT_DOCUMENT
  */
 union tf_session_id {
 	uint32_t id;
@@ -184,10 +126,6 @@ union tf_session_client_id {
 		uint8_t fw_session_client_id;
 	} internal;
 };
-/**
- * \endcond
- */
-
 
 /**
  * Session Version
@@ -197,49 +135,22 @@ union tf_session_client_id {
  * versions can be supported.
  *
  * Please see the TF_VER_MAJOR/MINOR and UPDATE defines.
- *
- * \cond DO_NOT_DOCUMENT
  */
 struct tf_session_version {
 	uint8_t major;
 	uint8_t minor;
 	uint8_t update;
 };
-/**
- * \endcond
- */
 
 /**
  * Session supported device types
  */
 enum tf_device_type {
-	TF_DEVICE_TYPE_P4 = 0,
-	TF_DEVICE_TYPE_SR,
-	TF_DEVICE_TYPE_P5,
-	TF_DEVICE_TYPE_MAX
-};
-
-/**
- * Module types
- */
-enum tf_module_type {
-	/**
-	 * Identifier module
-	 */
-	TF_MODULE_TYPE_IDENTIFIER,
-	/**
-	 * Table type module
-	 */
-	TF_MODULE_TYPE_TABLE,
-	/**
-	 * TCAM module
-	 */
-	TF_MODULE_TYPE_TCAM,
-	/**
-	 * EM module
-	 */
-	TF_MODULE_TYPE_EM,
-	TF_MODULE_TYPE_MAX
+	TF_DEVICE_TYPE_WH = 0, /**< Whitney+  */
+	TF_DEVICE_TYPE_SR,     /**< Stingray  */
+	TF_DEVICE_TYPE_THOR,   /**< Thor      */
+	TF_DEVICE_TYPE_SR2,    /**< Stingray2 */
+	TF_DEVICE_TYPE_MAX     /**< Maximum   */
 };
 
 /**
@@ -247,39 +158,34 @@ enum tf_module_type {
  */
 enum tf_identifier_type {
 	/**
-	 *  WH/SR/TH
 	 *  The L2 Context is returned from the L2 Ctxt TCAM lookup
 	 *  and can be used in WC TCAM or EM keys to virtualize further
 	 *  lookups.
 	 */
 	TF_IDENT_TYPE_L2_CTXT_HIGH,
 	/**
-	 *  WH/SR/TH
 	 *  The L2 Context is returned from the L2 Ctxt TCAM lookup
 	 *  and can be used in WC TCAM or EM keys to virtualize further
 	 *  lookups.
 	 */
 	TF_IDENT_TYPE_L2_CTXT_LOW,
 	/**
-	 *  WH/SR/TH
 	 *  The WC profile func is returned from the L2 Ctxt TCAM lookup
 	 *  to enable virtualization of the profile TCAM.
 	 */
 	TF_IDENT_TYPE_PROF_FUNC,
 	/**
-	 *  WH/SR/TH
 	 *  The WC profile ID is included in the WC lookup key
 	 *  to enable virtualization of the WC TCAM hardware.
 	 */
 	TF_IDENT_TYPE_WC_PROF,
 	/**
-	 *  WH/SR/TH
 	 *  The EM profile ID is included in the EM lookup key
-	 *  to enable virtualization of the EM hardware.
+	 *  to enable virtualization of the EM hardware. (not required for SR2
+	 *  as it has table scope)
 	 */
 	TF_IDENT_TYPE_EM_PROF,
 	/**
-	 *  (Future)
 	 *  The L2 func is included in the ILT result and from recycling to
 	 *  enable virtualization of further lookups.
 	 */
@@ -297,68 +203,67 @@ enum tf_identifier_type {
 enum tf_tbl_type {
 	/* Internal */
 
-	/** Wh+/SR/TH Action Record */
+	/** Wh+/SR Action Record */
 	TF_TBL_TYPE_FULL_ACT_RECORD,
-	/** TH Compact Action Record */
-	TF_TBL_TYPE_COMPACT_ACT_RECORD,
-	/** (Future) Multicast Groups */
+	/** Wh+/SR/Th Multicast Groups */
 	TF_TBL_TYPE_MCAST_GROUPS,
-	/** Wh+/SR/TH Action Encap 8 Bytes */
+	/** Wh+/SR Action Encap 8 Bytes */
 	TF_TBL_TYPE_ACT_ENCAP_8B,
-	/** Wh+/SR/TH Action Encap 16 Bytes */
+	/** Wh+/SR Action Encap 16 Bytes */
 	TF_TBL_TYPE_ACT_ENCAP_16B,
-	/** WH+/SR/TH Action Encap 32 Bytes */
+	/** Action Encap 32 Bytes */
 	TF_TBL_TYPE_ACT_ENCAP_32B,
-	/** Wh+/SR/TH Action Encap 64 Bytes */
+	/** Wh+/SR Action Encap 64 Bytes */
 	TF_TBL_TYPE_ACT_ENCAP_64B,
-	/* TH Action Encap 128 Bytes */
-	TF_TBL_TYPE_ACT_ENCAP_128B,
-	/** WH+/SR/TH Action Source Properties SMAC */
+	/** Action Source Properties SMAC */
 	TF_TBL_TYPE_ACT_SP_SMAC,
-	/** Wh+/SR/TH Action Source Properties SMAC IPv4 */
+	/** Wh+/SR Action Source Properties SMAC IPv4 */
 	TF_TBL_TYPE_ACT_SP_SMAC_IPV4,
-	/** WH+/SR/TH Action Source Properties SMAC IPv6 */
+	/** Action Source Properties SMAC IPv6 */
 	TF_TBL_TYPE_ACT_SP_SMAC_IPV6,
-	/** Wh+/SR/TH Action Statistics 64 Bits */
+	/** Wh+/SR Action Statistics 64 Bits */
 	TF_TBL_TYPE_ACT_STATS_64,
+	/** Wh+/SR Action Modify L4 Src Port */
+	TF_TBL_TYPE_ACT_MODIFY_SPORT,
+	/** Wh+/SR Action Modify L4 Dest Port */
+	TF_TBL_TYPE_ACT_MODIFY_DPORT,
 	/** Wh+/SR Action Modify IPv4 Source */
 	TF_TBL_TYPE_ACT_MODIFY_IPV4,
-	/** TH 8B Modify Record */
-	TF_TBL_TYPE_ACT_MODIFY_8B,
-	/** TH 16B Modify Record */
-	TF_TBL_TYPE_ACT_MODIFY_16B,
-	/** TH 32B Modify Record */
-	TF_TBL_TYPE_ACT_MODIFY_32B,
-	/** TH 64B Modify Record */
-	TF_TBL_TYPE_ACT_MODIFY_64B,
 	/** Meter Profiles */
 	TF_TBL_TYPE_METER_PROF,
 	/** Meter Instance */
 	TF_TBL_TYPE_METER_INST,
-	/** Wh+/SR/Th Mirror Config */
+	/** Mirror Config */
 	TF_TBL_TYPE_MIRROR_CONFIG,
-	/** (Future) UPAR */
+	/** UPAR */
 	TF_TBL_TYPE_UPAR,
-	/** (Future) TH Metadata  */
+	/** SR2 Epoch 0 table */
+	TF_TBL_TYPE_EPOCH0,
+	/** SR2 Epoch 1 table  */
+	TF_TBL_TYPE_EPOCH1,
+	/** SR2 Metadata  */
 	TF_TBL_TYPE_METADATA,
-	/** (Future) TH CT State  */
+	/** SR2 CT State  */
 	TF_TBL_TYPE_CT_STATE,
-	/** (Future) TH Range Profile  */
+	/** SR2 Range Profile  */
 	TF_TBL_TYPE_RANGE_PROF,
-	/** TH EM Flexible Key builder */
+	/** SR2 Range Entry  */
+	TF_TBL_TYPE_RANGE_ENTRY,
+	/** SR2 LAG Entry  */
+	TF_TBL_TYPE_LAG,
+	/** SR2 VNIC/SVIF Table */
+	TF_TBL_TYPE_VNIC_SVIF,
+	/** Th/SR2 EM Flexible Key builder */
 	TF_TBL_TYPE_EM_FKB,
-	/** TH WC Flexible Key builder */
+	/** Th/SR2 WC Flexible Key builder */
 	TF_TBL_TYPE_WC_FKB,
-	/** Meter Drop Counter */
-	TF_TBL_TYPE_METER_DROP_CNT,
 
 	/* External */
 
 	/**
 	 * External table type - initially 1 poolsize entries.
 	 * All External table types are associated with a table
-	 * scope. Internal types are not.  Currently this is
-	 * a pool of 128B entries.
+	 * scope. Internal types are not.
 	 */
 	TF_TBL_TYPE_EXT,
 	TF_TBL_TYPE_MAX
@@ -382,10 +287,6 @@ enum tf_tcam_tbl_type {
 	TF_TCAM_TBL_TYPE_CT_RULE_TCAM,
 	/** Virtual Edge Bridge TCAM */
 	TF_TCAM_TBL_TYPE_VEB_TCAM,
-	/** Wildcard TCAM HI Priority */
-	TF_TCAM_TBL_TYPE_WC_TCAM_HIGH,
-	/** Wildcard TCAM Low Priority */
-	TF_TCAM_TBL_TYPE_WC_TCAM_LOW,
 	TF_TCAM_TBL_TYPE_MAX
 };
 
@@ -409,7 +310,7 @@ enum tf_search_status {
 enum tf_em_tbl_type {
 	/** The number of internal EM records for the session */
 	TF_EM_TBL_TYPE_EM_RECORD,
-	/** The number of table scopes requested */
+	/** The number of table scopes reequested */
 	TF_EM_TBL_TYPE_TBL_SCOPE,
 	TF_EM_TBL_TYPE_MAX
 };
@@ -428,7 +329,7 @@ enum tf_em_tbl_type {
  */
 struct tf_session_info {
 	/**
-	 * TruFlow Version. Used to control the structure layout when
+	 * TrueFlow Version. Used to control the structure layout when
 	 * sharing sessions. No guarantee that a secondary process
 	 * would come from the same version of an executable.
 	 * TruFlow initializes this variable on tf_open_session().
@@ -506,18 +407,10 @@ struct tf_session_info {
  *
  * NOTE: This struct must be within the BNXT PMD struct bnxt
  *       (bp). This allows use of container_of() to get access to the PMD.
- * \cond DO_NOT_DOCUMENT
  */
 struct tf {
 	struct tf_session_info *session;
-	/**
-	 * the pointer to the parent bp struct
-	 */
-	void *bp;
 };
-/**
- * \endcond
- */
 
 /**
  * Identifier resource definition
@@ -537,7 +430,7 @@ struct tf_identifier_resources {
 struct tf_tbl_resources {
 	/**
 	 * Array of TF Table types where each entry is expected to be
-	 * set to the requested resource number of that specific
+	 * set to the requeste resource number of that specific
 	 * type. The index used is tf_tbl_type.
 	 */
 	uint16_t cnt[TF_TBL_TYPE_MAX];
@@ -616,10 +509,23 @@ struct tf_open_session_parms {
 	 * rte_eth_dev_get_name_by_port() within the ULP.
 	 *
 	 * ctrl_chan_name will be used as part of a name for any
-	 * shared memory allocation. The ctrl_chan_name is usually in format
-	 * 0000:02:00.0. The name for shared session is 0000:02:00.0-tf_shared.
+	 * shared memory allocation.
 	 */
 	char ctrl_chan_name[TF_SESSION_NAME_MAX];
+	/**
+	 * [in] shadow_copy
+	 *
+	 * Boolean controlling the use and availability of shadow
+	 * copy. Shadow copy will allow the TruFlow to keep track of
+	 * resource content on the firmware side without having to
+	 * query firmware. Additional private session core_data will
+	 * be allocated if this boolean is set to 'true', default
+	 * 'false'.
+	 *
+	 * Size of memory depends on the NVM Resource settings for the
+	 * control channel.
+	 */
+	bool shadow_copy;
 	/**
 	 * [in/out] session_id
 	 *
@@ -662,69 +568,28 @@ struct tf_open_session_parms {
 	 * Resource allocation for the session.
 	 */
 	struct tf_session_resources resources;
-
-	/**
-	 * [in] bp
-	 * The pointer to the parent bp struct. This is only used for HWRM
-	 * message passing within the portability layer. The type is struct
-	 * bnxt.
-	 */
-	void *bp;
-
-	/**
-	 * [in]
-	 *
-	 * The number of slices per row for WC TCAM entry.
-	 */
-	enum tf_wc_num_slice wc_num_slices;
-
-	/**
-	 * [out] shared_session_creator
-	 *
-	 * Indicates whether the application created the session if set.
-	 * Otherwise the shared session already existed.  Just for information
-	 * purposes.
-	 */
-	int shared_session_creator;
 };
 
 /**
  * Opens a new TruFlow Session or session client.
  *
- * What gets created depends on the passed in tfp content. If the tfp does not
- * have prior session data a new session with associated session client. If tfp
- * has a session already a session client will be created. In both cases the
- * session client is created using the provided ctrl_chan_name.
+ * What gets created depends on the passed in tfp content. If the tfp
+ * does not have prior session data a new session with associated
+ * session client. If tfp has a session already a session client will
+ * be created. In both cases the session client is created using the
+ * provided ctrl_chan_name.
  *
- * In case of session creation TruFlow will allocate session specific memory to
- * hold its session data. This data is private to TruFlow.
+ * In case of session creation TruFlow will allocate session specific
+ * memory, shared memory, to hold its session data. This data is
+ * private to TruFlow.
  *
  * No other TruFlow APIs will succeed unless this API is first called
  * and succeeds.
  *
- * tf_open_session() returns a session id and session client id.  These are
- * also stored within the tfp structure passed in to all other APIs.
+ * tf_open_session() returns a session id and session client id that
+ * is used on all other TF APIs.
  *
  * A Session or session client can be closed using tf_close_session().
- *
- * There are 2 types of sessions - shared and not.  For non-shared all
- * the allocated resources are owned and managed by a single session instance.
- * No other applications have access to the resources owned by the non-shared
- * session.  For a shared session, resources are shared between 2 applications.
- *
- * When the caller of tf_open_session() sets the ctrl_chan_name[] to a name
- * like "0000:02:00.0-tf_shared", it is a request to create a new "shared"
- * session in the firmware or access the existing shared session. There is
- * only 1 shared session that can be created. If the shared session has
- * already been created in the firmware, this API will return this indication
- * by clearing the shared_session_creator flag. Only the first shared session
- * create will have the shared_session_creator flag set.
- *
- * The shared session should always be the first session to be created by
- * application and the last session closed due to RM management preference.
- *
- * Sessions remain open in the firmware until the last client of the session
- * closes the session (tf_close_session()).
  *
  * [in] tfp
  *   Pointer to TF handle
@@ -739,126 +604,6 @@ struct tf_open_session_parms {
 int tf_open_session(struct tf *tfp,
 		    struct tf_open_session_parms *parms);
 
-/**
- * General internal resource info
- * \cond DO_NOT_DOCUMENT
- */
-struct tf_resource_info {
-	uint16_t start;
-	uint16_t stride;
-};
-/**
- * \endcond
- */
-
-/**
- * Identifier resource definition
- */
-struct tf_identifier_resource_info {
-	/**
-	 * Array of TF Identifiers. The index used is tf_identifier_type.
-	 */
-	struct tf_resource_info info[TF_IDENT_TYPE_MAX];
-};
-
-/**
- * Table type resource info definition
- */
-struct tf_tbl_resource_info {
-	/**
-	 * Array of TF Table types. The index used is tf_tbl_type.
-	 */
-	struct tf_resource_info info[TF_TBL_TYPE_MAX];
-};
-
-/**
- * TCAM type resource definition
- */
-struct tf_tcam_resource_info {
-	/**
-	 * Array of TF TCAM types. The index used is tf_tcam_tbl_type.
-	 */
-	struct tf_resource_info info[TF_TCAM_TBL_TYPE_MAX];
-};
-
-/**
- * EM type resource definition
- */
-struct tf_em_resource_info {
-	/**
-	 * Array of TF EM table types. The index used is tf_em_tbl_type.
-	 */
-	struct tf_resource_info info[TF_EM_TBL_TYPE_MAX];
-};
-
-/**
- * tf_session_resources parameter definition.
- */
-struct tf_session_resource_info {
-	/**
-	 * [in] Requested Identifier Resources
-	 *
-	 * Number of identifier resources requested for the
-	 * session.
-	 */
-	struct tf_identifier_resource_info ident[TF_DIR_MAX];
-	/**
-	 * [in] Requested Index Table resource counts
-	 *
-	 * The number of index table resources requested for the
-	 * session.
-	 */
-	struct tf_tbl_resource_info tbl[TF_DIR_MAX];
-	/**
-	 * [in] Requested TCAM Table resource counts
-	 *
-	 * The number of TCAM table resources requested for the
-	 * session.
-	 */
-
-	struct tf_tcam_resource_info tcam[TF_DIR_MAX];
-	/**
-	 * [in] Requested EM resource counts
-	 *
-	 * The number of internal EM table resources requested for the
-	 * session.
-	 */
-	struct tf_em_resource_info em[TF_DIR_MAX];
-};
-
-/**
- * tf_get_session_resources parameter definition.
- */
-struct tf_get_session_info_parms {
-	/**
-	 * [out] the structure is used to return the information of
-	 * allocated resources.
-	 *
-	 */
-	struct tf_session_resource_info session_info;
-};
-
-/** (experimental)
- * Gets info about a TruFlow Session
- *
- * Get info about the session which has been created.  Whether it exists and
- * what resource start and stride offsets are in use.  This API is primarily
- * intended to be used by an application which has created a shared session
- * This application needs to obtain the resources which have already been
- * allocated for the shared session.
- *
- * [in] tfp
- *   Pointer to TF handle
- *
- * [in] parms
- *   Pointer to get parameters
- *
- * Returns
- *   - (0) if successful.
- *   - (-EINVAL) on failure.
- */
-int tf_get_session_info(struct tf *tfp,
-			struct tf_get_session_info_parms *parms);
 /**
  * Experimental
  *
@@ -949,71 +694,6 @@ int tf_attach_session(struct tf *tfp,
 int tf_close_session(struct tf *tfp);
 
 /**
- * tf_set_session_hotup_state parameter definition.
- */
-struct tf_set_session_hotup_state_parms {
-	/**
-	 * [in] the structure is used to set the state of
-	 * the hotup shared session.
-	 *
-	 */
-	uint16_t state;
-};
-
-/**
- * set hot upgrade shared session state
- *
- * This API is used to set the state of the shared session.
- *
- * [in] tfp
- *   Pointer to TF handle
- *
- * [in] parms
- *   Pointer to set hotup state parameters
- *
- * Returns
- *   - (0) if successful.
- *   - (-EINVAL) on failure.
- */
-int tf_set_session_hotup_state(struct tf *tfp,
-			       struct tf_set_session_hotup_state_parms *parms);
-
-/**
- * tf_get_session_hotup_state parameter definition.
- */
-struct tf_get_session_hotup_state_parms {
-	/**
-	 * [out] the structure is used to get the state of
-	 * the hotup shared session.
-	 *
-	 */
-	uint16_t state;
-	/**
-	 * [out] get the ref_cnt of the hotup shared session.
-	 *
-	 */
-	uint16_t ref_cnt;
-};
-
-/**
- * get hot upgrade shared session state
- *
- * This API is used to set the state of the shared session.
- *
- * [in] tfp
- *   Pointer to TF handle
- *
- * [in] parms
- *   Pointer to get hotup state parameters
- *
- * Returns
- *   - (0) if successful.
- *   - (-EINVAL) on failure.
- */
-int tf_get_session_hotup_state(struct tf *tfp,
-			       struct tf_get_session_hotup_state_parms *parms);
-
-/**
  * @page  ident Identity Management
  *
  * @ref tf_alloc_identifier
@@ -1093,6 +773,9 @@ struct tf_search_identifier_parms {
  * TruFlow core will allocate a free id from the per identifier resource type
  * pool reserved for the session during tf_open().  No firmware is involved.
  *
+ * If shadow copy is enabled, the internal ref_cnt is set to 1 in the
+ * shadow table for a newly allocated resource.
+ *
  * Returns success or failure code.
  */
 int tf_alloc_identifier(struct tf *tfp,
@@ -1106,7 +789,8 @@ int tf_alloc_identifier(struct tf *tfp,
  * complete pool is returned to the firmware.
  *
  * additional operation (experimental)
- * Decrement reference count.
+ * Decrement reference count.  Only release resource once refcnt goes to 0 if
+ * shadow copy is enabled.
  *
  * Returns success or failure code.
  */
@@ -1115,6 +799,19 @@ int tf_free_identifier(struct tf *tfp,
 
 /**
  * Search identifier resource (experimental)
+ *
+ * If the shadow copy is enabled search_id is used to search for a matching
+ * entry in the shadow table.  The shadow table consists of an array of
+ * reference counts indexed by identifier.  If a matching entry is found hit is
+ * set to TRUE, refcnt is increased by 1 and returned.  Otherwise, hit is
+ * set to false and refcnt is set to 0.
+ *
+ * TODO: we may need a per table internal shadow copy enable flag to stage
+ * the shadow table implementation.  We do not need the shadow table for other
+ * tables at this time so we may only want to enable the identifier shadow.
+ *
+ * TODO: remove this pseudocode below added to show that if search fails
+ * we shouldn't allocate a new entry but return.
  *
  * identifier alloc (search_en=1)
  * if (ident is allocated and ref_cnt >=1)
@@ -1140,6 +837,7 @@ int tf_search_identifier(struct tf *tfp,
  * Current thought is that memory is allocated within core.
  */
 
+
 /**
  * tf_alloc_tbl_scope_parms definition
  */
@@ -1164,6 +862,10 @@ struct tf_alloc_tbl_scope_parms {
 	 */
 	uint32_t rx_num_flows_in_k;
 	/**
+	 * [in] SR2 only receive table access interface id
+	 */
+	uint32_t rx_tbl_if_id;
+	/**
 	 * [in] All Maximum key size required.
 	 */
 	uint16_t tx_max_key_sz_in_bits;
@@ -1181,6 +883,10 @@ struct tf_alloc_tbl_scope_parms {
 	 * [in] Number of flows * 1000
 	 */
 	uint32_t tx_num_flows_in_k;
+	/**
+	 * [in] SR2 only receive table access interface id
+	 */
+	uint32_t tx_tbl_if_id;
 	/**
 	 * [in] Flush pending HW cached flows every 1/10th of value
 	 * set in seconds, both idle and active flows are flushed
@@ -1220,12 +926,19 @@ struct tf_map_tbl_scope_parms {
 /**
  * allocate a table scope
  *
- * The scope is a software construct to identify an EEM table.  This function will
+ * On SR2 Firmware will allocate a scope ID.  On other devices, the scope
+ * is a software construct to identify an EEM table.  This function will
  * divide the hash memory/buckets and records according to the device
  * device constraints based upon calculations using either the number of flows
  * requested or the size of memory indicated.  Other parameters passed in
  * determine the configuration (maximum key size, maximum external action record
  * size).
+ *
+ * This API will allocate the table region in DRAM, program the PTU page table
+ * entries, and program the number of static buckets (if SR2) in the RX and TX
+ * CFAs.  Buckets are assumed to start at 0 in the EM memory for the scope.
+ * Upon successful completion of this API, hash tables are fully initialized and
+ * ready for entries to be inserted.
  *
  * A single API is used to allocate a common table scope identifier in both
  * receive and transmit CFA. The scope identifier is common due to nature of
@@ -1272,7 +985,7 @@ int tf_map_tbl_scope(struct tf *tfp,
  *
  * Firmware checks that the table scope ID is owned by the TruFlow
  * session, verifies that no references to this table scope remains
- * or Profile TCAM entries for either CFA (RX/TX) direction,
+ * (SR2 ILT) or Profile TCAM entries for either CFA (RX/TX) direction,
  * then frees the table scope ID.
  *
  * Returns success or failure code.
@@ -1291,9 +1004,7 @@ int tf_free_tbl_scope(struct tf *tfp,
  *
  * @ref tf_get_tcam_entry
  *
- * @ref tf_move_tcam_shared_entries
- *
- * @ref tf_clear_tcam_shared_entries
+ * @ref tf_free_tcam_entry
  */
 
 /**
@@ -1355,13 +1066,18 @@ struct tf_search_tcam_entry_parms {
 };
 
 /**
- * search TCAM entry
+ * search TCAM entry (experimental)
  *
  * Search for a TCAM entry
  *
+ * This function searches the shadow copy of the TCAM table for a matching
+ * entry.  Key and mask must match for hit to be set.  Only TruFlow core data
+ * is accessed.  If shadow_copy is not enabled, an error is returned.
+ *
  * Implementation:
  *
- * If the full key/mask matches the
+ * A hash is performed on the key/mask data and mapped to a shadow copy entry
+ * where the full key/mask is populated.  If the full key/mask matches the
  * entry, hit is set, ref_cnt is incremented, and search_status indicates what
  * action the caller can take regarding setting the entry.
  *
@@ -1438,7 +1154,8 @@ struct tf_alloc_tcam_entry_parms {
  *
  * This function allocates a TCAM table record.	 This function
  * will attempt to allocate a TCAM table entry from the session
- * owned TCAM entries.  Key, mask and result must match for
+ * owned TCAM entries or search a shadow copy of the TCAM table for a
+ * matching entry if search is enabled.	 Key, mask and result must match for
  * hit to be set.  Only TruFlow core data is accessed.
  * A hash table to entry mapping is maintained for search purposes.  If
  * search is not enabled, the first available free entry is returned based
@@ -1526,7 +1243,7 @@ struct tf_get_tcam_entry_parms {
 	 */
 	uint8_t *mask;
 	/**
-	 * [in/out] key size in bits
+	 * [out] key size in bits
 	 */
 	uint16_t key_sz_in_bits;
 	/**
@@ -1534,7 +1251,7 @@ struct tf_get_tcam_entry_parms {
 	 */
 	uint8_t *result;
 	/**
-	 * [in/out] struct containing result size in bits
+	 * [out] struct containing result size in bits
 	 */
 	uint16_t result_sz_in_bits;
 };
@@ -1590,70 +1307,6 @@ int tf_free_tcam_entry(struct tf *tfp,
 		       struct tf_free_tcam_entry_parms *parms);
 
 /**
- * tf_move_tcam_shared_entries parameter definition
- */
-struct tf_move_tcam_shared_entries_parms {
-	/**
-	 * [in] receive or transmit direction
-	 */
-	enum tf_dir dir;
-	/**
-	 * [in] TCAM table type
-	 */
-	enum tf_tcam_tbl_type tcam_tbl_type;
-};
-
-/**
- * Move TCAM entries
- *
- * This API only affects the following TCAM pools within a shared session:
- *
- * TF_TCAM_TBL_TYPE_WC_TCAM_HIGH
- * TF_TCAM_TBL_TYPE_WC_TCAM_LOW
- *
- * When called, all allocated entries from the high pool will be moved to
- * the low pool.  Then the allocated entries in the high pool will be
- * cleared and freed.
- *
- * This API is not supported on a non-shared session.
- *
- * Returns success or failure code.
- */
-int tf_move_tcam_shared_entries(struct tf *tfp,
-				struct tf_move_tcam_shared_entries_parms *parms);
-
-/**
- * tf_clear_tcam_shared_entries parameter definition
- */
-struct tf_clear_tcam_shared_entries_parms {
-	/**
-	 * [in] receive or transmit direction
-	 */
-	enum tf_dir dir;
-	/**
-	 * [in] TCAM table type
-	 */
-	enum tf_tcam_tbl_type tcam_tbl_type;
-};
-
-/**
- * Clear TCAM shared entries pool
- *
- * This API only affects the following TCAM pools within a shared session:
- *
- * TF_TCAM_TBL_TYPE_WC_TCAM_HIGH
- * TF_TCAM_TBL_TYPE_WC_TCAM_LOW
- *
- * When called, the indicated WC TCAM high or low pool will be cleared.
- *
- * This API is not supported on a non-shared session.
- *
- * Returns success or failure code.
- */
-int tf_clear_tcam_shared_entries(struct tf *tfp,
-			      struct tf_clear_tcam_shared_entries_parms *parms);
-
-/**
  * @page table Table Access
  *
  * @ref tf_alloc_tbl_entry
@@ -1665,9 +1318,80 @@ int tf_clear_tcam_shared_entries(struct tf *tfp,
  * @ref tf_get_tbl_entry
  *
  * @ref tf_bulk_get_tbl_entry
- *
- * @ref tf_get_shared_tbl_increment
  */
+
+/**
+ * tf_alloc_tbl_entry parameter definition
+ */
+struct tf_search_tbl_entry_parms {
+	/**
+	 * [in] Receive or transmit direction
+	 */
+	enum tf_dir dir;
+	/**
+	 * [in] Type of the allocation
+	 */
+	enum tf_tbl_type type;
+	/**
+	 * [in] Table scope identifier (ignored unless TF_TBL_TYPE_EXT)
+	 */
+	uint32_t tbl_scope_id;
+	/**
+	 * [in] Result data to search for
+	 */
+	uint8_t *result;
+	/**
+	 * [in] Result data size in bytes
+	 */
+	uint16_t result_sz_in_bytes;
+	/**
+	 * [in] Allocate on miss.
+	 */
+	uint8_t alloc;
+	/**
+	 * [out] Set if matching entry found
+	 */
+	uint8_t hit;
+	/**
+	 * [out] Search result status (hit, miss, reject)
+	 */
+	enum tf_search_status search_status;
+	/**
+	 * [out] Current ref count after allocation
+	 */
+	uint16_t ref_cnt;
+	/**
+	 * [out] Idx of allocated entry or found entry
+	 */
+	uint32_t idx;
+};
+
+/**
+ * search Table Entry (experimental)
+ *
+ * This function searches the shadow copy of an index table for a matching
+ * entry.  The result data must match for hit to be set.  Only TruFlow core
+ * data is accessed.  If shadow_copy is not enabled, an error is returned.
+ *
+ * Implementation:
+ *
+ * A hash is performed on the result data and mappe3d to a shadow copy entry
+ * where the result is populated.  If the result matches the entry, hit is set,
+ * ref_cnt is incremented (if alloc), and the search status indicates what
+ * action the caller can take regarding setting the entry.
+ *
+ * search status should be used as follows:
+ * - On MISS, the caller should set the result into the returned index.
+ *
+ * - On REJECT, the caller should reject the flow since there are no resources.
+ *
+ * - On Hit, the matching index is returned to the caller.  Additionally, the
+ *   ref_cnt is updated.
+ *
+ * Also returns success or failure code.
+ */
+int tf_search_tbl_entry(struct tf *tfp,
+			struct tf_search_tbl_entry_parms *parms);
 
 /**
  * tf_alloc_tbl_entry parameter definition
@@ -1685,9 +1409,30 @@ struct tf_alloc_tbl_entry_parms {
 	 * [in] Table scope identifier (ignored unless TF_TBL_TYPE_EXT)
 	 */
 	uint32_t tbl_scope_id;
-
 	/**
-	 * [out] Idx of allocated entry
+	 * [in] Enable search for matching entry. If the table type is
+	 * internal the shadow copy will be searched before
+	 * alloc. Session must be configured with shadow copy enabled.
+	 */
+	uint8_t search_enable;
+	/**
+	 * [in] Result data to search for (if search_enable)
+	 */
+	uint8_t *result;
+	/**
+	 * [in] Result data size in bytes (if search_enable)
+	 */
+	uint16_t result_sz_in_bytes;
+	/**
+	 * [out] If search_enable, set if matching entry found
+	 */
+	uint8_t hit;
+	/**
+	 * [out] Current ref count after allocation (if search_enable)
+	 */
+	uint16_t ref_cnt;
+	/**
+	 * [out] Idx of allocated entry or found entry (if search_enable)
 	 */
 	uint32_t idx;
 };
@@ -1701,7 +1446,12 @@ struct tf_alloc_tbl_entry_parms {
  * entry of the indicated type for this TruFlow session.
  *
  * Allocates an index table record. This function will attempt to
- * allocate an index table entry.
+ * allocate an entry or search an index table for a matching entry if
+ * search is enabled (only the shadow copy of the table is accessed).
+ *
+ * If search is not enabled, the first available free entry is
+ * returned. If search is enabled and a matching entry to entry_data
+ * is found hit is set to TRUE and success is returned.
  *
  * External types:
  *
@@ -1710,8 +1460,8 @@ struct tf_alloc_tbl_entry_parms {
  * Allocates an external index table action record.
  *
  * NOTE:
- * Implementation of the internals of the external function will be a stack with
- * push and pop.
+ * Implementation of the internals of this function will be a stack with push
+ * and pop.
  *
  * Returns success or failure code.
  */
@@ -1738,6 +1488,11 @@ struct tf_free_tbl_entry_parms {
 	 * [in] Index to free
 	 */
 	uint32_t idx;
+	/**
+	 * [out] Reference count after free, only valid if session has been
+	 * created with shadow_copy.
+	 */
+	uint16_t ref_cnt;
 };
 
 /**
@@ -1747,15 +1502,20 @@ struct tf_free_tbl_entry_parms {
  *
  * Internal types:
  *
- * The element is freed and given back to the session pool.
+ * If session has shadow_copy enabled the shadow DB is searched and if
+ * found the element ref_cnt is decremented. If ref_cnt goes to
+ * zero then the element is returned to the session pool.
+ *
+ * If the session does not have a shadow DB the element is free'ed and
+ * given back to the session pool.
  *
  * External types:
  *
- * Frees an external index table action record.
+ * Free's an external index table action record.
  *
  * NOTE:
- * Implementation of the internals of the external table will be a stack with
- * push and pop.
+ * Implementation of the internals of this function will be a stack with push
+ * and pop.
  *
  * Returns success or failure code.
  */
@@ -1787,10 +1547,6 @@ struct tf_set_tbl_entry_parms {
 	 */
 	uint16_t data_sz_in_bytes;
 	/**
-	 * [in] External memory channel type to use
-	 */
-	enum tf_ext_mem_chan_type chan_type;
-	/**
 	 * [in] Entry index to write to
 	 */
 	uint32_t idx;
@@ -1799,44 +1555,14 @@ struct tf_set_tbl_entry_parms {
 /**
  * set index table entry
  *
- * Used to set an application programmed index table entry into a
- * previous allocated table location.
+ * Used to insert an application programmed index table entry into a
+ * previous allocated table location.  A shadow copy of the table
+ * is maintained (if enabled) (only for internal objects)
  *
  * Returns success or failure code.
  */
 int tf_set_tbl_entry(struct tf *tfp,
 		     struct tf_set_tbl_entry_parms *parms);
-
-/**
- * tf_get_shared_tbl_increment parameter definition
- */
-struct tf_get_shared_tbl_increment_parms {
-	/**
-	 * [in] Receive or transmit direction
-	 */
-	enum tf_dir dir;
-	/**
-	 * [in] Type of object to set
-	 */
-	enum tf_tbl_type type;
-	/**
-	 * [out] Value to increment by for resource type
-	 */
-	uint32_t increment_cnt;
-};
-
-/**
- * tf_get_shared_tbl_increment
- *
- * This API is currently only required for use in the shared
- * session for P5 actions.  An increment count is returned per
- * type to indicate how much to increment the start by for each
- * entry (see tf_resource_info)
- *
- * Returns success or failure code.
- */
-int tf_get_shared_tbl_increment(struct tf *tfp,
-				struct tf_get_shared_tbl_increment_parms *parms);
 
 /**
  * tf_get_tbl_entry parameter definition
@@ -1859,10 +1585,6 @@ struct tf_get_tbl_entry_parms {
 	 */
 	uint16_t data_sz_in_bytes;
 	/**
-	 * [in] External memory channel type to use
-	 */
-	enum tf_ext_mem_chan_type chan_type;
-	/**
 	 * [in] Entry index to read
 	 */
 	uint32_t idx;
@@ -1872,6 +1594,9 @@ struct tf_get_tbl_entry_parms {
  * get index table entry
  *
  * Used to retrieve a previous set index table entry.
+ *
+ * Reads and compares with the shadow table copy (if enabled) (only
+ * for internal objects).
  *
  * Returns success or failure code. Failure will be returned if the
  * provided data buffer is too small for the data type requested.
@@ -1911,10 +1636,6 @@ struct tf_bulk_get_tbl_entry_parms {
 	 * structure for the physical address.
 	 */
 	uint64_t physical_mem_addr;
-	/**
-	 * [in] External memory channel type to use
-	 */
-	enum tf_ext_mem_chan_type chan_type;
 };
 
 /**
@@ -1960,6 +1681,10 @@ struct tf_insert_em_entry_parms {
 	 */
 	uint32_t tbl_scope_id;
 	/**
+	 * [in] ID of table interface to use (SR2 only)
+	 */
+	uint32_t tbl_if_id;
+	/**
 	 * [in] ptr to structure containing key fields
 	 */
 	uint8_t *key;
@@ -1980,10 +1705,6 @@ struct tf_insert_em_entry_parms {
 	 */
 	uint8_t	dup_check;
 	/**
-	 * [in] External memory channel type to use
-	 */
-	enum tf_ext_mem_chan_type chan_type;
-	/**
 	 * [out] Flow handle value for the inserted entry.  This is encoded
 	 * as the entries[4]:bucket[2]:hashId[1]:hash[14]
 	 */
@@ -1995,41 +1716,10 @@ struct tf_insert_em_entry_parms {
 	 */
 	uint64_t flow_id;
 };
-
 /**
  * tf_delete_em_entry parameter definition
  */
 struct tf_delete_em_entry_parms {
-	/**
-	 * [in] receive or transmit direction
-	 */
-	enum tf_dir dir;
-	/**
-	 * [in] internal or external
-	 */
-	enum tf_mem mem;
-	/**
-	 * [in] ID of table scope to use (external only)
-	 */
-	uint32_t tbl_scope_id;
-	/**
-	 * [out] The index of the entry
-	 */
-	uint16_t index;
-	/**
-	 * [in] External memory channel type to use
-	 */
-	enum tf_ext_mem_chan_type chan_type;
-	/**
-	 * [in] structure containing flow delete handle information
-	 */
-	uint64_t flow_handle;
-};
-
-/**
- * tf_move_em_entry parameter definition
- */
-struct tf_move_em_entry_parms {
 	/**
 	 * [in] receive or transmit direction
 	 */
@@ -2056,21 +1746,12 @@ struct tf_move_em_entry_parms {
 	 */
 	uint16_t index;
 	/**
-	 * [in] External memory channel type to use
-	 */
-	enum tf_ext_mem_chan_type chan_type;
-	/**
-	 * [in] The index of the new EM record
-	 */
-	uint32_t new_index;
-	/**
 	 * [in] structure containing flow delete handle information
 	 */
 	uint64_t flow_handle;
 };
-
 /**
- * tf_search_em_entry parameter definition (Future)
+ * tf_search_em_entry parameter definition
  */
 struct tf_search_em_entry_parms {
 	/**
@@ -2085,6 +1766,10 @@ struct tf_search_em_entry_parms {
 	 * [in] ID of table scope to use (external only)
 	 */
 	uint32_t tbl_scope_id;
+	/**
+	 * [in] ID of table interface to use (SR2 only)
+	 */
+	uint32_t tbl_if_id;
 	/**
 	 * [in] ptr to structure containing key fields
 	 */
@@ -2102,9 +1787,10 @@ struct tf_search_em_entry_parms {
 	 */
 	uint16_t em_record_sz_in_bits;
 	/**
-	 * [in] External memory channel type to use
+	 * [in] epoch group IDs of entry to lookup
+	 * 2 element array with 2 ids. (SR2 only)
 	 */
-	enum tf_ext_mem_chan_type chan_type;
+	uint16_t *epochs;
 	/**
 	 * [in] ptr to structure containing flow delete handle
 	 */
@@ -2128,6 +1814,9 @@ struct tf_search_em_entry_parms {
  * External:
  * This API inserts an exact match entry into DRAM EM table memory of the
  * specified direction and table scope.
+ *
+ * When inserting an entry into an exact match table, the TruFlow library may
+ * need to allocate a dynamic bucket for the entry (SR2 only).
  *
  * The insertion of duplicate entries in an EM table is not permitted.	If a
  * TruFlow application can guarantee that it will never insert duplicates, it
@@ -2173,7 +1862,7 @@ int tf_delete_em_entry(struct tf *tfp,
 		       struct tf_delete_em_entry_parms *parms);
 
 /**
- * search em hash entry table memory (Future)
+ * search em hash entry table memory
  *
  * Internal:
 
@@ -2184,7 +1873,9 @@ int tf_delete_em_entry(struct tf *tfp,
  * succeeds, a pointer to the matching entry and the result record associated
  * with the matching entry will be provided.
  *
- * Query the fw with key to get result.
+ * If flow_handle is set, search shadow copy.
+ *
+ * Otherwise, query the fw with key to get result.
  *
  * External:
  *
@@ -2208,7 +1899,6 @@ int tf_search_em_entry(struct tf *tfp,
  *
  * @ref tf_get_global_cfg
  */
-
 /**
  * Tunnel Encapsulation Offsets
  */
@@ -2222,16 +1912,12 @@ enum tf_tunnel_encap_offsets {
 	TF_TUNNEL_ENCAP_GRE,
 	TF_TUNNEL_ENCAP_FULL_GENERIC
 };
-
 /**
  * Global Configuration Table Types
  */
 enum tf_global_config_type {
 	TF_TUNNEL_ENCAP,  /**< Tunnel Encap Config(TECT) */
 	TF_ACTION_BLOCK,  /**< Action Block Config(ABCR) */
-	TF_COUNTER_CFG,   /**< Counter Configuration (CNTRS_CTRL) */
-	TF_METER_CFG,     /**< Meter Config(ACTP4_FMTCR) */
-	TF_METER_INTERVAL_CFG, /**< Meter Interval Config(FMTCR_INTERVAL)  */
 	TF_GLOBAL_CFG_TYPE_MAX
 };
 
@@ -2295,8 +1981,9 @@ int tf_set_global_cfg(struct tf *tfp,
  * @ref tf_set_if_tbl_entry
  *
  * @ref tf_get_if_tbl_entry
+ *
+ * @ref tf_restore_if_tbl_entry
  */
-
 /**
  * Enumeration of TruFlow interface table types.
  */
@@ -2309,10 +1996,10 @@ enum tf_if_tbl_type {
 	TF_IF_TBL_TYPE_PROF_PARIF_ERR_ACT_REC_PTR,
 	/** Default Error Profile TCAM Miss Action Record Pointer Table */
 	TF_IF_TBL_TYPE_LKUP_PARIF_DFLT_ACT_REC_PTR,
-	/** Ingress lookup table */
+	/** SR2 Ingress lookup table */
 	TF_IF_TBL_TYPE_ILT,
-	/** VNIC/SVIF Properties Table */
-	TF_IF_TBL_TYPE_VSPT,
+	/** SR2 VNIC/SVIF Table */
+	TF_IF_TBL_TYPE_VNIC_SVIF,
 	TF_IF_TBL_TYPE_MAX
 };
 
@@ -2392,248 +2079,4 @@ struct tf_get_if_tbl_entry_parms {
 int tf_get_if_tbl_entry(struct tf *tfp,
 			struct tf_get_if_tbl_entry_parms *parms);
 
-/**
- * tf_get_version parameters definition.
- */
-struct tf_get_version_parms {
-	/**
-	 * [in] device type
-	 *
-	 * Device type for the session.
-	 */
-	enum tf_device_type device_type;
-
-	/**
-	 * [in] bp
-	 * The pointer to the parent bp struct. This is only used for HWRM
-	 * message passing within the portability layer. The type is struct
-	 * bnxt.
-	 */
-	void *bp;
-
-	/* [out] major
-	 *
-	 * Version Major number.
-	 * \cond DO_NOT_DOCUMENT
-	 */
-	uint8_t	major;
-
-	/* [out] minor
-	 *
-	 * Version Minor number.
-	 */
-	uint8_t	minor;
-
-	/* [out] update
-	 *
-	 * Version Update number.
-	 */
-	uint8_t	update;
-
-	/**
-	 * \endcond
-	 * [out] dev_ident_caps
-	 *
-	 * fw available identifier resource list
-	 */
-	uint32_t dev_ident_caps;
-
-	/**
-	 * [out] dev_tbl_caps
-	 *
-	 * fw available table resource list
-	 */
-	uint32_t dev_tbl_caps;
-
-	/**
-	 * [out] dev_tcam_caps
-	 *
-	 * fw available tcam resource list
-	 */
-	uint32_t dev_tcam_caps;
-
-	/**
-	 * [out] dev_em_caps
-	 *
-	 * fw available em resource list
-	 */
-	uint32_t dev_em_caps;
-};
-
-/**
- * Get tf fw version
- *
- * Used to retrieve Truflow fw version information.
- *
- * Returns success or failure code.
- */
-int tf_get_version(struct tf *tfp,
-		   struct tf_get_version_parms *parms);
-
-/**
- * tf_query_sram_resources parameter definition
- */
-struct tf_query_sram_resources_parms {
-	/**
-	 * [in] Device type
-	 *
-	 * Device type for the session.
-	 */
-	enum tf_device_type device_type;
-
-	/**
-	 * [in] bp
-	 * The pointer to the parent bp struct. This is only used for HWRM
-	 * message passing within the portability layer. The type is struct
-	 * bnxt.
-	 */
-	void *bp;
-
-	/**
-	 * [in] Receive or transmit direction
-	 */
-	enum tf_dir dir;
-
-	/**
-	 * [out] Bank resource count in 8 bytes entry
-	 */
-
-	uint32_t bank_resc_count[TF_SRAM_BANK_ID_MAX];
-
-	/**
-	 * [out] Dynamic SRAM Enable
-	 */
-	bool dynamic_sram_capable;
-
-	/**
-	 * [out] SRAM profile
-	 */
-	uint8_t sram_profile;
-};
-
-/**
- * Get SRAM resources information
- *
- * Used to retrieve sram bank partition information
- *
- * Returns success or failure code.
- */
-int tf_query_sram_resources(struct tf *tfp,
-			    struct tf_query_sram_resources_parms *parms);
-
-/**
- * tf_set_sram_policy parameter definition
- */
-struct tf_set_sram_policy_parms {
-	/**
-	 * [in] Device type
-	 *
-	 * Device type for the session.
-	 */
-	enum tf_device_type device_type;
-
-	/**
-	 * [in] Receive or transmit direction
-	 */
-	enum tf_dir dir;
-
-	/**
-	 * [in] Array of Bank id for each truflow tbl type
-	 */
-	enum tf_sram_bank_id bank_id[TF_TBL_TYPE_ACT_MODIFY_64B + 1];
-};
-
-/**
- * Set SRAM policy
- *
- * Used to assign SRAM bank index to all truflow table type.
- *
- * Returns success or failure code.
- */
-int tf_set_sram_policy(struct tf *tfp,
-		       struct tf_set_sram_policy_parms *parms);
-
-/**
- * tf_get_sram_policy parameter definition
- */
-struct tf_get_sram_policy_parms {
-	/**
-	 * [in] Device type
-	 *
-	 * Device type for the session.
-	 */
-	enum tf_device_type device_type;
-
-	/**
-	 * [in] Receive or transmit direction
-	 */
-	enum tf_dir dir;
-
-	/**
-	 * [out] Array of Bank id for each truflow tbl type
-	 */
-	enum tf_sram_bank_id bank_id[TF_TBL_TYPE_ACT_MODIFY_64B + 1];
-};
-
-/**
- * Get SRAM policy
- *
- * Used to get the assigned bank of table types.
- *
- * Returns success or failure code.
- */
-int tf_get_sram_policy(struct tf *tfp,
-		       struct tf_get_sram_policy_parms *parms);
-
-#ifdef TF_FLOW_SCALE_QUERY
-enum tf_flow_resc_type {
-	TF_FLOW_RESC_TYPE_WCTCAM,
-	TF_FLOW_RESC_TYPE_EM,
-	TF_FLOW_RESC_TYPE_METER,
-	TF_FLOW_RESC_TYPE_COUNTER,
-	TF_FLOW_RESC_TYPE_ACTION,
-	TF_FLOW_RESC_TYPE_ACT_MOD_ENCAP,
-	TF_FLOW_RESC_TYPE_SP_SMAC,
-	TF_FLOW_RESC_TYPE_ALL,
-};
-
-/**
- * Update TF resource usage state with firmware
- *
- * Returns success or failure code.
- */
-int tf_update_resc_usage(struct tf *tfp,
-			 enum tf_dir dir,
-			 enum tf_flow_resc_type flow_resc_type);
-
-/**
- * tf_query_resc_usage parameter definition
- */
-struct	tf_query_resc_usage_parms {
-	/**
-	 * [in] receive or transmit direction
-	 */
-	enum tf_dir dir;
-	/**
-	 * [in] RESC type
-	 */
-	enum tf_flow_resc_type flow_resc_type;
-	/**
-	 * [in] received buffer size
-	 */
-	uint32_t size;
-	/**
-	 * [out] buffer for query data
-	 */
-	uint8_t data[96];
-};
-/**
- * Get TF resource usage state from firmware
- *
- * Returns success or failure code.
- */
-int tf_query_resc_usage(struct tf *tfp,
-			struct tf_query_resc_usage_parms *parms);
-
-#endif /* TF_FLOW_SCALE_QUERY */
 #endif /* _TF_CORE_H_ */

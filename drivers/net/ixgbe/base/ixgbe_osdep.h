@@ -1,32 +1,24 @@
 /* SPDX-License-Identifier: BSD-3-Clause
- * Copyright(c) 2001-2024 Intel Corporation
+ * Copyright(c) 2001-2020 Intel Corporation
  */
 
 #ifndef _IXGBE_OS_H_
 #define _IXGBE_OS_H_
 
-#include <pthread.h>
 #include <string.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdarg.h>
 #include <stdbool.h>
-#include <malloc.h>
-
 #include <rte_common.h>
 #include <rte_debug.h>
 #include <rte_cycles.h>
 #include <rte_log.h>
 #include <rte_byteorder.h>
 #include <rte_io.h>
-#include <rte_ip.h>
 
 #include "../ixgbe_logs.h"
 #include "../ixgbe_bypass_defines.h"
-
-#ifndef IPPROTO_SCTP
-#define IPPROTO_SCTP 132
-#endif
 
 #define ASSERT(x) if(!(x)) rte_panic("IXGBE: x")
 
@@ -35,7 +27,7 @@
 #define msec_delay(x) DELAY(1000*(x))
 
 #define DEBUGFUNC(F)            DEBUGOUT(F "\n");
-#define DEBUGOUT(S, ...)        RTE_LOG(DEBUG, IXGBE_DRIVER, "%s(): " S, __func__, ## __VA_ARGS__)
+#define DEBUGOUT(S, args...)    PMD_DRV_LOG_RAW(DEBUG, S, ##args)
 #define DEBUGOUT1(S, args...)   DEBUGOUT(S, ##args)
 #define DEBUGOUT2(S, args...)   DEBUGOUT(S, ##args)
 #define DEBUGOUT3(S, args...)   DEBUGOUT(S, ##args)
@@ -51,24 +43,17 @@
 
 #define false               0
 #define true                1
-#ifndef RTE_EXEC_ENV_WINDOWS
-#define min(a,b)	RTE_MIN(a,b)
-#endif
+#define min(a,b)	RTE_MIN(a,b) 
 
 #define EWARN(hw, S, args...)     DEBUGOUT1(S, ##args)
 
 /* Bunch of defines for shared code bogosity */
-#ifndef UNREFERENCED_PARAMETER
-#define UNREFERENCED_PARAMETER(_p) (void)(_p)
-#endif
-#define UNREFERENCED_1PARAMETER(_p) (void)(_p)
-#define UNREFERENCED_2PARAMETER(_p, _q) do { (void)(_p); (void)(_q); } while(0)
-#define UNREFERENCED_3PARAMETER(_p, _q, _r) \
-	do { (void)(_p); (void)(_q); (void)(_r); } while(0)
-#define UNREFERENCED_4PARAMETER(_p, _q, _r, _s) \
-	do { (void)(_p); (void)(_q); (void)(_r); (void)(_s); } while(0)
-#define UNREFERENCED_5PARAMETER(_p, _q, _r, _s, _t) \
-	do { (void)(_p); (void)(_q); (void)(_r); (void)(_s); (void)(_t); } while(0)
+#define UNREFERENCED_PARAMETER(_p)  
+#define UNREFERENCED_1PARAMETER(_p) 
+#define UNREFERENCED_2PARAMETER(_p, _q)
+#define UNREFERENCED_3PARAMETER(_p, _q, _r) 
+#define UNREFERENCED_4PARAMETER(_p, _q, _r, _s) 
+#define UNREFERENCED_5PARAMETER(_p, _q, _r, _s, _t)
 
 /* Shared code error reporting */
 enum {
@@ -85,10 +70,8 @@ enum {
 #define IXGBE_NTOHS(_i)	rte_be_to_cpu_16(_i)
 #define IXGBE_CPU_TO_LE16(_i)  rte_cpu_to_le_16(_i)
 #define IXGBE_CPU_TO_LE32(_i)  rte_cpu_to_le_32(_i)
-#define IXGBE_LE16_TO_CPU(_i)  rte_le_to_cpu_16(_i)
 #define IXGBE_LE32_TO_CPU(_i)  rte_le_to_cpu_32(_i)
-#define IXGBE_LE64_TO_CPU(_i)  rte_le_to_cpu_64(_i)
-#define IXGBE_LE32_TO_CPUS(_i) do { *_i = rte_le_to_cpu_32(*_i); } while(0)
+#define IXGBE_LE32_TO_CPUS(_i) rte_le_to_cpu_32(_i)
 #define IXGBE_CPU_TO_BE16(_i)  rte_cpu_to_be_16(_i)
 #define IXGBE_CPU_TO_BE32(_i)  rte_cpu_to_be_32(_i)
 #define IXGBE_BE32_TO_CPU(_i)  rte_be_to_cpu_32(_i)
@@ -135,8 +118,8 @@ static inline uint32_t ixgbe_read_addr(volatile void* addr)
 	IXGBE_PCI_REG_ADDR((hw), (reg) + ((index) << 2))
 
 /* Not implemented !! */
-#define IXGBE_READ_PCIE_WORD(hw, reg)  ((void)hw, (void)(reg), 0)
-#define IXGBE_WRITE_PCIE_WORD(hw, reg, value) do { (void)hw; (void)reg; (void)value; } while(0)
+#define IXGBE_READ_PCIE_WORD(hw, reg) 0	
+#define IXGBE_WRITE_PCIE_WORD(hw, reg, value) do { } while(0)
 
 #define IXGBE_WRITE_FLUSH(a) IXGBE_READ_REG(a, IXGBE_STATUS)
 
@@ -159,19 +142,5 @@ do {									\
 	while (((IXGBE_READ_REG(hw, (reg))) & (mask)) && (cnt--))	\
 		rte_delay_ms(1);					\
 } while (0)
-
-struct ixgbe_hw;
-struct ixgbe_lock {
-	pthread_mutex_t mutex;
-};
-
-#define ixgbe_calloc(hw, c, s) ((void)hw, calloc(c, s))
-#define ixgbe_malloc(hw, s) ((void)hw, malloc(s))
-#define ixgbe_free(hw, a) ((void)hw, free(a))
-
-#define ixgbe_init_lock(lock) pthread_mutex_init(&(lock)->mutex, NULL)
-#define ixgbe_destroy_lock(lock) pthread_mutex_destroy(&(lock)->mutex)
-#define ixgbe_acquire_lock(lock) pthread_mutex_lock(&(lock)->mutex)
-#define ixgbe_release_lock(lock)	pthread_mutex_unlock(&(lock)->mutex)
 
 #endif /* _IXGBE_OS_H_ */

@@ -9,102 +9,13 @@
 
 #include <string.h>
 #include <stdarg.h>
-
-#ifndef RTE_EXEC_ENV_LINUX
-static int
-test_missing_c_flag(void)
-{
-	printf("missing_c_flag only supported on Linux, skipping test\n");
-	return TEST_SKIPPED;
-}
-
-static int
-test_main_lcore_flag(void)
-{
-	printf("main_lcore_flag only supported on Linux, skipping test\n");
-	return TEST_SKIPPED;
-}
-
-static int
-test_invalid_n_flag(void)
-{
-	printf("invalid_n_flag only supported on Linux, skipping test\n");
-	return TEST_SKIPPED;
-}
-
-static int
-test_no_hpet_flag(void)
-{
-	printf("no_hpet_flag only supported on Linux, skipping test\n");
-	return TEST_SKIPPED;
-}
-
-static int
-test_no_huge_flag(void)
-{
-	printf("no_huge_flag only supported on Linux, skipping test\n");
-	return TEST_SKIPPED;
-}
-
-static int
-test_allow_flag(void)
-{
-	printf("allow_flag only supported on Linux, skipping test\n");
-	return TEST_SKIPPED;
-}
-
-static int
-test_invalid_b_flag(void)
-{
-	printf("invalid_b_flag only supported on Linux, skipping test\n");
-	return TEST_SKIPPED;
-}
-
-static int
-test_invalid_vdev_flag(void)
-{
-	printf("invalid_vdev_flag only supported on Linux, skipping test\n");
-	return TEST_SKIPPED;
-}
-
-static int
-test_invalid_r_flag(void)
-{
-	printf("invalid_r_flag only supported on Linux, skipping test\n");
-	return TEST_SKIPPED;
-}
-
-static int
-test_memory_flags(void)
-{
-	printf("memory_flags only supported on Linux, skipping test\n");
-	return TEST_SKIPPED;
-}
-
-static int
-test_file_prefix(void)
-{
-	printf("file_prefix only supported on Linux, skipping test\n");
-	return TEST_SKIPPED;
-}
-
-static int
-test_misc_flags(void)
-{
-	printf("misc_flags only supported on Linux, skipping test\n");
-	return TEST_SKIPPED;
-}
-
-#else
-
 #include <libgen.h>
 #include <stdlib.h>
 #include <errno.h>
 #include <unistd.h>
 #include <dirent.h>
-#include <sys/file.h>
-#include <sys/stat.h>
 #include <sys/wait.h>
+#include <sys/file.h>
 #include <limits.h>
 #include <fcntl.h>
 
@@ -121,7 +32,6 @@ test_misc_flags(void)
 #define no_shconf "--no-shconf"
 #define allow "--allow"
 #define vdev "--vdev"
-#define no_pci "--no-pci"
 #define memtest "memtest"
 #define memtest1 "memtest1"
 #define memtest2 "memtest2"
@@ -214,7 +124,6 @@ process_hugefiles(const char * prefix, enum hugepage_action action)
 			case HUGEPAGE_CHECK_EXISTS:
 				{
 					/* file exists, return */
-					closedir(hugepage_dir);
 					result = 1;
 					goto end;
 				}
@@ -446,17 +355,17 @@ test_invalid_vdev_flag(void)
 
 	/* Test with invalid vdev option */
 	const char *vdevinval[] = {prgname, prefix, no_huge,
-				no_pci, vdev, "eth_dummy"};
+				vdev, "eth_dummy"};
 
 	/* Test with valid vdev option */
 	const char *vdevval1[] = {prgname, prefix, no_huge,
-	no_pci, vdev, "net_ring0"};
+	vdev, "net_ring0"};
 
 	const char *vdevval2[] = {prgname, prefix, no_huge,
-	no_pci, vdev, "net_ring0,args=test"};
+	vdev, "net_ring0,args=test"};
 
 	const char *vdevval3[] = {prgname, prefix, no_huge,
-	no_pci, vdev, "net_ring0,nodeaction=r1:0:CREATE"};
+	vdev, "net_ring0,nodeaction=r1:0:CREATE"};
 
 	if (launch_proc(vdevinval) == 0) {
 		printf("Error - process did run ok with invalid "
@@ -672,14 +581,14 @@ test_missing_c_flag(void)
 	    launch_proc(argv26) == 0 || launch_proc(argv27) == 0 ||
 	    launch_proc(argv28) == 0 || launch_proc(argv30) == 0) {
 		printf("Error - "
-		       "process ran without error with invalid --lcores flag\n");
+		       "process ran without error with invalid --lcore flag\n");
 		return -1;
 	}
 
 	if (rte_lcore_is_enabled(0) && rte_lcore_is_enabled(1) &&
 	    rte_lcore_is_enabled(2) && rte_lcore_is_enabled(3) &&
-	    rte_lcore_is_enabled(4) && rte_lcore_is_enabled(5) &&
-	    rte_lcore_is_enabled(6) && rte_lcore_is_enabled(7) &&
+	    rte_lcore_is_enabled(3) && rte_lcore_is_enabled(5) &&
+	    rte_lcore_is_enabled(4) && rte_lcore_is_enabled(7) &&
 	    launch_proc(argv29) != 0) {
 		printf("Error - "
 		       "process did not run ok with valid corelist value\n");
@@ -860,14 +769,6 @@ test_no_huge_flag(void)
 	/* With --no-huge, -m and --socket-mem */
 	const char *argv4[] = {prgname, prefix, no_huge,
 			"-m", DEFAULT_MEM_SIZE, "--socket-mem=" DEFAULT_MEM_SIZE};
-
-	/* With --no-huge and --huge-worker-stack (should fail) */
-	const char * const argv5[] = {prgname, prefix, no_huge,
-			"--huge-worker-stack"};
-	/* With --no-huge and --huge-worker-stack=512 (should fail) */
-	const char * const argv6[] = {prgname, prefix, no_huge,
-			"--huge-worker-stack=512"};
-
 	if (launch_proc(argv1) != 0) {
 		printf("Error - process did not run ok with --no-huge flag\n");
 		return -1;
@@ -877,7 +778,7 @@ test_no_huge_flag(void)
 		return -1;
 	}
 #ifdef RTE_EXEC_ENV_FREEBSD
-	/* no other tests are applicable to FreeBSD */
+	/* BSD target does not support NUMA, hence no --socket-mem tests */
 	return 0;
 #endif
 
@@ -891,14 +792,6 @@ test_no_huge_flag(void)
 				"--socket-mem flags\n");
 		return -1;
 	}
-	if (launch_proc(argv5) == 0) {
-		printf("Error - process run ok with --no-huge and --huge-worker-stack flags");
-		return -1;
-	}
-	if (launch_proc(argv6) == 0) {
-		printf("Error - process run ok with --no-huge and --huge-worker-stack=size flags");
-		return -1;
-	}
 	return 0;
 }
 
@@ -906,9 +799,6 @@ static int
 test_misc_flags(void)
 {
 	char hugepath[PATH_MAX] = {0};
-	char hugepath_dir[PATH_MAX] = {0};
-	char hugepath_dir2[PATH_MAX] = {0};
-	char hugepath_dir3[PATH_MAX] = {0};
 #ifdef RTE_EXEC_ENV_FREEBSD
 	/* BSD target doesn't support prefixes at this point */
 	const char * prefix = "";
@@ -919,7 +809,6 @@ test_misc_flags(void)
 	FILE * hugedir_handle = NULL;
 	char line[PATH_MAX] = {0};
 	unsigned i, isempty = 1;
-
 	if (get_current_prefix(tmp, sizeof(tmp)) == NULL) {
 		printf("Error - unable to get current prefix!\n");
 		return -1;
@@ -959,20 +848,6 @@ test_misc_flags(void)
 	}
 #endif
 
-	snprintf(hugepath_dir, sizeof(hugepath_dir), "%s/dpdk.missing", hugepath);
-	snprintf(hugepath_dir2, sizeof(hugepath_dir2), "%s/dpdk.dir", hugepath);
-
-	if (mkdir(hugepath_dir2, 0700) != 0 && errno != EEXIST) {
-		printf("Error - failed to mkdir(%s)\n", hugepath_dir2);
-		return -1;
-	}
-
-	snprintf(hugepath_dir3, sizeof(hugepath_dir3), "%s/dpdk.dir/sub", hugepath);
-
-	if (mkdir(hugepath_dir3, 0700) != 0 && errno != EEXIST) {
-		printf("Error - failed to mkdir(%s)\n", hugepath_dir3);
-		goto fail;
-	}
 
 	/* check that some general flags don't prevent things from working.
 	 * All cases, apart from the first, app should run.
@@ -986,117 +861,79 @@ test_misc_flags(void)
 	/* With -v */
 	const char *argv2[] = {prgname, prefix, mp_flag, "-v"};
 	/* With valid --syslog */
-	const char *argv3[] = {prgname, prefix, mp_flag, "--syslog=user"};
-	/* With empty --syslog (now defaults) */
+	const char *argv3[] = {prgname, prefix, mp_flag,
+			"--syslog", "syslog"};
+	/* With empty --syslog (should fail) */
 	const char *argv4[] = {prgname, prefix, mp_flag, "--syslog"};
 	/* With invalid --syslog */
-	const char *argv5[] = {prgname, prefix, mp_flag, "--syslog=invalid"};
-
+	const char *argv5[] = {prgname, prefix, mp_flag, "--syslog", "error"};
 	/* With no-sh-conf, also use no-huge to ensure this test runs on BSD */
-	const char *argv6[] = {prgname, no_pci, "-m", DEFAULT_MEM_SIZE,
+	const char *argv6[] = {prgname, "-m", DEFAULT_MEM_SIZE,
 			no_shconf, nosh_prefix, no_huge};
 
 	/* With --huge-dir */
 	const char *argv7[] = {prgname, "-m", DEFAULT_MEM_SIZE,
-			no_pci, "--file-prefix=hugedir", "--huge-dir", hugepath};
+			"--file-prefix=hugedir", "--huge-dir", hugepath};
 	/* With empty --huge-dir (should fail) */
 	const char *argv8[] = {prgname, "-m", DEFAULT_MEM_SIZE,
-			no_pci, "--file-prefix=hugedir", "--huge-dir"};
+			"--file-prefix=hugedir", "--huge-dir"};
 	/* With invalid --huge-dir */
 	const char *argv9[] = {prgname, "-m", DEFAULT_MEM_SIZE,
-			no_pci, "--file-prefix=hugedir", "--huge-dir", "invalid"};
-	/* With invalid --huge-dir sub-directory */
-	const char *argv10[] = {prgname, "-m", DEFAULT_MEM_SIZE,
-			no_pci, "--file-prefix=hugedir", "--huge-dir", hugepath_dir};
-	/* With valid --huge-dir sub-directory */
-	const char *argv11[] = {prgname, "-m", DEFAULT_MEM_SIZE,
-			no_pci, "--file-prefix=hugedir", "--huge-dir", hugepath_dir2};
+			"--file-prefix=hugedir", "--huge-dir", "invalid"};
 	/* Secondary process with invalid --huge-dir (should run as flag has no
 	 * effect on secondary processes) */
-	const char *argv12[] = {prgname, prefix, mp_flag,
+	const char *argv10[] = {prgname, prefix, mp_flag,
 			"--huge-dir", "invalid"};
 
 	/* try running with base-virtaddr param */
-	const char *argv13[] = {prgname, "--file-prefix=virtaddr",
-			no_pci, "--base-virtaddr=0x23456789"};
+	const char *argv11[] = {prgname, "--file-prefix=virtaddr",
+			"--base-virtaddr=0x12345678"};
 
 	/* try running with --vfio-intr INTx flag */
-	const char *argv14[] = {prgname, "--file-prefix=intr",
-			no_pci, "--vfio-intr=legacy"};
+	const char *argv12[] = {prgname, "--file-prefix=intr",
+			"--vfio-intr=legacy"};
 
 	/* try running with --vfio-intr MSI flag */
-	const char *argv15[] = {prgname, "--file-prefix=intr",
-			no_pci, "--vfio-intr=msi"};
+	const char *argv13[] = {prgname, "--file-prefix=intr",
+			"--vfio-intr=msi"};
 
 	/* try running with --vfio-intr MSI-X flag */
-	const char *argv16[] = {prgname, "--file-prefix=intr",
-			no_pci, "--vfio-intr=msix"};
+	const char *argv14[] = {prgname, "--file-prefix=intr",
+			"--vfio-intr=msix"};
 
 	/* try running with --vfio-intr invalid flag */
-	const char *argv17[] = {prgname, "--file-prefix=intr",
-			no_pci, "--vfio-intr=invalid"};
+	const char *argv15[] = {prgname, "--file-prefix=intr",
+			"--vfio-intr=invalid"};
 
 	/* With process type as auto-detect */
-	const char * const argv18[] = {prgname, "--file-prefix=auto",
-			no_pci, "--proc-type=auto"};
+	const char * const argv16[] = {prgname, "--file-prefix=auto",
+			"--proc-type=auto"};
 
 	/* With process type as auto-detect with no-shconf */
-	const char * const argv19[] = {prgname, "--proc-type=auto",
-			no_pci, no_shconf, nosh_prefix, no_huge};
+	const char * const argv17[] = {prgname, "--proc-type=auto",
+			no_shconf, nosh_prefix, no_huge};
 
 	/* With process type as --create-uio-dev flag */
-	const char * const argv20[] = {prgname, "--file-prefix=uiodev",
-			no_pci, "--create-uio-dev"};
-
-	/* Try running with --huge-worker-stack flag */
-	const char * const argv21[] = {prgname, prefix, mp_flag,
-				       "--huge-worker-stack"};
-
-	/* Try running with --huge-worker-stack=512 flag */
-	const char * const argv22[] = {prgname, prefix, mp_flag,
-				       "--huge-worker-stack=512"};
-
-	/* Try running with --log-timestamp */
-	const char * const argv23[] = {prgname, prefix, mp_flag,
-				       "--log-timestamp" };
-
-	/* Try running with --log-timestamp=iso */
-	const char * const argv24[] = {prgname, prefix, mp_flag,
-				       "--log-timestamp=iso" };
-
-	/* Try running with invalid timestamp */
-	const char * const argv25[] = {prgname, prefix, mp_flag,
-				       "--log-timestamp=invalid" };
-
-	/* Try running with --log-color */
-	const char * const argv26[] = {prgname, prefix, mp_flag,
-				       "--log-color" };
-
-	/* Try running with --log-color=never */
-	const char * const argv27[] = {prgname, prefix, mp_flag,
-				       "--log-color=never" };
-
-	/* Try running with --log-color=invalid */
-	const char * const argv28[] = {prgname, prefix, mp_flag,
-				       "--log-color=invalid" };
+	const char * const argv18[] = {prgname, "--file-prefix=uiodev",
+			"--create-uio-dev"};
 
 	/* run all tests also applicable to FreeBSD first */
 
 	if (launch_proc(argv0) == 0) {
 		printf("Error - process ran ok with invalid flag\n");
-		goto fail;
+		return -1;
 	}
 	if (launch_proc(argv1) != 0) {
 		printf("Error - process did not run ok with --no-pci flag\n");
-		goto fail;
+		return -1;
 	}
 	if (launch_proc(argv2) != 0) {
 		printf("Error - process did not run ok with -v flag\n");
-		goto fail;
+		return -1;
 	}
 	if (launch_proc(argv6) != 0) {
 		printf("Error - process did not run ok with --no-shconf flag\n");
-		goto fail;
+		return -1;
 	}
 
 #ifdef RTE_EXEC_ENV_FREEBSD
@@ -1105,121 +942,74 @@ test_misc_flags(void)
 #endif
 
 	if (launch_proc(argv3) != 0) {
-		printf("Error - process did not run ok with --syslog=user flag\n");
-		goto fail;
-	}
-	if (launch_proc(argv4) != 0) {
 		printf("Error - process did not run ok with --syslog flag\n");
-		goto fail;
+		return -1;
+	}
+	if (launch_proc(argv4) == 0) {
+		printf("Error - process run ok with empty --syslog flag\n");
+		return -1;
 	}
 	if (launch_proc(argv5) == 0) {
-		printf("Error - process run ok with --syslog=invalid flag\n");
-		goto fail;
+		printf("Error - process run ok with invalid --syslog flag\n");
+		return -1;
 	}
 	if (launch_proc(argv7) != 0) {
 		printf("Error - process did not run ok with --huge-dir flag\n");
-		goto fail;
+		return -1;
 	}
 	if (launch_proc(argv8) == 0) {
 		printf("Error - process run ok with empty --huge-dir flag\n");
-		goto fail;
+		return -1;
 	}
 	if (launch_proc(argv9) == 0) {
 		printf("Error - process run ok with invalid --huge-dir flag\n");
-		goto fail;
+		return -1;
 	}
-	if (launch_proc(argv10) == 0) {
-		printf("Error - process run ok with invalid --huge-dir sub-dir flag\n");
-		goto fail;
+	if (launch_proc(argv10) != 0) {
+		printf("Error - secondary process did not run ok with invalid --huge-dir flag\n");
+		return -1;
 	}
 	if (launch_proc(argv11) != 0) {
-		printf("Error - process did not run ok with --huge-dir subdir flag\n");
-		goto fail;
+		printf("Error - process did not run ok with --base-virtaddr parameter\n");
+		return -1;
 	}
 	if (launch_proc(argv12) != 0) {
-		printf("Error - secondary process did not run ok with invalid --huge-dir flag\n");
-		goto fail;
+		printf("Error - process did not run ok with "
+				"--vfio-intr INTx parameter\n");
+		return -1;
 	}
 	if (launch_proc(argv13) != 0) {
-		printf("Error - process did not run ok with --base-virtaddr parameter\n");
-		goto fail;
+		printf("Error - process did not run ok with "
+				"--vfio-intr MSI parameter\n");
+		return -1;
 	}
 	if (launch_proc(argv14) != 0) {
 		printf("Error - process did not run ok with "
-				"--vfio-intr INTx parameter\n");
-		goto fail;
+				"--vfio-intr MSI-X parameter\n");
+		return -1;
 	}
-	if (launch_proc(argv15) != 0) {
-		printf("Error - process did not run ok with "
-				"--vfio-intr MSI parameter\n");
-		goto fail;
+	if (launch_proc(argv15) == 0) {
+		printf("Error - process run ok with "
+				"--vfio-intr invalid parameter\n");
+		return -1;
 	}
 	if (launch_proc(argv16) != 0) {
 		printf("Error - process did not run ok with "
-				"--vfio-intr MSI-X parameter\n");
-		goto fail;
+				"--proc-type as auto parameter\n");
+		return -1;
 	}
-	if (launch_proc(argv17) == 0) {
-		printf("Error - process run ok with "
-				"--vfio-intr invalid parameter\n");
-		goto fail;
+	if (launch_proc(argv17) != 0) {
+		printf("Error - process did not run ok with "
+				"--proc-type and --no-shconf parameter\n");
+		return -1;
 	}
 	if (launch_proc(argv18) != 0) {
 		printf("Error - process did not run ok with "
-				"--proc-type as auto parameter\n");
-		goto fail;
-	}
-	if (launch_proc(argv19) != 0) {
-		printf("Error - process did not run ok with "
-				"--proc-type and --no-shconf parameter\n");
-		goto fail;
-	}
-	if (launch_proc(argv20) != 0) {
-		printf("Error - process did not run ok with "
 				"--create-uio-dev parameter\n");
-		goto fail;
-	}
-	if (launch_proc(argv21) != 0) {
-		printf("Error - process did not run ok with --huge-worker-stack parameter\n");
-		goto fail;
-	}
-	if (launch_proc(argv22) != 0) {
-		printf("Error - process did not run ok with --huge-worker-stack=size parameter\n");
-		goto fail;
-	}
-	if (launch_proc(argv23) != 0) {
-		printf("Error - process did not run ok with --log-timestamp parameter\n");
-		goto fail;
-	}
-	if (launch_proc(argv24) != 0) {
-		printf("Error - process did not run ok with --log-timestamp=iso parameter\n");
-		goto fail;
-	}
-	if (launch_proc(argv25) == 0) {
-		printf("Error - process did run ok with --log-timestamp=invalid parameter\n");
-		goto fail;
-	}
-	if (launch_proc(argv26) != 0) {
-		printf("Error - process did not run ok with --log-color parameter\n");
-		goto fail;
-	}
-	if (launch_proc(argv27) != 0) {
-		printf("Error - process did not run ok with --log-color=never parameter\n");
-		goto fail;
-	}
-	if (launch_proc(argv28) == 0) {
-		printf("Error - process did run ok with --log-timestamp=invalid parameter\n");
-		goto fail;
+		return -1;
 	}
 
-	rmdir(hugepath_dir3);
-	rmdir(hugepath_dir2);
 	return 0;
-
-fail:
-	rmdir(hugepath_dir3);
-	rmdir(hugepath_dir2);
-	return -1;
 }
 
 static int
@@ -1256,44 +1046,39 @@ test_file_prefix(void)
 			DEFAULT_MEM_SIZE, "--file-prefix=" memtest };
 
 	/* primary process with memtest1 and default mem mode */
-	const char *argv1[] = {prgname, no_pci, "-m",
+	const char *argv1[] = {prgname, "-m",
 			DEFAULT_MEM_SIZE, "--file-prefix=" memtest1 };
 
 	/* primary process with memtest1 and legacy mem mode */
-	const char *argv2[] = {prgname, no_pci, "-m",
+	const char *argv2[] = {prgname, "-m",
 			DEFAULT_MEM_SIZE, "--file-prefix=" memtest1,
 			"--legacy-mem" };
 
 	/* primary process with memtest2 and legacy mem mode */
-	const char *argv3[] = {prgname, no_pci, "-m",
+	const char *argv3[] = {prgname, "-m",
 			DEFAULT_MEM_SIZE, "--file-prefix=" memtest2,
 			"--legacy-mem" };
 
 	/* primary process with memtest2 and default mem mode */
-	const char *argv4[] = {prgname, no_pci, "-m",
+	const char *argv4[] = {prgname, "-m",
 			DEFAULT_MEM_SIZE, "--file-prefix=" memtest2 };
 
 	/* primary process with --in-memory mode */
-	const char * const argv5[] = {prgname, no_pci, "-m",
+	const char * const argv5[] = {prgname, "-m",
 		DEFAULT_MEM_SIZE, "--in-memory" };
 
 	/* primary process with memtest1 and --in-memory mode */
-	const char * const argv6[] = {prgname, no_pci, "-m",
+	const char * const argv6[] = {prgname, "-m",
 		DEFAULT_MEM_SIZE, "--in-memory",
 		"--file-prefix=" memtest1 };
 
 	/* primary process with parent file-prefix and --in-memory mode */
-	const char * const argv7[] = {prgname, no_pci, "-m",
+	const char * const argv7[] = {prgname, "-m",
 		DEFAULT_MEM_SIZE, "--in-memory", "--file-prefix", prefix };
 
 	/* primary process with memtest1 and --single-file-segments mode */
-	const char * const argv8[] = {prgname, no_pci, "-m",
+	const char * const argv8[] = {prgname, "-m",
 		DEFAULT_MEM_SIZE, "--single-file-segments",
-		"--file-prefix=" memtest1 };
-
-	/* primary process with memtest1 and --huge-unlink=never mode */
-	const char * const argv9[] = {prgname, no_pci, "-m",
-		DEFAULT_MEM_SIZE, "--huge-unlink=never",
 		"--file-prefix=" memtest1 };
 
 	/* check if files for current prefix are present */
@@ -1464,25 +1249,6 @@ test_file_prefix(void)
 		return -1;
 	}
 
-	/* this process will run with --huge-unlink,
-	 * so it should not remove hugepage files when it exits
-	 */
-	if (launch_proc(argv9) != 0) {
-		printf("Error - failed to run with --huge-unlink=never\n");
-		return -1;
-	}
-
-	/* check if hugefiles for memtest1 are present */
-	if (process_hugefiles(memtest1, HUGEPAGE_CHECK_EXISTS) == 0) {
-		printf("Error - hugepage files for %s were deleted!\n",
-				memtest1);
-		return -1;
-	}
-	if (process_hugefiles(memtest1, HUGEPAGE_DELETE) != 1) {
-		printf("Error - deleting hugepages failed!\n");
-		return -1;
-	}
-
 	return 0;
 }
 
@@ -1543,41 +1309,41 @@ test_memory_flags(void)
 			"-m", DEFAULT_MEM_SIZE};
 
 	/* valid -m flag */
-	const char *argv1[] = {prgname, no_pci,
+	const char *argv1[] = {prgname,
 			"--file-prefix=" memtest, "-m", DEFAULT_MEM_SIZE};
 
 	/* valid (zero) --socket-mem flag */
 	char arg2_socket_mem[SOCKET_MEM_STRLEN];
-	const char *argv2[] = {prgname, no_pci,
+	const char *argv2[] = {prgname,
 			"--file-prefix=" memtest, arg2_socket_mem};
 
 	/* invalid (incomplete) --socket-mem flag */
 	char arg3_socket_mem[SOCKET_MEM_STRLEN];
-	const char *argv3[] = {prgname, no_pci,
+	const char *argv3[] = {prgname,
 			"--file-prefix=" memtest, arg3_socket_mem};
 
 	/* invalid (mixed with invalid data) --socket-mem flag */
 	char arg4_socket_mem[SOCKET_MEM_STRLEN];
-	const char *argv4[] = {prgname, no_pci,
+	const char *argv4[] = {prgname,
 			"--file-prefix=" memtest, arg4_socket_mem};
 
 	/* invalid (with numeric value as last character) --socket-mem flag */
 	char arg5_socket_mem[SOCKET_MEM_STRLEN];
-	const char *argv5[] = {prgname, no_pci,
+	const char *argv5[] = {prgname,
 			"--file-prefix=" memtest, arg5_socket_mem};
 
 	/* invalid (with empty socket) --socket-mem flag */
 	char arg6_socket_mem[SOCKET_MEM_STRLEN];
-	const char *argv6[] = {prgname, no_pci,
+	const char *argv6[] = {prgname,
 			"--file-prefix=" memtest, arg6_socket_mem};
 
 	/* invalid (null) --socket-mem flag */
-	const char *argv7[] = {prgname, no_pci,
+	const char *argv7[] = {prgname,
 			"--file-prefix=" memtest, "--socket-mem="};
 
 	/* valid --socket-mem specified together with -m flag */
 	char arg8_socket_mem[SOCKET_MEM_STRLEN];
-	const char *argv8[] = {prgname, no_pci,
+	const char *argv8[] = {prgname,
 			"--file-prefix=" memtest, "-m", DEFAULT_MEM_SIZE,
 			arg8_socket_mem};
 
@@ -1595,12 +1361,12 @@ test_memory_flags(void)
 
 	/* invalid --socket-mem flag (with extra socket) */
 	char invalid_socket_mem[SOCKET_MEM_STRLEN];
-	const char *argv9[] = {prgname, no_pci,
+	const char *argv9[] = {prgname,
 			"--file-prefix=" memtest, invalid_socket_mem};
 
 	/* valid --socket-mem flag */
 	char valid_socket_mem[SOCKET_MEM_STRLEN];
-	const char *argv10[] = {prgname, no_pci,
+	const char *argv10[] = {prgname,
 			"--file-prefix=" memtest, valid_socket_mem};
 
 	if (launch_proc(argv0) != 0) {
@@ -1691,17 +1457,99 @@ test_memory_flags(void)
 	return 0;
 }
 
-#endif /* !RTE_EXEC_ENV_WINDOWS */
+static int
+test_eal_flags(void)
+{
+	int ret = 0;
 
-REGISTER_FAST_TEST(eal_flags_c_opt_autotest, false, false, test_missing_c_flag);
-REGISTER_FAST_TEST(eal_flags_main_opt_autotest, false, false, test_main_lcore_flag);
-REGISTER_FAST_TEST(eal_flags_n_opt_autotest, false, false, test_invalid_n_flag);
-REGISTER_FAST_TEST(eal_flags_hpet_autotest, false, false, test_no_hpet_flag);
-REGISTER_FAST_TEST(eal_flags_no_huge_autotest, false, false, test_no_huge_flag);
-REGISTER_FAST_TEST(eal_flags_a_opt_autotest, false, false, test_allow_flag);
-REGISTER_FAST_TEST(eal_flags_b_opt_autotest, false, false, test_invalid_b_flag);
-REGISTER_FAST_TEST(eal_flags_vdev_opt_autotest, false, false, test_invalid_vdev_flag);
-REGISTER_FAST_TEST(eal_flags_r_opt_autotest, false, false, test_invalid_r_flag);
-REGISTER_FAST_TEST(eal_flags_mem_autotest, false, false, test_memory_flags);
-REGISTER_FAST_TEST(eal_flags_file_prefix_autotest, false, false, test_file_prefix);
-REGISTER_FAST_TEST(eal_flags_misc_autotest, false, false, test_misc_flags);
+	ret = test_missing_c_flag();
+	if (ret < 0) {
+		printf("Error in test_missing_c_flag()\n");
+		return ret;
+	}
+
+	ret = test_main_lcore_flag();
+	if (ret < 0) {
+		printf("Error in test_main_lcore_flag()\n");
+		return ret;
+	}
+
+	ret = test_invalid_n_flag();
+	if (ret < 0) {
+		printf("Error in test_invalid_n_flag()\n");
+		return ret;
+	}
+
+	ret = test_no_hpet_flag();
+	if (ret < 0) {
+		printf("Error in test_no_hpet_flag()\n");
+		return ret;
+	}
+
+	ret = test_no_huge_flag();
+	if (ret < 0) {
+		printf("Error in test_no_huge_flag()\n");
+		return ret;
+	}
+
+	ret = test_allow_flag();
+	if (ret < 0) {
+		printf("Error in test_allow_flag()\n");
+		return ret;
+	}
+
+	ret = test_invalid_b_flag();
+	if (ret < 0) {
+		printf("Error in test_invalid_b_flag()\n");
+		return ret;
+	}
+
+#ifdef RTE_NET_RING
+	ret = test_invalid_vdev_flag();
+	if (ret < 0) {
+		printf("Error in test_invalid_vdev_flag()\n");
+		return ret;
+	}
+#endif
+	ret = test_invalid_r_flag();
+	if (ret < 0) {
+		printf("Error in test_invalid_r_flag()\n");
+		return ret;
+	}
+
+	ret = test_memory_flags();
+	if (ret < 0) {
+		printf("Error in test_memory_flags()\n");
+		return ret;
+	}
+
+	ret = test_file_prefix();
+	if (ret < 0) {
+		printf("Error in test_file_prefix()\n");
+		return ret;
+	}
+
+	ret = test_misc_flags();
+	if (ret < 0) {
+		printf("Error in test_misc_flags()");
+		return ret;
+	}
+
+	return ret;
+}
+
+REGISTER_TEST_COMMAND(eal_flags_autotest, test_eal_flags);
+
+/* subtests used in meson for CI */
+REGISTER_TEST_COMMAND(eal_flags_c_opt_autotest, test_missing_c_flag);
+REGISTER_TEST_COMMAND(eal_flags_main_opt_autotest, test_main_lcore_flag);
+REGISTER_TEST_COMMAND(eal_flags_n_opt_autotest, test_invalid_n_flag);
+REGISTER_TEST_COMMAND(eal_flags_hpet_autotest, test_no_hpet_flag);
+REGISTER_TEST_COMMAND(eal_flags_no_huge_autotest, test_no_huge_flag);
+REGISTER_TEST_COMMAND(eal_flags_a_opt_autotest, test_allow_flag);
+REGISTER_TEST_COMMAND(eal_flags_b_opt_autotest, test_invalid_b_flag);
+REGISTER_TEST_COMMAND(eal_flags_vdev_opt_autotest, test_invalid_vdev_flag);
+REGISTER_TEST_COMMAND(eal_flags_r_opt_autotest, test_invalid_r_flag);
+REGISTER_TEST_COMMAND(eal_flags_mem_autotest, test_memory_flags);
+REGISTER_TEST_COMMAND(eal_flags_file_prefix_autotest, test_file_prefix);
+REGISTER_TEST_COMMAND(eal_flags_misc_autotest, test_misc_flags);

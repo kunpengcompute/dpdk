@@ -3,7 +3,6 @@
  */
 
 #include <stdio.h>
-#include <stdlib.h>
 #include <string.h>
 #include <fcntl.h>
 #include <unistd.h>
@@ -135,6 +134,7 @@ int
 main(int argc, char **argv)
 {
 	struct conn *conn;
+	struct obj *obj;
 	int status;
 
 	/* Parse application arguments */
@@ -148,6 +148,13 @@ main(int argc, char **argv)
 		printf("Error: EAL initialization failed (%d)\n", status);
 		return status;
 	};
+
+	/* Obj */
+	obj = obj_init();
+	if (!obj) {
+		printf("Error: Obj initialization failed (%d)\n", status);
+		return status;
+	}
 
 	/* Thread */
 	status = thread_init();
@@ -166,10 +173,10 @@ main(int argc, char **argv)
 		cli_script_process(app.script_name,
 			app.conn.msg_in_len_max,
 			app.conn.msg_out_len_max,
-			NULL);
+			obj);
 
 	/* Connectivity */
-	app.conn.msg_handle_arg = NULL;
+	app.conn.msg_handle_arg = obj;
 	conn = conn_init(&app.conn);
 	if (!conn) {
 		printf("Error: Connectivity initialization failed (%d)\n",
@@ -183,7 +190,4 @@ main(int argc, char **argv)
 
 		conn_poll_for_msg(conn);
 	}
-
-	/* clean up the EAL */
-	rte_eal_cleanup();
 }

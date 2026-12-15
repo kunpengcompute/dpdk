@@ -2,7 +2,6 @@
  * Copyright(c) 2010-2014 Intel Corporation
  */
 
-
 #include <stdio.h>
 #include <stdint.h>
 #include <stdlib.h>
@@ -66,6 +65,8 @@ test_lpm6_perf(void)
 	config.number_tbl8s = NUMBER_TBL8S;
 	config.flags = 0;
 
+	rte_srand(rte_rdtsc());
+
 	printf("No. routes = %u\n", (unsigned) NUM_ROUTE_ENTRIES);
 
 	print_route_distribution(large_route_table, (uint32_t) NUM_ROUTE_ENTRIES);
@@ -82,7 +83,7 @@ test_lpm6_perf(void)
 	begin = rte_rdtsc();
 
 	for (i = 0; i < NUM_ROUTE_ENTRIES; i++) {
-		if (rte_lpm6_add(lpm, &large_route_table[i].ip,
+		if (rte_lpm6_add(lpm, large_route_table[i].ip,
 				large_route_table[i].depth, next_hop_add) == 0)
 			status++;
 	}
@@ -101,7 +102,7 @@ test_lpm6_perf(void)
 		begin = rte_rdtsc();
 
 		for (j = 0; j < NUM_IPS_ENTRIES; j ++) {
-			if (rte_lpm6_lookup(lpm, &large_ips_table[j].ip,
+			if (rte_lpm6_lookup(lpm, large_ips_table[j].ip,
 					&next_hop_return) != 0)
 				count++;
 		}
@@ -117,11 +118,11 @@ test_lpm6_perf(void)
 	total_time = 0;
 	count = 0;
 
-	struct rte_ipv6_addr ip_batch[NUM_IPS_ENTRIES];
+	uint8_t ip_batch[NUM_IPS_ENTRIES][16];
 	int32_t next_hops[NUM_IPS_ENTRIES];
 
 	for (i = 0; i < NUM_IPS_ENTRIES; i++)
-		ip_batch[i] = large_ips_table[i].ip;
+		memcpy(ip_batch[i], large_ips_table[i].ip, 16);
 
 	for (i = 0; i < ITERATIONS; i ++) {
 
@@ -144,7 +145,7 @@ test_lpm6_perf(void)
 
 	for (i = 0; i < NUM_ROUTE_ENTRIES; i++) {
 		/* rte_lpm_delete(lpm, ip, depth) */
-		status += rte_lpm6_delete(lpm, &large_route_table[i].ip,
+		status += rte_lpm6_delete(lpm, large_route_table[i].ip,
 				large_route_table[i].depth);
 	}
 
@@ -159,4 +160,4 @@ test_lpm6_perf(void)
 	return 0;
 }
 
-REGISTER_PERF_TEST(lpm6_perf_autotest, test_lpm6_perf);
+REGISTER_TEST_COMMAND(lpm6_perf_autotest, test_lpm6_perf);

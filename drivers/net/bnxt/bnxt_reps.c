@@ -1,5 +1,5 @@
 /* SPDX-License-Identifier: BSD-3-Clause
- * Copyright(c) 2014-2023 Broadcom
+ * Copyright(c) 2014-2020 Broadcom
  * All rights reserved.
  */
 
@@ -13,7 +13,6 @@
 #include "bnxt_hwrm.h"
 #include "hsi_struct_def_dpdk.h"
 #include "bnxt_tf_common.h"
-#include "bnxt_ulp_utils.h"
 #include "ulp_port_db.h"
 #include "ulp_flow_db.h"
 
@@ -30,34 +29,22 @@ static const struct eth_dev_ops bnxt_rep_dev_ops = {
 	.dev_stop = bnxt_rep_dev_stop_op,
 	.stats_get = bnxt_rep_stats_get_op,
 	.stats_reset = bnxt_rep_stats_reset_op,
-	.flow_ops_get = bnxt_flow_ops_get_op
+	.filter_ctrl = bnxt_filter_ctrl_op
 };
-
-static bool bnxt_rep_check_parent(struct bnxt_representor *rep)
-{
-	if (!rep->parent_dev->data || !rep->parent_dev->data->dev_private)
-		return false;
-
-	return true;
-}
 
 uint16_t
 bnxt_vfr_recv(uint16_t port_id, uint16_t queue_id, struct rte_mbuf *mbuf)
 {
-	struct bnxt_representor *vfr_bp = NULL;
-	struct bnxt_rx_ring_info *rep_rxr;
-	struct rte_eth_dev *vfr_eth_dev;
 	struct rte_mbuf **prod_rx_buf;
+	struct bnxt_rx_ring_info *rep_rxr;
 	struct bnxt_rx_queue *rep_rxq;
+	struct rte_eth_dev *vfr_eth_dev;
+	struct bnxt_representor *vfr_bp;
 	uint16_t mask;
 	uint8_t que;
 
 	vfr_eth_dev = &rte_eth_devices[port_id];
-	vfr_bp = vfr_eth_dev ? vfr_eth_dev->data->dev_private : NULL;
-
-	if (unlikely(vfr_bp == NULL))
-		return 1;
-
+	vfr_bp = vfr_eth_dev->data->dev_private;
 	/* If rxq_id happens to be > nr_rings, use ring 0 */
 	que = queue_id < vfr_bp->rx_nr_rings ? queue_id : 0;
 	rep_rxq = vfr_bp->rx_queues[que];
@@ -68,17 +55,17 @@ bnxt_vfr_recv(uint16_t port_id, uint16_t queue_id, struct rte_mbuf *mbuf)
 	mask = rep_rxr->rx_ring_struct->ring_mask;
 
 	/* Put this mbuf on the RxQ of the Representor */
-	prod_rx_buf = &rep_rxr->rx_buf_ring[rep_rxr->rx_raw_prod & mask];
-	if (*prod_rx_buf == NULL) {
+	prod_rx_buf = &rep_rxr->rx_buf_ring[rep_rxr->rx_prod & mask];
+	if (!*prod_rx_buf) {
 		*prod_rx_buf = mbuf;
 		vfr_bp->rx_bytes[que] += mbuf->pkt_len;
 		vfr_bp->rx_pkts[que]++;
-		rep_rxr->rx_raw_prod++;
+		rep_rxr->rx_prod++;
 	} else {
 		/* Representor Rx ring full, drop pkt */
 		vfr_bp->rx_drop_bytes[que] += mbuf->pkt_len;
 		vfr_bp->rx_drop_pkts[que]++;
-		rte_mbuf_raw_free(mbuf);
+		rte_pktmbuf_free(mbuf);
 	}
 
 	return 0;
@@ -117,7 +104,7 @@ bnxt_rep_rx_burst(void *rx_queue,
 static uint16_t
 bnxt_rep_tx_burst(void *tx_queue,
 		     struct rte_mbuf **tx_pkts,
-		     uint16_t nb_pkts)
+		     __rte_unused uint16_t nb_pkts)
 {
 	struct bnxt_vf_rep_tx_queue *vfr_txq = tx_queue;
 	struct bnxt_tx_queue *ptxq;
@@ -133,8 +120,8 @@ bnxt_rep_tx_burst(void *tx_queue,
 	qid = vfr_txq->txq->queue_id;
 	vf_rep_bp = vfr_txq->bp;
 	parent = vf_rep_bp->parent_dev->data->dev_private;
+	pthread_mutex_lock(&parent->rep_info->vfr_lock);
 	ptxq = parent->tx_queues[qid];
-	pthread_mutex_lock(&ptxq->txq_lock);
 
 	ptxq->vfr_tx_cfa_action = vf_rep_bp->vfr_tx_cfa_action;
 
@@ -143,9 +130,9 @@ bnxt_rep_tx_burst(void *tx_queue,
 		vf_rep_bp->tx_pkts[qid]++;
 	}
 
-	rc = _bnxt_xmit_pkts(ptxq, tx_pkts, nb_pkts);
+	rc = bnxt_xmit_pkts(ptxq, tx_pkts, nb_pkts);
 	ptxq->vfr_tx_cfa_action = 0;
-	pthread_mutex_unlock(&ptxq->txq_lock);
+	pthread_mutex_unlock(&parent->rep_info->vfr_lock);
 
 	return rc;
 }
@@ -160,11 +147,11 @@ bnxt_get_dflt_vnic_svif(struct bnxt *bp, struct bnxt_representor *vf_rep_bp)
 					  &vf_rep_bp->dflt_vnic_id,
 					  &vf_rep_bp->svif);
 	if (rc) {
-		PMD_DRV_LOG_LINE(ERR, "Failed to get default vnic id of VF");
+		PMD_DRV_LOG(ERR, "Failed to get default vnic id of VF\n");
 		vf_rep_bp->dflt_vnic_id = BNXT_DFLT_VNIC_ID_INVALID;
 		vf_rep_bp->svif = BNXT_SVIF_INVALID;
 	} else {
-		PMD_DRV_LOG_LINE(INFO, "vf_rep->dflt_vnic_id = %d",
+		PMD_DRV_LOG(INFO, "vf_rep->dflt_vnic_id = %d\n",
 				vf_rep_bp->dflt_vnic_id);
 	}
 	if (vf_rep_bp->dflt_vnic_id != BNXT_DFLT_VNIC_ID_INVALID &&
@@ -186,7 +173,7 @@ int bnxt_representor_init(struct rte_eth_dev *eth_dev, void *params)
 	uint16_t first_vf_id;
 	int rc = 0;
 
-	PMD_DRV_LOG_LINE(DEBUG, "BNXT Port:%d VFR init", eth_dev->data->port_id);
+	PMD_DRV_LOG(DEBUG, "BNXT Port:%d VFR init\n", eth_dev->data->port_id);
 	vf_rep_bp->vf_id = rep_params->vf_id;
 	vf_rep_bp->switch_domain_id = rep_params->switch_domain_id;
 	vf_rep_bp->parent_dev = rep_params->parent_dev;
@@ -200,7 +187,6 @@ int bnxt_representor_init(struct rte_eth_dev *eth_dev, void *params)
 	eth_dev->data->dev_flags |= RTE_ETH_DEV_REPRESENTOR |
 					RTE_ETH_DEV_AUTOFILL_QUEUE_XSTATS;
 	eth_dev->data->representor_id = rep_params->vf_id;
-	eth_dev->data->backer_port_id = rep_params->parent_dev->data->port_id;
 
 	rte_eth_random_addr(vf_rep_bp->dflt_mac_addr);
 	memcpy(vf_rep_bp->mac_addr, vf_rep_bp->dflt_mac_addr,
@@ -223,10 +209,11 @@ int bnxt_representor_init(struct rte_eth_dev *eth_dev, void *params)
 	eth_dev->data->dev_link.link_status = link->link_status;
 	eth_dev->data->dev_link.link_autoneg = link->link_autoneg;
 
+	PMD_DRV_LOG(INFO, "calling bnxt_print_link_info\n");
 	bnxt_print_link_info(eth_dev);
 
-	PMD_DRV_LOG_LINE(INFO,
-		    "Switch domain id %d: Representor Device %d init done",
+	PMD_DRV_LOG(INFO,
+		    "Switch domain id %d: Representor Device %d init done\n",
 		    vf_rep_bp->switch_domain_id, vf_rep_bp->vf_id);
 
 	if (BNXT_REP_BASED_PF(vf_rep_bp)) {
@@ -240,12 +227,12 @@ int bnxt_representor_init(struct rte_eth_dev *eth_dev, void *params)
 			if (rc)
 				return rc;
 			if (first_vf_id == 0xffff) {
-				PMD_DRV_LOG_LINE(ERR,
-					    "Invalid first_vf_id fid:%x",
+				PMD_DRV_LOG(ERR,
+					    "Invalid first_vf_id fid:%x\n",
 					    vf_rep_bp->fw_fid);
 				return -EINVAL;
 			}
-			PMD_DRV_LOG_LINE(INFO, "first_vf_id = %x parent_fid:%x",
+			PMD_DRV_LOG(INFO, "first_vf_id = %x parent_fid:%x\n",
 				    first_vf_id, vf_rep_bp->fw_fid);
 			vf_rep_bp->fw_fid = rep_params->vf_id + first_vf_id;
 		}
@@ -257,7 +244,7 @@ int bnxt_representor_init(struct rte_eth_dev *eth_dev, void *params)
 			vf_rep_bp->parent_pf_idx = parent_bp->fw_fid - 1;
 	}
 
-	PMD_DRV_LOG_LINE(INFO, "vf_rep->fw_fid = %d", vf_rep_bp->fw_fid);
+	PMD_DRV_LOG(INFO, "vf_rep->fw_fid = %d\n", vf_rep_bp->fw_fid);
 
 	return 0;
 }
@@ -272,15 +259,15 @@ int bnxt_representor_uninit(struct rte_eth_dev *eth_dev)
 	if (rte_eal_process_type() != RTE_PROC_PRIMARY)
 		return 0;
 
-	PMD_DRV_LOG_LINE(DEBUG, "BNXT Port:%d VFR uninit", eth_dev->data->port_id);
+	PMD_DRV_LOG(DEBUG, "BNXT Port:%d VFR uninit\n", eth_dev->data->port_id);
 	eth_dev->data->mac_addrs = NULL;
 
-	if (!bnxt_rep_check_parent(rep)) {
-		PMD_DRV_LOG_LINE(DEBUG, "BNXT Port:%d already freed",
+	parent_bp = rep->parent_dev->data->dev_private;
+	if (!parent_bp) {
+		PMD_DRV_LOG(DEBUG, "BNXT Port:%d already freed\n",
 			    eth_dev->data->port_id);
 		return 0;
 	}
-	parent_bp = rep->parent_dev->data->dev_private;
 
 	parent_bp->num_reps--;
 	vf_id = rep->vf_id;
@@ -325,74 +312,36 @@ static int bnxt_tf_vfr_alloc(struct rte_eth_dev *vfr_ethdev)
 	struct bnxt *parent_bp = parent_dev->data->dev_private;
 
 	if (!parent_bp || !parent_bp->ulp_ctx) {
-		PMD_DRV_LOG_LINE(ERR, "Invalid arguments");
+		BNXT_TF_DBG(ERR, "Invalid arguments\n");
 		return 0;
 	}
-	/* update the port id so you can backtrack to ethdev */
-	vfr->dpdk_port_id = vfr_ethdev->data->port_id;
-
-	/* If pair is present, then delete the pair */
-	if (!BNXT_CHIP_P7(parent_bp))
-		if (bnxt_hwrm_cfa_pair_exists(parent_bp, vfr))
-			(void)bnxt_hwrm_cfa_pair_free(parent_bp, vfr);
 
 	/* Update the ULP portdata base with the new VFR interface */
-	rc = ulp_port_db_port_update(parent_bp->ulp_ctx, vfr_ethdev);
+	rc = ulp_port_db_dev_port_intf_update(parent_bp->ulp_ctx, vfr_ethdev);
 	if (rc) {
-		PMD_DRV_LOG_LINE(ERR, "Failed to update ulp port details vfr:%u",
-				 vfr->vf_id);
+		BNXT_TF_DBG(ERR, "Failed to update ulp port details vfr:%u\n",
+			    vfr->vf_id);
 		return rc;
 	}
 
 	/* Create the default rules for the VFR */
 	rc = bnxt_ulp_create_vfr_default_rules(vfr_ethdev);
 	if (rc) {
-		PMD_DRV_LOG_LINE(ERR, "Failed to create VFR default rules vfr:%u",
-				 vfr->vf_id);
+		BNXT_TF_DBG(ERR, "Failed to create VFR default rules vfr:%u\n",
+			    vfr->vf_id);
 		return rc;
 	}
 	/* update the port id so you can backtrack to ethdev */
 	vfr->dpdk_port_id = vfr_ethdev->data->port_id;
 
-	if (BNXT_CHIP_P7(parent_bp))  {
-		rc = bnxt_hwrm_release_afm_func(parent_bp,
-				vfr->fw_fid,
-				parent_bp->fw_fid,
-				HWRM_CFA_RELEASE_AFM_FUNC_INPUT_TYPE_EFID,
-				0);
-
-		if (rc) {
-			PMD_DRV_LOG_LINE(ERR,
-					 "Failed to release EFID:%d from RFID:%d rc=%d",
-					 vfr->vf_id, parent_bp->fw_fid, rc);
-			goto error_del_rules;
-		}
-		PMD_DRV_LOG_LINE(DEBUG, "Released EFID:%d from RFID:%d",
-				 vfr->fw_fid, parent_bp->fw_fid);
-
-	} else {
-		rc = bnxt_hwrm_cfa_pair_alloc(parent_bp, vfr);
-		if (rc) {
-			PMD_DRV_LOG_LINE(ERR,
-					 "Failed in hwrm vfr alloc vfr:%u rc=%d",
-					 vfr->vf_id, rc);
-			goto error_del_rules;
-		}
+	rc = bnxt_hwrm_cfa_pair_alloc(parent_bp, vfr);
+	if (rc) {
+		BNXT_TF_DBG(ERR, "Failed in hwrm vfr alloc vfr:%u rc=%d\n",
+			    vfr->vf_id, rc);
+		(void)bnxt_ulp_delete_vfr_default_rules(vfr);
 	}
-
-	/* if supported, it will add the vfr endpoint to the session, otherwise
-	 * it returns success
-	 */
-	rc = bnxt_ulp_vfr_session_fid_add(parent_bp->ulp_ctx, vfr->fw_fid);
-	if (rc)
-		goto error_del_rules;
-	else
-		PMD_DRV_LOG_LINE(DEBUG,
-				 "BNXT Port:%d VFR created and initialized",
-				 vfr->dpdk_port_id);
-	return rc;
-error_del_rules:
-	(void)bnxt_ulp_delete_vfr_default_rules(vfr);
+	BNXT_TF_DBG(DEBUG, "BNXT Port:%d VFR created and initialized\n",
+		    vfr->dpdk_port_id);
 	return rc;
 }
 
@@ -403,15 +352,15 @@ static int bnxt_vfr_alloc(struct rte_eth_dev *vfr_ethdev)
 	struct bnxt *parent_bp;
 
 	if (!vfr || !vfr->parent_dev) {
-		PMD_DRV_LOG_LINE(ERR,
-				"No memory allocated for representor");
+		PMD_DRV_LOG(ERR,
+				"No memory allocated for representor\n");
 		return -ENOMEM;
 	}
 
 	parent_bp = vfr->parent_dev->data->dev_private;
 	if (parent_bp && !parent_bp->ulp_ctx) {
-		PMD_DRV_LOG_LINE(ERR,
-			    "ulp context not allocated for parent");
+		PMD_DRV_LOG(ERR,
+			    "ulp context not allocated for parent\n");
 		return -EIO;
 	}
 
@@ -426,34 +375,14 @@ static int bnxt_vfr_alloc(struct rte_eth_dev *vfr_ethdev)
 	 */
 	rc = bnxt_tf_vfr_alloc(vfr_ethdev);
 	if (!rc)
-		PMD_DRV_LOG_LINE(DEBUG, "allocated representor %d in FW",
+		PMD_DRV_LOG(DEBUG, "allocated representor %d in FW\n",
 			    vfr->vf_id);
 	else
-		PMD_DRV_LOG_LINE(ERR,
-			    "Failed to alloc representor %d in FW",
+		PMD_DRV_LOG(ERR,
+			    "Failed to alloc representor %d in FW\n",
 			    vfr->vf_id);
 
 	return rc;
-}
-
-static void bnxt_vfr_rx_queue_release_mbufs(struct bnxt_rx_queue *rxq)
-{
-	struct rte_mbuf **sw_ring;
-	unsigned int i;
-
-	if (!rxq || !rxq->rx_ring)
-		return;
-
-	sw_ring = rxq->rx_ring->rx_buf_ring;
-	if (sw_ring) {
-		for (i = 0; i < rxq->rx_ring->rx_ring_struct->ring_size; i++) {
-			if (sw_ring[i]) {
-				if (sw_ring[i] != &rxq->fake_mbuf)
-					rte_pktmbuf_free_seg(sw_ring[i]);
-				sw_ring[i] = NULL;
-			}
-		}
-	}
 }
 
 static void bnxt_rep_free_rx_mbufs(struct bnxt_representor *rep_bp)
@@ -463,7 +392,7 @@ static void bnxt_rep_free_rx_mbufs(struct bnxt_representor *rep_bp)
 
 	for (i = 0; i < rep_bp->rx_nr_rings; i++) {
 		rxq = rep_bp->rx_queues[i];
-		bnxt_vfr_rx_queue_release_mbufs(rxq);
+		bnxt_rx_queue_release_mbufs(rxq);
 	}
 }
 
@@ -477,8 +406,7 @@ int bnxt_rep_dev_start_op(struct rte_eth_dev *eth_dev)
 	parent_bp = rep_bp->parent_dev->data->dev_private;
 	rep_info = &parent_bp->rep_info[rep_bp->vf_id];
 
-	PMD_DRV_LOG_LINE(DEBUG, "BNXT Port:%d VFR start",
-			 eth_dev->data->port_id);
+	BNXT_TF_DBG(DEBUG, "BNXT Port:%d VFR start\n", eth_dev->data->port_id);
 	pthread_mutex_lock(&rep_info->vfr_start_lock);
 	if (!rep_info->conduit_valid) {
 		rc = bnxt_get_dflt_vnic_svif(parent_bp, rep_bp);
@@ -504,29 +432,8 @@ int bnxt_rep_dev_start_op(struct rte_eth_dev *eth_dev)
 
 static int bnxt_tf_vfr_free(struct bnxt_representor *vfr)
 {
-	struct bnxt *parent_bp;
-	int32_t rc;
-
-	PMD_DRV_LOG_LINE(DEBUG, "BNXT Port:%d VFR ulp free", vfr->dpdk_port_id);
-	rc = bnxt_ulp_delete_vfr_default_rules(vfr);
-	if (rc)
-		PMD_DRV_LOG_LINE(ERR,
-				 "Failed to delete dflt rules from Port:%d VFR",
-				 vfr->dpdk_port_id);
-
-	/* Need to remove the vfr fid from the session regardless */
-	parent_bp = vfr->parent_dev->data->dev_private;
-	if (!parent_bp) {
-		PMD_DRV_LOG_LINE(DEBUG, "BNXT Port:%d VFR already freed",
-				 vfr->dpdk_port_id);
-		return 0;
-	}
-	rc = bnxt_ulp_vfr_session_fid_rem(parent_bp->ulp_ctx, vfr->fw_fid);
-	if (rc)
-		PMD_DRV_LOG_LINE(ERR,
-				 "Failed to remove BNXT Port:%d VFR from session",
-				 vfr->dpdk_port_id);
-	return rc;
+	BNXT_TF_DBG(DEBUG, "BNXT Port:%d VFR ulp free\n", vfr->dpdk_port_id);
+	return bnxt_ulp_delete_vfr_default_rules(vfr);
 }
 
 static int bnxt_vfr_free(struct bnxt_representor *vfr)
@@ -535,17 +442,17 @@ static int bnxt_vfr_free(struct bnxt_representor *vfr)
 	struct bnxt *parent_bp;
 
 	if (!vfr || !vfr->parent_dev) {
-		PMD_DRV_LOG_LINE(ERR,
-			    "No memory allocated for representor");
+		PMD_DRV_LOG(ERR,
+			    "No memory allocated for representor\n");
 		return -ENOMEM;
 	}
 
-	if (!bnxt_rep_check_parent(vfr)) {
-		PMD_DRV_LOG_LINE(DEBUG, "BNXT Port:%d VFR already freed",
+	parent_bp = vfr->parent_dev->data->dev_private;
+	if (!parent_bp) {
+		PMD_DRV_LOG(DEBUG, "BNXT Port:%d VFR already freed\n",
 			    vfr->dpdk_port_id);
 		return 0;
 	}
-	parent_bp = vfr->parent_dev->data->dev_private;
 
 	/* Check if representor has been already freed in FW */
 	if (!vfr->vfr_tx_cfa_action)
@@ -553,17 +460,16 @@ static int bnxt_vfr_free(struct bnxt_representor *vfr)
 
 	rc = bnxt_tf_vfr_free(vfr);
 	if (rc) {
-		PMD_DRV_LOG_LINE(ERR,
-			    "Failed to free representor %d in FW",
+		PMD_DRV_LOG(ERR,
+			    "Failed to free representor %d in FW\n",
 			    vfr->vf_id);
 	}
 
-	PMD_DRV_LOG_LINE(DEBUG, "freed representor %d in FW",
+	PMD_DRV_LOG(DEBUG, "freed representor %d in FW\n",
 		    vfr->vf_id);
 	vfr->vfr_tx_cfa_action = 0;
 
-	if  (!BNXT_CHIP_P7(parent_bp))
-		rc = bnxt_hwrm_cfa_pair_free(parent_bp, vfr);
+	rc = bnxt_hwrm_cfa_pair_free(parent_bp, vfr);
 
 	return rc;
 }
@@ -573,10 +479,10 @@ int bnxt_rep_dev_stop_op(struct rte_eth_dev *eth_dev)
 	struct bnxt_representor *vfr_bp = eth_dev->data->dev_private;
 
 	/* Avoid crashes as we are about to free queues */
-	bnxt_stop_rxtx(eth_dev);
+	eth_dev->rx_pkt_burst = &bnxt_dummy_recv_pkts;
+	eth_dev->tx_pkt_burst = &bnxt_dummy_xmit_pkts;
 
-	PMD_DRV_LOG_LINE(DEBUG, "BNXT Port:%d VFR stop",
-			 eth_dev->data->port_id);
+	BNXT_TF_DBG(DEBUG, "BNXT Port:%d VFR stop\n", eth_dev->data->port_id);
 
 	bnxt_vfr_free(vfr_bp);
 
@@ -590,8 +496,7 @@ int bnxt_rep_dev_stop_op(struct rte_eth_dev *eth_dev)
 
 int bnxt_rep_dev_close_op(struct rte_eth_dev *eth_dev)
 {
-	PMD_DRV_LOG_LINE(DEBUG, "BNXT Port:%d VFR close",
-			 eth_dev->data->port_id);
+	BNXT_TF_DBG(DEBUG, "BNXT Port:%d VFR close\n", eth_dev->data->port_id);
 	bnxt_representor_uninit(eth_dev);
 	return 0;
 }
@@ -602,31 +507,24 @@ int bnxt_rep_dev_info_get_op(struct rte_eth_dev *eth_dev,
 	struct bnxt_representor *rep_bp = eth_dev->data->dev_private;
 	struct bnxt *parent_bp;
 	unsigned int max_rx_rings;
+	int rc = 0;
 
 	/* MAC Specifics */
-	if (!bnxt_rep_check_parent(rep_bp)) {
-		PMD_DRV_LOG_LINE(INFO, "Rep parent port does not exist");
-		/* Need be an error scenario, if parent is removed first */
-		if (eth_dev->device->driver == NULL)
-			return -ENODEV;
-		/* Need not be an error scenario, if parent is closed first */
-		return 0;
-	}
 	parent_bp = rep_bp->parent_dev->data->dev_private;
-	PMD_DRV_LOG_LINE(DEBUG, "Representor dev_info_get_op");
+	if (!parent_bp) {
+		PMD_DRV_LOG(ERR, "Rep parent NULL!\n");
+		return rc;
+	}
+	PMD_DRV_LOG(DEBUG, "Representor dev_info_get_op\n");
 	dev_info->max_mac_addrs = parent_bp->max_l2_ctx;
 	dev_info->max_hash_mac_addrs = 0;
 
-	max_rx_rings = parent_bp->rx_nr_rings ?
-		RTE_MIN(parent_bp->rx_nr_rings, BNXT_MAX_VF_REP_RINGS) :
-		BNXT_MAX_VF_REP_RINGS;
-
+	max_rx_rings = BNXT_MAX_VF_REP_RINGS;
 	/* For the sake of symmetry, max_rx_queues = max_tx_queues */
 	dev_info->max_rx_queues = max_rx_rings;
 	dev_info->max_tx_queues = max_rx_rings;
 	dev_info->reta_size = bnxt_rss_hash_tbl_size(parent_bp);
 	dev_info->hash_key_size = 40;
-	dev_info->dev_capa &= ~RTE_ETH_DEV_CAPA_FLOW_RULE_KEEP;
 
 	/* MTU specifics */
 	dev_info->min_mtu = RTE_ETHER_MIN_MTU;
@@ -636,9 +534,11 @@ int bnxt_rep_dev_info_get_op(struct rte_eth_dev *eth_dev,
 	dev_info->min_rx_bufsize = 1;
 	dev_info->max_rx_pktlen = BNXT_MAX_PKT_LEN;
 
-	dev_info->rx_offload_capa = bnxt_get_rx_port_offloads(parent_bp);
-	dev_info->tx_offload_capa = bnxt_get_tx_port_offloads(parent_bp);
-	dev_info->flow_type_rss_offloads = bnxt_eth_rss_support(parent_bp);
+	dev_info->rx_offload_capa = BNXT_DEV_RX_OFFLOAD_SUPPORT;
+	if (parent_bp->flags & BNXT_FLAG_PTP_SUPPORTED)
+		dev_info->rx_offload_capa |= DEV_RX_OFFLOAD_TIMESTAMP;
+	dev_info->tx_offload_capa = BNXT_DEV_TX_OFFLOAD_SUPPORT;
+	dev_info->flow_type_rss_offloads = BNXT_ETH_RSS_SUPPORT;
 
 	dev_info->switch_info.name = eth_dev->device->name;
 	dev_info->switch_info.domain_id = rep_bp->switch_domain_id;
@@ -648,11 +548,11 @@ int bnxt_rep_dev_info_get_op(struct rte_eth_dev *eth_dev,
 	return 0;
 }
 
-int bnxt_rep_dev_configure_op(struct rte_eth_dev *eth_dev)
+int bnxt_rep_dev_configure_op(__rte_unused struct rte_eth_dev *eth_dev)
 {
 	struct bnxt_representor *rep_bp = eth_dev->data->dev_private;
 
-	PMD_DRV_LOG_LINE(DEBUG, "Representor dev_configure_op");
+	PMD_DRV_LOG(DEBUG, "Representor dev_configure_op\n");
 	rep_bp->rx_queues = (void *)eth_dev->data->rx_queues;
 	rep_bp->tx_nr_rings = eth_dev->data->nb_tx_queues;
 	rep_bp->rx_nr_rings = eth_dev->data->nb_rx_queues;
@@ -699,49 +599,47 @@ int bnxt_rep_rx_queue_setup_op(struct rte_eth_dev *eth_dev,
 	struct rte_mbuf **buf_ring;
 	int rc = 0;
 
-	if (queue_idx >= rep_bp->rx_nr_rings) {
-		PMD_DRV_LOG_LINE(ERR,
-			    "Cannot create Rx ring %d. %d rings available",
-			    queue_idx, rep_bp->rx_nr_rings);
+	if (queue_idx >= BNXT_MAX_VF_REP_RINGS) {
+		PMD_DRV_LOG(ERR,
+			    "Cannot create Rx ring %d. %d rings available\n",
+			    queue_idx, BNXT_MAX_VF_REP_RINGS);
 		return -EINVAL;
 	}
 
 	if (!nb_desc || nb_desc > MAX_RX_DESC_CNT) {
-		PMD_DRV_LOG_LINE(ERR, "nb_desc %d is invalid", nb_desc);
+		PMD_DRV_LOG(ERR, "nb_desc %d is invalid\n", nb_desc);
 		return -EINVAL;
 	}
 
 	if (!parent_bp->rx_queues) {
-		PMD_DRV_LOG_LINE(ERR, "Parent Rx qs not configured yet");
+		PMD_DRV_LOG(ERR, "Parent Rx qs not configured yet\n");
 		return -EINVAL;
 	}
 
 	parent_rxq = parent_bp->rx_queues[queue_idx];
 	if (!parent_rxq) {
-		PMD_DRV_LOG_LINE(ERR, "Parent RxQ has not been configured yet");
+		PMD_DRV_LOG(ERR, "Parent RxQ has not been configured yet\n");
 		return -EINVAL;
 	}
 
 	if (nb_desc != parent_rxq->nb_rx_desc) {
-		PMD_DRV_LOG_LINE(ERR, "nb_desc %d do not match parent rxq", nb_desc);
+		PMD_DRV_LOG(ERR, "nb_desc %d do not match parent rxq", nb_desc);
 		return -EINVAL;
 	}
 
 	if (eth_dev->data->rx_queues) {
 		rxq = eth_dev->data->rx_queues[queue_idx];
 		if (rxq)
-			bnxt_rx_queue_release_op(eth_dev, queue_idx);
+			bnxt_rx_queue_release_op(rxq);
 	}
 
 	rxq = rte_zmalloc_socket("bnxt_vfr_rx_queue",
 				 sizeof(struct bnxt_rx_queue),
 				 RTE_CACHE_LINE_SIZE, socket_id);
 	if (!rxq) {
-		PMD_DRV_LOG_LINE(ERR, "bnxt_vfr_rx_queue allocation failed!");
+		PMD_DRV_LOG(ERR, "bnxt_vfr_rx_queue allocation failed!\n");
 		return -ENOMEM;
 	}
-
-	eth_dev->data->rx_queues[queue_idx] = rxq;
 
 	rxq->nb_rx_desc = nb_desc;
 
@@ -754,7 +652,7 @@ int bnxt_rep_rx_queue_setup_op(struct rte_eth_dev *eth_dev,
 				      rxq->rx_ring->rx_ring_struct->ring_size,
 				      RTE_CACHE_LINE_SIZE, socket_id);
 	if (!buf_ring) {
-		PMD_DRV_LOG_LINE(ERR, "bnxt_rx_vfr_buf_ring allocation failed!");
+		PMD_DRV_LOG(ERR, "bnxt_rx_vfr_buf_ring allocation failed!\n");
 		rc = -ENOMEM;
 		goto out;
 	}
@@ -762,24 +660,20 @@ int bnxt_rep_rx_queue_setup_op(struct rte_eth_dev *eth_dev,
 	rxq->rx_ring->rx_buf_ring = buf_ring;
 	rxq->queue_id = queue_idx;
 	rxq->port_id = eth_dev->data->port_id;
+	eth_dev->data->rx_queues[queue_idx] = rxq;
 
 	return 0;
 
 out:
-	if (rxq) {
- #if (RTE_VERSION_NUM(21, 8, 0, 0) < RTE_VERSION)
-		bnxt_rep_rx_queue_release_op(eth_dev, queue_idx);
- #else
-		bnxt_rx_queue_release_op(rxq);
- #endif
-	}
+	if (rxq)
+		bnxt_rep_rx_queue_release_op(rxq);
 
 	return rc;
 }
 
-void bnxt_rep_rx_queue_release_op(struct rte_eth_dev *dev, uint16_t queue_idx)
+void bnxt_rep_rx_queue_release_op(void *rx_queue)
 {
-	struct bnxt_rx_queue *rxq = dev->data->rx_queues[queue_idx];
+	struct bnxt_rx_queue *rxq = (struct bnxt_rx_queue *)rx_queue;
 
 	if (!rxq)
 		return;
@@ -804,52 +698,52 @@ int bnxt_rep_tx_queue_setup_op(struct rte_eth_dev *eth_dev,
 	struct bnxt_tx_queue *parent_txq, *txq;
 	struct bnxt_vf_rep_tx_queue *vfr_txq;
 
-	if (queue_idx >= rep_bp->tx_nr_rings) {
-		PMD_DRV_LOG_LINE(ERR,
-			    "Cannot create Tx rings %d. %d rings available",
-			    queue_idx, rep_bp->tx_nr_rings);
+	if (queue_idx >= BNXT_MAX_VF_REP_RINGS) {
+		PMD_DRV_LOG(ERR,
+			    "Cannot create Tx rings %d. %d rings available\n",
+			    queue_idx, BNXT_MAX_VF_REP_RINGS);
 		return -EINVAL;
 	}
 
 	if (!nb_desc || nb_desc > MAX_TX_DESC_CNT) {
-		PMD_DRV_LOG_LINE(ERR, "nb_desc %d is invalid", nb_desc);
+		PMD_DRV_LOG(ERR, "nb_desc %d is invalid", nb_desc);
 		return -EINVAL;
 	}
 
 	if (!parent_bp->tx_queues) {
-		PMD_DRV_LOG_LINE(ERR, "Parent Tx qs not configured yet");
+		PMD_DRV_LOG(ERR, "Parent Tx qs not configured yet\n");
 		return -EINVAL;
 	}
 
 	parent_txq = parent_bp->tx_queues[queue_idx];
 	if (!parent_txq) {
-		PMD_DRV_LOG_LINE(ERR, "Parent TxQ has not been configured yet");
+		PMD_DRV_LOG(ERR, "Parent TxQ has not been configured yet\n");
 		return -EINVAL;
 	}
 
 	if (nb_desc != parent_txq->nb_tx_desc) {
-		PMD_DRV_LOG_LINE(ERR, "nb_desc %d do not match parent txq", nb_desc);
+		PMD_DRV_LOG(ERR, "nb_desc %d do not match parent txq", nb_desc);
 		return -EINVAL;
 	}
 
 	if (eth_dev->data->tx_queues) {
 		vfr_txq = eth_dev->data->tx_queues[queue_idx];
-		if (vfr_txq != NULL)
-			bnxt_rep_tx_queue_release_op(eth_dev, queue_idx);
+		bnxt_rep_tx_queue_release_op(vfr_txq);
+		vfr_txq = NULL;
 	}
 
 	vfr_txq = rte_zmalloc_socket("bnxt_vfr_tx_queue",
 				     sizeof(struct bnxt_vf_rep_tx_queue),
 				     RTE_CACHE_LINE_SIZE, socket_id);
 	if (!vfr_txq) {
-		PMD_DRV_LOG_LINE(ERR, "bnxt_vfr_tx_queue allocation failed!");
+		PMD_DRV_LOG(ERR, "bnxt_vfr_tx_queue allocation failed!");
 		return -ENOMEM;
 	}
 	txq = rte_zmalloc_socket("bnxt_tx_queue",
 				 sizeof(struct bnxt_tx_queue),
 				 RTE_CACHE_LINE_SIZE, socket_id);
 	if (!txq) {
-		PMD_DRV_LOG_LINE(ERR, "bnxt_tx_queue allocation failed!");
+		PMD_DRV_LOG(ERR, "bnxt_tx_queue allocation failed!");
 		rte_free(vfr_txq);
 		return -ENOMEM;
 	}
@@ -864,26 +758,25 @@ int bnxt_rep_tx_queue_setup_op(struct rte_eth_dev *eth_dev,
 	return 0;
 }
 
-void bnxt_rep_tx_queue_release_op(struct rte_eth_dev *dev, uint16_t queue_idx)
+void bnxt_rep_tx_queue_release_op(void *tx_queue)
 {
-	struct bnxt_vf_rep_tx_queue *vfr_txq = dev->data->tx_queues[queue_idx];
+	struct bnxt_vf_rep_tx_queue *vfr_txq = tx_queue;
 
 	if (!vfr_txq)
 		return;
 
 	rte_free(vfr_txq->txq);
 	rte_free(vfr_txq);
-	dev->data->tx_queues[queue_idx] = NULL;
 }
 
 int bnxt_rep_stats_get_op(struct rte_eth_dev *eth_dev,
 			     struct rte_eth_stats *stats)
 {
 	struct bnxt_representor *rep_bp = eth_dev->data->dev_private;
-	unsigned int i;
+	int i;
 
 	memset(stats, 0, sizeof(*stats));
-	for (i = 0; i < rep_bp->rx_nr_rings; i++) {
+	for (i = 0; i < BNXT_MAX_VF_REP_RINGS; i++) {
 		stats->obytes += rep_bp->tx_bytes[i];
 		stats->opackets += rep_bp->tx_pkts[i];
 		stats->ibytes += rep_bp->rx_bytes[i];
@@ -903,9 +796,9 @@ int bnxt_rep_stats_get_op(struct rte_eth_dev *eth_dev,
 int bnxt_rep_stats_reset_op(struct rte_eth_dev *eth_dev)
 {
 	struct bnxt_representor *rep_bp = eth_dev->data->dev_private;
-	unsigned int i;
+	int i;
 
-	for (i = 0; i < rep_bp->rx_nr_rings; i++) {
+	for (i = 0; i < BNXT_MAX_VF_REP_RINGS; i++) {
 		rep_bp->tx_pkts[i] = 0;
 		rep_bp->tx_bytes[i] = 0;
 		rep_bp->rx_pkts[i] = 0;
@@ -925,7 +818,7 @@ int bnxt_rep_stop_all(struct bnxt *bp)
 	if (!bp->rep_info)
 		return 0;
 
-	for (vf_id = 0; vf_id < BNXT_MAX_VF_REPS(bp); vf_id++) {
+	for (vf_id = 0; vf_id < BNXT_MAX_VF_REPS; vf_id++) {
 		rep_eth_dev = bp->rep_info[vf_id].vfr_eth_dev;
 		if (!rep_eth_dev)
 			continue;

@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: BSD-3-Clause
  *
- * Copyright(c) 2019-2021 Xilinx, Inc.
+ * Copyright(c) 2019-2020 Xilinx, Inc.
  * Copyright(c) 2012-2019 Solarflare Communications Inc.
  */
 
@@ -491,15 +491,9 @@ efx_mcdi_get_rxdp_config(
 	req.emr_out_length = MC_CMD_GET_RXDP_CONFIG_OUT_LEN;
 
 	efx_mcdi_execute(enp, &req);
-
 	if (req.emr_rc != 0) {
 		rc = req.emr_rc;
 		goto fail1;
-	}
-
-	if (req.emr_out_length_used < MC_CMD_GET_RXDP_CONFIG_OUT_LEN) {
-		rc = EMSGSIZE;
-		goto fail2;
 	}
 
 	if (MCDI_OUT_DWORD_FIELD(req, GET_RXDP_CONFIG_OUT_DATA,
@@ -520,7 +514,7 @@ efx_mcdi_get_rxdp_config(
 			break;
 		default:
 			rc = ENOTSUP;
-			goto fail3;
+			goto fail2;
 		}
 	}
 
@@ -528,8 +522,6 @@ efx_mcdi_get_rxdp_config(
 
 	return (0);
 
-fail3:
-	EFSYS_PROBE(fail3);
 fail2:
 	EFSYS_PROBE(fail2);
 fail1:
@@ -1044,83 +1036,6 @@ fail1:
 	return (rc);
 }
 
-static	__checkReturn			efx_rc_t
-ef10_nic_get_physical_port_usage(
-	__in				efx_nic_t *enp,
-	__in_ecount(pfs_to_ports_size)	uint8_t *pfs_to_ports,
-	__in				size_t pfs_to_ports_size,
-	__out				efx_port_usage_t *port_usagep)
-{
-	efx_nic_cfg_t *encp = &(enp->en_nic_cfg);
-	efx_port_usage_t port_usage;
-	uint8_t phy_port;
-	efx_rc_t rc;
-	size_t pf;
-
-	/*
-	 * The sharing of physical ports between functions are determined
-	 * in the following way.
-	 * 1. If VFs are enabled then the physical port is shared.
-	 * 2. Retrieve PFs to ports assignment.
-	 * 3. If PF 0 assignment cannot be retrieved(ACCESS_DENIED), it
-	 *    implies this is an unprivileged function. An unprivileged
-	 *    function indicates the physical port must be shared with
-	 *    another privileged function.
-	 * 4. If PF 0 assignment can be retrieved, it indicates this
-	 *    function is privileged. Now, read all other PF's physical
-	 *    port number assignment and check if the current PF's physical
-	 *    port is shared with any other PF's physical port.
-	 * NOTE: PF 0 is always privileged function.
-	 */
-
-	if (EFX_PCI_FUNCTION_IS_VF(encp)) {
-		port_usage = EFX_PORT_USAGE_SHARED;
-		goto out;
-	}
-
-	if (pfs_to_ports[0] ==
-	    MC_CMD_GET_CAPABILITIES_V2_OUT_ACCESS_NOT_PERMITTED) {
-		/*
-		 * This is unprivileged function as it do not have sufficient
-		 * privileges to read the value, this implies the physical port
-		 * is shared between this function and another privileged
-		 * function
-		 */
-		port_usage = EFX_PORT_USAGE_SHARED;
-		goto out;
-	}
-
-	if (encp->enc_pf >= pfs_to_ports_size) {
-		rc = EINVAL;
-		goto fail1;
-	}
-	phy_port = pfs_to_ports[encp->enc_pf];
-
-	/*
-	 * This is privileged function as it is able read the value of
-	 * PF 0. Now, check if any other function share the same physical
-	 * port number as this function.
-	 */
-	for (pf = 0; pf < pfs_to_ports_size; pf++) {
-		if ((encp->enc_pf != pf) && (phy_port == pfs_to_ports[pf])) {
-			/* Found match, PFs share the same physical port */
-			port_usage = EFX_PORT_USAGE_SHARED;
-			goto out;
-		}
-	}
-
-	port_usage = EFX_PORT_USAGE_EXCLUSIVE;
-
-out:
-	*port_usagep = port_usage;
-	return (0);
-
-fail1:
-	EFSYS_PROBE1(fail1, efx_rc_t, rc);
-
-	return (rc);
-}
-
 static	__checkReturn	efx_rc_t
 ef10_get_datapath_caps(
 	__in		efx_nic_t *enp)
@@ -1128,14 +1043,14 @@ ef10_get_datapath_caps(
 	efx_nic_cfg_t *encp = &(enp->en_nic_cfg);
 	efx_mcdi_req_t req;
 	EFX_MCDI_DECLARE_BUF(payload, MC_CMD_GET_CAPABILITIES_IN_LEN,
-		MC_CMD_GET_CAPABILITIES_V9_OUT_LEN);
+		MC_CMD_GET_CAPABILITIES_V7_OUT_LEN);
 	efx_rc_t rc;
 
 	req.emr_cmd = MC_CMD_GET_CAPABILITIES;
 	req.emr_in_buf = payload;
 	req.emr_in_length = MC_CMD_GET_CAPABILITIES_IN_LEN;
 	req.emr_out_buf = payload;
-	req.emr_out_length = MC_CMD_GET_CAPABILITIES_V9_OUT_LEN;
+	req.emr_out_length = MC_CMD_GET_CAPABILITIES_V7_OUT_LEN;
 
 	efx_mcdi_execute_quiet(enp, &req);
 
@@ -1223,12 +1138,6 @@ ef10_get_datapath_caps(
 	else
 		encp->enc_hw_tx_insert_vlan_enabled = B_FALSE;
 
-	/* Check if firmware supports VLAN stripping. */
-	if (CAP_FLAGS1(req, RX_VLAN_STRIPPING))
-		encp->enc_rx_vlan_stripping_supported = B_TRUE;
-	else
-		encp->enc_rx_vlan_stripping_supported = B_FALSE;
-
 	/* Check if the firmware supports RX event batching */
 	if (CAP_FLAGS1(req, RX_BATCHING))
 		encp->enc_rx_batching_enabled = B_TRUE;
@@ -1249,12 +1158,6 @@ ef10_get_datapath_caps(
 
 	/* No limit on maximum number of Rx scatter elements per packet. */
 	encp->enc_rx_scatter_max = -1;
-
-	/* Check if the firmware supports include FCS on RX */
-	if (CAP_FLAGS1(req, RX_INCLUDE_FCS))
-		encp->enc_rx_include_fcs_supported = B_TRUE;
-	else
-		encp->enc_rx_include_fcs_supported = B_FALSE;
 
 	/* Check if the firmware supports packed stream mode */
 	if (CAP_FLAGS1(req, RX_PACKED_STREAM))
@@ -1396,30 +1299,6 @@ ef10_get_datapath_caps(
 		encp->enc_tunnel_config_udp_entries_max = 0;
 	}
 
-#define CAP_PFS_TO_PORTS(_n)	\
-	(MC_CMD_GET_CAPABILITIES_V2_OUT_PFS_TO_PORTS_ASSIGNMENT_ ## _n)
-
-	encp->enc_port_usage = EFX_PORT_USAGE_UNKNOWN;
-
-	if (req.emr_out_length_used >= MC_CMD_GET_CAPABILITIES_V2_OUT_LEN) {
-		/* PFs to ports assignment */
-		uint8_t pfs_to_ports[CAP_PFS_TO_PORTS(NUM)];
-
-		EFX_STATIC_ASSERT((CAP_PFS_TO_PORTS(NUM) * CAP_PFS_TO_PORTS(LEN)) ==
-		    EFX_ARRAY_SIZE(pfs_to_ports));
-
-		memcpy(pfs_to_ports, MCDI_OUT(req, efx_byte_t, CAP_PFS_TO_PORTS(OFST)),
-		    EFX_ARRAY_SIZE(pfs_to_ports));
-
-		rc = ef10_nic_get_physical_port_usage(enp, pfs_to_ports,
-		    EFX_ARRAY_SIZE(pfs_to_ports), &encp->enc_port_usage);
-		if (rc != 0) {
-			/* PF to port mapping lookup failed */
-			encp->enc_port_usage = EFX_PORT_USAGE_UNKNOWN;
-		}
-	}
-#undef  CAP_PFS_TO_PORTS
-
 	/*
 	 * Check if firmware reports the VI window mode.
 	 * Medford2 has a variable VI window size (8K, 16K or 64K).
@@ -1522,11 +1401,6 @@ ef10_get_datapath_caps(
 		 */
 		encp->enc_rx_scale_l4_hash_supported = B_TRUE;
 	}
-
-	if (CAP_FLAGS3(req, RSS_SELECTABLE_TABLE_SIZE))
-		encp->enc_rx_scale_tbl_entry_count_is_selectable = B_TRUE;
-	else
-		encp->enc_rx_scale_tbl_entry_count_is_selectable = B_FALSE;
 #endif /* EFSYS_OPT_RX_SCALE */
 
 	/* Check if the firmware supports "FLAG" and "MARK" filter actions */
@@ -1549,80 +1423,17 @@ ef10_get_datapath_caps(
 
 #if EFSYS_OPT_MAE
 	/*
-	 * Check support for EF100 Match Action Engine (MAE).
-	 * MAE hardware is present on Riverhead boards (from R2),
-	 * and on Keystone, and requires support in firmware.
-	 *
-	 * MAE control operations require MAE control privilege,
-	 * which is not available for VFs.
-	 *
-	 * Privileges can change dynamically at runtime: we assume
-	 * MAE support requires the privilege is granted initially,
-	 * and ignore later dynamic changes.
+	 * Indicate support for MAE.
+	 * MAE is supported by Riverhead boards starting with R2,
+	 * and it is required that FW is built with MAE support, too.
 	 */
-	if (CAP_FLAGS3(req, MAE_SUPPORTED)) {
+	if (CAP_FLAGS3(req, MAE_SUPPORTED))
 		encp->enc_mae_supported = B_TRUE;
-		if (EFX_MCDI_HAVE_PRIVILEGE(encp->enc_privilege_mask, MAE))
-			encp->enc_mae_admin = B_TRUE;
-		else
-			encp->enc_mae_admin = B_FALSE;
-	} else {
-		encp->enc_mae_supported = B_FALSE;
-		encp->enc_mae_admin = B_FALSE;
-	}
-
-	/*
-	 * Check support for MAE action set v2 features.
-	 * These provide support for packet edits.
-	 */
-	if (CAP_FLAGS3(req, MAE_ACTION_SET_ALLOC_V2_SUPPORTED))
-		encp->enc_mae_aset_v2_supported = B_TRUE;
 	else
-		encp->enc_mae_aset_v2_supported = B_FALSE;
+		encp->enc_mae_supported = B_FALSE;
 #else
 	encp->enc_mae_supported = B_FALSE;
-	encp->enc_mae_admin = B_FALSE;
 #endif /* EFSYS_OPT_MAE */
-
-#if EFSYS_OPT_RX_SCALE
-	if (req.emr_out_length_used >= MC_CMD_GET_CAPABILITIES_V9_OUT_LEN) {
-		encp->enc_rx_scale_indirection_max_nqueues =
-		    MCDI_OUT_DWORD(req,
-			GET_CAPABILITIES_V9_OUT_RSS_MAX_INDIRECTION_QUEUES);
-		encp->enc_rx_scale_tbl_min_nentries =
-		    MCDI_OUT_DWORD(req,
-			GET_CAPABILITIES_V9_OUT_RSS_MIN_INDIRECTION_TABLE_SIZE);
-		encp->enc_rx_scale_tbl_max_nentries =
-		    MCDI_OUT_DWORD(req,
-			GET_CAPABILITIES_V9_OUT_RSS_MAX_INDIRECTION_TABLE_SIZE);
-
-		if (CAP_FLAGS3(req, RSS_EVEN_SPREADING)) {
-#define	RSS_MAX_EVEN_SPREADING_QUEUES				\
-	GET_CAPABILITIES_V9_OUT_RSS_MAX_EVEN_SPREADING_QUEUES
-			/*
-			 * The even spreading mode distributes traffic across
-			 * the specified number of queues without the need to
-			 * allocate precious indirection entry pool resources.
-			 */
-			encp->enc_rx_scale_even_spread_max_nqueues =
-			    MCDI_OUT_DWORD(req, RSS_MAX_EVEN_SPREADING_QUEUES);
-#undef RSS_MAX_EVEN_SPREADING_QUEUES
-		} else {
-			/* There is no support for the even spread contexts. */
-			encp->enc_rx_scale_even_spread_max_nqueues = 0;
-		}
-	} else {
-		encp->enc_rx_scale_indirection_max_nqueues = EFX_MAXRSS;
-		encp->enc_rx_scale_tbl_min_nentries = EFX_RSS_TBL_SIZE;
-		encp->enc_rx_scale_tbl_max_nentries = EFX_RSS_TBL_SIZE;
-
-		/*
-		 * Assume that there is no support
-		 * for the even spread contexts.
-		 */
-		encp->enc_rx_scale_even_spread_max_nqueues = 0;
-	}
-#endif /* EFSYS_OPT_RX_SCALE */
 
 #undef CAP_FLAGS1
 #undef CAP_FLAGS2
@@ -2012,51 +1823,6 @@ fail1:
 	return (rc);
 }
 
-static __checkReturn	efx_rc_t
-efx_mcdi_get_nic_addr_caps(
-	__in		efx_nic_t *enp)
-{
-	efx_nic_cfg_t *encp = &(enp->en_nic_cfg);
-	uint32_t mapping_type;
-	efx_rc_t rc;
-
-	rc = efx_mcdi_get_nic_addr_info(enp, &mapping_type);
-	if (rc != 0) {
-		if (rc == ENOTSUP) {
-			encp->enc_dma_mapping = EFX_NIC_DMA_MAPPING_FLAT;
-			goto out;
-		}
-		goto fail1;
-	}
-
-	switch (mapping_type) {
-	case MC_CMD_GET_DESC_ADDR_INFO_OUT_MAPPING_FLAT:
-		encp->enc_dma_mapping = EFX_NIC_DMA_MAPPING_FLAT;
-		break;
-	case MC_CMD_GET_DESC_ADDR_INFO_OUT_MAPPING_REGIONED:
-		encp->enc_dma_mapping = EFX_NIC_DMA_MAPPING_REGIONED;
-		rc = efx_mcdi_get_nic_addr_regions(enp,
-		    &enp->en_dma.end_u.endu_region_info);
-		if (rc != 0)
-			goto fail2;
-		break;
-	default:
-		goto fail3;
-	}
-
-out:
-	return (0);
-
-fail3:
-	EFSYS_PROBE(fail3);
-fail2:
-	EFSYS_PROBE(fail2);
-fail1:
-	EFSYS_PROBE1(fail1, efx_rc_t, rc);
-
-	return (rc);
-}
-
 	__checkReturn	efx_rc_t
 efx_mcdi_nic_board_cfg(
 	__in		efx_nic_t *enp)
@@ -2065,7 +1831,6 @@ efx_mcdi_nic_board_cfg(
 	efx_nic_cfg_t *encp = &(enp->en_nic_cfg);
 	ef10_link_state_t els;
 	efx_port_t *epp = &(enp->en_port);
-	efx_pcie_interface_t intf;
 	uint32_t board_type = 0;
 	uint32_t base, nvec;
 	uint32_t port;
@@ -2094,19 +1859,17 @@ efx_mcdi_nic_board_cfg(
 	 *  - PCIe PF: pf = PF number, vf = 0xffff.
 	 *  - PCIe VF: pf = parent PF, vf = VF number.
 	 */
-	if ((rc = efx_mcdi_get_function_info(enp, &pf, &vf, &intf)) != 0)
+	if ((rc = efx_mcdi_get_function_info(enp, &pf, &vf)) != 0)
 		goto fail3;
 
 	encp->enc_pf = pf;
 	encp->enc_vf = vf;
-	encp->enc_intf = intf;
 
 	if ((rc = ef10_mcdi_get_pf_count(enp, &encp->enc_hw_pf_count)) != 0)
 		goto fail4;
 
-	rc = efx_mcdi_client_mac_addr_get(enp, CLIENT_HANDLE_SELF, mac_addr);
-	if ((rc != 0) && EFX_PCI_FUNCTION_IS_PF(encp)) {
-		/* Fallback for legacy MAC address get approach (PF) */
+	/* MAC address for this function */
+	if (EFX_PCI_FUNCTION_IS_PF(encp)) {
 		rc = efx_mcdi_get_mac_address_pf(enp, mac_addr);
 #if EFSYS_OPT_ALLOW_UNCONFIGURED_NIC
 		/*
@@ -2125,27 +1888,13 @@ efx_mcdi_nic_board_cfg(
 			rc = EINVAL;
 		}
 #endif /* EFSYS_OPT_ALLOW_UNCONFIGURED_NIC */
-	} else if (rc != 0) {
-		/* Fallback for legacy MAC address get approach (VF) */
+	} else {
 		rc = efx_mcdi_get_mac_address_vf(enp, mac_addr);
 	}
-
 	if (rc != 0)
 		goto fail5;
 
 	EFX_MAC_ADDR_COPY(encp->enc_mac_addr, mac_addr);
-
-	/*
-	 * Get the current privilege mask. Note that this may be modified
-	 * dynamically, so for most cases the value is informational only.
-	 * If the privilege being discovered can't be granted dynamically,
-	 * it's fine to rely on the value. In all other cases, DO NOT use
-	 * the privilege mask to check for sufficient privileges, as that
-	 * can result in time-of-check/time-of-use bugs.
-	 */
-	if ((rc = ef10_get_privilege_mask(enp, &mask)) != 0)
-		goto fail6;
-	encp->enc_privilege_mask = mask;
 
 	/* Board configuration (legacy) */
 	rc = efx_mcdi_get_board_cfg(enp, &board_type, NULL, NULL);
@@ -2154,14 +1903,14 @@ efx_mcdi_nic_board_cfg(
 		if (rc == EACCES)
 			board_type = 0;
 		else
-			goto fail7;
+			goto fail6;
 	}
 
 	encp->enc_board_type = board_type;
 
 	/* Fill out fields in enp->en_port and enp->en_nic_cfg from MCDI */
 	if ((rc = efx_mcdi_get_phy_cfg(enp)) != 0)
-		goto fail8;
+		goto fail7;
 
 	/*
 	 * Firmware with support for *_FEC capability bits does not
@@ -2180,18 +1929,18 @@ efx_mcdi_nic_board_cfg(
 
 	/* Obtain the default PHY advertised capabilities */
 	if ((rc = ef10_phy_get_link(enp, &els)) != 0)
-		goto fail9;
+		goto fail8;
 	epp->ep_default_adv_cap_mask = els.epls.epls_adv_cap_mask;
 	epp->ep_adv_cap_mask = els.epls.epls_adv_cap_mask;
 
 	/* Check capabilities of running datapath firmware */
 	if ((rc = ef10_get_datapath_caps(enp)) != 0)
-		goto fail10;
+		goto fail9;
 
 	/* Get interrupt vector limits */
 	if ((rc = efx_mcdi_get_vector_cfg(enp, &base, &nvec, NULL)) != 0) {
 		if (EFX_PCI_FUNCTION_IS_PF(encp))
-			goto fail11;
+			goto fail10;
 
 		/* Ignore error (cannot query vector limits from a VF). */
 		base = 0;
@@ -2200,14 +1949,18 @@ efx_mcdi_nic_board_cfg(
 	encp->enc_intr_vec_base = base;
 	encp->enc_intr_limit = nvec;
 
-	rc = efx_mcdi_get_nic_addr_caps(enp);
-	if (rc != 0)
-		goto fail12;
+	/*
+	 * Get the current privilege mask. Note that this may be modified
+	 * dynamically, so this value is informational only. DO NOT use
+	 * the privilege mask to check for sufficient privileges, as that
+	 * can result in time-of-check/time-of-use bugs.
+	 */
+	if ((rc = ef10_get_privilege_mask(enp, &mask)) != 0)
+		goto fail11;
+	encp->enc_privilege_mask = mask;
 
 	return (0);
 
-fail12:
-	EFSYS_PROBE(fail12);
 fail11:
 	EFSYS_PROBE(fail11);
 fail10:
@@ -2346,8 +2099,7 @@ ef10_nic_board_cfg(
 	/* Alignment for WPTR updates */
 	encp->enc_rx_push_align = EF10_RX_WPTR_ALIGN;
 
-	encp->enc_rx_dma_desc_size_max = EFX_MASK32(ESF_DZ_RX_KER_BYTE_CNT);
-	encp->enc_tx_dma_desc_size_max = EFX_MASK32(ESF_DZ_TX_KER_BYTE_CNT);
+	encp->enc_tx_dma_desc_size_max = EFX_MASK32(ESF_DZ_RX_KER_BYTE_CNT);
 	/* No boundary crossing limits */
 	encp->enc_tx_dma_desc_boundary = 0;
 

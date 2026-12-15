@@ -99,11 +99,14 @@ proto pagefault
 queue statistics
   Support virtio queue statistics query.
 
-FreeBSD
-  Support FreeBSD.
+BSD nic_uio
+  BSD ``nic_uio`` module supported.
 
-Linux
-  Support Linux.
+Linux VFIO
+  Works with ``vfio-pci`` kernel module.
+
+Other kdrv
+  Kernel module other than above ones supported.
 
 ARMv7
   Support armv7 architecture.

@@ -1,5 +1,5 @@
 /* SPDX-License-Identifier: BSD-3-Clause
- * Copyright(c) 2019-2023 Broadcom
+ * Copyright(c) 2019-2020 Broadcom
  * All rights reserved.
  */
 
@@ -93,7 +93,7 @@ struct tf_global_cfg_cfg_parms {
  *
  * Returns
  *   - (0) if successful.
- *   - (-ENOMEM) on failure.
+ *   - (-EINVAL) on failure.
  */
 int
 tf_global_cfg_bind(struct tf *tfp,
@@ -146,4 +146,5 @@ int tf_global_cfg_set(struct tf *tfp,
  */
 int tf_global_cfg_get(struct tf *tfp,
 		      struct tf_global_cfg_parms *parms);
+
 #endif /* TF_GLOBAL_CFG_H */

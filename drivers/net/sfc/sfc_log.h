@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: BSD-3-Clause
  *
- * Copyright(c) 2019-2021 Xilinx, Inc.
+ * Copyright(c) 2019-2020 Xilinx, Inc.
  * Copyright(c) 2016-2019 Solarflare Communications Inc.
  *
  * This software was jointly developed between OKTET Labs (under contract
@@ -11,7 +11,10 @@
 #define _SFC_LOG_H_
 
 /** Generic driver log type */
-extern int sfc_logtype_driver;
+extern uint32_t sfc_logtype_driver;
+
+/** Common log type name prefix */
+#define SFC_LOGTYPE_PREFIX	"pmd.net.sfc."
 
 /** Log PMD generic message, add a prefix and a line break */
 #define SFC_GENERIC_LOG(level, ...) \
@@ -20,10 +23,10 @@ extern int sfc_logtype_driver;
 			RTE_FMT_TAIL(__VA_ARGS__ ,)))
 
 /** Name prefix for the per-device log type used to report basic information */
-#define SFC_LOGTYPE_MAIN_STR	RTE_STR(RTE_LOG_DEFAULT_LOGTYPE) ".main"
+#define SFC_LOGTYPE_MAIN_STR	SFC_LOGTYPE_PREFIX "main"
 
 /** Device MCDI log type name prefix */
-#define SFC_LOGTYPE_MCDI_STR	RTE_STR(RTE_LOG_DEFAULT_LOGTYPE) ".mcdi"
+#define SFC_LOGTYPE_MCDI_STR	SFC_LOGTYPE_PREFIX "mcdi"
 
 #define SFC_LOG_PREFIX_MAX	32
 
@@ -67,14 +70,6 @@ extern int sfc_logtype_driver;
 		const struct sfc_adapter *_sa = (sa);			\
 									\
 		SFC_LOG(_sa->priv.shared, RTE_LOG_INFO,			\
-			_sa->priv.logtype_main, __VA_ARGS__);		\
-	} while (0)
-
-#define sfc_dbg(sa, ...) \
-	do {								\
-		const struct sfc_adapter *_sa = (sa);			\
-									\
-		SFC_LOG(_sa->priv.shared, RTE_LOG_DEBUG,		\
 			_sa->priv.logtype_main, __VA_ARGS__);		\
 	} while (0)
 
