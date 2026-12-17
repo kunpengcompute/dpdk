@@ -3,34 +3,36 @@
 # Copyright(c) 2010-2015 Intel Corporation
 
 from docutils import nodes
-from packaging.version import Version
+from distutils.version import LooseVersion
 from sphinx import __version__ as sphinx_version
+from sphinx.highlighting import PygmentsBridge
+from pygments.formatters.latex import LatexFormatter
 from os import listdir
 from os import environ
 from os.path import basename
 from os.path import dirname
 from os.path import join as path_join
-from sys import argv, stderr, path
+from sys import argv, stderr
 
 import configparser
 
 try:
     import sphinx_rtd_theme
+
     html_theme = "sphinx_rtd_theme"
-except ImportError:
+    html_theme_path = [sphinx_rtd_theme.get_html_theme_path()]
+except:
     print('Install the sphinx ReadTheDocs theme for improved html documentation '
           'layout: https://sphinx-rtd-theme.readthedocs.io/',
           file=stderr)
-    html_theme = "default"
+    pass
 
 stop_on_error = ('-W' in argv)
 
 project = 'Data Plane Development Kit'
 html_logo = '../logo/DPDK_logo_vertical_rev_small.png'
-if Version(sphinx_version) >= Version('3.5'):
-    html_permalinks = False
-else:
-    html_add_permalinks = ""
+latex_logo = '../logo/DPDK_logo_horizontal_tag.png'
+html_add_permalinks = ""
 html_show_copyright = False
 highlight_language = 'none'
 
@@ -45,6 +47,46 @@ feature_str_len = 30
 # Figures, tables and code-blocks automatically numbered if they have caption
 numfig = True
 
+latex_documents = [
+    ('index',
+     'doc.tex',
+     '',
+     '',
+     'manual')
+]
+
+# Latex directives to be included directly in the latex/pdf docs.
+custom_latex_preamble = r"""
+\usepackage{textalpha}
+\RecustomVerbatimEnvironment{Verbatim}{Verbatim}{xleftmargin=5mm}
+\usepackage{etoolbox}
+\robustify\(
+\robustify\)
+"""
+
+# Configuration for the latex/pdf docs.
+latex_elements = {
+    'papersize': 'a4paper',
+    'pointsize': '11pt',
+    # remove blank pages
+    'classoptions': ',openany,oneside',
+    'babel': '\\usepackage[english]{babel}',
+    # customize Latex formatting
+    'preamble': custom_latex_preamble
+}
+
+
+# Override the default Latex formatter in order to modify the
+# code/verbatim blocks.
+class CustomLatexFormatter(LatexFormatter):
+    def __init__(self, **options):
+        super(CustomLatexFormatter, self).__init__(**options)
+        # Use the second smallest font size for code/verbatim blocks.
+        self.verboptions = r'formatcom=\footnotesize'
+
+# Replace the default latex formatter.
+PygmentsBridge.latex_formatter = CustomLatexFormatter
+
 # Configuration for man pages
 man_pages = [("testpmd_app_ug/run_app", "testpmd",
               "tests for dpdk pmds", "", 1),
@@ -56,62 +98,6 @@ man_pages = [("testpmd_app_ug/run_app", "testpmd",
               "dump a PMDs hardware support info", "", 1),
              ("tools/devbind", "dpdk-devbind",
               "check device status and bind/unbind them from drivers", "", 8)]
-
-# DTS API docs additional configuration
-if environ.get('DTS_DOC_BUILD'):
-    extensions = ['sphinx.ext.napoleon', 'sphinx.ext.autodoc']
-
-    # Pydantic models require autodoc_pydantic for the right formatting
-    try:
-        import sphinxcontrib.autodoc_pydantic
-        extensions.append("sphinxcontrib.autodoc_pydantic")
-    except ImportError:
-        print(
-            "The DTS API doc dependencies are missing. "
-            "The generated output won't be as intended, "
-            "and autodoc may throw unexpected warnings.",
-            file=stderr,
-        )
-
-    # Napoleon enables the Google format of Python doscstrings.
-    napoleon_numpy_docstring = False
-    napoleon_attr_annotations = True
-    napoleon_preprocess_types = True
-
-    # Autodoc pulls documentation from code.
-    autodoc_default_options = {
-        'members': True,
-        'member-order': 'bysource',
-        'show-inheritance': True,
-    }
-    autodoc_class_signature = 'separated'
-    autodoc_typehints = 'both'
-    autodoc_typehints_format = 'short'
-    autodoc_typehints_description_target = 'documented'
-
-    # DTS docstring options.
-    add_module_names = False
-    toc_object_entries = True
-    toc_object_entries_show_parents = 'hide'
-    # DTS Sidebar config.
-    if html_theme == "sphinx_rtd_theme":
-        html_theme_options = {
-            'collapse_navigation': False,
-            'navigation_depth': -1,  # unlimited depth
-        }
-
-    # Add path to DTS sources so that Sphinx can find them.
-    dpdk_root = dirname(dirname(dirname(__file__)))
-    path.append(path_join(dpdk_root, 'dts'))
-
-    # Get missing DTS dependencies. Add path to buildtools to find the get_missing_imports function.
-    path.append(path_join(dpdk_root, 'buildtools'))
-    import importlib
-    # Ignore missing imports from DTS dependencies, allowing us to build the docs without them.
-    # There's almost no difference between docs built with and without dependencies.
-    # The qualified names of imported objects are fully expanded with dependencies, such as:
-    # fabric.Connection (without) vs. fabric.connection.Connection (with)
-    autodoc_mock_imports = importlib.import_module('check-dts-requirements').get_missing_imports()
 
 
 # ####### :numref: fallback ########
@@ -207,9 +193,6 @@ def generate_overview_table(output_filename, table_id, section, table_name, titl
         name = ini_filename[:-4]
         name = name.replace('_vf', 'vf')
         pmd_names.append(name)
-    if not pmd_names:
-        # Add an empty column if table is empty (required by RST syntax)
-        pmd_names.append(' ')
 
     # Pad the table header names.
     max_header_len = len(max(pmd_names, key=len))
@@ -234,8 +217,14 @@ def generate_overview_table(output_filename, table_id, section, table_name, titl
         # Initialize the dict with the default.ini value.
         ini_data[ini_filename] = valid_features.copy()
 
-        # Check for a section.
+        # Check for a valid ini section.
         if not config.has_section(section):
+            print("{}: File '{}' has no [{}] secton".format(warning,
+                                                            ini_filename,
+                                                            section),
+                                                            file=stderr)
+            if stop_on_error:
+                raise Exception('Warning is treated as a failure')
             continue
 
         # Check for valid features names.
@@ -258,7 +247,6 @@ def generate_overview_table(output_filename, table_id, section, table_name, titl
     num_cols = len(header_names)
 
     print_table_css(outfile, table_id)
-    print('.. _' + table_name + ':', file=outfile)
     print('.. table:: ' + table_name + '\n', file=outfile)
     print_table_header(outfile, num_cols, header_names, title)
     print_table_body(outfile, num_cols, ini_files, ini_data, default_features)
@@ -392,16 +380,6 @@ def setup(app):
                             'Features',
                             'Features availability in networking drivers',
                             'Feature')
-    table_file = dirname(__file__) + '/nics/rte_flow_items_table.txt'
-    generate_overview_table(table_file, 2,
-                            'rte_flow items',
-                            'rte_flow items availability in networking drivers',
-                            'Item')
-    table_file = dirname(__file__) + '/nics/rte_flow_actions_table.txt'
-    generate_overview_table(table_file, 3,
-                            'rte_flow actions',
-                            'rte_flow actions availability in networking drivers',
-                            'Action')
     table_file = dirname(__file__) + '/cryptodevs/overview_feature_table.txt'
     generate_overview_table(table_file, 1,
                             'Features',
@@ -427,11 +405,6 @@ def setup(app):
                             'Asymmetric',
                             'Asymmetric algorithms in crypto drivers',
                             'Asymmetric algorithm')
-    table_file = dirname(__file__) + '/cryptodevs/overview_os_table.txt'
-    generate_overview_table(table_file, 6,
-                            'OS',
-                            'Operating systems support for crypto drivers',
-                            'Operating system')
     table_file = dirname(__file__) + '/compressdevs/overview_feature_table.txt'
     generate_overview_table(table_file, 1,
                             'Features',
@@ -452,43 +425,8 @@ def setup(app):
                             'Features',
                             'Features availability in bbdev drivers',
                             'Feature')
-    table_file = dirname(__file__) + '/gpus/overview_feature_table.txt'
-    generate_overview_table(table_file, 1,
-                            'Features',
-                            'Features availability in GPU drivers',
-                            'Feature')
-    table_file = dirname(__file__) + '/eventdevs/overview_feature_table.txt'
-    generate_overview_table(table_file, 1,
-                            'Scheduling Features',
-                            'Features availability in eventdev drivers',
-                            'Feature')
-    table_file = dirname(__file__) + '/eventdevs/overview_rx_adptr_feature_table.txt'
-    generate_overview_table(table_file, 2,
-                            'Eth Rx adapter Features',
-                            'Features availability for Ethdev Rx adapters',
-                            'Feature')
-    table_file = dirname(__file__) + '/eventdevs/overview_tx_adptr_feature_table.txt'
-    generate_overview_table(table_file, 3,
-                            'Eth Tx adapter Features',
-                            'Features availability for Ethdev Tx adapters',
-                            'Feature')
-    table_file = dirname(__file__) + '/eventdevs/overview_crypto_adptr_feature_table.txt'
-    generate_overview_table(table_file, 4,
-                            'Crypto adapter Features',
-                            'Features availability for Crypto adapters',
-                            'Feature')
-    table_file = dirname(__file__) + '/eventdevs/overview_dma_adptr_feature_table.txt'
-    generate_overview_table(table_file, 5,
-                            'DMA adapter Features',
-                            'Features availability for DMA adapters',
-                            'Feature')
-    table_file = dirname(__file__) + '/eventdevs/overview_timer_adptr_feature_table.txt'
-    generate_overview_table(table_file, 6,
-                            'Timer adapter Features',
-                            'Features availability for Timer adapters',
-                            'Feature')
 
-    if Version(sphinx_version) < Version('1.3.1'):
+    if LooseVersion(sphinx_version) < LooseVersion('1.3.1'):
         print('Upgrade sphinx to version >= 1.3.1 for '
               'improved Figure/Table number handling.',
               file=stderr)

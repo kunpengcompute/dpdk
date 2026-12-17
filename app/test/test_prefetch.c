@@ -20,7 +20,7 @@
 static int
 test_prefetch(void)
 {
-	int a = 0;
+	int a;
 
 	rte_prefetch0(&a);
 	rte_prefetch1(&a);
@@ -35,4 +35,4 @@ test_prefetch(void)
 	return 0;
 }
 
-REGISTER_FAST_TEST(prefetch_autotest, true, true, test_prefetch);
+REGISTER_TEST_COMMAND(prefetch_autotest, test_prefetch);

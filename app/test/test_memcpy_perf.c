@@ -6,11 +6,10 @@
 #include <stdio.h>
 #include <string.h>
 #include <stdlib.h>
-#include <time.h>
+#include <sys/time.h>
 
 #include <rte_common.h>
 #include <rte_cycles.h>
-#include <rte_os_shim.h>
 #include <rte_random.h>
 #include <rte_malloc.h>
 
@@ -272,7 +271,7 @@ static int
 perf_test(void)
 {
 	int ret;
-	struct timespec tv_begin, tv_end;
+	struct timeval tv_begin, tv_end;
 	double time_aligned, time_unaligned;
 	double time_aligned_const, time_unaligned_const;
 
@@ -299,32 +298,32 @@ perf_test(void)
 	printf("\n================================= %2dB aligned =================================",
 		ALIGNMENT_UNIT);
 	/* Do aligned tests where size is a variable */
-	timespec_get(&tv_begin, TIME_UTC);
+	gettimeofday(&tv_begin, NULL);
 	perf_test_variable_aligned();
-	timespec_get(&tv_end, TIME_UTC);
+	gettimeofday(&tv_end, NULL);
 	time_aligned = (double)(tv_end.tv_sec - tv_begin.tv_sec)
-		+ ((double)tv_end.tv_nsec - tv_begin.tv_nsec) / NS_PER_S;
+		+ ((double)tv_end.tv_usec - tv_begin.tv_usec)/1000000;
 	printf("\n------- ----------------- ----------------- ----------------- -----------------");
 	/* Do aligned tests where size is a compile-time constant */
-	timespec_get(&tv_begin, TIME_UTC);
+	gettimeofday(&tv_begin, NULL);
 	perf_test_constant_aligned();
-	timespec_get(&tv_end, TIME_UTC);
+	gettimeofday(&tv_end, NULL);
 	time_aligned_const = (double)(tv_end.tv_sec - tv_begin.tv_sec)
-		+ ((double)tv_end.tv_nsec - tv_begin.tv_nsec) / NS_PER_S;
+		+ ((double)tv_end.tv_usec - tv_begin.tv_usec)/1000000;
 	printf("\n================================== Unaligned ==================================");
 	/* Do unaligned tests where size is a variable */
-	timespec_get(&tv_begin, TIME_UTC);
+	gettimeofday(&tv_begin, NULL);
 	perf_test_variable_unaligned();
-	timespec_get(&tv_end, TIME_UTC);
+	gettimeofday(&tv_end, NULL);
 	time_unaligned = (double)(tv_end.tv_sec - tv_begin.tv_sec)
-		+ ((double)tv_end.tv_nsec - tv_begin.tv_nsec) / NS_PER_S;
+		+ ((double)tv_end.tv_usec - tv_begin.tv_usec)/1000000;
 	printf("\n------- ----------------- ----------------- ----------------- -----------------");
 	/* Do unaligned tests where size is a compile-time constant */
-	timespec_get(&tv_begin, TIME_UTC);
+	gettimeofday(&tv_begin, NULL);
 	perf_test_constant_unaligned();
-	timespec_get(&tv_end, TIME_UTC);
+	gettimeofday(&tv_end, NULL);
 	time_unaligned_const = (double)(tv_end.tv_sec - tv_begin.tv_sec)
-		+ ((double)tv_end.tv_nsec - tv_begin.tv_nsec) / NS_PER_S;
+		+ ((double)tv_end.tv_usec - tv_begin.tv_usec)/1000000;
 	printf("\n======= ================= ================= ================= =================\n\n");
 
 	printf("Test Execution Time (seconds):\n");
@@ -348,4 +347,4 @@ test_memcpy_perf(void)
 	return 0;
 }
 
-REGISTER_PERF_TEST(memcpy_perf_autotest, test_memcpy_perf);
+REGISTER_TEST_COMMAND(memcpy_perf_autotest, test_memcpy_perf);

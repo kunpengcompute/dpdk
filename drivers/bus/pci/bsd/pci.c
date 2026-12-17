@@ -28,6 +28,7 @@
 #include <rte_interrupts.h>
 #include <rte_log.h>
 #include <rte_pci.h>
+#include <rte_bus_pci.h>
 #include <rte_common.h>
 #include <rte_launch.h>
 #include <rte_memory.h>
@@ -44,8 +45,17 @@
 
 /**
  * @file
- * PCI probing under BSD.
+ * PCI probing under BSD
+ *
+ * This code is used to simulate a PCI probe by parsing information in
+ * sysfs. Moreover, when a registered driver matches a device, the
+ * kernel driver currently using it is unloaded and replaced by
+ * nic_uio module, which is a very minimal userland driver for Intel
+ * network card, only providing access to PCI BAR to applications, and
+ * enabling bus master.
  */
+
+extern struct rte_pci_bus rte_pci_bus;
 
 /* Map pci device */
 int
@@ -60,7 +70,8 @@ rte_pci_map_device(struct rte_pci_device *dev)
 		ret = pci_uio_map_resource(dev);
 		break;
 	default:
-		PCI_LOG(DEBUG, "  Not managed by a supported kernel driver, skipped");
+		RTE_LOG(DEBUG, EAL,
+			"  Not managed by a supported kernel driver, skipped\n");
 		ret = 1;
 		break;
 	}
@@ -79,7 +90,8 @@ rte_pci_unmap_device(struct rte_pci_device *dev)
 		pci_uio_unmap_resource(dev);
 		break;
 	default:
-		PCI_LOG(DEBUG, "  Not managed by a supported kernel driver, skipped");
+		RTE_LOG(DEBUG, EAL,
+			"  Not managed by a supported kernel driver, skipped\n");
 		break;
 	}
 }
@@ -90,10 +102,10 @@ pci_uio_free_resource(struct rte_pci_device *dev,
 {
 	rte_free(uio_res);
 
-	if (rte_intr_fd_get(dev->intr_handle)) {
-		close(rte_intr_fd_get(dev->intr_handle));
-		rte_intr_fd_set(dev->intr_handle, -1);
-		rte_intr_type_set(dev->intr_handle, RTE_INTR_HANDLE_UNKNOWN);
+	if (dev->intr_handle.fd) {
+		close(dev->intr_handle.fd);
+		dev->intr_handle.fd = -1;
+		dev->intr_handle.type = RTE_INTR_HANDLE_UNKNOWN;
 	}
 }
 
@@ -103,43 +115,32 @@ pci_uio_alloc_resource(struct rte_pci_device *dev,
 {
 	char devname[PATH_MAX]; /* contains the /dev/uioX */
 	struct rte_pci_addr *loc;
-	int fd;
 
 	loc = &dev->addr;
 
 	snprintf(devname, sizeof(devname), "/dev/uio@pci:%u:%u:%u",
 			dev->addr.bus, dev->addr.devid, dev->addr.function);
 
-	fd = open(devname, O_RDWR);
-	if (fd < 0) {
-		if (errno == ENOENT) {
-			PCI_LOG(WARNING, PCI_PRI_FMT" not managed by UIO driver, skipping",
-					loc->domain, loc->bus, loc->devid, loc->function);
-			return 1;
-		}
-		PCI_LOG(ERR, "Failed to open device file for " PCI_PRI_FMT " (%s)",
-				loc->domain, loc->bus, loc->devid, loc->function, devname);
-		return -1;
+	if (access(devname, O_RDWR) < 0) {
+		RTE_LOG(WARNING, EAL, "  "PCI_PRI_FMT" not managed by UIO driver, "
+				"skipping\n", loc->domain, loc->bus, loc->devid, loc->function);
+		return 1;
 	}
 
 	/* save fd if in primary process */
-	if (rte_intr_fd_set(dev->intr_handle, fd)) {
-		PCI_LOG(WARNING, "Failed to save fd");
+	dev->intr_handle.fd = open(devname, O_RDWR);
+	if (dev->intr_handle.fd < 0) {
+		RTE_LOG(ERR, EAL, "Cannot open %s: %s\n",
+			devname, strerror(errno));
 		goto error;
 	}
-
-	if (rte_intr_fd_get(dev->intr_handle) < 0) {
-		PCI_LOG(ERR, "Cannot open %s: %s", devname, strerror(errno));
-		goto error;
-	}
-
-	if (rte_intr_type_set(dev->intr_handle, RTE_INTR_HANDLE_UIO))
-		goto error;
+	dev->intr_handle.type = RTE_INTR_HANDLE_UIO;
 
 	/* allocate the mapping details for secondary processes*/
 	*uio_res = rte_zmalloc("UIO_RES", sizeof(**uio_res), 0);
 	if (*uio_res == NULL) {
-		PCI_LOG(ERR, "%s(): cannot store uio mmap details", __func__);
+		RTE_LOG(ERR, EAL,
+			"%s(): cannot store uio mmap details\n", __func__);
 		goto error;
 	}
 
@@ -171,7 +172,8 @@ pci_uio_map_resource_by_index(struct rte_pci_device *dev, int res_idx,
 	/* allocate memory to keep path */
 	maps[map_idx].path = rte_malloc(NULL, strlen(devname) + 1, 0);
 	if (maps[map_idx].path == NULL) {
-		PCI_LOG(ERR, "Cannot allocate memory for path: %s", strerror(errno));
+		RTE_LOG(ERR, EAL, "Cannot allocate memory for path: %s\n",
+				strerror(errno));
 		return -1;
 	}
 
@@ -180,7 +182,8 @@ pci_uio_map_resource_by_index(struct rte_pci_device *dev, int res_idx,
 	 */
 	fd = open(devname, O_RDWR);
 	if (fd < 0) {
-		PCI_LOG(ERR, "Cannot open %s: %s", devname, strerror(errno));
+		RTE_LOG(ERR, EAL, "Cannot open %s: %s\n",
+				devname, strerror(errno));
 		goto error;
 	}
 
@@ -209,19 +212,16 @@ error:
 static int
 pci_scan_one(int dev_pci_fd, struct pci_conf *conf)
 {
-	struct rte_pci_device_internal *pdev;
 	struct rte_pci_device *dev;
 	struct pci_bar_io bar;
 	unsigned i, max;
 
-	pdev = malloc(sizeof(*pdev));
-	if (pdev == NULL) {
-		PCI_LOG(ERR, "Cannot allocate memory for internal pci device");
+	dev = malloc(sizeof(*dev));
+	if (dev == NULL) {
 		return -1;
 	}
 
-	memset(pdev, 0, sizeof(*pdev));
-	dev = &pdev->device;
+	memset(dev, 0, sizeof(*dev));
 	dev->device.bus = &rte_pci_bus.bus;
 
 	dev->addr.domain = conf->pc_sel.pc_domain;
@@ -250,9 +250,9 @@ pci_scan_one(int dev_pci_fd, struct pci_conf *conf)
 	dev->max_vfs = 0;
 
 	/* FreeBSD has no NUMA support (yet) */
-	dev->device.numa_node = SOCKET_ID_ANY;
+	dev->device.numa_node = 0;
 
-	pci_common_set(dev);
+	pci_name_set(dev);
 
 	/* FreeBSD has only one pass through driver */
 	dev->kdrv = RTE_PCI_KDRV_NIC_UIO;
@@ -303,11 +303,11 @@ pci_scan_one(int dev_pci_fd, struct pci_conf *conf)
 			} else { /* already registered */
 				dev2->kdrv = dev->kdrv;
 				dev2->max_vfs = dev->max_vfs;
-				pci_common_set(dev2);
+				pci_name_set(dev2);
 				memmove(dev2->mem_resource,
 					dev->mem_resource,
 					sizeof(dev->mem_resource));
-				pci_free(pdev);
+				free(dev);
 			}
 			return 0;
 		}
@@ -317,7 +317,7 @@ pci_scan_one(int dev_pci_fd, struct pci_conf *conf)
 	return 0;
 
 skipdev:
-	pci_free(pdev);
+	free(dev);
 	return 0;
 }
 
@@ -346,15 +346,15 @@ rte_pci_scan(void)
 
 	fd = open("/dev/pci", O_RDONLY);
 	if (fd < 0) {
-		PCI_LOG(ERR, "%s(): error opening /dev/pci", __func__);
+		RTE_LOG(ERR, EAL, "%s(): error opening /dev/pci\n", __func__);
 		goto error;
 	}
 
 	do {
 		unsigned i;
 		if (ioctl(fd, PCIOCGETCONF, &conf_io) < 0) {
-			PCI_LOG(ERR, "%s(): error with ioctl on /dev/pci: %s",
-				__func__, strerror(errno));
+			RTE_LOG(ERR, EAL, "%s(): error with ioctl on /dev/pci: %s\n",
+					__func__, strerror(errno));
 			goto error;
 		}
 
@@ -376,7 +376,7 @@ rte_pci_scan(void)
 
 	close(fd);
 
-	PCI_LOG(DEBUG, "PCI scan found %u devices", dev_count);
+	RTE_LOG(DEBUG, EAL, "PCI scan found %u devices\n", dev_count);
 	return 0;
 
 error:
@@ -396,7 +396,7 @@ pci_device_iova_mode(const struct rte_pci_driver *pdrv __rte_unused,
 		     const struct rte_pci_device *pdev)
 {
 	if (pdev->kdrv != RTE_PCI_KDRV_NIC_UIO)
-		PCI_LOG(DEBUG, "Unsupported kernel driver? Defaulting to IOVA as 'PA'");
+		RTE_LOG(DEBUG, EAL, "Unsupported kernel driver? Defaulting to IOVA as 'PA'\n");
 
 	return RTE_IOVA_PA;
 }
@@ -421,7 +421,7 @@ int rte_pci_read_config(const struct rte_pci_device *dev,
 
 	fd = open("/dev/pci", O_RDWR);
 	if (fd < 0) {
-		PCI_LOG(ERR, "%s(): error opening /dev/pci", __func__);
+		RTE_LOG(ERR, EAL, "%s(): error opening /dev/pci\n", __func__);
 		goto error;
 	}
 
@@ -466,7 +466,7 @@ int rte_pci_write_config(const struct rte_pci_device *dev,
 	};
 
 	if (len == 3 || len > sizeof(pi.pi_data)) {
-		PCI_LOG(ERR, "%s(): invalid pci read length", __func__);
+		RTE_LOG(ERR, EAL, "%s(): invalid pci read length\n", __func__);
 		goto error;
 	}
 
@@ -474,7 +474,7 @@ int rte_pci_write_config(const struct rte_pci_device *dev,
 
 	fd = open("/dev/pci", O_RDWR);
 	if (fd < 0) {
-		PCI_LOG(ERR, "%s(): error opening /dev/pci", __func__);
+		RTE_LOG(ERR, EAL, "%s(): error opening /dev/pci\n", __func__);
 		goto error;
 	}
 
@@ -490,28 +490,6 @@ int rte_pci_write_config(const struct rte_pci_device *dev,
 	return -1;
 }
 
-/* Read PCI MMIO space. */
-int rte_pci_mmio_read(const struct rte_pci_device *dev, int bar,
-		      void *buf, size_t len, off_t offset)
-{
-	if (bar >= PCI_MAX_RESOURCE || dev->mem_resource[bar].addr == NULL ||
-			(uint64_t)offset + len > dev->mem_resource[bar].len)
-		return -1;
-	memcpy(buf, (uint8_t *)dev->mem_resource[bar].addr + offset, len);
-	return len;
-}
-
-/* Write PCI MMIO space. */
-int rte_pci_mmio_write(const struct rte_pci_device *dev, int bar,
-		       const void *buf, size_t len, off_t offset)
-{
-	if (bar >= PCI_MAX_RESOURCE || dev->mem_resource[bar].addr == NULL ||
-			(uint64_t)offset + len > dev->mem_resource[bar].len)
-		return -1;
-	memcpy((uint8_t *)dev->mem_resource[bar].addr + offset, buf, len);
-	return len;
-}
-
 int
 rte_pci_ioport_map(struct rte_pci_device *dev, int bar,
 		struct rte_pci_ioport *p)
@@ -522,7 +500,7 @@ rte_pci_ioport_map(struct rte_pci_device *dev, int bar,
 #if defined(RTE_ARCH_X86)
 	case RTE_PCI_KDRV_NIC_UIO:
 		if (rte_eal_iopl_init() != 0) {
-			PCI_LOG(ERR, "%s(): insufficient ioport permissions for PCI device %s",
+			RTE_LOG(ERR, EAL, "%s(): insufficient ioport permissions for PCI device %s\n",
 				__func__, dev->name);
 			return -1;
 		}

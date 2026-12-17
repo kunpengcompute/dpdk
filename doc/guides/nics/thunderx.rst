@@ -11,12 +11,6 @@ as well as their virtual functions (VF) in SR-IOV context.
 More information can be found at `Cavium, Inc Official Website
 <http://www.cavium.com/ThunderX_ARM_Processors.html>`_.
 
-Supported ThunderX SoCs
------------------------
-- CN88xx
-- CN81xx
-- CN83xx
-
 Features
 --------
 
@@ -38,6 +32,12 @@ Features of the ThunderX PMD are:
 - NUMA support
 - Multi queue set support (up to 96 queues (12 queue sets)) per port
 - Skip data bytes
+
+Supported ThunderX SoCs
+-----------------------
+- CN88xx
+- CN81xx
+- CN83xx
 
 Prerequisites
 -------------
@@ -199,7 +199,7 @@ Each port consists of a primary VF and n secondary VF(s). Each VF provides 8 Tx/
 When a given port is configured to use more than 8 queues, it requires one (or more) secondary VF.
 Each secondary VF adds 8 additional queues to the queue set.
 
-During PMD initialization, the primary VF's are enumerated by checking the
+During PMD driver initialization, the primary VF's are enumerated by checking the
 specific flag (see sqs message in DPDK boot log - sqs indicates secondary queue set).
 They are at the beginning of VF list (the remain ones are secondary VF's).
 
@@ -365,13 +365,13 @@ EAL command option to change  log level
       or
       --log-level=pmd.net.thunderx.driver,7
 
-Runtime Configuration
----------------------
+Module params
+--------------
 
 skip_data_bytes
 ~~~~~~~~~~~~~~~
 This feature is used to create a hole between HEADROOM and actual data. Size of hole is specified
-in bytes as module param("skip_data_bytes") to PMD.
+in bytes as module param("skip_data_bytes") to pmd.
 This scheme is useful when application would like to insert vlan header without disturbing HEADROOM.
 
 Example:
@@ -392,7 +392,7 @@ Maximum packet length
 ~~~~~~~~~~~~~~~~~~~~~
 
 The ThunderX SoC family NICs support a maximum of a 9K jumbo frame. The value
-is fixed and cannot be changed. So, even when the ``rxmode.mtu``
+is fixed and cannot be changed. So, even when the ``rxmode.max_rx_pkt_len``
 member of ``struct rte_eth_conf`` is set to a value lower than 9200, frames
 up to 9200 bytes can still reach the host interface.
 

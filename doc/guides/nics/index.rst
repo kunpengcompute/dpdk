@@ -19,31 +19,26 @@ Network Interface Controller Drivers
     axgbe
     bnx2x
     bnxt
-    cnxk
-    cpfl
     cxgbe
     dpaa
     dpaa2
     e1000em
     ena
     enetc
-    enetfec
     enic
-    fail_safe
     fm10k
-    gve
     hinic
     hns3
     i40e
     ice
-    idpf
     igb
     igc
-    intel_vf
     ionic
     ipn3ke
     ixgbe
-    mana
+    intel_vf
+    kni
+    liquidio
     memif
     mlx4
     mlx5
@@ -52,22 +47,20 @@ Network Interface Controller Drivers
     netvsc
     nfb
     nfp
-    ngbe
-    ntnic
     null
-    octeon_ep
     octeontx
-    pcap_ring
+    octeontx2
     pfe
     qede
-    r8169
     sfc_efx
     softnic
+    szedata2
     tap
     thunderx
     txgbe
     vdev_netvsc
-    vhost
     virtio
+    vhost
     vmxnet3
-    zxdh
+    pcap_ring
+    fail_safe

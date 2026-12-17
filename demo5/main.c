@@ -637,7 +637,7 @@ main(int argc, char **argv)
 	    tx_threads > queues || rx_threads > queues ||
 	    payload == 0 || payload < sizeof(struct demo_pkt) ||
 	    payload > DEMO_MAX_PAYLOAD ||
-	    data_room < payload || data_room > UINT16_MAX ||
+	    data_room < RTE_PKTMBUF_HEADROOM + payload || data_room > UINT16_MAX ||
 	    priv_size > UINT16_MAX ||
 	    chunks < UB_SB_CHUNKS || chunks % UB_SB_CHUNKS != 0 ||
 	    !rte_is_power_of_2(chunks) ||
@@ -925,35 +925,6 @@ main(int argc, char **argv)
 		       (end_tsc == 0 || rte_rdtsc() < end_tsc))
 			rte_delay_us_sleep(100000);
 	}
-	g_running = 0;
-	if (mp != NULL)
-		rte_ub_mempool_stop(mp);
-
-	for (uint32_t t = 0; t < tx_threads; t++) {
-		if (!tx_started[t])
-			continue;
-		rte_eal_wait_lcore(tx_lc[t]);
-		tx_started[t] = 0;
-	}
-	for (uint32_t r = 0; r < rx_threads; r++) {
-		if (!rx_started[r])
-			continue;
-		rte_eal_wait_lcore(rx_lc[r]);
-		rx_started[r] = 0;
-	}
-
-	/* Give slaves time to enqueue their final FREE messages; the master's
-	 * run() is already stopped, so rte_ub_mempool_fini() drains them. */
-	if (is_master && drain_wait != 0)
-		rte_delay_us_sleep((uint64_t)drain_wait * 1000000U);
-
-	for (uint32_t q = 0; q < queues; q++) {
-		rte_ub_mempool_ring_destroy(rings[q]);
-		rings[q] = NULL;
-	}
-	g_mp = NULL;
-	rte_ub_mempool_fini(mp);
-	mp = NULL;
 	rc = 0;
 
 out:
@@ -973,11 +944,30 @@ out:
 	if (rings != NULL) {
 		for (uint32_t q = 0; q < queues; q++)
 			if (rings[q] != NULL) {
+				/* TX and RX may stop in different bursts. The ring
+				 * still owns every packet the workers left queued. */
+				struct rte_mbuf *pending[BS];
+				uint16_t n;
+
+				while ((n = rte_ub_mempool_ring_recv_burst(
+						rings[q], pending, BS)) != 0)
+					rte_pktmbuf_free_bulk(pending, n);
 				rte_ub_mempool_ring_destroy(rings[q]);
 				rings[q] = NULL;
 			}
 	}
 	if (mp != NULL) {
+		/* Service the last ALLOC and FREE requests while peers exit.
+		 * One final pass is needed even with --drain-wait=0. */
+		if (rc == 0 && rte_ub_mempool_is_master(mp)) {
+			uint64_t until = rte_get_timer_cycles() +
+				(uint64_t)drain_wait * rte_get_timer_hz();
+			do {
+				if (rte_ub_mempool_run(mp) <= 0 && drain_wait)
+					rte_delay_us_sleep(1000);
+			} while (rte_get_timer_cycles() < until);
+		}
+		rte_ub_mempool_stop(mp);
 		g_mp = NULL;
 		rte_ub_mempool_fini(mp);
 		mp = NULL;

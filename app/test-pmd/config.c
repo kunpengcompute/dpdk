@@ -3,12 +3,9 @@
  * Copyright 2013-2014 6WIND S.A.
  */
 
-#include <ctype.h>
 #include <stdarg.h>
 #include <errno.h>
-#include <stdbool.h>
 #include <stdio.h>
-#include <stdlib.h>
 #include <string.h>
 #include <stdint.h>
 #include <inttypes.h>
@@ -27,20 +24,20 @@
 #include <rte_memcpy.h>
 #include <rte_memzone.h>
 #include <rte_launch.h>
-#include <rte_bus.h>
 #include <rte_eal.h>
 #include <rte_per_lcore.h>
 #include <rte_lcore.h>
+#include <rte_atomic.h>
 #include <rte_branch_prediction.h>
 #include <rte_mempool.h>
 #include <rte_mbuf.h>
 #include <rte_interrupts.h>
+#include <rte_pci.h>
 #include <rte_ether.h>
 #include <rte_ethdev.h>
 #include <rte_string_fns.h>
 #include <rte_cycles.h>
 #include <rte_flow.h>
-#include <rte_mtr.h>
 #include <rte_errno.h>
 #ifdef RTE_NET_IXGBE
 #include <rte_pmd_ixgbe.h>
@@ -51,13 +48,10 @@
 #ifdef RTE_NET_BNXT
 #include <rte_pmd_bnxt.h>
 #endif
-#ifdef RTE_LIB_GRO
 #include <rte_gro.h>
-#endif
 #include <rte_hexdump.h>
 
 #include "testpmd.h"
-#include "cmdline_mtr.h"
 
 #define ETHDEV_FWVERS_LEN 32
 
@@ -69,7 +63,7 @@
 
 #define NS_PER_SEC 1E9
 
-#define FLOW_QUEUE_FLUSH_MAX_ITERS (10)
+static char *flowtype_to_str(uint16_t flow_type);
 
 static const struct {
 	enum tx_pkt_split split;
@@ -90,68 +84,60 @@ static const struct {
 };
 
 const struct rss_type_info rss_type_table[] = {
-	/* Group types */
-	{ "all", RTE_ETH_RSS_ETH | RTE_ETH_RSS_VLAN | RTE_ETH_RSS_IP | RTE_ETH_RSS_TCP |
-		RTE_ETH_RSS_UDP | RTE_ETH_RSS_SCTP | RTE_ETH_RSS_L2_PAYLOAD |
-		RTE_ETH_RSS_L2TPV3 | RTE_ETH_RSS_ESP | RTE_ETH_RSS_AH | RTE_ETH_RSS_PFCP |
-		RTE_ETH_RSS_GTPU | RTE_ETH_RSS_ECPRI | RTE_ETH_RSS_MPLS | RTE_ETH_RSS_L2TPV2},
+	{ "all", ETH_RSS_ETH | ETH_RSS_VLAN | ETH_RSS_IP | ETH_RSS_TCP |
+		ETH_RSS_UDP | ETH_RSS_SCTP | ETH_RSS_L2_PAYLOAD |
+		ETH_RSS_L2TPV3 | ETH_RSS_ESP | ETH_RSS_AH | ETH_RSS_PFCP |
+		ETH_RSS_GTPU | ETH_RSS_ECPRI},
 	{ "none", 0 },
-	{ "ip", RTE_ETH_RSS_IP },
-	{ "udp", RTE_ETH_RSS_UDP },
-	{ "tcp", RTE_ETH_RSS_TCP },
-	{ "sctp", RTE_ETH_RSS_SCTP },
-	{ "tunnel", RTE_ETH_RSS_TUNNEL },
-	{ "vlan", RTE_ETH_RSS_VLAN },
-
-	/* Individual type */
-	{ "ipv4", RTE_ETH_RSS_IPV4 },
-	{ "ipv4-frag", RTE_ETH_RSS_FRAG_IPV4 },
-	{ "ipv4-tcp", RTE_ETH_RSS_NONFRAG_IPV4_TCP },
-	{ "ipv4-udp", RTE_ETH_RSS_NONFRAG_IPV4_UDP },
-	{ "ipv4-sctp", RTE_ETH_RSS_NONFRAG_IPV4_SCTP },
-	{ "ipv4-other", RTE_ETH_RSS_NONFRAG_IPV4_OTHER },
-	{ "ipv6", RTE_ETH_RSS_IPV6 },
-	{ "ipv6-frag", RTE_ETH_RSS_FRAG_IPV6 },
-	{ "ipv6-tcp", RTE_ETH_RSS_NONFRAG_IPV6_TCP },
-	{ "ipv6-udp", RTE_ETH_RSS_NONFRAG_IPV6_UDP },
-	{ "ipv6-sctp", RTE_ETH_RSS_NONFRAG_IPV6_SCTP },
-	{ "ipv6-other", RTE_ETH_RSS_NONFRAG_IPV6_OTHER },
-	{ "l2-payload", RTE_ETH_RSS_L2_PAYLOAD },
-	{ "ipv6-ex", RTE_ETH_RSS_IPV6_EX },
-	{ "ipv6-tcp-ex", RTE_ETH_RSS_IPV6_TCP_EX },
-	{ "ipv6-udp-ex", RTE_ETH_RSS_IPV6_UDP_EX },
-	{ "port", RTE_ETH_RSS_PORT },
-	{ "vxlan", RTE_ETH_RSS_VXLAN },
-	{ "geneve", RTE_ETH_RSS_GENEVE },
-	{ "nvgre", RTE_ETH_RSS_NVGRE },
-	{ "gtpu", RTE_ETH_RSS_GTPU },
-	{ "eth", RTE_ETH_RSS_ETH },
-	{ "s-vlan", RTE_ETH_RSS_S_VLAN },
-	{ "c-vlan", RTE_ETH_RSS_C_VLAN },
-	{ "esp", RTE_ETH_RSS_ESP },
-	{ "ah", RTE_ETH_RSS_AH },
-	{ "l2tpv3", RTE_ETH_RSS_L2TPV3 },
-	{ "pfcp", RTE_ETH_RSS_PFCP },
-	{ "pppoe", RTE_ETH_RSS_PPPOE },
-	{ "ecpri", RTE_ETH_RSS_ECPRI },
-	{ "mpls", RTE_ETH_RSS_MPLS },
-	{ "ipv4-chksum", RTE_ETH_RSS_IPV4_CHKSUM },
-	{ "l4-chksum", RTE_ETH_RSS_L4_CHKSUM },
-	{ "l2tpv2", RTE_ETH_RSS_L2TPV2 },
-	{ "l3-pre96", RTE_ETH_RSS_L3_PRE96 },
-	{ "l3-pre64", RTE_ETH_RSS_L3_PRE64 },
-	{ "l3-pre56", RTE_ETH_RSS_L3_PRE56 },
-	{ "l3-pre48", RTE_ETH_RSS_L3_PRE48 },
-	{ "l3-pre40", RTE_ETH_RSS_L3_PRE40 },
+	{ "eth", ETH_RSS_ETH },
+	{ "l2-src-only", ETH_RSS_L2_SRC_ONLY },
+	{ "l2-dst-only", ETH_RSS_L2_DST_ONLY },
+	{ "vlan", ETH_RSS_VLAN },
+	{ "s-vlan", ETH_RSS_S_VLAN },
+	{ "c-vlan", ETH_RSS_C_VLAN },
+	{ "ipv4", ETH_RSS_IPV4 },
+	{ "ipv4-frag", ETH_RSS_FRAG_IPV4 },
+	{ "ipv4-tcp", ETH_RSS_NONFRAG_IPV4_TCP },
+	{ "ipv4-udp", ETH_RSS_NONFRAG_IPV4_UDP },
+	{ "ipv4-sctp", ETH_RSS_NONFRAG_IPV4_SCTP },
+	{ "ipv4-other", ETH_RSS_NONFRAG_IPV4_OTHER },
+	{ "ipv6", ETH_RSS_IPV6 },
+	{ "ipv6-frag", ETH_RSS_FRAG_IPV6 },
+	{ "ipv6-tcp", ETH_RSS_NONFRAG_IPV6_TCP },
+	{ "ipv6-udp", ETH_RSS_NONFRAG_IPV6_UDP },
+	{ "ipv6-sctp", ETH_RSS_NONFRAG_IPV6_SCTP },
+	{ "ipv6-other", ETH_RSS_NONFRAG_IPV6_OTHER },
+	{ "l2-payload", ETH_RSS_L2_PAYLOAD },
+	{ "ipv6-ex", ETH_RSS_IPV6_EX },
+	{ "ipv6-tcp-ex", ETH_RSS_IPV6_TCP_EX },
+	{ "ipv6-udp-ex", ETH_RSS_IPV6_UDP_EX },
+	{ "port", ETH_RSS_PORT },
+	{ "vxlan", ETH_RSS_VXLAN },
+	{ "geneve", ETH_RSS_GENEVE },
+	{ "nvgre", ETH_RSS_NVGRE },
+	{ "ip", ETH_RSS_IP },
+	{ "udp", ETH_RSS_UDP },
+	{ "tcp", ETH_RSS_TCP },
+	{ "sctp", ETH_RSS_SCTP },
+	{ "tunnel", ETH_RSS_TUNNEL },
 	{ "l3-pre32", RTE_ETH_RSS_L3_PRE32 },
-	{ "l2-dst-only", RTE_ETH_RSS_L2_DST_ONLY },
-	{ "l2-src-only", RTE_ETH_RSS_L2_SRC_ONLY },
-	{ "l4-dst-only", RTE_ETH_RSS_L4_DST_ONLY },
-	{ "l4-src-only", RTE_ETH_RSS_L4_SRC_ONLY },
-	{ "l3-dst-only", RTE_ETH_RSS_L3_DST_ONLY },
-	{ "l3-src-only", RTE_ETH_RSS_L3_SRC_ONLY },
-	{ "ipv6-flow-label", RTE_ETH_RSS_IPV6_FLOW_LABEL },
-	{ NULL, 0},
+	{ "l3-pre40", RTE_ETH_RSS_L3_PRE40 },
+	{ "l3-pre48", RTE_ETH_RSS_L3_PRE48 },
+	{ "l3-pre56", RTE_ETH_RSS_L3_PRE56 },
+	{ "l3-pre64", RTE_ETH_RSS_L3_PRE64 },
+	{ "l3-pre96", RTE_ETH_RSS_L3_PRE96 },
+	{ "l3-src-only", ETH_RSS_L3_SRC_ONLY },
+	{ "l3-dst-only", ETH_RSS_L3_DST_ONLY },
+	{ "l4-src-only", ETH_RSS_L4_SRC_ONLY },
+	{ "l4-dst-only", ETH_RSS_L4_DST_ONLY },
+	{ "esp", ETH_RSS_ESP },
+	{ "ah", ETH_RSS_AH },
+	{ "l2tpv3", ETH_RSS_L2TPV3 },
+	{ "pfcp", ETH_RSS_PFCP },
+	{ "pppoe", ETH_RSS_PPPOE },
+	{ "gtpu", ETH_RSS_GTPU },
+	{ "ecpri", ETH_RSS_ECPRI },
+	{ NULL, 0 },
 };
 
 static const struct {
@@ -174,39 +160,6 @@ static const struct {
 		.mode = RTE_ETH_FEC_RS,
 		.name = "rs",
 	},
-	{
-		.mode = RTE_ETH_FEC_LLRS,
-		.name = "llrs",
-	},
-};
-
-static const struct {
-	char str[32];
-	uint16_t ftype;
-} flowtype_str_table[] = {
-	{"raw", RTE_ETH_FLOW_RAW},
-	{"ipv4", RTE_ETH_FLOW_IPV4},
-	{"ipv4-frag", RTE_ETH_FLOW_FRAG_IPV4},
-	{"ipv4-tcp", RTE_ETH_FLOW_NONFRAG_IPV4_TCP},
-	{"ipv4-udp", RTE_ETH_FLOW_NONFRAG_IPV4_UDP},
-	{"ipv4-sctp", RTE_ETH_FLOW_NONFRAG_IPV4_SCTP},
-	{"ipv4-other", RTE_ETH_FLOW_NONFRAG_IPV4_OTHER},
-	{"ipv6", RTE_ETH_FLOW_IPV6},
-	{"ipv6-frag", RTE_ETH_FLOW_FRAG_IPV6},
-	{"ipv6-tcp", RTE_ETH_FLOW_NONFRAG_IPV6_TCP},
-	{"ipv6-udp", RTE_ETH_FLOW_NONFRAG_IPV6_UDP},
-	{"ipv6-sctp", RTE_ETH_FLOW_NONFRAG_IPV6_SCTP},
-	{"ipv6-other", RTE_ETH_FLOW_NONFRAG_IPV6_OTHER},
-	{"l2_payload", RTE_ETH_FLOW_L2_PAYLOAD},
-	{"ipv6-ex", RTE_ETH_FLOW_IPV6_EX},
-	{"ipv6-tcp-ex", RTE_ETH_FLOW_IPV6_TCP_EX},
-	{"ipv6-udp-ex", RTE_ETH_FLOW_IPV6_UDP_EX},
-	{"port", RTE_ETH_FLOW_PORT},
-	{"vxlan", RTE_ETH_FLOW_VXLAN},
-	{"geneve", RTE_ETH_FLOW_GENEVE},
-	{"nvgre", RTE_ETH_FLOW_NVGRE},
-	{"vxlan-gpe", RTE_ETH_FLOW_VXLAN_GPE},
-	{"gtpu", RTE_ETH_FLOW_GTPU},
 };
 
 static void
@@ -215,65 +168,6 @@ print_ethaddr(const char *name, struct rte_ether_addr *eth_addr)
 	char buf[RTE_ETHER_ADDR_FMT_SIZE];
 	rte_ether_format_addr(buf, RTE_ETHER_ADDR_FMT_SIZE, eth_addr);
 	printf("%s%s", name, buf);
-}
-
-static void
-nic_xstats_display_periodic(portid_t port_id)
-{
-	struct xstat_display_info *xstats_info;
-	uint64_t *prev_values, *curr_values;
-	uint64_t diff_value, value_rate;
-	struct timespec cur_time;
-	uint64_t *ids_supp;
-	size_t ids_supp_sz;
-	uint64_t diff_ns;
-	unsigned int i;
-	int rc;
-
-	xstats_info = &ports[port_id].xstats_info;
-
-	ids_supp_sz = xstats_info->ids_supp_sz;
-	if (ids_supp_sz == 0)
-		return;
-
-	printf("\n");
-
-	ids_supp = xstats_info->ids_supp;
-	prev_values = xstats_info->prev_values;
-	curr_values = xstats_info->curr_values;
-
-	rc = rte_eth_xstats_get_by_id(port_id, ids_supp, curr_values,
-				      ids_supp_sz);
-	if (rc != (int)ids_supp_sz) {
-		fprintf(stderr,
-			"Failed to get values of %zu xstats for port %u - return code %d\n",
-			ids_supp_sz, port_id, rc);
-		return;
-	}
-
-	diff_ns = 0;
-	if (clock_gettime(CLOCK_TYPE_ID, &cur_time) == 0) {
-		uint64_t ns;
-
-		ns = cur_time.tv_sec * NS_PER_SEC;
-		ns += cur_time.tv_nsec;
-
-		if (xstats_info->prev_ns != 0)
-			diff_ns = ns - xstats_info->prev_ns;
-		xstats_info->prev_ns = ns;
-	}
-
-	printf("%-31s%-17s%s\n", " ", "Value", "Rate (since last show)");
-	for (i = 0; i < ids_supp_sz; i++) {
-		diff_value = (curr_values[i] > prev_values[i]) ?
-			     (curr_values[i] - prev_values[i]) : 0;
-		prev_values[i] = curr_values[i];
-		value_rate = diff_ns > 0 ?
-				(double)diff_value / diff_ns * NS_PER_SEC : 0;
-
-		printf("  %-25s%12"PRIu64" %15"PRIu64"\n",
-		       xstats_display[i].name, curr_values[i], value_rate);
-	}
 }
 
 void
@@ -289,29 +183,59 @@ nic_stats_display(portid_t port_id)
 								diff_ns;
 	uint64_t mpps_rx, mpps_tx, mbps_rx, mbps_tx;
 	struct rte_eth_stats stats;
+	struct rte_port *port = &ports[port_id];
+	uint8_t i;
+
 	static const char *nic_stats_border = "########################";
-	int ret;
 
 	if (port_id_is_invalid(port_id, ENABLED_WARN)) {
 		print_valid_ports();
 		return;
 	}
-	ret = rte_eth_stats_get(port_id, &stats);
-	if (ret != 0) {
-		fprintf(stderr,
-			"%s: Error: failed to get stats (port %u): %d",
-			__func__, port_id, ret);
-		return;
-	}
+	rte_eth_stats_get(port_id, &stats);
 	printf("\n  %s NIC statistics for port %-2d %s\n",
 	       nic_stats_border, port_id, nic_stats_border);
 
-	printf("  RX-packets: %-10"PRIu64" RX-missed: %-10"PRIu64" RX-bytes:  "
-	       "%-"PRIu64"\n", stats.ipackets, stats.imissed, stats.ibytes);
-	printf("  RX-errors: %-"PRIu64"\n", stats.ierrors);
-	printf("  RX-nombuf:  %-10"PRIu64"\n", stats.rx_nombuf);
-	printf("  TX-packets: %-10"PRIu64" TX-errors: %-10"PRIu64" TX-bytes:  "
-	       "%-"PRIu64"\n", stats.opackets, stats.oerrors, stats.obytes);
+	if ((!port->rx_queue_stats_mapping_enabled) && (!port->tx_queue_stats_mapping_enabled)) {
+		printf("  RX-packets: %-10"PRIu64" RX-missed: %-10"PRIu64" RX-bytes:  "
+		       "%-"PRIu64"\n",
+		       stats.ipackets, stats.imissed, stats.ibytes);
+		printf("  RX-errors: %-"PRIu64"\n", stats.ierrors);
+		printf("  RX-nombuf:  %-10"PRIu64"\n",
+		       stats.rx_nombuf);
+		printf("  TX-packets: %-10"PRIu64" TX-errors: %-10"PRIu64" TX-bytes:  "
+		       "%-"PRIu64"\n",
+		       stats.opackets, stats.oerrors, stats.obytes);
+	}
+	else {
+		printf("  RX-packets:              %10"PRIu64"    RX-errors: %10"PRIu64
+		       "    RX-bytes: %10"PRIu64"\n",
+		       stats.ipackets, stats.ierrors, stats.ibytes);
+		printf("  RX-errors:  %10"PRIu64"\n", stats.ierrors);
+		printf("  RX-nombuf:               %10"PRIu64"\n",
+		       stats.rx_nombuf);
+		printf("  TX-packets:              %10"PRIu64"    TX-errors: %10"PRIu64
+		       "    TX-bytes: %10"PRIu64"\n",
+		       stats.opackets, stats.oerrors, stats.obytes);
+	}
+
+	if (port->rx_queue_stats_mapping_enabled) {
+		printf("\n");
+		for (i = 0; i < RTE_ETHDEV_QUEUE_STAT_CNTRS; i++) {
+			printf("  Stats reg %2d RX-packets: %10"PRIu64
+			       "    RX-errors: %10"PRIu64
+			       "    RX-bytes: %10"PRIu64"\n",
+			       i, stats.q_ipackets[i], stats.q_errors[i], stats.q_ibytes[i]);
+		}
+	}
+	if (port->tx_queue_stats_mapping_enabled) {
+		printf("\n");
+		for (i = 0; i < RTE_ETHDEV_QUEUE_STAT_CNTRS; i++) {
+			printf("  Stats reg %2d TX-packets: %10"PRIu64
+			       "                             TX-bytes: %10"PRIu64"\n",
+			       i, stats.q_opackets[i], stats.q_obytes[i]);
+		}
+	}
 
 	diff_ns = 0;
 	if (clock_gettime(CLOCK_TYPE_ID, &cur_time) == 0) {
@@ -352,9 +276,6 @@ nic_stats_display(portid_t port_id)
 	       PRIu64"          Tx-bps: %12"PRIu64"\n", mpps_rx, mbps_rx * 8,
 	       mpps_tx, mbps_tx * 8);
 
-	if (xstats_display_num > 0)
-		nic_xstats_display_periodic(port_id);
-
 	printf("  %s############################%s\n",
 	       nic_stats_border, nic_stats_border);
 }
@@ -371,9 +292,8 @@ nic_stats_clear(portid_t port_id)
 
 	ret = rte_eth_stats_reset(port_id);
 	if (ret != 0) {
-		fprintf(stderr,
-			"%s: Error: failed to reset stats (port %u): %s",
-			__func__, port_id, strerror(-ret));
+		printf("%s: Error: failed to reset stats (port %u): %s",
+		       __func__, port_id, strerror(-ret));
 		return;
 	}
 
@@ -381,9 +301,8 @@ nic_stats_clear(portid_t port_id)
 	if (ret != 0) {
 		if (ret < 0)
 			ret = -ret;
-		fprintf(stderr,
-			"%s: Error: failed to get stats (port %u): %s",
-			__func__, port_id, strerror(ret));
+		printf("%s: Error: failed to get stats (port %u): %s",
+		       __func__, port_id, strerror(ret));
 		return;
 	}
 	printf("\n  NIC statistics for port %d cleared\n", port_id);
@@ -402,26 +321,26 @@ nic_xstats_display(portid_t port_id)
 	}
 	printf("###### NIC extended statistics for port %-2d\n", port_id);
 	if (!rte_eth_dev_is_valid_port(port_id)) {
-		fprintf(stderr, "Error: Invalid port number %i\n", port_id);
+		printf("Error: Invalid port number %i\n", port_id);
 		return;
 	}
 
 	/* Get count */
 	cnt_xstats = rte_eth_xstats_get_names(port_id, NULL, 0);
 	if (cnt_xstats  < 0) {
-		fprintf(stderr, "Error: Cannot get count of xstats\n");
+		printf("Error: Cannot get count of xstats\n");
 		return;
 	}
 
 	/* Get id-name lookup table */
 	xstats_names = malloc(sizeof(struct rte_eth_xstat_name) * cnt_xstats);
 	if (xstats_names == NULL) {
-		fprintf(stderr, "Cannot allocate memory for xstats lookup\n");
+		printf("Cannot allocate memory for xstats lookup\n");
 		return;
 	}
 	if (cnt_xstats != rte_eth_xstats_get_names(
 			port_id, xstats_names, cnt_xstats)) {
-		fprintf(stderr, "Error: Cannot get xstats lookup\n");
+		printf("Error: Cannot get xstats lookup\n");
 		free(xstats_names);
 		return;
 	}
@@ -429,12 +348,12 @@ nic_xstats_display(portid_t port_id)
 	/* Get stats themselves */
 	xstats = malloc(sizeof(struct rte_eth_xstat) * cnt_xstats);
 	if (xstats == NULL) {
-		fprintf(stderr, "Cannot allocate memory for xstats\n");
+		printf("Cannot allocate memory for xstats\n");
 		free(xstats_names);
 		return;
 	}
 	if (cnt_xstats != rte_eth_xstats_get(port_id, xstats, cnt_xstats)) {
-		fprintf(stderr, "Error: Unable to get xstats\n");
+		printf("Error: Unable to get xstats\n");
 		free(xstats_names);
 		free(xstats);
 		return;
@@ -464,9 +383,8 @@ nic_xstats_clear(portid_t port_id)
 
 	ret = rte_eth_xstats_reset(port_id);
 	if (ret != 0) {
-		fprintf(stderr,
-			"%s: Error: failed to reset xstats (port %u): %s\n",
-			__func__, port_id, strerror(-ret));
+		printf("%s: Error: failed to reset xstats (port %u): %s",
+		       __func__, port_id, strerror(-ret));
 		return;
 	}
 
@@ -474,23 +392,58 @@ nic_xstats_clear(portid_t port_id)
 	if (ret != 0) {
 		if (ret < 0)
 			ret = -ret;
-		fprintf(stderr, "%s: Error: failed to get stats (port %u): %s",
-			__func__, port_id, strerror(ret));
+		printf("%s: Error: failed to get stats (port %u): %s",
+		       __func__, port_id, strerror(ret));
 		return;
 	}
 }
 
-static const char *
-get_queue_state_name(uint8_t queue_state)
+void
+nic_stats_mapping_display(portid_t port_id)
 {
-	if (queue_state == RTE_ETH_QUEUE_STATE_STOPPED)
-		return "stopped";
-	else if (queue_state == RTE_ETH_QUEUE_STATE_STARTED)
-		return "started";
-	else if (queue_state == RTE_ETH_QUEUE_STATE_HAIRPIN)
-		return "hairpin";
-	else
-		return "unknown";
+	struct rte_port *port = &ports[port_id];
+	uint16_t i;
+
+	static const char *nic_stats_mapping_border = "########################";
+
+	if (port_id_is_invalid(port_id, ENABLED_WARN)) {
+		print_valid_ports();
+		return;
+	}
+
+	if ((!port->rx_queue_stats_mapping_enabled) && (!port->tx_queue_stats_mapping_enabled)) {
+		printf("Port id %d - either does not support queue statistic mapping or"
+		       " no queue statistic mapping set\n", port_id);
+		return;
+	}
+
+	printf("\n  %s NIC statistics mapping for port %-2d %s\n",
+	       nic_stats_mapping_border, port_id, nic_stats_mapping_border);
+
+	if (port->rx_queue_stats_mapping_enabled) {
+		for (i = 0; i < nb_rx_queue_stats_mappings; i++) {
+			if (rx_queue_stats_mappings[i].port_id == port_id) {
+				printf("  RX-queue %2d mapped to Stats Reg %2d\n",
+				       rx_queue_stats_mappings[i].queue_id,
+				       rx_queue_stats_mappings[i].stats_counter_id);
+			}
+		}
+		printf("\n");
+	}
+
+
+	if (port->tx_queue_stats_mapping_enabled) {
+		for (i = 0; i < nb_tx_queue_stats_mappings; i++) {
+			if (tx_queue_stats_mappings[i].port_id == port_id) {
+				printf("  TX-queue %2d mapped to Stats Reg %2d\n",
+				       tx_queue_stats_mappings[i].queue_id,
+				       tx_queue_stats_mappings[i].stats_counter_id);
+			}
+		}
+	}
+
+	printf("  %s####################################%s\n",
+	       nic_stats_mapping_border, nic_stats_mapping_border);
 }
 
 void
@@ -503,8 +456,8 @@ rx_queue_infos_display(portid_t port_id, uint16_t queue_id)
 
 	rc = rte_eth_rx_queue_info_get(port_id, queue_id, &qinfo);
 	if (rc != 0) {
-		fprintf(stderr,
-			"Failed to retrieve information for port: %u, RX queue: %hu\nerror desc: %s(%d)\n",
+		printf("Failed to retrieve information for port: %u, "
+			"RX queue: %hu\nerror desc: %s(%d)\n",
 			port_id, queue_id, strerror(-rc), rc);
 		return;
 	}
@@ -523,7 +476,6 @@ rx_queue_infos_display(portid_t port_id, uint16_t queue_id)
 		(qinfo.conf.rx_deferred_start != 0) ? "on" : "off");
 	printf("\nRX scattered packets: %s",
 		(qinfo.scattered_rx != 0) ? "on" : "off");
-	printf("\nRx queue state: %s", get_queue_state_name(qinfo.queue_state));
 	if (qinfo.rx_buf_size != 0)
 		printf("\nRX buffer size: %hu", qinfo.rx_buf_size);
 	printf("\nNumber of RXDs: %hu", qinfo.nb_desc);
@@ -547,8 +499,8 @@ tx_queue_infos_display(portid_t port_id, uint16_t queue_id)
 
 	rc = rte_eth_tx_queue_info_get(port_id, queue_id, &qinfo);
 	if (rc != 0) {
-		fprintf(stderr,
-			"Failed to retrieve information for port: %u, TX queue: %hu\nerror desc: %s(%d)\n",
+		printf("Failed to retrieve information for port: %u, "
+			"TX queue: %hu\nerror desc: %s(%d)\n",
 			port_id, queue_id, strerror(-rc), rc);
 		return;
 	}
@@ -564,7 +516,6 @@ tx_queue_infos_display(portid_t port_id, uint16_t queue_id)
 	printf("\nTX deferred start: %s",
 		(qinfo.conf.tx_deferred_start != 0) ? "on" : "off");
 	printf("\nNumber of TXDs: %hu", qinfo.nb_desc);
-	printf("\nTx queue state: %s", get_queue_state_name(qinfo.queue_state));
 
 	if (rte_eth_tx_burst_mode_get(port_id, queue_id, &mode) == 0)
 		printf("\nBurst mode: %s%s",
@@ -586,42 +537,40 @@ static void
 device_infos_display_speeds(uint32_t speed_capa)
 {
 	printf("\n\tDevice speed capability:");
-	if (speed_capa == RTE_ETH_LINK_SPEED_AUTONEG)
+	if (speed_capa == ETH_LINK_SPEED_AUTONEG)
 		printf(" Autonegotiate (all speeds)");
-	if (speed_capa & RTE_ETH_LINK_SPEED_FIXED)
+	if (speed_capa & ETH_LINK_SPEED_FIXED)
 		printf(" Disable autonegotiate (fixed speed)  ");
-	if (speed_capa & RTE_ETH_LINK_SPEED_10M_HD)
+	if (speed_capa & ETH_LINK_SPEED_10M_HD)
 		printf(" 10 Mbps half-duplex  ");
-	if (speed_capa & RTE_ETH_LINK_SPEED_10M)
+	if (speed_capa & ETH_LINK_SPEED_10M)
 		printf(" 10 Mbps full-duplex  ");
-	if (speed_capa & RTE_ETH_LINK_SPEED_100M_HD)
+	if (speed_capa & ETH_LINK_SPEED_100M_HD)
 		printf(" 100 Mbps half-duplex  ");
-	if (speed_capa & RTE_ETH_LINK_SPEED_100M)
+	if (speed_capa & ETH_LINK_SPEED_100M)
 		printf(" 100 Mbps full-duplex  ");
-	if (speed_capa & RTE_ETH_LINK_SPEED_1G)
+	if (speed_capa & ETH_LINK_SPEED_1G)
 		printf(" 1 Gbps  ");
-	if (speed_capa & RTE_ETH_LINK_SPEED_2_5G)
+	if (speed_capa & ETH_LINK_SPEED_2_5G)
 		printf(" 2.5 Gbps  ");
-	if (speed_capa & RTE_ETH_LINK_SPEED_5G)
+	if (speed_capa & ETH_LINK_SPEED_5G)
 		printf(" 5 Gbps  ");
-	if (speed_capa & RTE_ETH_LINK_SPEED_10G)
+	if (speed_capa & ETH_LINK_SPEED_10G)
 		printf(" 10 Gbps  ");
-	if (speed_capa & RTE_ETH_LINK_SPEED_20G)
+	if (speed_capa & ETH_LINK_SPEED_20G)
 		printf(" 20 Gbps  ");
-	if (speed_capa & RTE_ETH_LINK_SPEED_25G)
+	if (speed_capa & ETH_LINK_SPEED_25G)
 		printf(" 25 Gbps  ");
-	if (speed_capa & RTE_ETH_LINK_SPEED_40G)
+	if (speed_capa & ETH_LINK_SPEED_40G)
 		printf(" 40 Gbps  ");
-	if (speed_capa & RTE_ETH_LINK_SPEED_50G)
+	if (speed_capa & ETH_LINK_SPEED_50G)
 		printf(" 50 Gbps  ");
-	if (speed_capa & RTE_ETH_LINK_SPEED_56G)
+	if (speed_capa & ETH_LINK_SPEED_56G)
 		printf(" 56 Gbps  ");
-	if (speed_capa & RTE_ETH_LINK_SPEED_100G)
+	if (speed_capa & ETH_LINK_SPEED_100G)
 		printf(" 100 Gbps  ");
-	if (speed_capa & RTE_ETH_LINK_SPEED_200G)
+	if (speed_capa & ETH_LINK_SPEED_200G)
 		printf(" 200 Gbps  ");
-	if (speed_capa & RTE_ETH_LINK_SPEED_400G)
-		printf(" 400 Gbps  ");
 }
 
 void
@@ -643,7 +592,9 @@ device_infos_display(const char *identifier)
 		goto skip_parse;
 
 	if (rte_devargs_parsef(&da, "%s", identifier)) {
-		fprintf(stderr, "cannot parse identifier\n");
+		printf("cannot parse identifier\n");
+		if (da.args)
+			free(da.args);
 		return;
 	}
 
@@ -654,24 +605,26 @@ skip_parse:
 		if (identifier && da.bus != next)
 			continue;
 
-		snprintf(devstr, sizeof(devstr), "bus=%s", rte_bus_name(next));
+		/* Skip buses that don't have iterate method */
+		if (!next->dev_iterate)
+			continue;
+
+		snprintf(devstr, sizeof(devstr), "bus=%s", next->name);
 		RTE_DEV_FOREACH(dev, devstr, &dev_iter) {
 
-			if (rte_dev_driver(dev) == NULL)
+			if (!dev->driver)
 				continue;
 			/* Check for matching device if identifier is present */
 			if (identifier &&
-			    strncmp(da.name, rte_dev_name(dev), strlen(rte_dev_name(dev))))
+			    strncmp(da.name, dev->name, strlen(dev->name)))
 				continue;
 			printf("\n%s Infos for device %s %s\n",
-			       info_border, rte_dev_name(dev), info_border);
-			printf("Bus name: %s", rte_bus_name(rte_dev_bus(dev)));
-			printf("\nBus information: %s",
-				rte_dev_bus_info(dev) ? rte_dev_bus_info(dev) : "");
-			printf("\nDriver name: %s", rte_driver_name(rte_dev_driver(dev)));
+			       info_border, dev->name, info_border);
+			printf("Bus name: %s", dev->bus->name);
+			printf("\nDriver name: %s", dev->driver->name);
 			printf("\nDevargs: %s",
-			       rte_dev_devargs(dev) ? rte_dev_devargs(dev)->args : "");
-			printf("\nConnect to socket: %d", rte_dev_numa_node(dev));
+			       dev->devargs ? dev->devargs->args : "");
+			printf("\nConnect to socket: %d", dev->numa_node);
 			printf("\n");
 
 			/* List ports with matching device name */
@@ -689,89 +642,6 @@ skip_parse:
 			}
 		}
 	};
-	rte_devargs_reset(&da);
-}
-
-static void
-print_dev_capabilities(uint64_t capabilities)
-{
-	uint64_t single_capa;
-	int begin;
-	int end;
-	int bit;
-
-	if (capabilities == 0)
-		return;
-
-	begin = rte_ctz64(capabilities);
-	end = sizeof(capabilities) * CHAR_BIT - rte_clz64(capabilities);
-
-	single_capa = 1ULL << begin;
-	for (bit = begin; bit < end; bit++) {
-		if (capabilities & single_capa)
-			printf(" %s",
-			       rte_eth_dev_capability_name(single_capa));
-		single_capa <<= 1;
-	}
-}
-
-uint64_t
-str_to_rsstypes(const char *str)
-{
-	uint16_t i;
-
-	for (i = 0; rss_type_table[i].str != NULL; i++) {
-		if (strcmp(rss_type_table[i].str, str) == 0)
-			return rss_type_table[i].rss_type;
-	}
-
-	return 0;
-}
-
-const char *
-rsstypes_to_str(uint64_t rss_type)
-{
-	uint16_t i;
-
-	for (i = 0; rss_type_table[i].str != NULL; i++) {
-		if (rss_type_table[i].rss_type == rss_type)
-			return rss_type_table[i].str;
-	}
-
-	return NULL;
-}
-
-static void
-rss_offload_types_display(uint64_t offload_types, uint16_t char_num_per_line)
-{
-	uint16_t user_defined_str_len;
-	uint16_t total_len = 0;
-	uint16_t str_len = 0;
-	uint64_t rss_offload;
-	uint16_t i;
-
-	for (i = 0; i < sizeof(offload_types) * CHAR_BIT; i++) {
-		rss_offload = RTE_BIT64(i);
-		if ((offload_types & rss_offload) != 0) {
-			const char *p = rsstypes_to_str(rss_offload);
-
-			user_defined_str_len =
-				strlen("user-defined-") + (i / 10 + 1);
-			str_len = p ? strlen(p) : user_defined_str_len;
-			str_len += 2; /* add two spaces */
-			if (total_len + str_len >= char_num_per_line) {
-				total_len = 0;
-				printf("\n");
-			}
-
-			if (p)
-				printf("  %s", p);
-			else
-				printf("  user-defined-%u", i);
-			total_len += str_len;
-		}
-	}
-	printf("\n");
 }
 
 void
@@ -788,7 +658,6 @@ port_infos_display(portid_t port_id)
 	char name[RTE_ETH_NAME_MAX_LEN];
 	int ret;
 	char fw_version[ETHDEV_FWVERS_LEN];
-	uint32_t lanes;
 
 	if (port_id_is_invalid(port_id, ENABLED_WARN)) {
 		print_valid_ports();
@@ -817,8 +686,8 @@ port_infos_display(portid_t port_id)
 	else
 		printf("\nFirmware-version: %s", "not available");
 
-	if (rte_dev_devargs(dev_info.device) && rte_dev_devargs(dev_info.device)->args)
-		printf("\nDevargs: %s", rte_dev_devargs(dev_info.device)->args);
+	if (dev_info.device->devargs && dev_info.device->devargs->args)
+		printf("\nDevargs: %s", dev_info.device->devargs->args);
 	printf("\nConnect to socket: %u", port->socket_id);
 
 	if (port_numa[port_id] != NUMA_NO_CONFIG) {
@@ -831,12 +700,8 @@ port_infos_display(portid_t port_id)
 
 	printf("\nLink status: %s\n", (link.link_status) ? ("up") : ("down"));
 	printf("Link speed: %s\n", rte_eth_link_speed_to_str(link.link_speed));
-	if (rte_eth_speed_lanes_get(port_id, &lanes) == 0)
-		printf("Active Lanes: %d\n", lanes);
-	printf("Link duplex: %s\n", (link.link_duplex == RTE_ETH_LINK_FULL_DUPLEX) ?
+	printf("Link duplex: %s\n", (link.link_duplex == ETH_LINK_FULL_DUPLEX) ?
 	       ("full-duplex") : ("half-duplex"));
-	printf("Autoneg status: %s\n", (link.link_autoneg == RTE_ETH_LINK_AUTONEG) ?
-	       ("On") : ("Off"));
 
 	if (!rte_eth_dev_get_mtu(port_id, &mtu))
 		printf("MTU: %u\n", mtu);
@@ -853,22 +718,22 @@ port_infos_display(portid_t port_id)
 	vlan_offload = rte_eth_dev_get_vlan_offload(port_id);
 	if (vlan_offload >= 0){
 		printf("VLAN offload: \n");
-		if (vlan_offload & RTE_ETH_VLAN_STRIP_OFFLOAD)
+		if (vlan_offload & ETH_VLAN_STRIP_OFFLOAD)
 			printf("  strip on, ");
 		else
 			printf("  strip off, ");
 
-		if (vlan_offload & RTE_ETH_VLAN_FILTER_OFFLOAD)
+		if (vlan_offload & ETH_VLAN_FILTER_OFFLOAD)
 			printf("filter on, ");
 		else
 			printf("filter off, ");
 
-		if (vlan_offload & RTE_ETH_VLAN_EXTEND_OFFLOAD)
+		if (vlan_offload & ETH_VLAN_EXTEND_OFFLOAD)
 			printf("extend on, ");
 		else
 			printf("extend off, ");
 
-		if (vlan_offload & RTE_ETH_QINQ_STRIP_OFFLOAD)
+		if (vlan_offload & ETH_QINQ_STRIP_OFFLOAD)
 			printf("qinq strip on\n");
 		else
 			printf("qinq strip off\n");
@@ -881,14 +746,23 @@ port_infos_display(portid_t port_id)
 	if (!dev_info.flow_type_rss_offloads)
 		printf("No RSS offload flow type is supported.\n");
 	else {
+		uint16_t i;
+		char *p;
+
 		printf("Supported RSS offload flow types:\n");
-		rss_offload_types_display(dev_info.flow_type_rss_offloads,
-				TESTPMD_RSS_TYPES_CHAR_NUM_PER_LINE);
+		for (i = RTE_ETH_FLOW_UNKNOWN + 1;
+		     i < sizeof(dev_info.flow_type_rss_offloads) * CHAR_BIT; i++) {
+			if (!(dev_info.flow_type_rss_offloads & (1ULL << i)))
+				continue;
+			p = flowtype_to_str(i);
+			if (p)
+				printf("  %s\n", p);
+			else
+				printf("  user defined %d\n", i);
+		}
 	}
 
 	printf("Minimum size of RX buffer: %u\n", dev_info.min_rx_bufsize);
-	if (dev_info.max_rx_bufsize != UINT32_MAX)
-		printf("Maximum size of RX buffer: %u\n", dev_info.max_rx_bufsize);
 	printf("Maximum configurable length of RX packet: %u\n",
 		dev_info.max_rx_pktlen);
 	printf("Maximum configurable size of LRO aggregated packet: %u\n",
@@ -919,9 +793,6 @@ port_infos_display(portid_t port_id)
 	printf("Max segment number per MTU/TSO: %hu\n",
 		dev_info.tx_desc_lim.nb_mtu_seg_max);
 
-	printf("Device capabilities: 0x%"PRIx64"(", dev_info.dev_capa);
-	print_dev_capabilities(dev_info.dev_capa);
-	printf(" )\n");
 	/* Show switch info only if valid switch domain and port id is set */
 	if (dev_info.switch_info.domain_id !=
 		RTE_ETH_DEV_SWITCH_DOMAIN_ID_INVALID) {
@@ -932,32 +803,7 @@ port_infos_display(portid_t port_id)
 			dev_info.switch_info.domain_id);
 		printf("Switch Port Id: %u\n",
 			dev_info.switch_info.port_id);
-		if ((dev_info.dev_capa & RTE_ETH_DEV_CAPA_RXQ_SHARE) != 0)
-			printf("Switch Rx domain: %u\n",
-			       dev_info.switch_info.rx_domain);
 	}
-	printf("Device error handling mode: ");
-	switch (dev_info.err_handle_mode) {
-	case RTE_ETH_ERROR_HANDLE_MODE_NONE:
-		printf("none\n");
-		break;
-	case RTE_ETH_ERROR_HANDLE_MODE_PASSIVE:
-		printf("passive\n");
-		break;
-	case RTE_ETH_ERROR_HANDLE_MODE_PROACTIVE:
-		printf("proactive\n");
-		break;
-	default:
-		printf("unknown\n");
-		break;
-	}
-	printf("Device private info:\n");
-	ret = rte_eth_dev_priv_dump(port_id, stdout);
-	if (ret == -ENOTSUP)
-		printf("  none\n");
-	else if (ret < 0)
-		fprintf(stderr, "  Failed to dump private info with error (%d): %s\n",
-			ret, strerror(-ret));
 }
 
 void
@@ -998,8 +844,10 @@ port_summary_display(portid_t port_id)
 	if (ret != 0)
 		return;
 
-	printf("%-4d " RTE_ETHER_ADDR_PRT_FMT " %-12s %-14s %-8s %s\n",
-		port_id, RTE_ETHER_ADDR_BYTES(&mac_addr), name,
+	printf("%-4d %02X:%02X:%02X:%02X:%02X:%02X %-12s %-14s %-8s %s\n",
+		port_id, mac_addr.addr_bytes[0], mac_addr.addr_bytes[1],
+		mac_addr.addr_bytes[2], mac_addr.addr_bytes[3],
+		mac_addr.addr_bytes[4], mac_addr.addr_bytes[5], name,
 		dev_info.driver_name, (link.link_status) ? ("up") : ("down"),
 		rte_eth_link_speed_to_str(link.link_speed));
 }
@@ -1018,93 +866,46 @@ port_eeprom_display(portid_t port_id)
 	if (len_eeprom < 0) {
 		switch (len_eeprom) {
 		case -ENODEV:
-			fprintf(stderr, "port index %d invalid\n", port_id);
+			printf("port index %d invalid\n", port_id);
 			break;
 		case -ENOTSUP:
-			fprintf(stderr, "operation not supported by device\n");
+			printf("operation not supported by device\n");
 			break;
 		case -EIO:
-			fprintf(stderr, "device is removed\n");
+			printf("device is removed\n");
 			break;
 		default:
-			fprintf(stderr, "Unable to get EEPROM: %d\n",
-				len_eeprom);
+			printf("Unable to get EEPROM: %d\n", len_eeprom);
 			break;
 		}
 		return;
 	}
 
+	char buf[len_eeprom];
 	einfo.offset = 0;
 	einfo.length = len_eeprom;
-	einfo.data = calloc(1, len_eeprom);
-	if (!einfo.data) {
-		fprintf(stderr,
-			"Allocation of port %u eeprom data failed\n",
-			port_id);
-		return;
-	}
+	einfo.data = buf;
 
 	ret = rte_eth_dev_get_eeprom(port_id, &einfo);
 	if (ret != 0) {
 		switch (ret) {
 		case -ENODEV:
-			fprintf(stderr, "port index %d invalid\n", port_id);
+			printf("port index %d invalid\n", port_id);
 			break;
 		case -ENOTSUP:
-			fprintf(stderr, "operation not supported by device\n");
+			printf("operation not supported by device\n");
 			break;
 		case -EIO:
-			fprintf(stderr, "device is removed\n");
+			printf("device is removed\n");
 			break;
 		default:
-			fprintf(stderr, "Unable to get EEPROM: %d\n", ret);
+			printf("Unable to get EEPROM: %d\n", ret);
 			break;
 		}
-		free(einfo.data);
 		return;
 	}
 	rte_hexdump(stdout, "hexdump", einfo.data, einfo.length);
 	printf("Finish -- Port: %d EEPROM length: %d bytes\n", port_id, len_eeprom);
-	free(einfo.data);
-}
-
-void
-port_eeprom_set(portid_t port_id,
-		uint32_t magic,
-		uint32_t offset,
-		uint32_t length,
-		uint8_t *value)
-{
-	struct rte_dev_eeprom_info einfo;
-	int len_eeprom;
-	int ret;
-
-	if (port_id_is_invalid(port_id, ENABLED_WARN)) {
-		print_valid_ports();
-		return;
-	}
-
-	len_eeprom = rte_eth_dev_get_eeprom_length(port_id);
-	if (len_eeprom < 0) {
-		fprintf(stderr, "Unable to get EEPROM length: %s\n",
-			rte_strerror(-len_eeprom));
-		return;
-	}
-
-	einfo.data = value;
-	einfo.magic = magic;
-	einfo.length = length;
-	einfo.offset = offset;
-
-	if (einfo.offset + einfo.length > (uint32_t)(len_eeprom)) {
-		fprintf(stderr, "offset and length exceed capabilities of EEPROM length: %d\n",
-			len_eeprom);
-		return;
-	}
-
-	ret = rte_eth_dev_set_eeprom(port_id, &einfo);
-	if (ret != 0)
-		fprintf(stderr, "Unable to set EEPROM: %s\n", rte_strerror(-ret));
 }
 
 void
@@ -1124,56 +925,336 @@ port_module_eeprom_display(portid_t port_id)
 	if (ret != 0) {
 		switch (ret) {
 		case -ENODEV:
-			fprintf(stderr, "port index %d invalid\n", port_id);
+			printf("port index %d invalid\n", port_id);
 			break;
 		case -ENOTSUP:
-			fprintf(stderr, "operation not supported by device\n");
+			printf("operation not supported by device\n");
 			break;
 		case -EIO:
-			fprintf(stderr, "device is removed\n");
+			printf("device is removed\n");
 			break;
 		default:
-			fprintf(stderr, "Unable to get module EEPROM: %d\n",
-				ret);
+			printf("Unable to get module EEPROM: %d\n", ret);
 			break;
 		}
 		return;
 	}
 
+	char buf[minfo.eeprom_len];
 	einfo.offset = 0;
 	einfo.length = minfo.eeprom_len;
-	einfo.data = calloc(1, minfo.eeprom_len);
-	if (!einfo.data) {
-		fprintf(stderr,
-			"Allocation of port %u eeprom data failed\n",
-			port_id);
-		return;
-	}
+	einfo.data = buf;
 
 	ret = rte_eth_dev_get_module_eeprom(port_id, &einfo);
 	if (ret != 0) {
 		switch (ret) {
 		case -ENODEV:
-			fprintf(stderr, "port index %d invalid\n", port_id);
+			printf("port index %d invalid\n", port_id);
 			break;
 		case -ENOTSUP:
-			fprintf(stderr, "operation not supported by device\n");
+			printf("operation not supported by device\n");
 			break;
 		case -EIO:
-			fprintf(stderr, "device is removed\n");
+			printf("device is removed\n");
 			break;
 		default:
-			fprintf(stderr, "Unable to get module EEPROM: %d\n",
-				ret);
+			printf("Unable to get module EEPROM: %d\n", ret);
 			break;
 		}
-		free(einfo.data);
 		return;
 	}
 
 	rte_hexdump(stdout, "hexdump", einfo.data, einfo.length);
 	printf("Finish -- Port: %d MODULE EEPROM length: %d bytes\n", port_id, einfo.length);
-	free(einfo.data);
+}
+
+void
+port_offload_cap_display(portid_t port_id)
+{
+	struct rte_eth_dev_info dev_info;
+	static const char *info_border = "************";
+	int ret;
+
+	if (port_id_is_invalid(port_id, ENABLED_WARN))
+		return;
+
+	ret = eth_dev_info_get_print_err(port_id, &dev_info);
+	if (ret != 0)
+		return;
+
+	printf("\n%s Port %d supported offload features: %s\n",
+		info_border, port_id, info_border);
+
+	if (dev_info.rx_offload_capa & DEV_RX_OFFLOAD_VLAN_STRIP) {
+		printf("VLAN stripped:                 ");
+		if (ports[port_id].dev_conf.rxmode.offloads &
+		    DEV_RX_OFFLOAD_VLAN_STRIP)
+			printf("on\n");
+		else
+			printf("off\n");
+	}
+
+	if (dev_info.rx_offload_capa & DEV_RX_OFFLOAD_QINQ_STRIP) {
+		printf("Double VLANs stripped:         ");
+		if (ports[port_id].dev_conf.rxmode.offloads &
+		    DEV_RX_OFFLOAD_QINQ_STRIP)
+			printf("on\n");
+		else
+			printf("off\n");
+	}
+
+	if (dev_info.rx_offload_capa & DEV_RX_OFFLOAD_IPV4_CKSUM) {
+		printf("RX IPv4 checksum:              ");
+		if (ports[port_id].dev_conf.rxmode.offloads &
+		    DEV_RX_OFFLOAD_IPV4_CKSUM)
+			printf("on\n");
+		else
+			printf("off\n");
+	}
+
+	if (dev_info.rx_offload_capa & DEV_RX_OFFLOAD_UDP_CKSUM) {
+		printf("RX UDP checksum:               ");
+		if (ports[port_id].dev_conf.rxmode.offloads &
+		    DEV_RX_OFFLOAD_UDP_CKSUM)
+			printf("on\n");
+		else
+			printf("off\n");
+	}
+
+	if (dev_info.rx_offload_capa & DEV_RX_OFFLOAD_TCP_CKSUM) {
+		printf("RX TCP checksum:               ");
+		if (ports[port_id].dev_conf.rxmode.offloads &
+		    DEV_RX_OFFLOAD_TCP_CKSUM)
+			printf("on\n");
+		else
+			printf("off\n");
+	}
+
+	if (dev_info.rx_offload_capa & DEV_RX_OFFLOAD_SCTP_CKSUM) {
+		printf("RX SCTP checksum:              ");
+		if (ports[port_id].dev_conf.rxmode.offloads &
+		    DEV_RX_OFFLOAD_SCTP_CKSUM)
+			printf("on\n");
+		else
+			printf("off\n");
+	}
+
+	if (dev_info.rx_offload_capa & DEV_RX_OFFLOAD_OUTER_IPV4_CKSUM) {
+		printf("RX Outer IPv4 checksum:        ");
+		if (ports[port_id].dev_conf.rxmode.offloads &
+		    DEV_RX_OFFLOAD_OUTER_IPV4_CKSUM)
+			printf("on\n");
+		else
+			printf("off\n");
+	}
+
+	if (dev_info.rx_offload_capa & DEV_RX_OFFLOAD_OUTER_UDP_CKSUM) {
+		printf("RX Outer UDP checksum:         ");
+		if (ports[port_id].dev_conf.rxmode.offloads &
+		    DEV_RX_OFFLOAD_OUTER_UDP_CKSUM)
+			printf("on\n");
+		else
+			printf("off\n");
+	}
+
+	if (dev_info.rx_offload_capa & DEV_RX_OFFLOAD_TCP_LRO) {
+		printf("Large receive offload:         ");
+		if (ports[port_id].dev_conf.rxmode.offloads &
+		    DEV_RX_OFFLOAD_TCP_LRO)
+			printf("on\n");
+		else
+			printf("off\n");
+	}
+
+	if (dev_info.rx_offload_capa & DEV_RX_OFFLOAD_TIMESTAMP) {
+		printf("HW timestamp:                  ");
+		if (ports[port_id].dev_conf.rxmode.offloads &
+		    DEV_RX_OFFLOAD_TIMESTAMP)
+			printf("on\n");
+		else
+			printf("off\n");
+	}
+
+	if (dev_info.rx_offload_capa & DEV_RX_OFFLOAD_KEEP_CRC) {
+		printf("Rx Keep CRC:                   ");
+		if (ports[port_id].dev_conf.rxmode.offloads &
+		    DEV_RX_OFFLOAD_KEEP_CRC)
+			printf("on\n");
+		else
+			printf("off\n");
+	}
+
+	if (dev_info.rx_offload_capa & DEV_RX_OFFLOAD_SECURITY) {
+		printf("RX offload security:           ");
+		if (ports[port_id].dev_conf.rxmode.offloads &
+		    DEV_RX_OFFLOAD_SECURITY)
+			printf("on\n");
+		else
+			printf("off\n");
+	}
+
+	if (dev_info.rx_offload_capa & RTE_ETH_RX_OFFLOAD_BUFFER_SPLIT) {
+		printf("RX offload buffer split:       ");
+		if (ports[port_id].dev_conf.rxmode.offloads &
+		    RTE_ETH_RX_OFFLOAD_BUFFER_SPLIT)
+			printf("on\n");
+		else
+			printf("off\n");
+	}
+
+	if (dev_info.tx_offload_capa & DEV_TX_OFFLOAD_VLAN_INSERT) {
+		printf("VLAN insert:                   ");
+		if (ports[port_id].dev_conf.txmode.offloads &
+		    DEV_TX_OFFLOAD_VLAN_INSERT)
+			printf("on\n");
+		else
+			printf("off\n");
+	}
+
+	if (dev_info.tx_offload_capa & DEV_TX_OFFLOAD_QINQ_INSERT) {
+		printf("Double VLANs insert:           ");
+		if (ports[port_id].dev_conf.txmode.offloads &
+		    DEV_TX_OFFLOAD_QINQ_INSERT)
+			printf("on\n");
+		else
+			printf("off\n");
+	}
+
+	if (dev_info.tx_offload_capa & DEV_TX_OFFLOAD_IPV4_CKSUM) {
+		printf("TX IPv4 checksum:              ");
+		if (ports[port_id].dev_conf.txmode.offloads &
+		    DEV_TX_OFFLOAD_IPV4_CKSUM)
+			printf("on\n");
+		else
+			printf("off\n");
+	}
+
+	if (dev_info.tx_offload_capa & DEV_TX_OFFLOAD_UDP_CKSUM) {
+		printf("TX UDP checksum:               ");
+		if (ports[port_id].dev_conf.txmode.offloads &
+		    DEV_TX_OFFLOAD_UDP_CKSUM)
+			printf("on\n");
+		else
+			printf("off\n");
+	}
+
+	if (dev_info.tx_offload_capa & DEV_TX_OFFLOAD_TCP_CKSUM) {
+		printf("TX TCP checksum:               ");
+		if (ports[port_id].dev_conf.txmode.offloads &
+		    DEV_TX_OFFLOAD_TCP_CKSUM)
+			printf("on\n");
+		else
+			printf("off\n");
+	}
+
+	if (dev_info.tx_offload_capa & DEV_TX_OFFLOAD_SCTP_CKSUM) {
+		printf("TX SCTP checksum:              ");
+		if (ports[port_id].dev_conf.txmode.offloads &
+		    DEV_TX_OFFLOAD_SCTP_CKSUM)
+			printf("on\n");
+		else
+			printf("off\n");
+	}
+
+	if (dev_info.tx_offload_capa & DEV_TX_OFFLOAD_OUTER_IPV4_CKSUM) {
+		printf("TX Outer IPv4 checksum:        ");
+		if (ports[port_id].dev_conf.txmode.offloads &
+		    DEV_TX_OFFLOAD_OUTER_IPV4_CKSUM)
+			printf("on\n");
+		else
+			printf("off\n");
+	}
+
+	if (dev_info.tx_offload_capa & DEV_TX_OFFLOAD_TCP_TSO) {
+		printf("TX TCP segmentation:           ");
+		if (ports[port_id].dev_conf.txmode.offloads &
+		    DEV_TX_OFFLOAD_TCP_TSO)
+			printf("on\n");
+		else
+			printf("off\n");
+	}
+
+	if (dev_info.tx_offload_capa & DEV_TX_OFFLOAD_UDP_TSO) {
+		printf("TX UDP segmentation:           ");
+		if (ports[port_id].dev_conf.txmode.offloads &
+		    DEV_TX_OFFLOAD_UDP_TSO)
+			printf("on\n");
+		else
+			printf("off\n");
+	}
+
+	if (dev_info.tx_offload_capa & DEV_TX_OFFLOAD_VXLAN_TNL_TSO) {
+		printf("TSO for VXLAN tunnel packet:   ");
+		if (ports[port_id].dev_conf.txmode.offloads &
+		    DEV_TX_OFFLOAD_VXLAN_TNL_TSO)
+			printf("on\n");
+		else
+			printf("off\n");
+	}
+
+	if (dev_info.tx_offload_capa & DEV_TX_OFFLOAD_GRE_TNL_TSO) {
+		printf("TSO for GRE tunnel packet:     ");
+		if (ports[port_id].dev_conf.txmode.offloads &
+		    DEV_TX_OFFLOAD_GRE_TNL_TSO)
+			printf("on\n");
+		else
+			printf("off\n");
+	}
+
+	if (dev_info.tx_offload_capa & DEV_TX_OFFLOAD_IPIP_TNL_TSO) {
+		printf("TSO for IPIP tunnel packet:    ");
+		if (ports[port_id].dev_conf.txmode.offloads &
+		    DEV_TX_OFFLOAD_IPIP_TNL_TSO)
+			printf("on\n");
+		else
+			printf("off\n");
+	}
+
+	if (dev_info.tx_offload_capa & DEV_TX_OFFLOAD_GENEVE_TNL_TSO) {
+		printf("TSO for GENEVE tunnel packet:  ");
+		if (ports[port_id].dev_conf.txmode.offloads &
+		    DEV_TX_OFFLOAD_GENEVE_TNL_TSO)
+			printf("on\n");
+		else
+			printf("off\n");
+	}
+
+	if (dev_info.tx_offload_capa & DEV_TX_OFFLOAD_IP_TNL_TSO) {
+		printf("IP tunnel TSO:  ");
+		if (ports[port_id].dev_conf.txmode.offloads &
+		    DEV_TX_OFFLOAD_IP_TNL_TSO)
+			printf("on\n");
+		else
+			printf("off\n");
+	}
+
+	if (dev_info.tx_offload_capa & DEV_TX_OFFLOAD_UDP_TNL_TSO) {
+		printf("UDP tunnel TSO:  ");
+		if (ports[port_id].dev_conf.txmode.offloads &
+		    DEV_TX_OFFLOAD_UDP_TNL_TSO)
+			printf("on\n");
+		else
+			printf("off\n");
+	}
+
+	if (dev_info.tx_offload_capa & DEV_TX_OFFLOAD_OUTER_UDP_CKSUM) {
+		printf("TX Outer UDP checksum:         ");
+		if (ports[port_id].dev_conf.txmode.offloads &
+		    DEV_TX_OFFLOAD_OUTER_UDP_CKSUM)
+			printf("on\n");
+		else
+			printf("off\n");
+	}
+
+	if (dev_info.tx_offload_capa & DEV_TX_OFFLOAD_SEND_ON_TIMESTAMP) {
+		printf("Tx scheduling on timestamp:    ");
+		if (ports[port_id].dev_conf.txmode.offloads &
+		    DEV_TX_OFFLOAD_SEND_ON_TIMESTAMP)
+			printf("on\n");
+		else
+			printf("off\n");
+	}
+
 }
 
 int
@@ -1189,7 +1270,7 @@ port_id_is_invalid(portid_t port_id, enum print_warning warning)
 			return 0;
 
 	if (warning == ENABLED_WARN)
-		fprintf(stderr, "Invalid port %d\n", port_id);
+		printf("Invalid port %d\n", port_id);
 
 	return 1;
 }
@@ -1210,83 +1291,242 @@ vlan_id_is_invalid(uint16_t vlan_id)
 {
 	if (vlan_id < 4096)
 		return 0;
-	fprintf(stderr, "Invalid vlan_id %d (must be < 4096)\n", vlan_id);
+	printf("Invalid vlan_id %d (must be < 4096)\n", vlan_id);
 	return 1;
 }
 
-static uint32_t
-eth_dev_get_overhead_len(uint32_t max_rx_pktlen, uint16_t max_mtu)
+static int
+port_reg_off_is_invalid(portid_t port_id, uint32_t reg_off)
 {
-	uint32_t overhead_len;
+	const struct rte_pci_device *pci_dev;
+	const struct rte_bus *bus;
+	uint64_t pci_len;
 
-	if (max_mtu != UINT16_MAX && max_rx_pktlen > max_mtu)
-		overhead_len = max_rx_pktlen - max_mtu;
-	else
-		overhead_len = RTE_ETHER_HDR_LEN + RTE_ETHER_CRC_LEN;
+	if (reg_off & 0x3) {
+		printf("Port register offset 0x%X not aligned on a 4-byte "
+		       "boundary\n",
+		       (unsigned)reg_off);
+		return 1;
+	}
 
-	return overhead_len;
+	if (!ports[port_id].dev_info.device) {
+		printf("Invalid device\n");
+		return 0;
+	}
+
+	bus = rte_bus_find_by_device(ports[port_id].dev_info.device);
+	if (bus && !strcmp(bus->name, "pci")) {
+		pci_dev = RTE_DEV_TO_PCI(ports[port_id].dev_info.device);
+	} else {
+		printf("Not a PCI device\n");
+		return 1;
+	}
+
+	pci_len = pci_dev->mem_resource[0].len;
+	if (reg_off >= pci_len) {
+		printf("Port %d: register offset %u (0x%X) out of port PCI "
+		       "resource (length=%"PRIu64")\n",
+		       port_id, (unsigned)reg_off, (unsigned)reg_off,  pci_len);
+		return 1;
+	}
+	return 0;
 }
 
 static int
-eth_dev_validate_mtu(uint16_t port_id, uint16_t mtu)
+reg_bit_pos_is_invalid(uint8_t bit_pos)
 {
-	struct rte_eth_dev_info dev_info;
-	uint32_t overhead_len;
-	uint32_t frame_size;
-	int ret;
+	if (bit_pos <= 31)
+		return 0;
+	printf("Invalid bit position %d (must be <= 31)\n", bit_pos);
+	return 1;
+}
 
-	ret = rte_eth_dev_info_get(port_id, &dev_info);
-	if (ret != 0)
-		return ret;
+#define display_port_and_reg_off(port_id, reg_off) \
+	printf("port %d PCI register at offset 0x%X: ", (port_id), (reg_off))
 
-	if (mtu < dev_info.min_mtu) {
-		fprintf(stderr,
-			"MTU (%u) < device min MTU (%u) for port_id %u\n",
-			mtu, dev_info.min_mtu, port_id);
-		return -EINVAL;
+static inline void
+display_port_reg_value(portid_t port_id, uint32_t reg_off, uint32_t reg_v)
+{
+	display_port_and_reg_off(port_id, (unsigned)reg_off);
+	printf("0x%08X (%u)\n", (unsigned)reg_v, (unsigned)reg_v);
+}
+
+void
+port_reg_bit_display(portid_t port_id, uint32_t reg_off, uint8_t bit_x)
+{
+	uint32_t reg_v;
+
+
+	if (port_id_is_invalid(port_id, ENABLED_WARN))
+		return;
+	if (port_reg_off_is_invalid(port_id, reg_off))
+		return;
+	if (reg_bit_pos_is_invalid(bit_x))
+		return;
+	reg_v = port_id_pci_reg_read(port_id, reg_off);
+	display_port_and_reg_off(port_id, (unsigned)reg_off);
+	printf("bit %d=%d\n", bit_x, (int) ((reg_v & (1 << bit_x)) >> bit_x));
+}
+
+void
+port_reg_bit_field_display(portid_t port_id, uint32_t reg_off,
+			   uint8_t bit1_pos, uint8_t bit2_pos)
+{
+	uint32_t reg_v;
+	uint8_t  l_bit;
+	uint8_t  h_bit;
+
+	if (port_id_is_invalid(port_id, ENABLED_WARN))
+		return;
+	if (port_reg_off_is_invalid(port_id, reg_off))
+		return;
+	if (reg_bit_pos_is_invalid(bit1_pos))
+		return;
+	if (reg_bit_pos_is_invalid(bit2_pos))
+		return;
+	if (bit1_pos > bit2_pos)
+		l_bit = bit2_pos, h_bit = bit1_pos;
+	else
+		l_bit = bit1_pos, h_bit = bit2_pos;
+
+	reg_v = port_id_pci_reg_read(port_id, reg_off);
+	reg_v >>= l_bit;
+	if (h_bit < 31)
+		reg_v &= ((1 << (h_bit - l_bit + 1)) - 1);
+	display_port_and_reg_off(port_id, (unsigned)reg_off);
+	printf("bits[%d, %d]=0x%0*X (%u)\n", l_bit, h_bit,
+	       ((h_bit - l_bit) / 4) + 1, (unsigned)reg_v, (unsigned)reg_v);
+}
+
+void
+port_reg_display(portid_t port_id, uint32_t reg_off)
+{
+	uint32_t reg_v;
+
+	if (port_id_is_invalid(port_id, ENABLED_WARN))
+		return;
+	if (port_reg_off_is_invalid(port_id, reg_off))
+		return;
+	reg_v = port_id_pci_reg_read(port_id, reg_off);
+	display_port_reg_value(port_id, reg_off, reg_v);
+}
+
+void
+port_reg_bit_set(portid_t port_id, uint32_t reg_off, uint8_t bit_pos,
+		 uint8_t bit_v)
+{
+	uint32_t reg_v;
+
+	if (port_id_is_invalid(port_id, ENABLED_WARN))
+		return;
+	if (port_reg_off_is_invalid(port_id, reg_off))
+		return;
+	if (reg_bit_pos_is_invalid(bit_pos))
+		return;
+	if (bit_v > 1) {
+		printf("Invalid bit value %d (must be 0 or 1)\n", (int) bit_v);
+		return;
 	}
-	if (mtu > dev_info.max_mtu) {
-		fprintf(stderr,
-			"MTU (%u) > device max MTU (%u) for port_id %u\n",
-			mtu, dev_info.max_mtu, port_id);
-		return -EINVAL;
-	}
+	reg_v = port_id_pci_reg_read(port_id, reg_off);
+	if (bit_v == 0)
+		reg_v &= ~(1 << bit_pos);
+	else
+		reg_v |= (1 << bit_pos);
+	port_id_pci_reg_write(port_id, reg_off, reg_v);
+	display_port_reg_value(port_id, reg_off, reg_v);
+}
 
-	overhead_len = eth_dev_get_overhead_len(dev_info.max_rx_pktlen,
-			dev_info.max_mtu);
-	frame_size = mtu + overhead_len;
-	if (frame_size > dev_info.max_rx_pktlen) {
-		fprintf(stderr,
-			"Frame size (%u) > device max frame size (%u) for port_id %u\n",
-			frame_size, dev_info.max_rx_pktlen, port_id);
-		return -EINVAL;
-	}
+void
+port_reg_bit_field_set(portid_t port_id, uint32_t reg_off,
+		       uint8_t bit1_pos, uint8_t bit2_pos, uint32_t value)
+{
+	uint32_t max_v;
+	uint32_t reg_v;
+	uint8_t  l_bit;
+	uint8_t  h_bit;
 
-	return 0;
+	if (port_id_is_invalid(port_id, ENABLED_WARN))
+		return;
+	if (port_reg_off_is_invalid(port_id, reg_off))
+		return;
+	if (reg_bit_pos_is_invalid(bit1_pos))
+		return;
+	if (reg_bit_pos_is_invalid(bit2_pos))
+		return;
+	if (bit1_pos > bit2_pos)
+		l_bit = bit2_pos, h_bit = bit1_pos;
+	else
+		l_bit = bit1_pos, h_bit = bit2_pos;
+
+	if ((h_bit - l_bit) < 31)
+		max_v = (1 << (h_bit - l_bit + 1)) - 1;
+	else
+		max_v = 0xFFFFFFFF;
+
+	if (value > max_v) {
+		printf("Invalid value %u (0x%x) must be < %u (0x%x)\n",
+				(unsigned)value, (unsigned)value,
+				(unsigned)max_v, (unsigned)max_v);
+		return;
+	}
+	reg_v = port_id_pci_reg_read(port_id, reg_off);
+	reg_v &= ~(max_v << l_bit); /* Keep unchanged bits */
+	reg_v |= (value << l_bit); /* Set changed bits */
+	port_id_pci_reg_write(port_id, reg_off, reg_v);
+	display_port_reg_value(port_id, reg_off, reg_v);
+}
+
+void
+port_reg_set(portid_t port_id, uint32_t reg_off, uint32_t reg_v)
+{
+	if (port_id_is_invalid(port_id, ENABLED_WARN))
+		return;
+	if (port_reg_off_is_invalid(port_id, reg_off))
+		return;
+	port_id_pci_reg_write(port_id, reg_off, reg_v);
+	display_port_reg_value(port_id, reg_off, reg_v);
 }
 
 void
 port_mtu_set(portid_t port_id, uint16_t mtu)
 {
-	struct rte_port *port = &ports[port_id];
 	int diag;
+	struct rte_port *rte_port = &ports[port_id];
+	struct rte_eth_dev_info dev_info;
+	uint16_t eth_overhead;
+	int ret;
 
 	if (port_id_is_invalid(port_id, ENABLED_WARN))
 		return;
 
-	diag = eth_dev_validate_mtu(port_id, mtu);
-	if (diag != 0)
+	ret = eth_dev_info_get_print_err(port_id, &dev_info);
+	if (ret != 0)
 		return;
 
-	if (port->need_reconfig == 0) {
-		diag = rte_eth_dev_set_mtu(port_id, mtu);
-		if (diag != 0) {
-			fprintf(stderr, "Set MTU failed. diag=%d\n", diag);
-			return;
-		}
+	if (mtu > dev_info.max_mtu || mtu < dev_info.min_mtu) {
+		printf("Set MTU failed. MTU:%u is not in valid range, min:%u - max:%u\n",
+			mtu, dev_info.min_mtu, dev_info.max_mtu);
+		return;
 	}
-
-	port->dev_conf.rxmode.mtu = mtu;
+	diag = rte_eth_dev_set_mtu(port_id, mtu);
+	if (diag)
+		printf("Set MTU failed. diag=%d\n", diag);
+	else if (dev_info.rx_offload_capa & DEV_RX_OFFLOAD_JUMBO_FRAME) {
+		/*
+		 * Ether overhead in driver is equal to the difference of
+		 * max_rx_pktlen and max_mtu in rte_eth_dev_info when the
+		 * device supports jumbo frame.
+		 */
+		eth_overhead = dev_info.max_rx_pktlen - dev_info.max_mtu;
+		if (mtu > RTE_ETHER_MAX_LEN - eth_overhead) {
+			rte_port->dev_conf.rxmode.offloads |=
+						DEV_RX_OFFLOAD_JUMBO_FRAME;
+			rte_port->dev_conf.rxmode.max_rx_pkt_len =
+						mtu + eth_overhead;
+		} else
+			rte_port->dev_conf.rxmode.offloads &=
+						~DEV_RX_OFFLOAD_JUMBO_FRAME;
+	}
 }
 
 /* Generic flow management functions. */
@@ -1316,15 +1556,6 @@ port_flow_tunnel_type(struct rte_flow_tunnel *tunnel)
 		break;
 	case RTE_FLOW_ITEM_TYPE_VXLAN:
 		type = "vxlan";
-		break;
-	case RTE_FLOW_ITEM_TYPE_GRE:
-		type = "gre";
-		break;
-	case RTE_FLOW_ITEM_TYPE_NVGRE:
-		type = "nvgre";
-		break;
-	case RTE_FLOW_ITEM_TYPE_GENEVE:
-		type = "geneve";
 		break;
 	}
 
@@ -1386,15 +1617,8 @@ void port_flow_tunnel_create(portid_t port_id, const struct tunnel_ops *ops)
 
 	if (!strcmp(ops->type, "vxlan"))
 		type = RTE_FLOW_ITEM_TYPE_VXLAN;
-	else if (!strcmp(ops->type, "gre"))
-		type = RTE_FLOW_ITEM_TYPE_GRE;
-	else if (!strcmp(ops->type, "nvgre"))
-		type = RTE_FLOW_ITEM_TYPE_NVGRE;
-	else if (!strcmp(ops->type, "geneve"))
-		type = RTE_FLOW_ITEM_TYPE_GENEVE;
 	else {
-		fprintf(stderr, "cannot offload \"%s\" tunnel type\n",
-			ops->type);
+		printf("cannot offload \"%s\" tunnel type\n", ops->type);
 		return;
 	}
 	LIST_FOREACH(flt, &port->flow_tunnel_list, chain) {
@@ -1404,7 +1628,7 @@ void port_flow_tunnel_create(portid_t port_id, const struct tunnel_ops *ops)
 	if (!flt) {
 		flt = calloc(1, sizeof(*flt));
 		if (!flt) {
-			fprintf(stderr, "failed to allocate port flt object\n");
+			printf("failed to allocate port flt object\n");
 			return;
 		}
 		flt->tunnel.type = type;
@@ -1448,19 +1672,6 @@ port_flow_new(const struct rte_flow_attr *attr,
 	return NULL;
 }
 
-static struct port_flow *
-port_flow_locate(struct port_flow *flows_list, uint32_t flow_id)
-{
-	struct port_flow *pf = flows_list;
-
-	while (pf) {
-		if (pf->id == flow_id)
-			break;
-		pf = pf->next;
-	}
-	return pf;
-}
-
 /** Print a message out of a flow error. */
 static int
 port_flow_complain(struct rte_flow_error *error)
@@ -1493,57 +1704,13 @@ port_flow_complain(struct rte_flow_error *error)
 		errstr = "unknown type";
 	else
 		errstr = errstrlist[error->type];
-	fprintf(stderr, "%s(): Caught PMD error type %d (%s): %s%s: %s\n",
-		__func__, error->type, errstr,
-		error->cause ? (snprintf(buf, sizeof(buf), "cause: %p, ",
-					 error->cause), buf) : "",
-		error->message ? error->message : "(no stated reason)",
-		rte_strerror(err));
-
-	switch (error->type) {
-	case RTE_FLOW_ERROR_TYPE_ATTR_TRANSFER:
-		fprintf(stderr, "The status suggests the use of \"transfer\" "
-				"as the possible cause of the failure. Make "
-				"sure that the flow in question and its "
-				"indirect components (if any) are managed "
-				"via \"transfer\" proxy port. Use command "
-				"\"show port (port_id) flow transfer proxy\" "
-				"to figure out the proxy port ID\n");
-		break;
-	default:
-		break;
-	}
-
+	printf("%s(): Caught PMD error type %d (%s): %s%s: %s\n", __func__,
+	       error->type, errstr,
+	       error->cause ? (snprintf(buf, sizeof(buf), "cause: %p, ",
+					error->cause), buf) : "",
+	       error->message ? error->message : "(no stated reason)",
+	       rte_strerror(err));
 	return -err;
-}
-
-static void
-rss_types_display(uint64_t rss_types, uint16_t char_num_per_line)
-{
-	uint16_t total_len = 0;
-	uint16_t str_len;
-	uint16_t i;
-
-	if (rss_types == 0)
-		return;
-
-	for (i = 0; rss_type_table[i].str; i++) {
-		if (rss_type_table[i].rss_type == 0)
-			continue;
-
-		if ((rss_types & rss_type_table[i].rss_type) ==
-					rss_type_table[i].rss_type) {
-			/* Contain two spaces */
-			str_len = strlen(rss_type_table[i].str) + 2;
-			if (total_len + str_len > char_num_per_line) {
-				printf("\n");
-				total_len = 0;
-			}
-			printf("  %s", rss_type_table[i].str);
-			total_len += str_len;
-		}
-	}
-	printf("\n");
 }
 
 static void
@@ -1552,7 +1719,7 @@ rss_config_display(struct rte_flow_action_rss *rss_conf)
 	uint8_t i;
 
 	if (rss_conf == NULL) {
-		fprintf(stderr, "Invalid rule\n");
+		printf("Invalid rule\n");
 		return;
 	}
 
@@ -1564,64 +1731,71 @@ rss_config_display(struct rte_flow_action_rss *rss_conf)
 		printf(" %d", rss_conf->queue[i]);
 	printf("\n");
 
-	printf(" function: %s\n", rte_eth_dev_rss_algo_name(rss_conf->func));
-
-	printf(" RSS key:\n");
-	if (rss_conf->key_len == 0) {
-		printf("  none");
-	} else {
-		printf("  key_len: %u\n", rss_conf->key_len);
-		printf("  key: ");
-		if (rss_conf->key == NULL) {
-			printf("none");
-		} else {
-			for (i = 0; i < rss_conf->key_len; i++)
-				printf("%02X", rss_conf->key[i]);
-		}
+	printf(" function: ");
+	switch (rss_conf->func) {
+	case RTE_ETH_HASH_FUNCTION_DEFAULT:
+		printf("default\n");
+		break;
+	case RTE_ETH_HASH_FUNCTION_TOEPLITZ:
+		printf("toeplitz\n");
+		break;
+	case RTE_ETH_HASH_FUNCTION_SIMPLE_XOR:
+		printf("simple_xor\n");
+		break;
+	case RTE_ETH_HASH_FUNCTION_SYMMETRIC_TOEPLITZ:
+		printf("symmetric_toeplitz\n");
+		break;
+	default:
+		printf("Unknown function\n");
+		return;
 	}
-	printf("\n");
 
 	printf(" types:\n");
 	if (rss_conf->types == 0) {
 		printf("  none\n");
 		return;
 	}
-	rss_types_display(rss_conf->types, TESTPMD_RSS_TYPES_CHAR_NUM_PER_LINE);
+	for (i = 0; rss_type_table[i].str; i++) {
+		if ((rss_conf->types &
+		    rss_type_table[i].rss_type) ==
+		    rss_type_table[i].rss_type &&
+		    rss_type_table[i].rss_type != 0)
+			printf("  %s\n", rss_type_table[i].str);
+	}
 }
 
-static struct port_indirect_action *
+static struct port_shared_action *
 action_get_by_id(portid_t port_id, uint32_t id)
 {
 	struct rte_port *port;
-	struct port_indirect_action **ppia;
-	struct port_indirect_action *pia = NULL;
+	struct port_shared_action **ppsa;
+	struct port_shared_action *psa = NULL;
 
 	if (port_id_is_invalid(port_id, ENABLED_WARN) ||
 	    port_id == (portid_t)RTE_PORT_ALL)
 		return NULL;
 	port = &ports[port_id];
-	ppia = &port->actions_list;
-	while (*ppia) {
-		if ((*ppia)->id == id) {
-			pia = *ppia;
+	ppsa = &port->actions_list;
+	while (*ppsa) {
+		if ((*ppsa)->id == id) {
+			psa = *ppsa;
 			break;
 		}
-		ppia = &(*ppia)->next;
+		ppsa = &(*ppsa)->next;
 	}
-	if (!pia)
-		fprintf(stderr,
-			"Failed to find indirect action #%u on port %u\n",
-			id, port_id);
-	return pia;
+	if (!psa)
+		printf("Failed to find shared action #%u on port %u\n",
+		       id, port_id);
+	return psa;
 }
 
 static int
 action_alloc(portid_t port_id, uint32_t id,
-	     struct port_indirect_action **action)
+	     struct port_shared_action **action)
 {
 	struct rte_port *port;
-	struct port_indirect_action **ppia;
-	struct port_indirect_action *pia = NULL;
+	struct port_shared_action **ppsa;
+	struct port_shared_action *psa = NULL;
 
 	*action = NULL;
 	if (port_id_is_invalid(port_id, ENABLED_WARN) ||
@@ -1632,8 +1806,8 @@ action_alloc(portid_t port_id, uint32_t id,
 		/* taking first available ID */
 		if (port->actions_list) {
 			if (port->actions_list->id == UINT32_MAX - 1) {
-				fprintf(stderr,
-					"Highest indirect action ID is already assigned, delete it first\n");
+				printf("Highest shared action ID is already"
+				" assigned, delete it first\n");
 				return -ENOMEM;
 			}
 			id = port->actions_list->id + 1;
@@ -1641,272 +1815,71 @@ action_alloc(portid_t port_id, uint32_t id,
 			id = 0;
 		}
 	}
-	pia = calloc(1, sizeof(*pia));
-	if (!pia) {
-		fprintf(stderr,
-			"Allocation of port %u indirect action failed\n",
-			port_id);
+	psa = calloc(1, sizeof(*psa));
+	if (!psa) {
+		printf("Allocation of port %u shared action failed\n",
+		       port_id);
 		return -ENOMEM;
 	}
-	ppia = &port->actions_list;
-	while (*ppia && (*ppia)->id > id)
-		ppia = &(*ppia)->next;
-	if (*ppia && (*ppia)->id == id) {
-		fprintf(stderr,
-			"Indirect action #%u is already assigned, delete it first\n",
-			id);
-		free(pia);
-		return -EINVAL;
-	}
-	pia->next = *ppia;
-	pia->id = id;
-	*ppia = pia;
-	*action = pia;
-	return 0;
-}
-
-static int
-template_alloc(uint32_t id, struct port_template **template,
-	       struct port_template **list)
-{
-	struct port_template *lst = *list;
-	struct port_template **ppt;
-	struct port_template *pt = NULL;
-
-	*template = NULL;
-	if (id == UINT32_MAX) {
-		/* taking first available ID */
-		if (lst) {
-			if (lst->id == UINT32_MAX - 1) {
-				printf("Highest template ID is already"
-				" assigned, delete it first\n");
-				return -ENOMEM;
-			}
-			id = lst->id + 1;
-		} else {
-			id = 0;
-		}
-	}
-	pt = calloc(1, sizeof(*pt));
-	if (!pt) {
-		printf("Allocation of port template failed\n");
-		return -ENOMEM;
-	}
-	ppt = list;
-	while (*ppt && (*ppt)->id > id)
-		ppt = &(*ppt)->next;
-	if (*ppt && (*ppt)->id == id) {
-		printf("Template #%u is already assigned,"
+	ppsa = &port->actions_list;
+	while (*ppsa && (*ppsa)->id > id)
+		ppsa = &(*ppsa)->next;
+	if (*ppsa && (*ppsa)->id == id) {
+		printf("Shared action #%u is already assigned,"
 			" delete it first\n", id);
-		free(pt);
+		free(psa);
 		return -EINVAL;
 	}
-	pt->next = *ppt;
-	pt->id = id;
-	*ppt = pt;
-	*template = pt;
+	psa->next = *ppsa;
+	psa->id = id;
+	*ppsa = psa;
+	*action = psa;
 	return 0;
 }
 
-static int
-table_alloc(uint32_t id, struct port_table **table,
-	    struct port_table **list)
-{
-	struct port_table *lst = *list;
-	struct port_table **ppt;
-	struct port_table *pt = NULL;
-
-	*table = NULL;
-	if (id == UINT32_MAX) {
-		/* taking first available ID */
-		if (lst) {
-			if (lst->id == UINT32_MAX - 1) {
-				printf("Highest table ID is already"
-				" assigned, delete it first\n");
-				return -ENOMEM;
-			}
-			id = lst->id + 1;
-		} else {
-			id = 0;
-		}
-	}
-	pt = calloc(1, sizeof(*pt));
-	if (!pt) {
-		printf("Allocation of table failed\n");
-		return -ENOMEM;
-	}
-	ppt = list;
-	while (*ppt && (*ppt)->id > id)
-		ppt = &(*ppt)->next;
-	if (*ppt && (*ppt)->id == id) {
-		printf("Table #%u is already assigned,"
-			" delete it first\n", id);
-		free(pt);
-		return -EINVAL;
-	}
-	pt->next = *ppt;
-	pt->id = id;
-	*ppt = pt;
-	*table = pt;
-	return 0;
-}
-
-static struct port_table *
-port_table_locate(struct port_table *tables_list, uint32_t table_id)
-{
-	struct port_table *pt = tables_list;
-
-	while (pt) {
-		if (pt->id == table_id)
-			break;
-		pt = pt->next;
-	}
-	return pt;
-}
-
-/** Get info about flow management resources. */
+/** Create shared action */
 int
-port_flow_get_info(portid_t port_id)
+port_shared_action_create(portid_t port_id, uint32_t id,
+			  const struct rte_flow_shared_action_conf *conf,
+			  const struct rte_flow_action *action)
 {
-	struct rte_flow_port_info port_info;
-	struct rte_flow_queue_info queue_info;
+	struct port_shared_action *psa;
+	int ret;
 	struct rte_flow_error error;
 
-	if (port_id_is_invalid(port_id, ENABLED_WARN) ||
-	    port_id == (portid_t)RTE_PORT_ALL)
-		return -EINVAL;
-	/* Poisoning to make sure PMDs update it in case of error. */
-	memset(&error, 0x99, sizeof(error));
-	memset(&port_info, 0, sizeof(port_info));
-	memset(&queue_info, 0, sizeof(queue_info));
-	if (rte_flow_info_get(port_id, &port_info, &queue_info, &error))
-		return port_flow_complain(&error);
-	printf("Flow engine resources on port %u:\n"
-	       "Number of queues: %d\n"
-		   "Size of queues: %d\n"
-	       "Number of counters: %d\n"
-	       "Number of aging objects: %d\n"
-	       "Number of meter actions: %d\n",
-	       port_id, port_info.max_nb_queues,
-		   queue_info.max_size,
-	       port_info.max_nb_counters,
-	       port_info.max_nb_aging_objects,
-	       port_info.max_nb_meters);
-	return 0;
-}
-
-/** Configure flow management resources. */
-int
-port_flow_configure(portid_t port_id,
-	const struct rte_flow_port_attr *port_attr,
-	uint16_t nb_queue,
-	const struct rte_flow_queue_attr *queue_attr)
-{
-	struct rte_port *port;
-	struct rte_flow_error error;
-	const struct rte_flow_queue_attr *attr_list[nb_queue];
-	int std_queue;
-
-	if (port_id_is_invalid(port_id, ENABLED_WARN) ||
-	    port_id == (portid_t)RTE_PORT_ALL)
-		return -EINVAL;
-	port = &ports[port_id];
-	port->queue_nb = nb_queue;
-	port->queue_sz = queue_attr->size;
-	for (std_queue = 0; std_queue < nb_queue; std_queue++)
-		attr_list[std_queue] = queue_attr;
-	free(port->job_list);
-	port->job_list = calloc(nb_queue, sizeof(*port->job_list));
-	if (port->job_list == NULL) {
-		TESTPMD_LOG(ERR, "Failed to allocate memory for operations tracking on port %u\n",
-			    port_id);
-		return -ENOMEM;
-	}
-	for (unsigned int i = 0; i < nb_queue; i++)
-		LIST_INIT(&port->job_list[i]);
-	/* Poisoning to make sure PMDs update it in case of error. */
-	memset(&error, 0x66, sizeof(error));
-	if (rte_flow_configure(port_id, port_attr, nb_queue, attr_list, &error))
-		return port_flow_complain(&error);
-	printf("Configure flows on port %u: "
-	       "number of queues %d with %d elements\n",
-	       port_id, nb_queue, queue_attr->size);
-	return 0;
-}
-
-static int
-action_handle_create(portid_t port_id,
-		     struct port_indirect_action *pia,
-		     const struct rte_flow_indir_action_conf *conf,
-		     const struct rte_flow_action *action,
-		     struct rte_flow_error *error)
-{
+	ret = action_alloc(port_id, id, &psa);
+	if (ret)
+		return ret;
 	if (action->type == RTE_FLOW_ACTION_TYPE_AGE) {
 		struct rte_flow_action_age *age =
 			(struct rte_flow_action_age *)(uintptr_t)(action->conf);
 
-		pia->age_type = ACTION_AGE_CONTEXT_TYPE_INDIRECT_ACTION;
-		age->context = &pia->age_type;
-	} else if (action->type == RTE_FLOW_ACTION_TYPE_CONNTRACK) {
-		struct rte_flow_action_conntrack *ct =
-			(struct rte_flow_action_conntrack *)(uintptr_t)(action->conf);
-
-		memcpy(ct, &conntrack_context, sizeof(*ct));
+		psa->age_type = ACTION_AGE_CONTEXT_TYPE_SHARED_ACTION;
+		age->context = &psa->age_type;
 	}
-	pia->type = action->type;
-	pia->handle = rte_flow_action_handle_create(port_id, conf, action,
-						    error);
-	return pia->handle ? 0 : -1;
-}
-
-static int
-action_list_handle_create(portid_t port_id,
-			  struct port_indirect_action *pia,
-			  const struct rte_flow_indir_action_conf *conf,
-			  const struct rte_flow_action *actions,
-			  struct rte_flow_error *error)
-{
-	pia->type = RTE_FLOW_ACTION_TYPE_INDIRECT_LIST;
-	pia->list_handle =
-		rte_flow_action_list_handle_create(port_id, conf,
-						   actions, error);
-	return pia->list_handle ? 0 : -1;
-}
-/** Create indirect action */
-int
-port_action_handle_create(portid_t port_id, uint32_t id, bool indirect_list,
-			  const struct rte_flow_indir_action_conf *conf,
-			  const struct rte_flow_action *action)
-{
-	struct port_indirect_action *pia;
-	int ret;
-	struct rte_flow_error error;
-
-	ret = action_alloc(port_id, id, &pia);
-	if (ret)
-		return ret;
 	/* Poisoning to make sure PMDs update it in case of error. */
 	memset(&error, 0x22, sizeof(error));
-	ret = indirect_list ?
-	       action_list_handle_create(port_id, pia, conf, action, &error) :
-	       action_handle_create(port_id, pia, conf, action, &error);
-	if (ret) {
-		uint32_t destroy_id = pia->id;
-		port_action_handle_destroy(port_id, 1, &destroy_id);
+	psa->action = rte_flow_shared_action_create(port_id, conf, action,
+						    &error);
+	if (!psa->action) {
+		uint32_t destroy_id = psa->id;
+		port_shared_action_destroy(port_id, 1, &destroy_id);
 		return port_flow_complain(&error);
 	}
-	printf("Indirect action #%u created\n", pia->id);
+	psa->type = action->type;
+	printf("Shared action #%u created\n", psa->id);
 	return 0;
 }
 
-/** Destroy indirect action */
+/** Destroy shared action */
 int
-port_action_handle_destroy(portid_t port_id,
+port_shared_action_destroy(portid_t port_id,
 			   uint32_t n,
 			   const uint32_t *actions)
 {
 	struct rte_port *port;
-	struct port_indirect_action **tmp;
+	struct port_shared_action **tmp;
+	uint32_t c = 0;
 	int ret = 0;
 
 	if (port_id_is_invalid(port_id, ENABLED_WARN) ||
@@ -1919,9 +1892,9 @@ port_action_handle_destroy(portid_t port_id,
 
 		for (i = 0; i != n; ++i) {
 			struct rte_flow_error error;
-			struct port_indirect_action *pia = *tmp;
+			struct port_shared_action *psa = *tmp;
 
-			if (actions[i] != pia->id)
+			if (actions[i] != psa->id)
 				continue;
 			/*
 			 * Poisoning to make sure PMDs update it in case
@@ -1929,257 +1902,90 @@ port_action_handle_destroy(portid_t port_id,
 			 */
 			memset(&error, 0x33, sizeof(error));
 
-			if (pia->handle) {
-				ret = pia->type ==
-				      RTE_FLOW_ACTION_TYPE_INDIRECT_LIST ?
-					rte_flow_action_list_handle_destroy
-					(port_id, pia->list_handle, &error) :
-					rte_flow_action_handle_destroy
-					(port_id, pia->handle, &error);
-				if (ret) {
-					ret = port_flow_complain(&error);
-					continue;
-				}
+			if (psa->action && rte_flow_shared_action_destroy(
+					port_id, psa->action, &error)) {
+				ret = port_flow_complain(&error);
+				continue;
 			}
-			*tmp = pia->next;
-			printf("Indirect action #%u destroyed\n", pia->id);
-			free(pia);
+			*tmp = psa->next;
+			printf("Shared action #%u destroyed\n", psa->id);
+			free(psa);
 			break;
 		}
 		if (i == n)
 			tmp = &(*tmp)->next;
+		++c;
 	}
 	return ret;
 }
 
-int
-port_action_handle_flush(portid_t port_id)
-{
-	struct rte_port *port;
-	struct port_indirect_action **tmp;
-	int ret = 0;
 
-	if (port_id_is_invalid(port_id, ENABLED_WARN) ||
-	    port_id == (portid_t)RTE_PORT_ALL)
-		return -EINVAL;
-	port = &ports[port_id];
-	tmp = &port->actions_list;
-	while (*tmp != NULL) {
-		struct rte_flow_error error;
-		struct port_indirect_action *pia = *tmp;
-
-		/* Poisoning to make sure PMDs update it in case of error. */
-		memset(&error, 0x44, sizeof(error));
-		if (pia->handle != NULL) {
-			ret = pia->type == RTE_FLOW_ACTION_TYPE_INDIRECT_LIST ?
-			      rte_flow_action_list_handle_destroy
-				      (port_id, pia->list_handle, &error) :
-			      rte_flow_action_handle_destroy
-				      (port_id, pia->handle, &error);
-			if (ret) {
-				printf("Indirect action #%u not destroyed\n",
-				       pia->id);
-				ret = port_flow_complain(&error);
-			}
-		}
-		*tmp = pia->next;
-		free(pia);
-	}
-	return ret;
-}
-
-/** Get indirect action by port + id */
-struct rte_flow_action_handle *
-port_action_handle_get_by_id(portid_t port_id, uint32_t id)
+/** Get shared action by port + id */
+struct rte_flow_shared_action *
+port_shared_action_get_by_id(portid_t port_id, uint32_t id)
 {
 
-	struct port_indirect_action *pia = action_get_by_id(port_id, id);
+	struct port_shared_action *psa = action_get_by_id(port_id, id);
 
-	return (pia) ? pia->handle : NULL;
+	return (psa) ? psa->action : NULL;
 }
 
-/** Update indirect action */
+/** Update shared action */
 int
-port_action_handle_update(portid_t port_id, uint32_t id,
+port_shared_action_update(portid_t port_id, uint32_t id,
 			  const struct rte_flow_action *action)
 {
 	struct rte_flow_error error;
-	struct rte_flow_action_handle *action_handle;
-	struct port_indirect_action *pia;
-	struct rte_flow_update_meter_mark mtr_update;
-	const void *update;
+	struct rte_flow_shared_action *shared_action;
 
-	action_handle = port_action_handle_get_by_id(port_id, id);
-	if (!action_handle)
+	shared_action = port_shared_action_get_by_id(port_id, id);
+	if (!shared_action)
 		return -EINVAL;
-	pia = action_get_by_id(port_id, id);
-	if (!pia)
-		return -EINVAL;
-	switch (pia->type) {
-	case RTE_FLOW_ACTION_TYPE_AGE:
-	case RTE_FLOW_ACTION_TYPE_CONNTRACK:
-		update = action->conf;
-		break;
-	case RTE_FLOW_ACTION_TYPE_METER_MARK:
-		memcpy(&mtr_update.meter_mark, action->conf,
-		       sizeof(struct rte_flow_action_meter_mark));
-		if (mtr_update.meter_mark.profile)
-			mtr_update.profile_valid = 1;
-		if (mtr_update.meter_mark.policy)
-			mtr_update.policy_valid = 1;
-		mtr_update.color_mode_valid = 1;
-		mtr_update.state_valid = 1;
-		update = &mtr_update;
-		break;
-	default:
-		update = action;
-		break;
-	}
-	if (rte_flow_action_handle_update(port_id, action_handle, update,
+	if (rte_flow_shared_action_update(port_id, shared_action, action,
 					  &error)) {
 		return port_flow_complain(&error);
 	}
-	printf("Indirect action #%u updated\n", id);
+	printf("Shared action #%u updated\n", id);
 	return 0;
-}
-
-static void
-port_action_handle_query_dump(portid_t port_id,
-			      const struct port_indirect_action *pia,
-			      union port_action_query *query)
-{
-	if (!pia || !query)
-		return;
-	switch (pia->type) {
-	case RTE_FLOW_ACTION_TYPE_AGE:
-		printf("Indirect AGE action:\n"
-		       " aged: %u\n"
-		       " sec_since_last_hit_valid: %u\n"
-		       " sec_since_last_hit: %" PRIu32 "\n",
-		       query->age.aged,
-		       query->age.sec_since_last_hit_valid,
-		       query->age.sec_since_last_hit);
-		break;
-	case RTE_FLOW_ACTION_TYPE_COUNT:
-		printf("Indirect COUNT action:\n"
-		       " hits_set: %u\n"
-		       " bytes_set: %u\n"
-		       " hits: %" PRIu64 "\n"
-		       " bytes: %" PRIu64 "\n",
-		       query->count.hits_set,
-		       query->count.bytes_set,
-		       query->count.hits,
-		       query->count.bytes);
-		break;
-	case RTE_FLOW_ACTION_TYPE_CONNTRACK:
-		printf("Conntrack Context:\n"
-		       "  Peer: %u, Flow dir: %s, Enable: %u\n"
-		       "  Live: %u, SACK: %u, CACK: %u\n"
-		       "  Packet dir: %s, Liberal: %u, State: %u\n"
-		       "  Factor: %u, Retrans: %u, TCP flags: %u\n"
-		       "  Last Seq: %u, Last ACK: %u\n"
-		       "  Last Win: %u, Last End: %u\n",
-		       query->ct.peer_port,
-		       query->ct.is_original_dir ? "Original" : "Reply",
-		       query->ct.enable, query->ct.live_connection,
-		       query->ct.selective_ack, query->ct.challenge_ack_passed,
-		       query->ct.last_direction ? "Original" : "Reply",
-		       query->ct.liberal_mode, query->ct.state,
-		       query->ct.max_ack_window, query->ct.retransmission_limit,
-		       query->ct.last_index, query->ct.last_seq,
-		       query->ct.last_ack, query->ct.last_window,
-		       query->ct.last_end);
-		printf("  Original Dir:\n"
-		       "    scale: %u, fin: %u, ack seen: %u\n"
-		       " unacked data: %u\n    Sent end: %u,"
-		       "    Reply end: %u, Max win: %u, Max ACK: %u\n",
-		       query->ct.original_dir.scale,
-		       query->ct.original_dir.close_initiated,
-		       query->ct.original_dir.last_ack_seen,
-		       query->ct.original_dir.data_unacked,
-		       query->ct.original_dir.sent_end,
-		       query->ct.original_dir.reply_end,
-		       query->ct.original_dir.max_win,
-		       query->ct.original_dir.max_ack);
-		printf("  Reply Dir:\n"
-		       "    scale: %u, fin: %u, ack seen: %u\n"
-		       " unacked data: %u\n    Sent end: %u,"
-		       "    Reply end: %u, Max win: %u, Max ACK: %u\n",
-		       query->ct.reply_dir.scale,
-		       query->ct.reply_dir.close_initiated,
-		       query->ct.reply_dir.last_ack_seen,
-		       query->ct.reply_dir.data_unacked,
-		       query->ct.reply_dir.sent_end,
-		       query->ct.reply_dir.reply_end,
-		       query->ct.reply_dir.max_win,
-		       query->ct.reply_dir.max_ack);
-		break;
-	case RTE_FLOW_ACTION_TYPE_QUOTA:
-		printf("Indirect QUOTA action %u\n"
-		       " unused quota: %" PRId64 "\n",
-		       pia->id, query->quota.quota);
-		break;
-	default:
-		printf("port-%u: indirect action %u (type: %d) doesn't support query\n",
-		       pia->type, pia->id, port_id);
-		break;
-	}
-
-}
-
-void
-port_action_handle_query_update(portid_t port_id, uint32_t id,
-				enum rte_flow_query_update_mode qu_mode,
-				const struct rte_flow_action *action)
-{
-	int ret;
-	struct rte_flow_error error;
-	struct port_indirect_action *pia;
-	union port_action_query query;
-
-	pia = action_get_by_id(port_id, id);
-	if (!pia || !pia->handle)
-		return;
-	ret = rte_flow_action_handle_query_update(port_id, pia->handle, action,
-						  &query, qu_mode, &error);
-	if (ret)
-		port_flow_complain(&error);
-	else
-		port_action_handle_query_dump(port_id, pia, &query);
-
 }
 
 int
-port_action_handle_query(portid_t port_id, uint32_t id)
+port_shared_action_query(portid_t port_id, uint32_t id)
 {
 	struct rte_flow_error error;
-	struct port_indirect_action *pia;
-	union port_action_query query;
+	struct port_shared_action *psa;
+	uint64_t default_data;
+	void *data = NULL;
+	int ret = 0;
 
-	pia = action_get_by_id(port_id, id);
-	if (!pia)
+	psa = action_get_by_id(port_id, id);
+	if (!psa)
 		return -EINVAL;
-	switch (pia->type) {
-	case RTE_FLOW_ACTION_TYPE_AGE:
-	case RTE_FLOW_ACTION_TYPE_COUNT:
-	case RTE_FLOW_ACTION_TYPE_QUOTA:
-	case RTE_FLOW_ACTION_TYPE_CONNTRACK:
+	switch (psa->type) {
+	case RTE_FLOW_ACTION_TYPE_RSS:
+		data = &default_data;
 		break;
 	default:
-		fprintf(stderr,
-			"Indirect action %u (type: %d) on port %u doesn't support query\n",
-			id, pia->type, port_id);
-		return -ENOTSUP;
+		printf("Shared action %u (type: %d) on port %u doesn't support"
+		       " query\n", id, psa->type, port_id);
+		return -1;
 	}
-	/* Poisoning to make sure PMDs update it in case of error. */
-	memset(&error, 0x55, sizeof(error));
-	memset(&query, 0, sizeof(query));
-	if (rte_flow_action_handle_query(port_id, pia->handle, &query, &error))
-		return port_flow_complain(&error);
-	port_action_handle_query_dump(port_id, pia, &query);
-	return 0;
+	if (rte_flow_shared_action_query(port_id, psa->action, data, &error))
+		ret = port_flow_complain(&error);
+	switch (psa->type) {
+	case RTE_FLOW_ACTION_TYPE_RSS:
+		if (!ret)
+			printf("Shared RSS action:\n\trefs:%u\n",
+			       *((uint32_t *)data));
+		data = NULL;
+		break;
+	default:
+		printf("Shared action %u (type: %d) on port %u doesn't support"
+		       " query\n", id, psa->type, port_id);
+		ret = -1;
+	}
+	return ret;
 }
-
 static struct port_flow_tunnel *
 port_flow_tunnel_offload_cmd_prep(portid_t port_id,
 				  const struct rte_flow_item *pattern,
@@ -2194,7 +2000,7 @@ port_flow_tunnel_offload_cmd_prep(portid_t port_id,
 	port = &ports[port_id];
 	pft = port_flow_locate_tunnel_id(port, tunnel_ops->id);
 	if (!pft) {
-		fprintf(stderr, "failed to locate port flow tunnel #%u\n",
+		printf("failed to locate port flow tunnel #%u\n",
 			tunnel_ops->id);
 		return NULL;
 	}
@@ -2284,59 +2090,6 @@ port_flow_tunnel_offload_cmd_release(portid_t port_id,
 	}
 }
 
-/** Add port meter policy */
-int
-port_meter_policy_add(portid_t port_id, uint32_t policy_id,
-			const struct rte_flow_action *actions)
-{
-	struct rte_mtr_error error;
-	const struct rte_flow_action *act = actions;
-	const struct rte_flow_action *start;
-	struct rte_mtr_meter_policy_params policy;
-	uint32_t i = 0, act_n;
-	int ret;
-
-	for (i = 0; i < RTE_COLORS; i++) {
-		for (act_n = 0, start = act;
-			act->type != RTE_FLOW_ACTION_TYPE_END; act++)
-			act_n++;
-		if (act_n > 0)
-			policy.actions[i] = start;
-		else
-			policy.actions[i] = NULL;
-		act++;
-	}
-	ret = rte_mtr_meter_policy_add(port_id,
-			policy_id,
-			&policy, &error);
-	if (ret)
-		print_mtr_err_msg(&error);
-	return ret;
-}
-
-struct rte_flow_meter_profile *
-port_meter_profile_get_by_id(portid_t port_id, uint32_t id)
-{
-	struct rte_mtr_error error;
-	struct rte_flow_meter_profile *profile;
-
-	profile = rte_mtr_meter_profile_get(port_id, id, &error);
-	if (!profile)
-		print_mtr_err_msg(&error);
-	return profile;
-}
-struct rte_flow_meter_policy *
-port_meter_policy_get_by_id(portid_t port_id, uint32_t id)
-{
-	struct rte_mtr_error error;
-	struct rte_flow_meter_policy *policy;
-
-	policy = rte_mtr_meter_policy_get(port_id, id, &error);
-	if (!policy)
-		print_mtr_err_msg(&error);
-	return policy;
-}
-
 /** Validate flow rule. */
 int
 port_flow_validate(portid_t port_id,
@@ -2347,7 +2100,6 @@ port_flow_validate(portid_t port_id,
 {
 	struct rte_flow_error error;
 	struct port_flow_tunnel *pft = NULL;
-	int ret;
 
 	/* Poisoning to make sure PMDs update it in case of error. */
 	memset(&error, 0x11, sizeof(error));
@@ -2361,11 +2113,10 @@ port_flow_validate(portid_t port_id,
 		if (pft->actions)
 			actions = pft->actions;
 	}
-	ret = rte_flow_validate(port_id, attr, pattern, actions, &error);
+	if (rte_flow_validate(port_id, attr, pattern, actions, &error))
+		return port_flow_complain(&error);
 	if (tunnel_ops->enabled)
 		port_flow_tunnel_offload_cmd_release(port_id, tunnel_ops, pft);
-	if (ret)
-		return port_flow_complain(&error);
 	printf("Flow rule validated\n");
 	return 0;
 }
@@ -2386,1428 +2137,13 @@ age_action_get(const struct rte_flow_action *actions)
 	return NULL;
 }
 
-/** Create pattern template */
-int
-port_flow_pattern_template_create(portid_t port_id, uint32_t id,
-				  const struct rte_flow_pattern_template_attr *attr,
-				  const struct rte_flow_item *pattern)
-{
-	struct rte_port *port;
-	struct port_template *pit;
-	int ret;
-	struct rte_flow_error error;
-
-	if (port_id_is_invalid(port_id, ENABLED_WARN) ||
-	    port_id == (portid_t)RTE_PORT_ALL)
-		return -EINVAL;
-	port = &ports[port_id];
-	ret = template_alloc(id, &pit, &port->pattern_templ_list);
-	if (ret)
-		return ret;
-	/* Poisoning to make sure PMDs update it in case of error. */
-	memset(&error, 0x22, sizeof(error));
-	pit->template.pattern_template = rte_flow_pattern_template_create(port_id,
-						attr, pattern, &error);
-	if (!pit->template.pattern_template) {
-		uint32_t destroy_id = pit->id;
-		port_flow_pattern_template_destroy(port_id, 1, &destroy_id);
-		return port_flow_complain(&error);
-	}
-	printf("Pattern template #%u created\n", pit->id);
-	return 0;
-}
-
-/** Destroy pattern template */
-int
-port_flow_pattern_template_destroy(portid_t port_id, uint32_t n,
-				   const uint32_t *template)
-{
-	struct rte_port *port;
-	struct port_template **tmp;
-	int ret = 0;
-
-	if (port_id_is_invalid(port_id, ENABLED_WARN) ||
-	    port_id == (portid_t)RTE_PORT_ALL)
-		return -EINVAL;
-	port = &ports[port_id];
-	tmp = &port->pattern_templ_list;
-	while (*tmp) {
-		uint32_t i;
-
-		for (i = 0; i != n; ++i) {
-			struct rte_flow_error error;
-			struct port_template *pit = *tmp;
-
-			if (template[i] != pit->id)
-				continue;
-			/*
-			 * Poisoning to make sure PMDs update it in case
-			 * of error.
-			 */
-			memset(&error, 0x33, sizeof(error));
-
-			if (pit->template.pattern_template &&
-			    rte_flow_pattern_template_destroy(port_id,
-							   pit->template.pattern_template,
-							   &error)) {
-				ret = port_flow_complain(&error);
-				continue;
-			}
-			*tmp = pit->next;
-			printf("Pattern template #%u destroyed\n", pit->id);
-			free(pit);
-			break;
-		}
-		if (i == n)
-			tmp = &(*tmp)->next;
-	}
-	return ret;
-}
-
-/** Flush pattern template */
-int
-port_flow_pattern_template_flush(portid_t port_id)
-{
-	struct rte_port *port;
-	struct port_template **tmp;
-	int ret = 0;
-
-	if (port_id_is_invalid(port_id, ENABLED_WARN) ||
-	    port_id == (portid_t)RTE_PORT_ALL)
-		return -EINVAL;
-	port = &ports[port_id];
-	tmp = &port->pattern_templ_list;
-	while (*tmp) {
-		struct rte_flow_error error;
-		struct port_template *pit = *tmp;
-
-		/*
-		 * Poisoning to make sure PMDs update it in case
-		 * of error.
-		 */
-		memset(&error, 0x33, sizeof(error));
-		if (pit->template.pattern_template &&
-		    rte_flow_pattern_template_destroy(port_id,
-			pit->template.pattern_template, &error)) {
-			printf("Pattern template #%u not destroyed\n", pit->id);
-			ret = port_flow_complain(&error);
-			tmp = &pit->next;
-		} else {
-			*tmp = pit->next;
-			free(pit);
-		}
-	}
-	return ret;
-}
-
-/** Create actions template */
-int
-port_flow_actions_template_create(portid_t port_id, uint32_t id,
-				  const struct rte_flow_actions_template_attr *attr,
-				  const struct rte_flow_action *actions,
-				  const struct rte_flow_action *masks)
-{
-	struct rte_port *port;
-	struct port_template *pat;
-	int ret;
-	struct rte_flow_error error;
-
-	if (port_id_is_invalid(port_id, ENABLED_WARN) ||
-	    port_id == (portid_t)RTE_PORT_ALL)
-		return -EINVAL;
-	port = &ports[port_id];
-	ret = template_alloc(id, &pat, &port->actions_templ_list);
-	if (ret)
-		return ret;
-	/* Poisoning to make sure PMDs update it in case of error. */
-	memset(&error, 0x22, sizeof(error));
-	pat->template.actions_template = rte_flow_actions_template_create(port_id,
-						attr, actions, masks, &error);
-	if (!pat->template.actions_template) {
-		uint32_t destroy_id = pat->id;
-		port_flow_actions_template_destroy(port_id, 1, &destroy_id);
-		return port_flow_complain(&error);
-	}
-	printf("Actions template #%u created\n", pat->id);
-	return 0;
-}
-
-/** Destroy actions template */
-int
-port_flow_actions_template_destroy(portid_t port_id, uint32_t n,
-				   const uint32_t *template)
-{
-	struct rte_port *port;
-	struct port_template **tmp;
-	int ret = 0;
-
-	if (port_id_is_invalid(port_id, ENABLED_WARN) ||
-	    port_id == (portid_t)RTE_PORT_ALL)
-		return -EINVAL;
-	port = &ports[port_id];
-	tmp = &port->actions_templ_list;
-	while (*tmp) {
-		uint32_t i;
-
-		for (i = 0; i != n; ++i) {
-			struct rte_flow_error error;
-			struct port_template *pat = *tmp;
-
-			if (template[i] != pat->id)
-				continue;
-			/*
-			 * Poisoning to make sure PMDs update it in case
-			 * of error.
-			 */
-			memset(&error, 0x33, sizeof(error));
-
-			if (pat->template.actions_template &&
-			    rte_flow_actions_template_destroy(port_id,
-					pat->template.actions_template, &error)) {
-				ret = port_flow_complain(&error);
-				continue;
-			}
-			*tmp = pat->next;
-			printf("Actions template #%u destroyed\n", pat->id);
-			free(pat);
-			break;
-		}
-		if (i == n)
-			tmp = &(*tmp)->next;
-	}
-	return ret;
-}
-
-/** Flush actions template */
-int
-port_flow_actions_template_flush(portid_t port_id)
-{
-	struct rte_port *port;
-	struct port_template **tmp;
-	int ret = 0;
-
-	if (port_id_is_invalid(port_id, ENABLED_WARN) ||
-	    port_id == (portid_t)RTE_PORT_ALL)
-		return -EINVAL;
-	port = &ports[port_id];
-	tmp = &port->actions_templ_list;
-	while (*tmp) {
-		struct rte_flow_error error;
-		struct port_template *pat = *tmp;
-
-		/*
-		 * Poisoning to make sure PMDs update it in case
-		 * of error.
-		 */
-		memset(&error, 0x33, sizeof(error));
-
-		if (pat->template.actions_template &&
-		    rte_flow_actions_template_destroy(port_id,
-			pat->template.actions_template, &error)) {
-			ret = port_flow_complain(&error);
-			printf("Actions template #%u not destroyed\n", pat->id);
-			tmp = &pat->next;
-		} else {
-			*tmp = pat->next;
-			free(pat);
-		}
-	}
-	return ret;
-}
-
-/** Create table */
-int
-port_flow_template_table_create(portid_t port_id, uint32_t id,
-		const struct rte_flow_template_table_attr *table_attr,
-		uint32_t nb_pattern_templates, uint32_t *pattern_templates,
-		uint32_t nb_actions_templates, uint32_t *actions_templates)
-{
-	struct rte_port *port;
-	struct port_table *pt;
-	struct port_template *temp = NULL;
-	int ret;
-	uint32_t i;
-	struct rte_flow_error error;
-	struct rte_flow_pattern_template
-			*flow_pattern_templates[nb_pattern_templates];
-	struct rte_flow_actions_template
-			*flow_actions_templates[nb_actions_templates];
-
-	if (port_id_is_invalid(port_id, ENABLED_WARN) ||
-	    port_id == (portid_t)RTE_PORT_ALL)
-		return -EINVAL;
-	port = &ports[port_id];
-	for (i = 0; i < nb_pattern_templates; ++i) {
-		bool found = false;
-		temp = port->pattern_templ_list;
-		while (temp) {
-			if (pattern_templates[i] == temp->id) {
-				flow_pattern_templates[i] =
-					temp->template.pattern_template;
-				found = true;
-				break;
-			}
-			temp = temp->next;
-		}
-		if (!found) {
-			printf("Pattern template #%u is invalid\n",
-			       pattern_templates[i]);
-			return -EINVAL;
-		}
-	}
-	for (i = 0; i < nb_actions_templates; ++i) {
-		bool found = false;
-		temp = port->actions_templ_list;
-		while (temp) {
-			if (actions_templates[i] == temp->id) {
-				flow_actions_templates[i] =
-					temp->template.actions_template;
-				found = true;
-				break;
-			}
-			temp = temp->next;
-		}
-		if (!found) {
-			printf("Actions template #%u is invalid\n",
-			       actions_templates[i]);
-			return -EINVAL;
-		}
-	}
-	ret = table_alloc(id, &pt, &port->table_list);
-	if (ret)
-		return ret;
-	/* Poisoning to make sure PMDs update it in case of error. */
-	memset(&error, 0x22, sizeof(error));
-	pt->table = rte_flow_template_table_create(port_id, table_attr,
-		      flow_pattern_templates, nb_pattern_templates,
-		      flow_actions_templates, nb_actions_templates,
-		      &error);
-
-	if (!pt->table) {
-		uint32_t destroy_id = pt->id;
-		port_flow_template_table_destroy(port_id, 1, &destroy_id);
-		return port_flow_complain(&error);
-	}
-	pt->nb_pattern_templates = nb_pattern_templates;
-	pt->nb_actions_templates = nb_actions_templates;
-	rte_memcpy(&pt->attr, table_attr,
-		   sizeof(struct rte_flow_template_table_attr));
-	printf("Template table #%u created\n", pt->id);
-	return 0;
-}
-
-/** Destroy table */
-int
-port_flow_template_table_destroy(portid_t port_id,
-				 uint32_t n, const uint32_t *table)
-{
-	struct rte_port *port;
-	struct port_table **tmp;
-	int ret = 0;
-
-	if (port_id_is_invalid(port_id, ENABLED_WARN) ||
-	    port_id == (portid_t)RTE_PORT_ALL)
-		return -EINVAL;
-	port = &ports[port_id];
-	tmp = &port->table_list;
-	while (*tmp) {
-		uint32_t i;
-
-		for (i = 0; i != n; ++i) {
-			struct rte_flow_error error;
-			struct port_table *pt = *tmp;
-
-			if (table[i] != pt->id)
-				continue;
-			/*
-			 * Poisoning to make sure PMDs update it in case
-			 * of error.
-			 */
-			memset(&error, 0x33, sizeof(error));
-
-			if (pt->table &&
-			    rte_flow_template_table_destroy(port_id,
-							    pt->table,
-							    &error)) {
-				ret = port_flow_complain(&error);
-				continue;
-			}
-			*tmp = pt->next;
-			printf("Template table #%u destroyed\n", pt->id);
-			free(pt);
-			break;
-		}
-		if (i == n)
-			tmp = &(*tmp)->next;
-	}
-	return ret;
-}
-
-int
-port_flow_template_table_resize_complete(portid_t port_id, uint32_t table_id)
-{
-	struct rte_port *port;
-	struct port_table *pt;
-	struct rte_flow_error error = { 0, };
-	int ret;
-
-	if (port_id_is_invalid(port_id, ENABLED_WARN))
-		return -EINVAL;
-	port = &ports[port_id];
-	pt = port_table_locate(port->table_list, table_id);
-	if (!pt)
-		return -EINVAL;
-	ret = rte_flow_template_table_resize_complete(port_id,
-						      pt->table, &error);
-	return !ret ? 0 : port_flow_complain(&error);
-}
-
-int
-port_flow_template_table_resize(portid_t port_id,
-				uint32_t table_id, uint32_t flows_num)
-{
-	struct rte_port *port;
-	struct port_table *pt;
-	struct rte_flow_error error = { 0, };
-	int ret;
-
-	if (port_id_is_invalid(port_id, ENABLED_WARN))
-		return -EINVAL;
-	port = &ports[port_id];
-	pt = port_table_locate(port->table_list, table_id);
-	if (!pt)
-		return -EINVAL;
-	ret = rte_flow_template_table_resize(port_id, pt->table, flows_num, &error);
-	if (ret)
-		return port_flow_complain(&error);
-	return 0;
-}
-
-/** Flush table */
-int
-port_flow_template_table_flush(portid_t port_id)
-{
-	struct rte_port *port;
-	struct port_table **tmp;
-	int ret = 0;
-
-	if (port_id_is_invalid(port_id, ENABLED_WARN) ||
-	    port_id == (portid_t)RTE_PORT_ALL)
-		return -EINVAL;
-	port = &ports[port_id];
-	tmp = &port->table_list;
-	while (*tmp) {
-		struct rte_flow_error error;
-		struct port_table *pt = *tmp;
-
-		/*
-		 * Poisoning to make sure PMDs update it in case
-		 * of error.
-		 */
-		memset(&error, 0x33, sizeof(error));
-
-		if (pt->table &&
-		    rte_flow_template_table_destroy(port_id,
-						   pt->table,
-						   &error)) {
-			ret = port_flow_complain(&error);
-			printf("Template table #%u not destroyed\n", pt->id);
-			tmp = &pt->next;
-		} else {
-			*tmp = pt->next;
-			free(pt);
-		}
-	}
-	return ret;
-}
-
-/** Enqueue create flow rule operation. */
-int
-port_queue_flow_create(portid_t port_id, queueid_t queue_id,
-		       bool postpone, uint32_t table_id, uint32_t rule_idx,
-		       uint32_t pattern_idx, uint32_t actions_idx,
-		       const struct rte_flow_item *pattern,
-		       const struct rte_flow_action *actions)
-{
-	struct rte_flow_op_attr op_attr = { .postpone = postpone };
-	struct rte_flow *flow;
-	struct rte_port *port;
-	struct port_flow *pf;
-	struct port_table *pt;
-	uint32_t id = 0;
-	bool found;
-	struct rte_flow_error error = { RTE_FLOW_ERROR_TYPE_NONE, NULL, NULL };
-	struct rte_flow_action_age *age = age_action_get(actions);
-	struct queue_job *job;
-
-	port = &ports[port_id];
-	if (port->flow_list) {
-		if (port->flow_list->id == UINT32_MAX) {
-			printf("Highest rule ID is already assigned,"
-			       " delete it first");
-			return -ENOMEM;
-		}
-		id = port->flow_list->id + 1;
-	}
-
-	if (queue_id >= port->queue_nb) {
-		printf("Queue #%u is invalid\n", queue_id);
-		return -EINVAL;
-	}
-
-	found = false;
-	pt = port->table_list;
-	while (pt) {
-		if (table_id == pt->id) {
-			found = true;
-			break;
-		}
-		pt = pt->next;
-	}
-	if (!found) {
-		printf("Table #%u is invalid\n", table_id);
-		return -EINVAL;
-	}
-
-	if (pattern_idx >= pt->nb_pattern_templates) {
-		printf("Pattern template index #%u is invalid,"
-		       " %u templates present in the table\n",
-		       pattern_idx, pt->nb_pattern_templates);
-		return -EINVAL;
-	}
-	if (actions_idx >= pt->nb_actions_templates) {
-		printf("Actions template index #%u is invalid,"
-		       " %u templates present in the table\n",
-		       actions_idx, pt->nb_actions_templates);
-		return -EINVAL;
-	}
-
-	job = calloc(1, sizeof(*job));
-	if (!job) {
-		printf("Queue flow create job allocate failed\n");
-		return -ENOMEM;
-	}
-	job->type = QUEUE_JOB_TYPE_FLOW_CREATE;
-
-	pf = port_flow_new(&pt->attr.flow_attr, pattern, actions, &error);
-	if (!pf) {
-		free(job);
-		return port_flow_complain(&error);
-	}
-	if (age) {
-		pf->age_type = ACTION_AGE_CONTEXT_TYPE_FLOW;
-		age->context = &pf->age_type;
-	}
-	/* Poisoning to make sure PMDs update it in case of error. */
-	memset(&error, 0x11, sizeof(error));
-	if (pt->attr.insertion_type == RTE_FLOW_TABLE_INSERTION_TYPE_PATTERN)
-		flow = rte_flow_async_create(port_id, queue_id, &op_attr, pt->table,
-			pattern, pattern_idx, actions, actions_idx, job, &error);
-	else if (pt->attr.insertion_type == RTE_FLOW_TABLE_INSERTION_TYPE_INDEX)
-		flow = rte_flow_async_create_by_index(port_id, queue_id, &op_attr, pt->table,
-			rule_idx, actions, actions_idx, job, &error);
-	else if (pt->attr.insertion_type == RTE_FLOW_TABLE_INSERTION_TYPE_INDEX_WITH_PATTERN)
-		flow = rte_flow_async_create_by_index_with_pattern(port_id, queue_id, &op_attr,
-			pt->table, rule_idx, pattern, pattern_idx, actions, actions_idx, job,
-			&error);
-	else {
-		free(pf);
-		free(job);
-		printf("Insertion type %d is invalid\n", pt->attr.insertion_type);
-		return -EINVAL;
-	}
-	if (!flow) {
-		free(pf);
-		free(job);
-		return port_flow_complain(&error);
-	}
-
-	pf->next = port->flow_list;
-	pf->id = id;
-	pf->table = pt;
-	pf->flow = flow;
-	job->pf = pf;
-	port->flow_list = pf;
-	LIST_INSERT_HEAD(&port->job_list[queue_id], job, chain);
-	printf("Flow rule #%"PRIu64" creation enqueued\n", pf->id);
-	return 0;
-}
-
-int
-port_queue_flow_update_resized(portid_t port_id, queueid_t queue_id,
-			       bool postpone, uint32_t flow_id)
-{
-	const struct rte_flow_op_attr op_attr = { .postpone = postpone };
-	struct rte_flow_error error = { 0, };
-	struct port_flow *pf;
-	struct rte_port *port;
-	struct queue_job *job;
-	int ret;
-
-	if (port_id_is_invalid(port_id, ENABLED_WARN) ||
-	    port_id == (portid_t)RTE_PORT_ALL)
-		return -EINVAL;
-	port = &ports[port_id];
-	if (queue_id >= port->queue_nb) {
-		printf("Queue #%u is invalid\n", queue_id);
-		return -EINVAL;
-	}
-	pf = port_flow_locate(port->flow_list, flow_id);
-	if (!pf)
-		return -EINVAL;
-	job = calloc(1, sizeof(*job));
-	if (!job)
-		return -ENOMEM;
-	job->type = QUEUE_JOB_TYPE_FLOW_TRANSFER;
-	job->pf = pf;
-	ret = rte_flow_async_update_resized(port_id, queue_id, &op_attr,
-					    pf->flow, job, &error);
-	if (ret) {
-		free(job);
-		return port_flow_complain(&error);
-	}
-	LIST_INSERT_HEAD(&port->job_list[queue_id], job, chain);
-	return 0;
-}
-
-/** Enqueue number of destroy flow rules operations. */
-int
-port_queue_flow_destroy(portid_t port_id, queueid_t queue_id,
-			bool postpone, uint32_t n, const uint64_t *rule)
-{
-	struct rte_flow_op_attr op_attr = { .postpone = postpone };
-	struct rte_port *port;
-	struct port_flow **tmp;
-	int ret = 0;
-	struct queue_job *job;
-
-	if (port_id_is_invalid(port_id, ENABLED_WARN) ||
-	    port_id == (portid_t)RTE_PORT_ALL)
-		return -EINVAL;
-	port = &ports[port_id];
-
-	if (queue_id >= port->queue_nb) {
-		printf("Queue #%u is invalid\n", queue_id);
-		return -EINVAL;
-	}
-
-	tmp = &port->flow_list;
-	while (*tmp) {
-		uint32_t i;
-
-		for (i = 0; i != n; ++i) {
-			struct rte_flow_error error;
-			struct port_flow *pf = *tmp;
-
-			if (rule[i] != pf->id)
-				continue;
-			/*
-			 * Poisoning to make sure PMD
-			 * update it in case of error.
-			 */
-			memset(&error, 0x33, sizeof(error));
-			job = calloc(1, sizeof(*job));
-			if (!job) {
-				printf("Queue flow destroy job allocate failed\n");
-				return -ENOMEM;
-			}
-			job->type = QUEUE_JOB_TYPE_FLOW_DESTROY;
-			job->pf = pf;
-
-			if (rte_flow_async_destroy(port_id, queue_id, &op_attr,
-						   pf->flow, job, &error)) {
-				free(job);
-				ret = port_flow_complain(&error);
-				continue;
-			}
-			LIST_INSERT_HEAD(&port->job_list[queue_id], job, chain);
-			printf("Flow rule #%"PRIu64" destruction enqueued\n",
-			       pf->id);
-			*tmp = pf->next;
-			break;
-		}
-		if (i == n)
-			tmp = &(*tmp)->next;
-	}
-	return ret;
-}
-
-static void
-queue_action_handle_create(portid_t port_id, uint32_t queue_id,
-			   struct port_indirect_action *pia,
-			   struct queue_job *job,
-			   const struct rte_flow_op_attr *attr,
-			   const struct rte_flow_indir_action_conf *conf,
-			   const struct rte_flow_action *action,
-			   struct rte_flow_error *error)
-{
-	if (action->type == RTE_FLOW_ACTION_TYPE_AGE) {
-		struct rte_flow_action_age *age =
-			(struct rte_flow_action_age *)(uintptr_t)(action->conf);
-
-		pia->age_type = ACTION_AGE_CONTEXT_TYPE_INDIRECT_ACTION;
-		age->context = &pia->age_type;
-	}
-	/* Poisoning to make sure PMDs update it in case of error. */
-	pia->handle = rte_flow_async_action_handle_create(port_id, queue_id,
-							  attr, conf, action,
-							  job, error);
-	pia->type = action->type;
-}
-
-static void
-queue_action_list_handle_create(portid_t port_id, uint32_t queue_id,
-				struct port_indirect_action *pia,
-				struct queue_job *job,
-				const struct rte_flow_op_attr *attr,
-				const struct rte_flow_indir_action_conf *conf,
-				const struct rte_flow_action *action,
-				struct rte_flow_error *error)
-{
-	/* Poisoning to make sure PMDs update it in case of error. */
-	pia->type = RTE_FLOW_ACTION_TYPE_INDIRECT_LIST;
-	pia->list_handle = rte_flow_async_action_list_handle_create
-		(port_id, queue_id, attr, conf, action,
-		 job, error);
-}
-
-/** Enqueue update flow rule operation. */
-int
-port_queue_flow_update(portid_t port_id, queueid_t queue_id,
-		       bool postpone, uint32_t rule_idx, uint32_t actions_idx,
-		       const struct rte_flow_action *actions)
-{
-	struct rte_flow_op_attr op_attr = { .postpone = postpone };
-	struct rte_port *port;
-	struct port_flow *pf, *uf;
-	struct port_flow **tmp;
-	struct port_table *pt;
-	bool found;
-	struct rte_flow_error error = { RTE_FLOW_ERROR_TYPE_NONE, NULL, NULL };
-	struct rte_flow_action_age *age = age_action_get(actions);
-	struct queue_job *job;
-
-	if (port_id_is_invalid(port_id, ENABLED_WARN) ||
-	    port_id == (portid_t)RTE_PORT_ALL)
-		return -EINVAL;
-	port = &ports[port_id];
-
-	if (queue_id >= port->queue_nb) {
-		printf("Queue #%u is invalid\n", queue_id);
-		return -EINVAL;
-	}
-
-	found = false;
-	tmp = &port->flow_list;
-	while (*tmp) {
-		pf = *tmp;
-		if (rule_idx == pf->id) {
-			found = true;
-			break;
-		}
-		tmp = &(*tmp)->next;
-	}
-	if (!found) {
-		printf("Flow rule #%u is invalid\n", rule_idx);
-		return -EINVAL;
-	}
-
-	pt = pf->table;
-	if (actions_idx >= pt->nb_actions_templates) {
-		printf("Actions template index #%u is invalid,"
-		       " %u templates present in the table\n",
-		       actions_idx, pt->nb_actions_templates);
-		return -EINVAL;
-	}
-
-	job = calloc(1, sizeof(*job));
-	if (!job) {
-		printf("Queue flow create job allocate failed\n");
-		return -ENOMEM;
-	}
-	job->type = QUEUE_JOB_TYPE_FLOW_UPDATE;
-
-	uf = port_flow_new(&pt->attr.flow_attr, pf->rule.pattern_ro, actions, &error);
-	if (!uf) {
-		free(job);
-		return port_flow_complain(&error);
-	}
-
-	if (age) {
-		uf->age_type = ACTION_AGE_CONTEXT_TYPE_FLOW;
-		age->context = &uf->age_type;
-	}
-
-	/*
-	 * Poisoning to make sure PMD update it in case of error.
-	 */
-	memset(&error, 0x44, sizeof(error));
-	if (rte_flow_async_actions_update(port_id, queue_id, &op_attr, pf->flow,
-					  actions, actions_idx, job, &error)) {
-		free(uf);
-		free(job);
-		return port_flow_complain(&error);
-	}
-	uf->next = pf->next;
-	uf->id = pf->id;
-	uf->table = pt;
-	uf->flow = pf->flow;
-	*tmp = uf;
-	job->pf = pf;
-	LIST_INSERT_HEAD(&port->job_list[queue_id], job, chain);
-
-	printf("Flow rule #%"PRIu64" update enqueued\n", pf->id);
-	return 0;
-}
-
-/** Enqueue indirect action create operation. */
-int
-port_queue_action_handle_create(portid_t port_id, uint32_t queue_id,
-				bool postpone, uint32_t id,
-				bool indirect_list,
-				const struct rte_flow_indir_action_conf *conf,
-				const struct rte_flow_action *action)
-{
-	const struct rte_flow_op_attr attr = { .postpone = postpone};
-	struct rte_port *port;
-	struct port_indirect_action *pia;
-	int ret;
-	struct rte_flow_error error;
-	struct queue_job *job;
-
-	ret = action_alloc(port_id, id, &pia);
-	if (ret)
-		return ret;
-
-	port = &ports[port_id];
-	if (queue_id >= port->queue_nb) {
-		printf("Queue #%u is invalid\n", queue_id);
-		return -EINVAL;
-	}
-	job = calloc(1, sizeof(*job));
-	if (!job) {
-		printf("Queue action create job allocate failed\n");
-		return -ENOMEM;
-	}
-	job->type = QUEUE_JOB_TYPE_ACTION_CREATE;
-	job->pia = pia;
-
-	/* Poisoning to make sure PMDs update it in case of error. */
-	memset(&error, 0x88, sizeof(error));
-
-	if (indirect_list)
-		queue_action_list_handle_create(port_id, queue_id, pia, job,
-						&attr, conf, action, &error);
-	else
-		queue_action_handle_create(port_id, queue_id, pia, job, &attr,
-					   conf, action, &error);
-
-	if (!pia->handle) {
-		uint32_t destroy_id = pia->id;
-		port_queue_action_handle_destroy(port_id, queue_id,
-						 postpone, 1, &destroy_id);
-		free(job);
-		return port_flow_complain(&error);
-	}
-	LIST_INSERT_HEAD(&port->job_list[queue_id], job, chain);
-	printf("Indirect action #%u creation queued\n", pia->id);
-	return 0;
-}
-
-/** Enqueue indirect action destroy operation. */
-int
-port_queue_action_handle_destroy(portid_t port_id,
-				 uint32_t queue_id, bool postpone,
-				 uint32_t n, const uint32_t *actions)
-{
-	const struct rte_flow_op_attr attr = { .postpone = postpone};
-	struct rte_port *port;
-	struct port_indirect_action **tmp;
-	int ret = 0;
-	struct queue_job *job;
-
-	if (port_id_is_invalid(port_id, ENABLED_WARN) ||
-	    port_id == (portid_t)RTE_PORT_ALL)
-		return -EINVAL;
-	port = &ports[port_id];
-
-	if (queue_id >= port->queue_nb) {
-		printf("Queue #%u is invalid\n", queue_id);
-		return -EINVAL;
-	}
-
-	tmp = &port->actions_list;
-	while (*tmp) {
-		uint32_t i;
-
-		for (i = 0; i != n; ++i) {
-			struct rte_flow_error error;
-			struct port_indirect_action *pia = *tmp;
-
-			if (actions[i] != pia->id)
-				continue;
-			/*
-			 * Poisoning to make sure PMDs update it in case
-			 * of error.
-			 */
-			memset(&error, 0x99, sizeof(error));
-			job = calloc(1, sizeof(*job));
-			if (!job) {
-				printf("Queue action destroy job allocate failed\n");
-				return -ENOMEM;
-			}
-			job->type = QUEUE_JOB_TYPE_ACTION_DESTROY;
-			job->pia = pia;
-			ret = pia->type == RTE_FLOW_ACTION_TYPE_INDIRECT_LIST ?
-			      rte_flow_async_action_list_handle_destroy
-				      (port_id, queue_id,
-				       &attr, pia->list_handle,
-				       job, &error) :
-			      rte_flow_async_action_handle_destroy
-				      (port_id, queue_id, &attr, pia->handle,
-				       job, &error);
-			if (ret) {
-				free(job);
-				ret = port_flow_complain(&error);
-				continue;
-			}
-			LIST_INSERT_HEAD(&port->job_list[queue_id], job, chain);
-			*tmp = pia->next;
-			printf("Indirect action #%u destruction queued\n",
-			       pia->id);
-			break;
-		}
-		if (i == n)
-			tmp = &(*tmp)->next;
-	}
-	return ret;
-}
-
-/** Enqueue indirect action update operation. */
-int
-port_queue_action_handle_update(portid_t port_id,
-				uint32_t queue_id, bool postpone, uint32_t id,
-				const struct rte_flow_action *action)
-{
-	const struct rte_flow_op_attr attr = { .postpone = postpone};
-	struct rte_port *port;
-	struct rte_flow_error error;
-	struct rte_flow_action_handle *action_handle;
-	struct queue_job *job;
-	struct port_indirect_action *pia;
-	struct rte_flow_update_meter_mark mtr_update;
-	const void *update;
-
-	action_handle = port_action_handle_get_by_id(port_id, id);
-	if (!action_handle)
-		return -EINVAL;
-
-	port = &ports[port_id];
-	if (queue_id >= port->queue_nb) {
-		printf("Queue #%u is invalid\n", queue_id);
-		return -EINVAL;
-	}
-
-	job = calloc(1, sizeof(*job));
-	if (!job) {
-		printf("Queue action update job allocate failed\n");
-		return -ENOMEM;
-	}
-	job->type = QUEUE_JOB_TYPE_ACTION_UPDATE;
-
-	pia = action_get_by_id(port_id, id);
-	if (!pia) {
-		free(job);
-		return -EINVAL;
-	}
-
-	switch (pia->type) {
-	case RTE_FLOW_ACTION_TYPE_AGE:
-		update = action->conf;
-		break;
-	case RTE_FLOW_ACTION_TYPE_METER_MARK:
-		rte_memcpy(&mtr_update.meter_mark, action->conf,
-			sizeof(struct rte_flow_action_meter_mark));
-		if (mtr_update.meter_mark.profile)
-			mtr_update.profile_valid = 1;
-		if (mtr_update.meter_mark.policy)
-			mtr_update.policy_valid = 1;
-		mtr_update.color_mode_valid = 1;
-		mtr_update.state_valid = 1;
-		update = &mtr_update;
-		break;
-	default:
-		update = action;
-		break;
-	}
-
-	if (rte_flow_async_action_handle_update(port_id, queue_id, &attr,
-				    action_handle, update, job, &error)) {
-		free(job);
-		return port_flow_complain(&error);
-	}
-	LIST_INSERT_HEAD(&port->job_list[queue_id], job, chain);
-	printf("Indirect action #%u update queued\n", id);
-	return 0;
-}
-
-void
-port_queue_action_handle_query_update(portid_t port_id,
-				      uint32_t queue_id, bool postpone,
-				      uint32_t id,
-				      enum rte_flow_query_update_mode qu_mode,
-				      const struct rte_flow_action *action)
-{
-	int ret;
-	struct rte_flow_error error;
-	struct port_indirect_action *pia = action_get_by_id(port_id, id);
-	const struct rte_flow_op_attr attr = { .postpone = postpone};
-	struct rte_port *port;
-	struct queue_job *job;
-
-	port = &ports[port_id];
-
-	if (!pia || !pia->handle)
-		return;
-	job = calloc(1, sizeof(*job));
-	if (!job)
-		return;
-	job->type = QUEUE_JOB_TYPE_ACTION_QUERY;
-	job->pia = pia;
-
-	ret = rte_flow_async_action_handle_query_update(port_id, queue_id,
-							&attr, pia->handle,
-							action,
-							&job->query,
-							qu_mode, job,
-							&error);
-	if (ret) {
-		port_flow_complain(&error);
-		free(job);
-	} else {
-		LIST_INSERT_HEAD(&port->job_list[queue_id], job, chain);
-		printf("port-%u: indirect action #%u update-and-query queued\n",
-		       port_id, id);
-	}
-}
-
-/** Enqueue indirect action query operation. */
-int
-port_queue_action_handle_query(portid_t port_id,
-			       uint32_t queue_id, bool postpone, uint32_t id)
-{
-	const struct rte_flow_op_attr attr = { .postpone = postpone};
-	struct rte_port *port;
-	struct rte_flow_error error;
-	struct rte_flow_action_handle *action_handle;
-	struct port_indirect_action *pia;
-	struct queue_job *job;
-
-	pia = action_get_by_id(port_id, id);
-	action_handle = pia ? pia->handle : NULL;
-	if (!action_handle)
-		return -EINVAL;
-
-	port = &ports[port_id];
-	if (queue_id >= port->queue_nb) {
-		printf("Queue #%u is invalid\n", queue_id);
-		return -EINVAL;
-	}
-
-	job = calloc(1, sizeof(*job));
-	if (!job) {
-		printf("Queue action update job allocate failed\n");
-		return -ENOMEM;
-	}
-	job->type = QUEUE_JOB_TYPE_ACTION_QUERY;
-	job->pia = pia;
-
-	if (rte_flow_async_action_handle_query(port_id, queue_id, &attr,
-				    action_handle, &job->query, job, &error)) {
-		free(job);
-		return port_flow_complain(&error);
-	}
-	LIST_INSERT_HEAD(&port->job_list[queue_id], job, chain);
-	printf("Indirect action #%u update queued\n", id);
-	return 0;
-}
-
-/** Push all the queue operations in the queue to the NIC. */
-int
-port_queue_flow_push(portid_t port_id, queueid_t queue_id)
-{
-	struct rte_port *port;
-	struct rte_flow_error error;
-	int ret = 0;
-
-	if (port_id_is_invalid(port_id, ENABLED_WARN) ||
-	    port_id == (portid_t)RTE_PORT_ALL)
-		return -EINVAL;
-	port = &ports[port_id];
-
-	if (queue_id >= port->queue_nb) {
-		printf("Queue #%u is invalid\n", queue_id);
-		return -EINVAL;
-	}
-
-	memset(&error, 0x55, sizeof(error));
-	ret = rte_flow_push(port_id, queue_id, &error);
-	if (ret < 0) {
-		printf("Failed to push operations in the queue\n");
-		return -EINVAL;
-	}
-	printf("Queue #%u operations pushed\n", queue_id);
-	return ret;
-}
-
-/** Calculate the hash result for a given pattern in a given table. */
-int
-port_flow_hash_calc(portid_t port_id, uint32_t table_id,
-		    uint8_t pattern_template_index, const struct rte_flow_item pattern[])
-{
-	uint32_t hash;
-	bool found;
-	struct port_table *pt;
-	struct rte_port *port;
-	struct rte_flow_error error;
-	int ret = 0;
-
-	if (port_id_is_invalid(port_id, ENABLED_WARN) ||
-	    port_id == (portid_t)RTE_PORT_ALL)
-		return -EINVAL;
-	port = &ports[port_id];
-
-	found = false;
-	pt = port->table_list;
-	while (pt) {
-		if (table_id == pt->id) {
-			found = true;
-			break;
-		}
-		pt = pt->next;
-	}
-	if (!found) {
-		printf("Table #%u is invalid\n", table_id);
-		return -EINVAL;
-	}
-
-	memset(&error, 0x55, sizeof(error));
-	ret = rte_flow_calc_table_hash(port_id, pt->table, pattern,
-				       pattern_template_index, &hash, &error);
-	if (ret < 0) {
-		printf("Failed to calculate hash ");
-		switch (abs(ret)) {
-		case ENODEV:
-			printf("no such device\n");
-			break;
-		case ENOTSUP:
-			printf("device doesn't support this operation\n");
-			break;
-		default:
-			printf("\n");
-			break;
-		}
-		return ret;
-	}
-	printf("Hash results 0x%x\n", hash);
-	return 0;
-}
-
-/** Calculate the encap hash result for a given pattern. */
-int
-port_flow_hash_calc_encap(portid_t port_id,
-			  enum rte_flow_encap_hash_field encap_hash_field,
-			  const struct rte_flow_item pattern[])
-{
-	struct rte_flow_error error;
-	int ret = 0;
-	uint16_t hash = 0;
-	uint8_t len = encap_hash_field == RTE_FLOW_ENCAP_HASH_FIELD_SRC_PORT ? 2 : 1;
-
-	if (port_id_is_invalid(port_id, ENABLED_WARN) ||
-	    port_id == (portid_t)RTE_PORT_ALL) {
-		printf("Failed to calculate encap hash - not a valid port");
-		return -EINVAL;
-	}
-
-	ret = rte_flow_calc_encap_hash(port_id, pattern, encap_hash_field, len,
-				       (uint8_t *)&hash, &error);
-	if (ret < 0) {
-		printf("Failed to calculate encap hash");
-		return ret;
-	}
-	if (encap_hash_field == RTE_FLOW_ENCAP_HASH_FIELD_SRC_PORT)
-		printf("encap hash result %#x\n", hash);
-	else
-		printf("encap hash result %#x\n", *(uint8_t *)&hash);
-	return 0;
-}
-
-static void
-port_free_queue_job(struct queue_job *job)
-{
-	if (job->type == QUEUE_JOB_TYPE_FLOW_DESTROY ||
-	    job->type == QUEUE_JOB_TYPE_FLOW_UPDATE)
-		free(job->pf);
-	else if (job->type == QUEUE_JOB_TYPE_ACTION_DESTROY)
-		free(job->pia);
-
-	LIST_REMOVE(job, chain);
-	free(job);
-}
-
-/** Pull queue operation results from the queue. */
-static int
-port_queue_aged_flow_destroy(portid_t port_id, queueid_t queue_id,
-			     const uint64_t *rule, int nb_flows)
-{
-	struct rte_port *port = &ports[port_id];
-	struct rte_flow_op_result *res;
-	struct rte_flow_error error;
-	uint32_t n = nb_flows;
-	int ret = 0;
-	int i;
-
-	res = calloc(port->queue_sz, sizeof(struct rte_flow_op_result));
-	if (!res) {
-		printf("Failed to allocate memory for pulled results\n");
-		return -ENOMEM;
-	}
-
-	memset(&error, 0x66, sizeof(error));
-	while (nb_flows > 0) {
-		int success = 0;
-
-		if (n > port->queue_sz)
-			n = port->queue_sz;
-		ret = port_queue_flow_destroy(port_id, queue_id, true, n, rule);
-		if (ret < 0) {
-			free(res);
-			return ret;
-		}
-		ret = rte_flow_push(port_id, queue_id, &error);
-		if (ret < 0) {
-			printf("Failed to push operations in the queue: %s\n",
-			       strerror(-ret));
-			free(res);
-			return ret;
-		}
-		while (success < nb_flows) {
-			struct queue_job *job;
-
-			ret = rte_flow_pull(port_id, queue_id, res,
-					    port->queue_sz, &error);
-			if (ret < 0) {
-				printf("Failed to pull a operation results: %s\n",
-				       strerror(-ret));
-				free(res);
-				return ret;
-			}
-
-			for (i = 0; i < ret; i++) {
-				if (res[i].status == RTE_FLOW_OP_SUCCESS)
-					success++;
-				job = res[i].user_data;
-				/*
-				 * It is assumed that each enqueued async flow operation
-				 * has a queue_job entry.
-				 */
-				RTE_ASSERT(job != NULL);
-				port_free_queue_job(job);
-			}
-		}
-		rule += n;
-		nb_flows -= n;
-		n = nb_flows;
-	}
-
-	free(res);
-	return ret;
-}
-
-/** List simply and destroy all aged flows per queue. */
-void
-port_queue_flow_aged(portid_t port_id, uint32_t queue_id, uint8_t destroy)
-{
-	void **contexts;
-	int nb_context, total = 0, idx;
-	uint64_t *rules = NULL;
-	struct rte_port *port;
-	struct rte_flow_error error;
-	enum age_action_context_type *type;
-	union {
-		struct port_flow *pf;
-		struct port_indirect_action *pia;
-	} ctx;
-
-	if (port_id_is_invalid(port_id, ENABLED_WARN) ||
-	    port_id == (portid_t)RTE_PORT_ALL)
-		return;
-	port = &ports[port_id];
-	if (queue_id >= port->queue_nb) {
-		printf("Error: queue #%u is invalid\n", queue_id);
-		return;
-	}
-	total = rte_flow_get_q_aged_flows(port_id, queue_id, NULL, 0, &error);
-	if (total < 0) {
-		port_flow_complain(&error);
-		return;
-	}
-	printf("Port %u queue %u total aged flows: %d\n",
-	       port_id, queue_id, total);
-	if (total == 0)
-		return;
-	contexts = calloc(total, sizeof(void *));
-	if (contexts == NULL) {
-		printf("Cannot allocate contexts for aged flow\n");
-		return;
-	}
-	printf("%-20s\tID\tGroup\tPrio\tAttr\n", "Type");
-	nb_context = rte_flow_get_q_aged_flows(port_id, queue_id, contexts,
-					       total, &error);
-	if (nb_context > total) {
-		printf("Port %u queue %u get aged flows count(%d) > total(%d)\n",
-		       port_id, queue_id, nb_context, total);
-		free(contexts);
-		return;
-	}
-	if (destroy) {
-		rules = malloc(sizeof(uint32_t) * nb_context);
-		if (rules == NULL)
-			printf("Cannot allocate memory for destroy aged flow\n");
-	}
-	total = 0;
-	for (idx = 0; idx < nb_context; idx++) {
-		if (!contexts[idx]) {
-			printf("Error: get Null context in port %u queue %u\n",
-			       port_id, queue_id);
-			continue;
-		}
-		type = (enum age_action_context_type *)contexts[idx];
-		switch (*type) {
-		case ACTION_AGE_CONTEXT_TYPE_FLOW:
-			ctx.pf = container_of(type, struct port_flow, age_type);
-			printf("%-20s\t%" PRIu64 "\t%" PRIu32 "\t%" PRIu32
-								 "\t%c%c%c\t\n",
-			       "Flow",
-			       ctx.pf->id,
-			       ctx.pf->rule.attr->group,
-			       ctx.pf->rule.attr->priority,
-			       ctx.pf->rule.attr->ingress ? 'i' : '-',
-			       ctx.pf->rule.attr->egress ? 'e' : '-',
-			       ctx.pf->rule.attr->transfer ? 't' : '-');
-			if (rules != NULL) {
-				rules[total] = ctx.pf->id;
-				total++;
-			}
-			break;
-		case ACTION_AGE_CONTEXT_TYPE_INDIRECT_ACTION:
-			ctx.pia = container_of(type,
-					       struct port_indirect_action,
-					       age_type);
-			printf("%-20s\t%" PRIu32 "\n", "Indirect action",
-			       ctx.pia->id);
-			break;
-		default:
-			printf("Error: invalid context type %u\n", port_id);
-			break;
-		}
-	}
-	if (rules != NULL) {
-		port_queue_aged_flow_destroy(port_id, queue_id, rules, total);
-		free(rules);
-	}
-	printf("\n%d flows destroyed\n", total);
-	free(contexts);
-}
-
-/** Pull queue operation results from the queue. */
-int
-port_queue_flow_pull(portid_t port_id, queueid_t queue_id)
-{
-	struct rte_port *port;
-	struct rte_flow_op_result *res;
-	struct rte_flow_error error;
-	int ret = 0;
-	int success = 0;
-	int i;
-	struct queue_job *job;
-
-	if (port_id_is_invalid(port_id, ENABLED_WARN) ||
-	    port_id == (portid_t)RTE_PORT_ALL)
-		return -EINVAL;
-	port = &ports[port_id];
-
-	if (queue_id >= port->queue_nb) {
-		printf("Queue #%u is invalid\n", queue_id);
-		return -EINVAL;
-	}
-
-	res = calloc(port->queue_sz, sizeof(struct rte_flow_op_result));
-	if (!res) {
-		printf("Failed to allocate memory for pulled results\n");
-		return -ENOMEM;
-	}
-
-	memset(&error, 0x66, sizeof(error));
-	ret = rte_flow_pull(port_id, queue_id, res,
-				 port->queue_sz, &error);
-	if (ret < 0) {
-		printf("Failed to pull a operation results\n");
-		free(res);
-		return -EINVAL;
-	}
-
-	for (i = 0; i < ret; i++) {
-		if (res[i].status == RTE_FLOW_OP_SUCCESS)
-			success++;
-		job = (struct queue_job *)res[i].user_data;
-		if (job->type == QUEUE_JOB_TYPE_ACTION_QUERY)
-			port_action_handle_query_dump(port_id, job->pia,
-						      &job->query);
-		port_free_queue_job(job);
-	}
-	printf("Queue #%u pulled %u operations (%u failed, %u succeeded)\n",
-	       queue_id, ret, ret - success, success);
-	free(res);
-	return ret;
-}
-
-/* Set group miss actions */
-int
-port_queue_group_set_miss_actions(portid_t port_id, const struct rte_flow_attr *attr,
-				  const struct rte_flow_action *actions)
-{
-	struct rte_flow_group_attr gattr = {
-		.ingress = attr->ingress,
-		.egress = attr->egress,
-		.transfer = attr->transfer,
-	};
-	struct rte_flow_error error;
-	int ret = 0;
-
-	if (port_id_is_invalid(port_id, ENABLED_WARN) ||
-	    port_id == (portid_t)RTE_PORT_ALL)
-		return -EINVAL;
-
-	memset(&error, 0x66, sizeof(error));
-	ret = rte_flow_group_set_miss_actions(port_id, attr->group, &gattr, actions, &error);
-
-	if (ret < 0)
-		return port_flow_complain(&error);
-
-	printf("Group #%u set miss actions succeeded\n", attr->group);
-	return ret;
-}
-
 /** Create flow rule. */
 int
 port_flow_create(portid_t port_id,
 		 const struct rte_flow_attr *attr,
 		 const struct rte_flow_item *pattern,
 		 const struct rte_flow_action *actions,
-		 const struct tunnel_ops *tunnel_ops,
-		 uintptr_t user_id)
+		 const struct tunnel_ops *tunnel_ops)
 {
 	struct rte_flow *flow;
 	struct rte_port *port;
@@ -3820,8 +2156,8 @@ port_flow_create(portid_t port_id,
 	port = &ports[port_id];
 	if (port->flow_list) {
 		if (port->flow_list->id == UINT32_MAX) {
-			fprintf(stderr,
-				"Highest rule ID is already assigned, delete it first");
+			printf("Highest rule ID is already assigned, delete"
+			       " it first");
 			return -ENOMEM;
 		}
 		id = port->flow_list->id + 1;
@@ -3847,34 +2183,26 @@ port_flow_create(portid_t port_id,
 	memset(&error, 0x22, sizeof(error));
 	flow = rte_flow_create(port_id, attr, pattern, actions, &error);
 	if (!flow) {
-		if (tunnel_ops->enabled)
-			port_flow_tunnel_offload_cmd_release(port_id,
-							     tunnel_ops, pft);
 		free(pf);
 		return port_flow_complain(&error);
 	}
 	pf->next = port->flow_list;
 	pf->id = id;
-	pf->user_id = user_id;
 	pf->flow = flow;
 	port->flow_list = pf;
 	if (tunnel_ops->enabled)
 		port_flow_tunnel_offload_cmd_release(port_id, tunnel_ops, pft);
-	if (user_id)
-		printf("Flow rule #%"PRIu64" created, user-id 0x%"PRIx64"\n",
-		       pf->id, pf->user_id);
-	else
-		printf("Flow rule #%"PRIu64" created\n", pf->id);
+	printf("Flow rule #%u created\n", pf->id);
 	return 0;
 }
 
 /** Destroy a number of flow rules. */
 int
-port_flow_destroy(portid_t port_id, uint32_t n, const uint64_t *rule,
-		  bool is_user_id)
+port_flow_destroy(portid_t port_id, uint32_t n, const uint32_t *rule)
 {
 	struct rte_port *port;
 	struct port_flow **tmp;
+	uint32_t c = 0;
 	int ret = 0;
 
 	if (port_id_is_invalid(port_id, ENABLED_WARN) ||
@@ -3889,7 +2217,7 @@ port_flow_destroy(portid_t port_id, uint32_t n, const uint64_t *rule,
 			struct rte_flow_error error;
 			struct port_flow *pf = *tmp;
 
-			if (rule[i] != (is_user_id ? pf->user_id : pf->id))
+			if (rule[i] != pf->id)
 				continue;
 			/*
 			 * Poisoning to make sure PMDs update it in case
@@ -3900,205 +2228,16 @@ port_flow_destroy(portid_t port_id, uint32_t n, const uint64_t *rule,
 				ret = port_flow_complain(&error);
 				continue;
 			}
-			if (is_user_id)
-				printf("Flow rule #%"PRIu64" destroyed, "
-				       "user-id 0x%"PRIx64"\n",
-				       pf->id, pf->user_id);
-			else
-				printf("Flow rule #%"PRIu64" destroyed\n",
-				       pf->id);
+			printf("Flow rule #%u destroyed\n", pf->id);
 			*tmp = pf->next;
 			free(pf);
 			break;
 		}
 		if (i == n)
 			tmp = &(*tmp)->next;
+		++c;
 	}
 	return ret;
-}
-
-/** Update a flow rule with new actions. */
-int
-port_flow_update(portid_t port_id, uint32_t rule_id,
-		 const struct rte_flow_action *actions, bool is_user_id)
-{
-	struct rte_port *port;
-	struct port_flow **flow_list, *uf;
-	struct rte_flow_action_age *age = age_action_get(actions);
-
-	if (port_id_is_invalid(port_id, ENABLED_WARN) ||
-	    port_id == (portid_t)RTE_PORT_ALL)
-		return -EINVAL;
-	port = &ports[port_id];
-	flow_list = &port->flow_list;
-	while (*flow_list) {
-		struct port_flow *flow = *flow_list;
-		struct rte_flow_error error;
-
-		if (rule_id != (is_user_id ? flow->user_id : flow->id)) {
-			flow_list = &flow->next;
-			continue;
-		}
-
-		/* Update flow action(s) with new action(s) */
-		uf = port_flow_new(flow->rule.attr_ro, flow->rule.pattern_ro, actions, &error);
-		if (!uf)
-			return port_flow_complain(&error);
-		if (age) {
-			flow->age_type = ACTION_AGE_CONTEXT_TYPE_FLOW;
-			age->context = &flow->age_type;
-		}
-
-		/*
-		 * Poisoning to make sure PMDs update it in case
-		 * of error.
-		 */
-		memset(&error, 0x33, sizeof(error));
-		if (rte_flow_actions_update(port_id, flow->flow, actions,
-					    &error))
-			return port_flow_complain(&error);
-		if (is_user_id)
-			printf("Flow rule #%"PRIu64" updated with new actions,"
-			       " user-id 0x%"PRIx64"\n",
-			       flow->id, flow->user_id);
-		else
-			printf("Flow rule #%"PRIu64
-			       " updated with new actions\n",
-			       flow->id);
-
-		uf->next = flow->next;
-		uf->id = flow->id;
-		uf->user_id = flow->user_id;
-		uf->flow = flow->flow;
-		*flow_list = uf;
-
-		free(flow);
-		return 0;
-	}
-	printf("Failed to find flow %"PRIu32"\n", rule_id);
-	return -EINVAL;
-}
-
-static int
-port_flow_queue_job_flush(portid_t port_id, queueid_t queue_id)
-{
-	struct rte_flow_op_result *res;
-	struct rte_flow_error error;
-	unsigned int expected_ops;
-	struct rte_port *port;
-	struct queue_job *job;
-	unsigned int success;
-	unsigned int polled;
-	int iterations;
-	int ret;
-
-	port = &ports[port_id];
-
-	printf("Flushing flow queue %u on port %u\n", queue_id, port_id);
-
-	/* Poisoning to make sure PMDs update it in case of error. */
-	memset(&error, 0x44, sizeof(error));
-	if (rte_flow_push(port_id, queue_id, &error))
-		return port_flow_complain(&error);
-
-	/* Count expected operations. */
-	expected_ops = 0;
-	LIST_FOREACH(job, &port->job_list[queue_id], chain)
-		expected_ops++;
-
-	res = calloc(expected_ops, sizeof(*res));
-	if (res == NULL)
-		return -ENOMEM;
-
-	polled = 0;
-	success = 0;
-	iterations = FLOW_QUEUE_FLUSH_MAX_ITERS;
-	while (iterations > 0 && expected_ops > 0) {
-		/* Poisoning to make sure PMDs update it in case of error. */
-		memset(&error, 0x55, sizeof(error));
-		ret = rte_flow_pull(port_id, queue_id, res, expected_ops, &error);
-		if (ret < 0) {
-			port_flow_complain(&error);
-			free(res);
-			return ret;
-		}
-		if (ret == 0) {
-			/* Prevent infinite loop when driver does not return any completion. */
-			iterations--;
-			continue;
-		}
-
-		expected_ops -= ret;
-		polled += ret;
-		for (int i = 0; i < ret; i++) {
-			if (res[i].status == RTE_FLOW_OP_SUCCESS)
-				success++;
-
-			job = res[i].user_data;
-			/*
-			 * It is assumed that each enqueued async flow operation
-			 * has a queue_job entry.
-			 */
-			RTE_ASSERT(job != NULL);
-			port_free_queue_job(job);
-		}
-	}
-	free(res);
-
-	printf("Flushed flow queue %u on port %u (%u failed, %u succeeded).\n",
-	       queue_id, port_id, polled - success, success);
-
-	if (iterations == 0 && expected_ops > 0) {
-		/*
-		 * Driver was not able to return all completions for flow operations in time.
-		 * Log the error and free the queue_job entries to prevent leak.
-		 */
-
-		TESTPMD_LOG(ERR, "Unable to fully flush flow queue %u on port %u (left ops %u)\n",
-			    queue_id, port_id, expected_ops);
-
-		while (!LIST_EMPTY(&port->job_list[queue_id])) {
-			job = LIST_FIRST(&port->job_list[queue_id]);
-			port_free_queue_job(job);
-		}
-
-		return 0;
-	}
-
-	/*
-	 * It is assumed that each enqueued async flow operation
-	 * has a queue_job entry, so if expected_ops reached zero,
-	 * then the queue_job list should be empty.
-	 */
-	RTE_ASSERT(LIST_EMPTY(&port->job_list[queue_id]));
-
-	return 0;
-}
-
-static int
-port_flow_queues_job_flush(portid_t port_id)
-{
-	struct rte_port *port;
-	int ret;
-
-	port = &ports[port_id];
-
-	if (port->queue_nb == 0)
-		return 0;
-
-	for (queueid_t queue_id = 0; queue_id < port->queue_nb; ++queue_id) {
-		if (LIST_EMPTY(&port->job_list[queue_id]))
-			continue;
-
-		ret = port_flow_queue_job_flush(port_id, queue_id);
-		if (ret < 0) {
-			TESTPMD_LOG(ERR, "Flushing flows queue %u failed on port %u (ret %d)\n",
-				    queue_id, port_id, ret);
-			return ret;
-		}
-	}
-
-	return 0;
 }
 
 /** Remove all flow rules. */
@@ -4114,11 +2253,6 @@ port_flow_flush(portid_t port_id)
 		return -EINVAL;
 
 	port = &ports[port_id];
-
-	ret = port_flow_queues_job_flush(port_id);
-	if (ret < 0)
-		TESTPMD_LOG(ERR, "Flushing flows queues failed on port %u (ret %d)\n",
-			    port_id, ret);
 
 	if (port->flow_list == NULL)
 		return ret;
@@ -4138,60 +2272,26 @@ port_flow_flush(portid_t port_id)
 	return ret;
 }
 
-/** Dump flow rules. */
+/** Dump all flow rules. */
 int
-port_flow_dump(portid_t port_id, bool dump_all, uint64_t rule_id,
-		const char *file_name, bool is_user_id)
+port_flow_dump(portid_t port_id, const char *file_name)
 {
 	int ret = 0;
 	FILE *file = stdout;
 	struct rte_flow_error error;
-	struct rte_port *port;
-	struct port_flow *pflow;
-	struct rte_flow *tmpFlow = NULL;
-	bool found = false;
-
-	if (port_id_is_invalid(port_id, ENABLED_WARN) ||
-		port_id == (portid_t)RTE_PORT_ALL)
-		return -EINVAL;
-
-	if (!dump_all) {
-		port = &ports[port_id];
-		pflow = port->flow_list;
-		while (pflow) {
-			if (rule_id !=
-			    (is_user_id ? pflow->user_id : pflow->id)) {
-				pflow = pflow->next;
-			} else {
-				tmpFlow = pflow->flow;
-				if (tmpFlow)
-					found = true;
-				break;
-			}
-		}
-		if (found == false) {
-			fprintf(stderr, "Failed to dump to flow %"PRIu64"\n",
-				rule_id);
-			return -EINVAL;
-		}
-	}
 
 	if (file_name && strlen(file_name)) {
 		file = fopen(file_name, "w");
 		if (!file) {
-			fprintf(stderr, "Failed to create file %s: %s\n",
-				file_name, strerror(errno));
+			printf("Failed to create file %s: %s\n", file_name,
+			       strerror(errno));
 			return -errno;
 		}
 	}
-
-	if (!dump_all)
-		ret = rte_flow_dev_dump(port_id, tmpFlow, file, &error);
-	else
-		ret = rte_flow_dev_dump(port_id, NULL, file, &error);
+	ret = rte_flow_dev_dump(port_id, file, &error);
 	if (ret) {
 		port_flow_complain(&error);
-		fprintf(stderr, "Failed to dump flow: %s\n", strerror(-ret));
+		printf("Failed to dump flow: %s\n", strerror(-ret));
 	} else
 		printf("Flow dump finished\n");
 	if (file_name && strlen(file_name))
@@ -4201,8 +2301,8 @@ port_flow_dump(portid_t port_id, bool dump_all, uint64_t rule_id,
 
 /** Query a flow rule. */
 int
-port_flow_query(portid_t port_id, uint64_t rule,
-		const struct rte_flow_action *action, bool is_user_id)
+port_flow_query(portid_t port_id, uint32_t rule,
+		const struct rte_flow_action *action)
 {
 	struct rte_flow_error error;
 	struct rte_port *port;
@@ -4220,10 +2320,10 @@ port_flow_query(portid_t port_id, uint64_t rule,
 		return -EINVAL;
 	port = &ports[port_id];
 	for (pf = port->flow_list; pf; pf = pf->next)
-		if ((is_user_id ? pf->user_id : pf->id) == rule)
+		if (pf->id == rule)
 			break;
 	if (!pf) {
-		fprintf(stderr, "Flow rule #%"PRIu64" not found\n", rule);
+		printf("Flow rule #%u not found\n", rule);
 		return -ENOENT;
 	}
 	ret = rte_flow_conv(RTE_FLOW_CONV_OP_ACTION_NAME_PTR,
@@ -4237,7 +2337,7 @@ port_flow_query(portid_t port_id, uint64_t rule,
 	case RTE_FLOW_ACTION_TYPE_AGE:
 		break;
 	default:
-		fprintf(stderr, "Cannot query action type %d (%s)\n",
+		printf("Cannot query action type %d (%s)\n",
 			action->type, name);
 		return -ENOTSUP;
 	}
@@ -4273,9 +2373,8 @@ port_flow_query(portid_t port_id, uint64_t rule,
 		       query.age.sec_since_last_hit);
 		break;
 	default:
-		fprintf(stderr,
-			"Cannot display result for action type %d (%s)\n",
-			action->type, name);
+		printf("Cannot display result for action type %d (%s)\n",
+		       action->type, name);
 		break;
 	}
 	return 0;
@@ -4291,7 +2390,7 @@ port_flow_aged(portid_t port_id, uint8_t destroy)
 	enum age_action_context_type *type;
 	union {
 		struct port_flow *pf;
-		struct port_indirect_action *pia;
+		struct port_shared_action *psa;
 	} ctx;
 
 	if (port_id_is_invalid(port_id, ENABLED_WARN) ||
@@ -4307,14 +2406,13 @@ port_flow_aged(portid_t port_id, uint8_t destroy)
 		return;
 	contexts = malloc(sizeof(void *) * total);
 	if (contexts == NULL) {
-		fprintf(stderr, "Cannot allocate contexts for aged flow\n");
+		printf("Cannot allocate contexts for aged flow\n");
 		return;
 	}
 	printf("%-20s\tID\tGroup\tPrio\tAttr\n", "Type");
 	nb_context = rte_flow_get_aged_flows(port_id, contexts, total, &error);
 	if (nb_context != total) {
-		fprintf(stderr,
-			"Port:%d get aged flows count(%d) != total(%d)\n",
+		printf("Port:%d get aged flows count(%d) != total(%d)\n",
 			port_id, nb_context, total);
 		free(contexts);
 		return;
@@ -4322,17 +2420,14 @@ port_flow_aged(portid_t port_id, uint8_t destroy)
 	total = 0;
 	for (idx = 0; idx < nb_context; idx++) {
 		if (!contexts[idx]) {
-			fprintf(stderr, "Error: get Null context in port %u\n",
-				port_id);
+			printf("Error: get Null context in port %u\n", port_id);
 			continue;
 		}
 		type = (enum age_action_context_type *)contexts[idx];
 		switch (*type) {
-		case ACTION_AGE_CONTEXT_TYPE_FLOW: {
-			uint64_t flow_id;
+		case ACTION_AGE_CONTEXT_TYPE_FLOW:
 			ctx.pf = container_of(type, struct port_flow, age_type);
-			flow_id = ctx.pf->id;
-			printf("%-20s\t%" PRIu64 "\t%" PRIu32 "\t%" PRIu32
+			printf("%-20s\t%" PRIu32 "\t%" PRIu32 "\t%" PRIu32
 								 "\t%c%c%c\t\n",
 			       "Flow",
 			       ctx.pf->id,
@@ -4342,19 +2437,17 @@ port_flow_aged(portid_t port_id, uint8_t destroy)
 			       ctx.pf->rule.attr->egress ? 'e' : '-',
 			       ctx.pf->rule.attr->transfer ? 't' : '-');
 			if (destroy && !port_flow_destroy(port_id, 1,
-							  &flow_id, false))
+							  &ctx.pf->id))
 				total++;
 			break;
-		}
-		case ACTION_AGE_CONTEXT_TYPE_INDIRECT_ACTION:
-			ctx.pia = container_of(type,
-					struct port_indirect_action, age_type);
-			printf("%-20s\t%" PRIu32 "\n", "Indirect action",
-			       ctx.pia->id);
+		case ACTION_AGE_CONTEXT_TYPE_SHARED_ACTION:
+			ctx.psa = container_of(type, struct port_shared_action,
+					       age_type);
+			printf("%-20s\t%" PRIu32 "\n", "Shared action",
+			       ctx.psa->id);
 			break;
 		default:
-			fprintf(stderr, "Error: invalid context type %u\n",
-				port_id);
+			printf("Error: invalid context type %u\n", port_id);
 			break;
 		}
 	}
@@ -4411,7 +2504,7 @@ port_flow_list(portid_t port_id, uint32_t n, const uint32_t *group)
 		const struct rte_flow_action *action = pf->rule.actions;
 		const char *name;
 
-		printf("%" PRIu64 "\t%" PRIu32 "\t%" PRIu32 "\t%c%c%c\t",
+		printf("%" PRIu32 "\t%" PRIu32 "\t%" PRIu32 "\t%c%c%c\t",
 		       pf->id,
 		       pf->rule.attr->group,
 		       pf->rule.attr->priority,
@@ -4471,8 +2564,7 @@ rx_queue_id_is_invalid(queueid_t rxq_id)
 {
 	if (rxq_id < nb_rxq)
 		return 0;
-	fprintf(stderr, "Invalid RX queue %d (must be < nb_rxq=%d)\n",
-		rxq_id, nb_rxq);
+	printf("Invalid RX queue %d (must be < nb_rxq=%d)\n", rxq_id, nb_rxq);
 	return 1;
 }
 
@@ -4481,8 +2573,7 @@ tx_queue_id_is_invalid(queueid_t txq_id)
 {
 	if (txq_id < nb_txq)
 		return 0;
-	fprintf(stderr, "Invalid TX queue %d (must be < nb_txq=%d)\n",
-		txq_id, nb_txq);
+	printf("Invalid TX queue %d (must be < nb_rxq=%d)\n", txq_id, nb_txq);
 	return 1;
 }
 
@@ -4563,8 +2654,8 @@ rx_desc_id_is_invalid(portid_t port_id, queueid_t rxq_id, uint16_t rxdesc_id)
 	if (rxdesc_id < ring_size)
 		return 0;
 
-	fprintf(stderr, "Invalid RX descriptor %u (must be < ring_size=%u)\n",
-		rxdesc_id, ring_size);
+	printf("Invalid RX descriptor %u (must be < ring_size=%u)\n",
+	       rxdesc_id, ring_size);
 	return 1;
 }
 
@@ -4581,8 +2672,8 @@ tx_desc_id_is_invalid(portid_t port_id, queueid_t txq_id, uint16_t txdesc_id)
 	if (txdesc_id < ring_size)
 		return 0;
 
-	fprintf(stderr, "Invalid TX descriptor %u (must be < ring_size=%u)\n",
-		txdesc_id, ring_size);
+	printf("Invalid TX descriptor %u (must be < ring_size=%u)\n",
+	       txdesc_id, ring_size);
 	return 1;
 }
 
@@ -4596,9 +2687,9 @@ ring_dma_zone_lookup(const char *ring_name, portid_t port_id, uint16_t q_id)
 			port_id, q_id, ring_name);
 	mz = rte_memzone_lookup(mz_name);
 	if (mz == NULL)
-		fprintf(stderr,
-			"%s ring memory zoneof (port %d, queue %d) not found (zone name = %s\n",
-			ring_name, port_id, q_id, mz_name);
+		printf("%s ring memory zoneof (port %d, queue %d) not"
+		       "found (zone name = %s\n",
+		       ring_name, port_id, q_id, mz_name);
 	return mz;
 }
 
@@ -4636,9 +2727,15 @@ ring_rxd_display_dword(union igb_ring_dword dword)
 
 static void
 ring_rx_descriptor_display(const struct rte_memzone *ring_mz,
+#ifndef RTE_LIBRTE_I40E_16BYTE_RX_DESC
 			   portid_t port_id,
+#else
+			   __rte_unused portid_t port_id,
+#endif
 			   uint16_t desc_id)
 {
+	struct igb_ring_desc_16_bytes *ring =
+		(struct igb_ring_desc_16_bytes *)ring_mz->addr;
 #ifndef RTE_LIBRTE_I40E_16BYTE_RX_DESC
 	int ret;
 	struct rte_eth_dev_info dev_info;
@@ -4668,15 +2765,12 @@ ring_rx_descriptor_display(const struct rte_memzone *ring_mz,
 	}
 #endif
 	/* 16 bytes RX descriptor */
-	struct igb_ring_desc_16_bytes *ring =
-		(struct igb_ring_desc_16_bytes *)ring_mz->addr;
 	ring[desc_id].lo_dword.dword =
 		rte_le_to_cpu_64(ring[desc_id].lo_dword.dword);
 	ring_rxd_display_dword(ring[desc_id].lo_dword);
 	ring[desc_id].hi_dword.dword =
 		rte_le_to_cpu_64(ring[desc_id].hi_dword.dword);
 	ring_rxd_display_dword(ring[desc_id].hi_dword);
-	RTE_SET_USED(port_id);
 }
 
 static void
@@ -4737,10 +2831,8 @@ rxtx_config_display(void)
 	portid_t pid;
 	queueid_t qid;
 
-	printf("  %s%s%s packet forwarding%s packets/burst=%d\n",
+	printf("  %s packet forwarding%s packets/burst=%d\n",
 	       cur_fwd_eng->fwd_mode_name,
-	       cur_fwd_eng->status ? "-" : "",
-	       cur_fwd_eng->status ? cur_fwd_eng->status : "",
 	       retry_enabled == 0 ? "" : " with retry",
 	       nb_pkt_per_burst);
 
@@ -4752,8 +2844,8 @@ rxtx_config_display(void)
 	       nb_fwd_lcores, nb_fwd_ports);
 
 	RTE_ETH_FOREACH_DEV(pid) {
-		struct rte_eth_rxconf *rx_conf = &ports[pid].rxq[0].conf;
-		struct rte_eth_txconf *tx_conf = &ports[pid].txq[0].conf;
+		struct rte_eth_rxconf *rx_conf = &ports[pid].rx_conf[0];
+		struct rte_eth_txconf *tx_conf = &ports[pid].tx_conf[0];
 		uint16_t *nb_rx_desc = &ports[pid].nb_rx_desc[0];
 		uint16_t *nb_tx_desc = &ports[pid].nb_tx_desc[0];
 		struct rte_eth_rxq_info rx_qinfo;
@@ -4804,12 +2896,7 @@ rxtx_config_display(void)
 			printf("      RX threshold registers: pthresh=%d hthresh=%d "
 				" wthresh=%d\n",
 				pthresh_tmp, hthresh_tmp, wthresh_tmp);
-			printf("      RX Offloads=0x%"PRIx64, offloads_tmp);
-			if (rx_conf->share_group > 0)
-				printf(" share_group=%u share_qid=%u",
-				       rx_conf->share_group,
-				       rx_conf->share_qid);
-			printf("\n");
+			printf("      RX Offloads=0x%"PRIx64"\n", offloads_tmp);
 		}
 
 		/* per tx queue config only for first queue to be less verbose */
@@ -4860,15 +2947,13 @@ port_rss_reta_info(portid_t port_id,
 
 	ret = rte_eth_dev_rss_reta_query(port_id, reta_conf, nb_entries);
 	if (ret != 0) {
-		fprintf(stderr,
-			"Failed to get RSS RETA info, return code = %d\n",
-			ret);
+		printf("Failed to get RSS RETA info, return code = %d\n", ret);
 		return;
 	}
 
 	for (i = 0; i < nb_entries; i++) {
-		idx = i / RTE_ETH_RETA_GROUP_SIZE;
-		shift = i % RTE_ETH_RETA_GROUP_SIZE;
+		idx = i / RTE_RETA_GROUP_SIZE;
+		shift = i % RTE_RETA_GROUP_SIZE;
 		if (!(reta_conf[idx].mask & (1ULL << shift)))
 			continue;
 		printf("RSS RETA configuration: hash index=%u, queue=%u\n",
@@ -4877,14 +2962,15 @@ port_rss_reta_info(portid_t port_id,
 }
 
 /*
- * Displays the RSS hash functions of a port, and, optionally, the RSS hash
+ * Displays the RSS hash functions of a port, and, optionaly, the RSS hash
  * key of the port.
  */
 void
-port_rss_hash_conf_show(portid_t port_id, int show_rss_key, int show_rss_algo)
+port_rss_hash_conf_show(portid_t port_id, int show_rss_key)
 {
 	struct rte_eth_rss_conf rss_conf = {0};
 	uint8_t rss_key[RSS_HASH_KEY_LENGTH];
+	uint64_t rss_hf;
 	uint8_t i;
 	int diag;
 	struct rte_eth_dev_info dev_info;
@@ -4902,8 +2988,7 @@ port_rss_hash_conf_show(portid_t port_id, int show_rss_key, int show_rss_algo)
 			dev_info.hash_key_size <= sizeof(rss_key))
 		hash_key_size = dev_info.hash_key_size;
 	else {
-		fprintf(stderr,
-			"dev_info did not provide a valid hash key size\n");
+		printf("dev_info did not provide a valid hash key size\n");
 		return;
 	}
 
@@ -4914,31 +2999,28 @@ port_rss_hash_conf_show(portid_t port_id, int show_rss_key, int show_rss_algo)
 	if (diag != 0) {
 		switch (diag) {
 		case -ENODEV:
-			fprintf(stderr, "port index %d invalid\n", port_id);
+			printf("port index %d invalid\n", port_id);
 			break;
 		case -ENOTSUP:
-			fprintf(stderr, "operation not supported by device\n");
+			printf("operation not supported by device\n");
 			break;
 		default:
-			fprintf(stderr, "operation failed - diag=%d\n", diag);
+			printf("operation failed - diag=%d\n", diag);
 			break;
 		}
 		return;
 	}
-	if (rss_conf.rss_hf == 0) {
+	rss_hf = rss_conf.rss_hf;
+	if (rss_hf == 0) {
 		printf("RSS disabled\n");
 		return;
 	}
-
-	if (show_rss_algo) {
-		printf("RSS algorithm:\n  %s\n",
-			rte_eth_dev_rss_algo_name(rss_conf.algorithm));
-		return;
+	printf("RSS functions:\n ");
+	for (i = 0; rss_type_table[i].str; i++) {
+		if (rss_hf & rss_type_table[i].rss_type)
+			printf("%s ", rss_type_table[i].str);
 	}
-
-	printf("RSS functions:\n");
-	rss_types_display(rss_conf.rss_hf, TESTPMD_RSS_TYPES_CHAR_NUM_PER_LINE);
-
+	printf("\n");
 	if (!show_rss_key)
 		return;
 	printf("RSS key:\n");
@@ -4949,19 +3031,22 @@ port_rss_hash_conf_show(portid_t port_id, int show_rss_key, int show_rss_algo)
 
 void
 port_rss_hash_key_update(portid_t port_id, char rss_type[], uint8_t *hash_key,
-			 uint8_t hash_key_len)
+			 uint hash_key_len)
 {
 	struct rte_eth_rss_conf rss_conf;
 	int diag;
+	unsigned int i;
 
 	rss_conf.rss_key = NULL;
-	rss_conf.rss_key_len = 0;
+	rss_conf.rss_key_len = hash_key_len;
 	rss_conf.rss_hf = 0;
+	for (i = 0; rss_type_table[i].str; i++) {
+		if (!strcmp(rss_type_table[i].str, rss_type))
+			rss_conf.rss_hf = rss_type_table[i].rss_type;
+	}
 	diag = rte_eth_dev_rss_hash_conf_get(port_id, &rss_conf);
 	if (diag == 0) {
 		rss_conf.rss_key = hash_key;
-		rss_conf.rss_key_len = hash_key_len;
-		rss_conf.rss_hf = str_to_rsstypes(rss_type);
 		diag = rte_eth_dev_rss_hash_update(port_id, &rss_conf);
 	}
 	if (diag == 0)
@@ -4969,120 +3054,15 @@ port_rss_hash_key_update(portid_t port_id, char rss_type[], uint8_t *hash_key,
 
 	switch (diag) {
 	case -ENODEV:
-		fprintf(stderr, "port index %d invalid\n", port_id);
+		printf("port index %d invalid\n", port_id);
 		break;
 	case -ENOTSUP:
-		fprintf(stderr, "operation not supported by device\n");
+		printf("operation not supported by device\n");
 		break;
 	default:
-		fprintf(stderr, "operation failed - diag=%d\n", diag);
+		printf("operation failed - diag=%d\n", diag);
 		break;
 	}
-}
-
-/*
- * Check whether a shared rxq scheduled on other lcores.
- */
-static bool
-fwd_stream_on_other_lcores(uint16_t domain_id, lcoreid_t src_lc,
-			   portid_t src_port, queueid_t src_rxq,
-			   uint32_t share_group, queueid_t share_rxq)
-{
-	streamid_t sm_id;
-	streamid_t nb_fs_per_lcore;
-	lcoreid_t  nb_fc;
-	lcoreid_t  lc_id;
-	struct fwd_stream *fs;
-	struct rte_port *port;
-	struct rte_eth_dev_info *dev_info;
-	struct rte_eth_rxconf *rxq_conf;
-
-	nb_fc = cur_fwd_config.nb_fwd_lcores;
-	/* Check remaining cores. */
-	for (lc_id = src_lc + 1; lc_id < nb_fc; lc_id++) {
-		sm_id = fwd_lcores[lc_id]->stream_idx;
-		nb_fs_per_lcore = fwd_lcores[lc_id]->stream_nb;
-		for (; sm_id < fwd_lcores[lc_id]->stream_idx + nb_fs_per_lcore;
-		     sm_id++) {
-			fs = fwd_streams[sm_id];
-			port = &ports[fs->rx_port];
-			dev_info = &port->dev_info;
-			rxq_conf = &port->rxq[fs->rx_queue].conf;
-			if ((dev_info->dev_capa & RTE_ETH_DEV_CAPA_RXQ_SHARE)
-			    == 0 || rxq_conf->share_group == 0)
-				/* Not shared rxq. */
-				continue;
-			if (domain_id != port->dev_info.switch_info.domain_id)
-				continue;
-			if (rxq_conf->share_group != share_group)
-				continue;
-			if (rxq_conf->share_qid != share_rxq)
-				continue;
-			printf("Shared Rx queue group %u queue %hu can't be scheduled on different cores:\n",
-			       share_group, share_rxq);
-			printf("  lcore %u Port %hu queue %hu\n",
-			       src_lc, src_port, src_rxq);
-			printf("  lcore %u Port %hu queue %hu\n",
-			       lc_id, fs->rx_port, fs->rx_queue);
-			printf("Please use --nb-cores=%hu to limit number of forwarding cores\n",
-			       nb_rxq);
-			return true;
-		}
-	}
-	return false;
-}
-
-/*
- * Check shared rxq configuration.
- *
- * Shared group must not being scheduled on different core.
- */
-bool
-pkt_fwd_shared_rxq_check(void)
-{
-	streamid_t sm_id;
-	streamid_t nb_fs_per_lcore;
-	lcoreid_t  nb_fc;
-	lcoreid_t  lc_id;
-	struct fwd_stream *fs;
-	uint16_t domain_id;
-	struct rte_port *port;
-	struct rte_eth_dev_info *dev_info;
-	struct rte_eth_rxconf *rxq_conf;
-
-	if (rxq_share == 0)
-		return true;
-	nb_fc = cur_fwd_config.nb_fwd_lcores;
-	/*
-	 * Check streams on each core, make sure the same switch domain +
-	 * group + queue doesn't get scheduled on other cores.
-	 */
-	for (lc_id = 0; lc_id < nb_fc; lc_id++) {
-		sm_id = fwd_lcores[lc_id]->stream_idx;
-		nb_fs_per_lcore = fwd_lcores[lc_id]->stream_nb;
-		for (; sm_id < fwd_lcores[lc_id]->stream_idx + nb_fs_per_lcore;
-		     sm_id++) {
-			fs = fwd_streams[sm_id];
-			/* Update lcore info stream being scheduled. */
-			fs->lcore = fwd_lcores[lc_id];
-			port = &ports[fs->rx_port];
-			dev_info = &port->dev_info;
-			rxq_conf = &port->rxq[fs->rx_queue].conf;
-			if ((dev_info->dev_capa & RTE_ETH_DEV_CAPA_RXQ_SHARE)
-			    == 0 || rxq_conf->share_group == 0)
-				/* Not shared rxq. */
-				continue;
-			/* Check shared rxq not scheduled on remaining cores. */
-			domain_id = port->dev_info.switch_info.domain_id;
-			if (fwd_stream_on_other_lcores(domain_id, lc_id,
-						       fs->rx_port,
-						       fs->rx_queue,
-						       rxq_conf->share_group,
-						       rxq_conf->share_qid))
-				return false;
-		}
-	}
-	return true;
 }
 
 /*
@@ -5142,8 +3122,10 @@ fwd_topology_tx_port_get(portid_t rxp)
 			if (rxp + 1 < cur_fwd_config.nb_fwd_ports)
 				return rxp + 1;
 			if (warning_once) {
-				fprintf(stderr,
-					"\nWarning! port-topology=paired and odd forward ports number, the last port will pair with itself.\n\n");
+				printf("\nWarning! port-topology=paired"
+				       " and odd forward ports number,"
+				       " the last port will pair with"
+				       " itself.\n\n");
 				warning_once = 0;
 			}
 			return rxp;
@@ -5202,7 +3184,6 @@ rss_fwd_config_setup(void)
 	queueid_t  rxq;
 	queueid_t  nb_q;
 	streamid_t  sm_id;
-	int start;
 
 	nb_q = nb_rxq;
 	if (nb_q > nb_txq)
@@ -5210,7 +3191,7 @@ rss_fwd_config_setup(void)
 	cur_fwd_config.nb_fwd_lcores = (lcoreid_t) nb_fwd_lcores;
 	cur_fwd_config.nb_fwd_ports = nb_fwd_ports;
 	cur_fwd_config.nb_fwd_streams =
-		(streamid_t) (nb_q / num_procs * cur_fwd_config.nb_fwd_ports);
+		(streamid_t) (nb_q * cur_fwd_config.nb_fwd_ports);
 
 	if (cur_fwd_config.nb_fwd_streams < cur_fwd_config.nb_fwd_lcores)
 		cur_fwd_config.nb_fwd_lcores =
@@ -5220,20 +3201,7 @@ rss_fwd_config_setup(void)
 	init_fwd_streams();
 
 	setup_fwd_config_of_each_lcore(&cur_fwd_config);
-
-	if (proc_id > 0 && nb_q % num_procs != 0)
-		printf("Warning! queue numbers should be multiple of processes, or packet loss will happen.\n");
-
-	/**
-	 * In multi-process, All queues are allocated to different
-	 * processes based on num_procs and proc_id. For example:
-	 * if supports 4 queues(nb_q), 2 processes(num_procs),
-	 * the 0~1 queue for primary process.
-	 * the 2~3 queue for secondary process.
-	 */
-	start = proc_id * nb_q / num_procs;
-	rxp = 0;
-	rxq = start;
+	rxp = 0; rxq = 0;
 	for (sm_id = 0; sm_id < cur_fwd_config.nb_fwd_streams; sm_id++) {
 		struct fwd_stream *fs;
 
@@ -5251,21 +3219,6 @@ rss_fwd_config_setup(void)
 		rxp = 0;
 		rxq++;
 	}
-}
-
-static uint16_t
-get_fwd_port_total_tc_num(void)
-{
-	struct rte_eth_dcb_info dcb_info;
-	uint16_t total_tc_num = 0;
-	unsigned int i;
-
-	for (i = 0; i < nb_fwd_ports; i++) {
-		(void)rte_eth_dev_get_dcb_info(fwd_ports_ids[i], &dcb_info);
-		total_tc_num += dcb_info.nb_tcs;
-	}
-
-	return total_tc_num;
 }
 
 /**
@@ -5287,69 +3240,35 @@ dcb_fwd_config_setup(void)
 	lcoreid_t  lc_id;
 	uint16_t nb_rx_queue, nb_tx_queue;
 	uint16_t i, j, k, sm_id = 0;
-	uint8_t effective_nb_tcs;
-	uint16_t total_tc_num;
-	struct rte_port *port;
 	uint8_t tc = 0;
-	portid_t pid;
-	int ret;
-
-	/*
-	 * The fwd_config_setup() is called when the port is RTE_PORT_STARTED
-	 * or RTE_PORT_STOPPED.
-	 *
-	 * Re-configure ports to get updated mapping between tc and queue in
-	 * case the queue number of the port is changed. Skip for started ports
-	 * since modifying queue number and calling dev_configure need to stop
-	 * ports first.
-	 */
-	for (pid = 0; pid < nb_fwd_ports; pid++) {
-		if (port_is_started(pid) == 1)
-			continue;
-
-		port = &ports[pid];
-		ret = rte_eth_dev_configure(pid, nb_rxq, nb_txq,
-					    &port->dev_conf);
-		if (ret < 0) {
-			fprintf(stderr,
-				"Failed to re-configure port %d, ret = %d.\n",
-				pid, ret);
-			return;
-		}
-	}
 
 	cur_fwd_config.nb_fwd_lcores = (lcoreid_t) nb_fwd_lcores;
 	cur_fwd_config.nb_fwd_ports = nb_fwd_ports;
 	cur_fwd_config.nb_fwd_streams =
 		(streamid_t) (nb_rxq * cur_fwd_config.nb_fwd_ports);
-	total_tc_num = get_fwd_port_total_tc_num();
-	if (cur_fwd_config.nb_fwd_lcores > total_tc_num)
-		cur_fwd_config.nb_fwd_lcores = total_tc_num;
 
 	/* reinitialize forwarding streams */
 	init_fwd_streams();
 	sm_id = 0;
-	txp = fwd_topology_tx_port_get(rxp);
+	txp = 1;
 	/* get the dcb info on the first RX and TX ports */
 	(void)rte_eth_dev_get_dcb_info(fwd_ports_ids[rxp], &rxp_dcb_info);
 	(void)rte_eth_dev_get_dcb_info(fwd_ports_ids[txp], &txp_dcb_info);
-	effective_nb_tcs = RTE_MIN(rxp_dcb_info.nb_tcs, txp_dcb_info.nb_tcs);
 
 	for (lc_id = 0; lc_id < cur_fwd_config.nb_fwd_lcores; lc_id++) {
 		fwd_lcores[lc_id]->stream_nb = 0;
 		fwd_lcores[lc_id]->stream_idx = sm_id;
-		for (i = 0; i < RTE_ETH_MAX_VMDQ_POOL; i++) {
+		for (i = 0; i < ETH_MAX_VMDQ_POOL; i++) {
 			/* if the nb_queue is zero, means this tc is
 			 * not enabled on the POOL
 			 */
-			if (rxp_dcb_info.tc_queue.tc_rxq[i][tc].nb_queue == 0 ||
-			    txp_dcb_info.tc_queue.tc_txq[i][tc].nb_queue == 0)
+			if (rxp_dcb_info.tc_queue.tc_rxq[i][tc].nb_queue == 0)
 				break;
 			k = fwd_lcores[lc_id]->stream_nb +
 				fwd_lcores[lc_id]->stream_idx;
 			rxq = rxp_dcb_info.tc_queue.tc_rxq[i][tc].base;
 			txq = txp_dcb_info.tc_queue.tc_txq[i][tc].base;
-			nb_rx_queue = rxp_dcb_info.tc_queue.tc_rxq[i][tc].nb_queue;
+			nb_rx_queue = txp_dcb_info.tc_queue.tc_rxq[i][tc].nb_queue;
 			nb_tx_queue = txp_dcb_info.tc_queue.tc_txq[i][tc].nb_queue;
 			for (j = 0; j < nb_rx_queue; j++) {
 				struct fwd_stream *fs;
@@ -5368,7 +3287,7 @@ dcb_fwd_config_setup(void)
 		sm_id = (streamid_t) (sm_id + fwd_lcores[lc_id]->stream_nb);
 
 		tc++;
-		if (tc < effective_nb_tcs)
+		if (tc < rxp_dcb_info.nb_tcs)
 			continue;
 		/* Restart from TC 0 on next RX port */
 		tc = 0;
@@ -5379,12 +3298,13 @@ dcb_fwd_config_setup(void)
 			rxp++;
 		if (rxp >= nb_fwd_ports)
 			return;
-		txp = fwd_topology_tx_port_get(rxp);
 		/* get the dcb information on next RX and TX ports */
+		if ((rxp & 0x1) == 0)
+			txp = (portid_t) (rxp + 1);
+		else
+			txp = (portid_t) (rxp - 1);
 		rte_eth_dev_get_dcb_info(fwd_ports_ids[rxp], &rxp_dcb_info);
 		rte_eth_dev_get_dcb_info(fwd_ports_ids[txp], &txp_dcb_info);
-
-		effective_nb_tcs = RTE_MIN(rxp_dcb_info.nb_tcs, txp_dcb_info.nb_tcs);
 	}
 }
 
@@ -5396,7 +3316,7 @@ icmp_echo_config_setup(void)
 	lcoreid_t lc_id;
 	uint16_t  sm_id;
 
-	if ((lcoreid_t)(nb_txq * nb_fwd_ports) < nb_fwd_lcores)
+	if ((nb_txq * nb_fwd_ports) < nb_fwd_lcores)
 		cur_fwd_config.nb_fwd_lcores = (lcoreid_t)
 			(nb_txq * nb_fwd_ports);
 	else
@@ -5447,10 +3367,6 @@ icmp_echo_config_setup(void)
 void
 fwd_config_setup(void)
 {
-	struct rte_port *port;
-	portid_t pt_id;
-	unsigned int i;
-
 	cur_fwd_config.fwd_eng = cur_fwd_eng;
 	if (strcmp(cur_fwd_eng->fwd_mode_name, "icmpecho") == 0) {
 		icmp_echo_config_setup();
@@ -5458,24 +3374,9 @@ fwd_config_setup(void)
 	}
 
 	if ((nb_rxq > 1) && (nb_txq > 1)){
-		if (dcb_config) {
-			for (i = 0; i < nb_fwd_ports; i++) {
-				pt_id = fwd_ports_ids[i];
-				port = &ports[pt_id];
-				if (!port->dcb_flag) {
-					fprintf(stderr,
-						"In DCB mode, all forwarding ports must be configured in this mode.\n");
-					return;
-				}
-			}
-			if (nb_fwd_lcores == 1) {
-				fprintf(stderr,
-					"In DCB mode,the nb forwarding cores should be larger than 1.\n");
-				return;
-			}
-
+		if (dcb_config)
 			dcb_fwd_config_setup();
-		} else
+		else
 			rss_fwd_config_setup();
 	}
 	else
@@ -5508,11 +3409,9 @@ pkt_fwd_config_display(struct fwd_config *cfg)
 	lcoreid_t  lc_id;
 	streamid_t sm_id;
 
-	printf("%s%s%s packet forwarding%s - ports=%d - cores=%d - streams=%d - "
+	printf("%s packet forwarding%s - ports=%d - cores=%d - streams=%d - "
 		"NUMA support %s, MP allocation mode: %s\n",
 		cfg->fwd_eng->fwd_mode_name,
-		cfg->fwd_eng->status ? "-" : "",
-		cfg->fwd_eng->status ? cfg->fwd_eng->status : "",
 		retry_enabled == 0 ? "" : " with retry",
 		cfg->nb_fwd_ports, cfg->nb_fwd_lcores, cfg->nb_fwd_streams,
 		numa_support == 1 ? "enabled" : "disabled",
@@ -5548,35 +3447,14 @@ set_fwd_eth_peer(portid_t port_id, char *peer_addr)
 {
 	struct rte_ether_addr new_peer_addr;
 	if (!rte_eth_dev_is_valid_port(port_id)) {
-		fprintf(stderr, "Error: Invalid port number %i\n", port_id);
+		printf("Error: Invalid port number %i\n", port_id);
 		return;
 	}
 	if (rte_ether_unformat_addr(peer_addr, &new_peer_addr) < 0) {
-		fprintf(stderr, "Error: Invalid ethernet address: %s\n",
-			peer_addr);
+		printf("Error: Invalid ethernet address: %s\n", peer_addr);
 		return;
 	}
 	peer_eth_addrs[port_id] = new_peer_addr;
-}
-
-void
-set_dev_led(portid_t port_id, bool active)
-{
-	int ret;
-
-	if (!rte_eth_dev_is_valid_port(port_id)) {
-		fprintf(stderr, "Error: Invalid port number %u\n", port_id);
-		return;
-	}
-
-	if (active)
-		ret = rte_eth_led_on(port_id);
-	else
-		ret = rte_eth_led_off(port_id);
-
-	if (ret < 0)
-		fprintf(stderr, "Error: Unable to change LED state for port %u: %s\n",
-			port_id, rte_strerror(-ret));
 }
 
 int
@@ -5591,13 +3469,14 @@ set_fwd_lcores_list(unsigned int *lcorelist, unsigned int nb_lc)
 	for (i = 0; i < nb_lc; i++) {
 		lcore_cpuid = lcorelist[i];
 		if (! rte_lcore_is_enabled(lcore_cpuid)) {
-			fprintf(stderr, "lcore %u not enabled\n", lcore_cpuid);
+			printf("lcore %u not enabled\n", lcore_cpuid);
 			return -1;
 		}
 		if (lcore_cpuid == rte_get_main_lcore()) {
-			fprintf(stderr,
-				"lcore %u cannot be masked on for running packet forwarding, which is the main lcore and reserved for command line parsing only\n",
-				lcore_cpuid);
+			printf("lcore %u cannot be masked on for running "
+			       "packet forwarding, which is the main lcore "
+			       "and reserved for command line parsing only\n",
+			       lcore_cpuid);
 			return -1;
 		}
 		if (record_now)
@@ -5626,7 +3505,7 @@ set_fwd_lcores_mask(uint64_t lcoremask)
 	unsigned int i;
 
 	if (lcoremask == 0) {
-		fprintf(stderr, "Invalid NULL mask of cores\n");
+		printf("Invalid NULL mask of cores\n");
 		return -1;
 	}
 	nb_lc = 0;
@@ -5642,13 +3521,13 @@ void
 set_fwd_lcores_number(uint16_t nb_lc)
 {
 	if (test_done == 0) {
-		fprintf(stderr, "Please stop forwarding first\n");
+		printf("Please stop forwarding first\n");
 		return;
 	}
 	if (nb_lc > nb_cfg_lcores) {
-		fprintf(stderr,
-			"nb fwd cores %u > %u (max. number of configured lcores) - ignored\n",
-			(unsigned int) nb_lc, (unsigned int) nb_cfg_lcores);
+		printf("nb fwd cores %u > %u (max. number of configured "
+		       "lcores) - ignored\n",
+		       (unsigned int) nb_lc, (unsigned int) nb_cfg_lcores);
 		return;
 	}
 	nb_fwd_lcores = (lcoreid_t) nb_lc;
@@ -5799,7 +3678,7 @@ set_fwd_ports_mask(uint64_t portmask)
 	unsigned int i;
 
 	if (portmask == 0) {
-		fprintf(stderr, "Invalid NULL mask of ports\n");
+		printf("Invalid NULL mask of ports\n");
 		return;
 	}
 	nb_pt = 0;
@@ -5815,9 +3694,9 @@ void
 set_fwd_ports_number(uint16_t nb_pt)
 {
 	if (nb_pt > nb_cfg_ports) {
-		fprintf(stderr,
-			"nb fwd ports %u > %u (number of configured ports) - ignored\n",
-			(unsigned int) nb_pt, (unsigned int) nb_cfg_ports);
+		printf("nb fwd ports %u > %u (number of configured "
+		       "ports) - ignored\n",
+		       (unsigned int) nb_pt, (unsigned int) nb_cfg_ports);
 		return;
 	}
 	nb_fwd_ports = (portid_t) nb_pt;
@@ -5845,9 +3724,9 @@ void
 set_nb_pkt_per_burst(uint16_t nb)
 {
 	if (nb > MAX_PKT_BURST) {
-		fprintf(stderr,
-			"nb pkt per burst: %u > %u (maximum packet per burst)  ignored\n",
-			(unsigned int) nb, (unsigned int) MAX_PKT_BURST);
+		printf("nb pkt per burst: %u > %u (maximum packet per burst) "
+		       " ignored\n",
+		       (unsigned int) nb, (unsigned int) MAX_PKT_BURST);
 		return;
 	}
 	nb_pkt_per_burst = nb;
@@ -5878,18 +3757,17 @@ set_tx_pkt_split(const char *name)
 			return;
 		}
 	}
-	fprintf(stderr, "unknown value: \"%s\"\n", name);
+	printf("unknown value: \"%s\"\n", name);
 }
 
 int
-parse_fec_mode(const char *name, uint32_t *fec_capa)
+parse_fec_mode(const char *name, uint32_t *mode)
 {
 	uint8_t i;
 
 	for (i = 0; i < RTE_DIM(fec_mode_name); i++) {
 		if (strcmp(fec_mode_name[i].name, name) == 0) {
-			*fec_capa =
-				RTE_ETH_FEC_MODE_TO_CAPA(fec_mode_name[i].mode);
+			*mode = RTE_ETH_FEC_MODE_TO_CAPA(fec_mode_name[i].mode);
 			return 0;
 		}
 	}
@@ -5907,7 +3785,7 @@ show_fec_capability(unsigned int num, struct rte_eth_fec_capa *speed_fec_capa)
 		printf("%s : ",
 			rte_eth_link_speed_to_str(speed_fec_capa[i].speed));
 
-		for (j = 0; j < RTE_DIM(fec_mode_name); j++) {
+		for (j = RTE_ETH_FEC_AUTO; j < RTE_DIM(fec_mode_name); j++) {
 			if (RTE_ETH_FEC_MODE_TO_CAPA(j) &
 						speed_fec_capa[i].capa)
 				printf("%s ", fec_mode_name[j].name);
@@ -5975,120 +3853,6 @@ show_rx_pkt_segments(void)
 	}
 }
 
-static const char *get_ptype_str(uint32_t ptype)
-{
-	const char *str;
-
-	switch (ptype) {
-	case RTE_PTYPE_L2_ETHER:
-		str = "eth";
-		break;
-	case RTE_PTYPE_L2_ETHER | RTE_PTYPE_L3_IPV4_EXT_UNKNOWN:
-		str = "ipv4";
-		break;
-	case RTE_PTYPE_L2_ETHER | RTE_PTYPE_L3_IPV6_EXT_UNKNOWN:
-		str = "ipv6";
-		break;
-	case RTE_PTYPE_L2_ETHER | RTE_PTYPE_L3_IPV4_EXT_UNKNOWN | RTE_PTYPE_L4_TCP:
-		str = "ipv4-tcp";
-		break;
-	case RTE_PTYPE_L2_ETHER | RTE_PTYPE_L3_IPV4_EXT_UNKNOWN | RTE_PTYPE_L4_UDP:
-		str = "ipv4-udp";
-		break;
-	case RTE_PTYPE_L2_ETHER | RTE_PTYPE_L3_IPV4_EXT_UNKNOWN | RTE_PTYPE_L4_SCTP:
-		str = "ipv4-sctp";
-		break;
-	case RTE_PTYPE_L2_ETHER | RTE_PTYPE_L3_IPV6_EXT_UNKNOWN | RTE_PTYPE_L4_TCP:
-		str = "ipv6-tcp";
-		break;
-	case RTE_PTYPE_L2_ETHER | RTE_PTYPE_L3_IPV6_EXT_UNKNOWN | RTE_PTYPE_L4_UDP:
-		str = "ipv6-udp";
-		break;
-	case RTE_PTYPE_L2_ETHER | RTE_PTYPE_L3_IPV6_EXT_UNKNOWN | RTE_PTYPE_L4_SCTP:
-		str = "ipv6-sctp";
-		break;
-	case RTE_PTYPE_TUNNEL_GRENAT:
-		str = "grenat";
-		break;
-	case RTE_PTYPE_TUNNEL_GRENAT | RTE_PTYPE_INNER_L2_ETHER:
-		str = "inner-eth";
-		break;
-	case RTE_PTYPE_TUNNEL_GRENAT | RTE_PTYPE_INNER_L2_ETHER
-			| RTE_PTYPE_INNER_L3_IPV4_EXT_UNKNOWN:
-		str = "inner-ipv4";
-		break;
-	case RTE_PTYPE_TUNNEL_GRENAT | RTE_PTYPE_INNER_L2_ETHER
-			| RTE_PTYPE_INNER_L3_IPV6_EXT_UNKNOWN:
-		str = "inner-ipv6";
-		break;
-	case RTE_PTYPE_TUNNEL_GRENAT | RTE_PTYPE_INNER_L2_ETHER |
-			RTE_PTYPE_INNER_L3_IPV4_EXT_UNKNOWN | RTE_PTYPE_INNER_L4_TCP:
-		str = "inner-ipv4-tcp";
-		break;
-	case RTE_PTYPE_TUNNEL_GRENAT | RTE_PTYPE_INNER_L2_ETHER |
-			RTE_PTYPE_INNER_L3_IPV4_EXT_UNKNOWN | RTE_PTYPE_INNER_L4_UDP:
-		str = "inner-ipv4-udp";
-		break;
-	case RTE_PTYPE_TUNNEL_GRENAT | RTE_PTYPE_INNER_L2_ETHER |
-			RTE_PTYPE_INNER_L3_IPV4_EXT_UNKNOWN | RTE_PTYPE_INNER_L4_SCTP:
-		str = "inner-ipv4-sctp";
-		break;
-	case RTE_PTYPE_TUNNEL_GRENAT | RTE_PTYPE_INNER_L2_ETHER |
-			RTE_PTYPE_INNER_L3_IPV6_EXT_UNKNOWN | RTE_PTYPE_INNER_L4_TCP:
-		str = "inner-ipv6-tcp";
-		break;
-	case RTE_PTYPE_TUNNEL_GRENAT | RTE_PTYPE_INNER_L2_ETHER |
-			RTE_PTYPE_INNER_L3_IPV6_EXT_UNKNOWN | RTE_PTYPE_INNER_L4_UDP:
-		str = "inner-ipv6-udp";
-		break;
-	case RTE_PTYPE_TUNNEL_GRENAT | RTE_PTYPE_INNER_L2_ETHER |
-			RTE_PTYPE_INNER_L3_IPV6_EXT_UNKNOWN | RTE_PTYPE_INNER_L4_SCTP:
-		str = "inner-ipv6-sctp";
-		break;
-	default:
-		str = "unsupported";
-	}
-
-	return str;
-}
-
-void
-show_rx_pkt_hdrs(void)
-{
-	uint32_t i, n;
-
-	n = rx_pkt_nb_segs;
-	printf("Number of segments: %u\n", n);
-	if (n) {
-		printf("Packet segs: ");
-		for (i = 0; i < n - 1; i++)
-			printf("%s, ", get_ptype_str(rx_pkt_hdr_protos[i]));
-		printf("payload\n");
-	}
-}
-
-void
-set_rx_pkt_hdrs(unsigned int *seg_hdrs, unsigned int nb_segs)
-{
-	unsigned int i;
-
-	if (nb_segs + 1 > MAX_SEGS_BUFFER_SPLIT) {
-		printf("nb segments per RX packets=%u > "
-		       "MAX_SEGS_BUFFER_SPLIT - ignored\n", nb_segs + 1);
-		return;
-	}
-
-	memset(rx_pkt_hdr_protos, 0, sizeof(rx_pkt_hdr_protos));
-
-	for (i = 0; i < nb_segs; i++)
-		rx_pkt_hdr_protos[i] = (uint32_t)seg_hdrs[i];
-	/*
-	 * We calculate the number of hdrs, but payload is not included,
-	 * so rx_pkt_nb_segs would increase 1.
-	 */
-	rx_pkt_nb_segs = nb_segs + 1;
-}
-
 void
 set_rx_pkt_segments(unsigned int *seg_lengths, unsigned int nb_segs)
 {
@@ -6146,15 +3910,13 @@ nb_segs_is_invalid(unsigned int nb_segs)
 	RTE_ETH_FOREACH_DEV(port_id) {
 		for (queue_id = 0; queue_id < nb_txq; queue_id++) {
 			ret = get_tx_ring_size(port_id, queue_id, &ring_size);
-			if (ret) {
-				/* Port may not be initialized yet, can't say
-				 * the port is invalid in this stage.
-				 */
-				continue;
-			}
+
+			if (ret)
+				return true;
+
 			if (ring_size < nb_segs) {
-				printf("nb segments per TX packets=%u >= TX "
-				       "queue(%u) ring_size=%u - txpkts ignored\n",
+				printf("nb segments per TX packets=%u >= "
+				       "TX queue(%u) ring_size=%u - ignored\n",
 				       nb_segs, queue_id, ring_size);
 				return true;
 			}
@@ -6170,28 +3932,12 @@ set_tx_pkt_segments(unsigned int *seg_lengths, unsigned int nb_segs)
 	uint16_t tx_pkt_len;
 	unsigned int i;
 
-	/*
-	 * For single segment settings failed check is ignored.
-	 * It is a very basic capability to send the single segment
-	 * packets, suppose it is always supported.
-	 */
-	if (nb_segs > 1 && nb_segs_is_invalid(nb_segs)) {
-		fprintf(stderr,
-			"Tx segment size(%u) is not supported - txpkts ignored\n",
-			nb_segs);
+	if (nb_segs_is_invalid(nb_segs))
 		return;
-	}
-
-	if (nb_segs > RTE_MAX_SEGS_PER_PKT) {
-		fprintf(stderr,
-			"Tx segment size(%u) is bigger than max number of segment(%u)\n",
-			nb_segs, RTE_MAX_SEGS_PER_PKT);
-		return;
-	}
 
 	/*
 	 * Check that each segment length is greater or equal than
-	 * the mbuf data size.
+	 * the mbuf data sise.
 	 * Check also that the total packet length is greater or equal than the
 	 * size of an empty UDP/IP packet (sizeof(struct rte_ether_hdr) +
 	 * 20 + 8).
@@ -6199,15 +3945,14 @@ set_tx_pkt_segments(unsigned int *seg_lengths, unsigned int nb_segs)
 	tx_pkt_len = 0;
 	for (i = 0; i < nb_segs; i++) {
 		if (seg_lengths[i] > mbuf_data_size[0]) {
-			fprintf(stderr,
-				"length[%u]=%u > mbuf_data_size=%u - give up\n",
-				i, seg_lengths[i], mbuf_data_size[0]);
+			printf("length[%u]=%u > mbuf_data_size=%u - give up\n",
+			       i, seg_lengths[i], mbuf_data_size[0]);
 			return;
 		}
 		tx_pkt_len = (uint16_t)(tx_pkt_len + seg_lengths[i]);
 	}
 	if (tx_pkt_len < (sizeof(struct rte_ether_hdr) + 20 + 8)) {
-		fprintf(stderr, "total packet length=%u < %d - give up\n",
+		printf("total packet length=%u < %d - give up\n",
 				(unsigned) tx_pkt_len,
 				(int)(sizeof(struct rte_ether_hdr) + 20 + 8));
 		return;
@@ -6234,24 +3979,22 @@ set_tx_pkt_times(unsigned int *tx_times)
 	tx_pkt_times_intra = tx_times[1];
 }
 
-#ifdef RTE_LIB_GRO
 void
 setup_gro(const char *onoff, portid_t port_id)
 {
 	if (!rte_eth_dev_is_valid_port(port_id)) {
-		fprintf(stderr, "invalid port id %u\n", port_id);
+		printf("invalid port id %u\n", port_id);
 		return;
 	}
 	if (test_done == 0) {
-		fprintf(stderr,
-			"Before enable/disable GRO, please stop forwarding first\n");
+		printf("Before enable/disable GRO,"
+				" please stop forwarding first\n");
 		return;
 	}
 	if (strcmp(onoff, "on") == 0) {
 		if (gro_ports[port_id].enable != 0) {
-			fprintf(stderr,
-				"Port %u has enabled GRO. Please disable GRO first\n",
-				port_id);
+			printf("Port %u has enabled GRO. Please"
+					" disable GRO first\n", port_id);
 			return;
 		}
 		if (gro_flush_cycles == GRO_DEFAULT_FLUSH_CYCLES) {
@@ -6264,7 +4007,7 @@ setup_gro(const char *onoff, portid_t port_id)
 		gro_ports[port_id].enable = 1;
 	} else {
 		if (gro_ports[port_id].enable == 0) {
-			fprintf(stderr, "Port %u has disabled GRO\n", port_id);
+			printf("Port %u has disabled GRO\n", port_id);
 			return;
 		}
 		gro_ports[port_id].enable = 0;
@@ -6275,16 +4018,18 @@ void
 setup_gro_flush_cycles(uint8_t cycles)
 {
 	if (test_done == 0) {
-		fprintf(stderr,
-			"Before change flush interval for GRO, please stop forwarding first.\n");
+		printf("Before change flush interval for GRO,"
+				" please stop forwarding first.\n");
 		return;
 	}
 
 	if (cycles > GRO_MAX_FLUSH_CYCLES || cycles <
 			GRO_DEFAULT_FLUSH_CYCLES) {
-		fprintf(stderr,
-			"The flushing cycle be in the range of 1 to %u. Revert to the default value %u.\n",
-			GRO_MAX_FLUSH_CYCLES, GRO_DEFAULT_FLUSH_CYCLES);
+		printf("The flushing cycle be in the range"
+				" of 1 to %u. Revert to the default"
+				" value %u.\n",
+				GRO_MAX_FLUSH_CYCLES,
+				GRO_DEFAULT_FLUSH_CYCLES);
 		cycles = GRO_DEFAULT_FLUSH_CYCLES;
 	}
 
@@ -6300,7 +4045,7 @@ show_gro(portid_t port_id)
 	param = &gro_ports[port_id].param;
 
 	if (!rte_eth_dev_is_valid_port(port_id)) {
-		fprintf(stderr, "Invalid port id %u.\n", port_id);
+		printf("Invalid port id %u.\n", port_id);
 		return;
 	}
 	if (gro_ports[port_id].enable) {
@@ -6316,33 +4061,30 @@ show_gro(portid_t port_id)
 	} else
 		printf("Port %u doesn't enable GRO.\n", port_id);
 }
-#endif /* RTE_LIB_GRO */
 
-#ifdef RTE_LIB_GSO
 void
 setup_gso(const char *mode, portid_t port_id)
 {
 	if (!rte_eth_dev_is_valid_port(port_id)) {
-		fprintf(stderr, "invalid port id %u\n", port_id);
+		printf("invalid port id %u\n", port_id);
 		return;
 	}
 	if (strcmp(mode, "on") == 0) {
 		if (test_done == 0) {
-			fprintf(stderr,
-				"before enabling GSO, please stop forwarding first\n");
+			printf("before enabling GSO,"
+					" please stop forwarding first\n");
 			return;
 		}
 		gso_ports[port_id].enable = 1;
 	} else if (strcmp(mode, "off") == 0) {
 		if (test_done == 0) {
-			fprintf(stderr,
-				"before disabling GSO, please stop forwarding first\n");
+			printf("before disabling GSO,"
+					" please stop forwarding first\n");
 			return;
 		}
 		gso_ports[port_id].enable = 0;
 	}
 }
-#endif /* RTE_LIB_GSO */
 
 char*
 list_pkt_forwarding_modes(void)
@@ -6407,7 +4149,7 @@ set_pkt_forwarding_mode(const char *fwd_mode_name)
 		}
 		i++;
 	}
-	fprintf(stderr, "Invalid %s packet forwarding mode\n", fwd_mode_name);
+	printf("Invalid %s packet forwarding mode\n", fwd_mode_name);
 }
 
 void
@@ -6541,18 +4283,17 @@ vlan_extend_set(portid_t port_id, int on)
 	vlan_offload = rte_eth_dev_get_vlan_offload(port_id);
 
 	if (on) {
-		vlan_offload |= RTE_ETH_VLAN_EXTEND_OFFLOAD;
-		port_rx_offloads |= RTE_ETH_RX_OFFLOAD_VLAN_EXTEND;
+		vlan_offload |= ETH_VLAN_EXTEND_OFFLOAD;
+		port_rx_offloads |= DEV_RX_OFFLOAD_VLAN_EXTEND;
 	} else {
-		vlan_offload &= ~RTE_ETH_VLAN_EXTEND_OFFLOAD;
-		port_rx_offloads &= ~RTE_ETH_RX_OFFLOAD_VLAN_EXTEND;
+		vlan_offload &= ~ETH_VLAN_EXTEND_OFFLOAD;
+		port_rx_offloads &= ~DEV_RX_OFFLOAD_VLAN_EXTEND;
 	}
 
 	diag = rte_eth_dev_set_vlan_offload(port_id, vlan_offload);
 	if (diag < 0) {
-		fprintf(stderr,
-			"%s(port_pi=%d, on=%d) failed diag=%d\n",
-			__func__, port_id, on, diag);
+		printf("rx_vlan_extend_set(port_pi=%d, on=%d) failed "
+	       "diag=%d\n", port_id, on, diag);
 		return;
 	}
 	ports[port_id].dev_conf.rxmode.offloads = port_rx_offloads;
@@ -6571,18 +4312,17 @@ rx_vlan_strip_set(portid_t port_id, int on)
 	vlan_offload = rte_eth_dev_get_vlan_offload(port_id);
 
 	if (on) {
-		vlan_offload |= RTE_ETH_VLAN_STRIP_OFFLOAD;
-		port_rx_offloads |= RTE_ETH_RX_OFFLOAD_VLAN_STRIP;
+		vlan_offload |= ETH_VLAN_STRIP_OFFLOAD;
+		port_rx_offloads |= DEV_RX_OFFLOAD_VLAN_STRIP;
 	} else {
-		vlan_offload &= ~RTE_ETH_VLAN_STRIP_OFFLOAD;
-		port_rx_offloads &= ~RTE_ETH_RX_OFFLOAD_VLAN_STRIP;
+		vlan_offload &= ~ETH_VLAN_STRIP_OFFLOAD;
+		port_rx_offloads &= ~DEV_RX_OFFLOAD_VLAN_STRIP;
 	}
 
 	diag = rte_eth_dev_set_vlan_offload(port_id, vlan_offload);
 	if (diag < 0) {
-		fprintf(stderr,
-			"%s(port_pi=%d, on=%d) failed diag=%d\n",
-			__func__, port_id, on, diag);
+		printf("rx_vlan_strip_set(port_pi=%d, on=%d) failed "
+	       "diag=%d\n", port_id, on, diag);
 		return;
 	}
 	ports[port_id].dev_conf.rxmode.offloads = port_rx_offloads;
@@ -6598,9 +4338,8 @@ rx_vlan_strip_set_on_queue(portid_t port_id, uint16_t queue_id, int on)
 
 	diag = rte_eth_dev_set_vlan_strip_on_queue(port_id, queue_id, on);
 	if (diag < 0)
-		fprintf(stderr,
-			"%s(port_pi=%d, queue_id=%d, on=%d) failed diag=%d\n",
-			__func__, port_id, queue_id, on, diag);
+		printf("rx_vlan_strip_set_on_queue(port_pi=%d, queue_id=%d, on=%d) failed "
+	       "diag=%d\n", port_id, queue_id, on, diag);
 }
 
 void
@@ -6616,18 +4355,17 @@ rx_vlan_filter_set(portid_t port_id, int on)
 	vlan_offload = rte_eth_dev_get_vlan_offload(port_id);
 
 	if (on) {
-		vlan_offload |= RTE_ETH_VLAN_FILTER_OFFLOAD;
-		port_rx_offloads |= RTE_ETH_RX_OFFLOAD_VLAN_FILTER;
+		vlan_offload |= ETH_VLAN_FILTER_OFFLOAD;
+		port_rx_offloads |= DEV_RX_OFFLOAD_VLAN_FILTER;
 	} else {
-		vlan_offload &= ~RTE_ETH_VLAN_FILTER_OFFLOAD;
-		port_rx_offloads &= ~RTE_ETH_RX_OFFLOAD_VLAN_FILTER;
+		vlan_offload &= ~ETH_VLAN_FILTER_OFFLOAD;
+		port_rx_offloads &= ~DEV_RX_OFFLOAD_VLAN_FILTER;
 	}
 
 	diag = rte_eth_dev_set_vlan_offload(port_id, vlan_offload);
 	if (diag < 0) {
-		fprintf(stderr,
-			"%s(port_pi=%d, on=%d) failed diag=%d\n",
-			__func__, port_id, on, diag);
+		printf("rx_vlan_filter_set(port_pi=%d, on=%d) failed "
+	       "diag=%d\n", port_id, on, diag);
 		return;
 	}
 	ports[port_id].dev_conf.rxmode.offloads = port_rx_offloads;
@@ -6646,17 +4384,17 @@ rx_vlan_qinq_strip_set(portid_t port_id, int on)
 	vlan_offload = rte_eth_dev_get_vlan_offload(port_id);
 
 	if (on) {
-		vlan_offload |= RTE_ETH_QINQ_STRIP_OFFLOAD;
-		port_rx_offloads |= RTE_ETH_RX_OFFLOAD_QINQ_STRIP;
+		vlan_offload |= ETH_QINQ_STRIP_OFFLOAD;
+		port_rx_offloads |= DEV_RX_OFFLOAD_QINQ_STRIP;
 	} else {
-		vlan_offload &= ~RTE_ETH_QINQ_STRIP_OFFLOAD;
-		port_rx_offloads &= ~RTE_ETH_RX_OFFLOAD_QINQ_STRIP;
+		vlan_offload &= ~ETH_QINQ_STRIP_OFFLOAD;
+		port_rx_offloads &= ~DEV_RX_OFFLOAD_QINQ_STRIP;
 	}
 
 	diag = rte_eth_dev_set_vlan_offload(port_id, vlan_offload);
 	if (diag < 0) {
-		fprintf(stderr, "%s(port_pi=%d, on=%d) failed diag=%d\n",
-			__func__, port_id, on, diag);
+		printf("%s(port_pi=%d, on=%d) failed "
+	       "diag=%d\n", __func__, port_id, on, diag);
 		return;
 	}
 	ports[port_id].dev_conf.rxmode.offloads = port_rx_offloads;
@@ -6674,9 +4412,9 @@ rx_vft_set(portid_t port_id, uint16_t vlan_id, int on)
 	diag = rte_eth_dev_vlan_filter(port_id, vlan_id, on);
 	if (diag == 0)
 		return 0;
-	fprintf(stderr,
-		"rte_eth_dev_vlan_filter(port_pi=%d, vlan_id=%d, on=%d) failed diag=%d\n",
-		port_id, vlan_id, on, diag);
+	printf("rte_eth_dev_vlan_filter(port_pi=%d, vlan_id=%d, on=%d) failed "
+	       "diag=%d\n",
+	       port_id, vlan_id, on, diag);
 	return -1;
 }
 
@@ -6705,9 +4443,9 @@ vlan_tpid_set(portid_t port_id, enum rte_vlan_type vlan_type, uint16_t tp_id)
 	if (diag == 0)
 		return;
 
-	fprintf(stderr,
-		"%s(port_pi=%d, vlan_type=%d, tpid=%d) failed diag=%d\n",
-		__func__, port_id, vlan_type, tp_id, diag);
+	printf("tx_vlan_tpid_set(port_pi=%d, vlan_type=%d, tpid=%d) failed "
+	       "diag=%d\n",
+	       port_id, vlan_type, tp_id, diag);
 }
 
 void
@@ -6720,8 +4458,8 @@ tx_vlan_set(portid_t port_id, uint16_t vlan_id)
 		return;
 
 	if (ports[port_id].dev_conf.txmode.offloads &
-	    RTE_ETH_TX_OFFLOAD_QINQ_INSERT) {
-		fprintf(stderr, "Error, as QinQ has been enabled.\n");
+	    DEV_TX_OFFLOAD_QINQ_INSERT) {
+		printf("Error, as QinQ has been enabled.\n");
 		return;
 	}
 
@@ -6729,15 +4467,14 @@ tx_vlan_set(portid_t port_id, uint16_t vlan_id)
 	if (ret != 0)
 		return;
 
-	if ((dev_info.tx_offload_capa & RTE_ETH_TX_OFFLOAD_VLAN_INSERT) == 0) {
-		fprintf(stderr,
-			"Error: vlan insert is not supported by port %d\n",
+	if ((dev_info.tx_offload_capa & DEV_TX_OFFLOAD_VLAN_INSERT) == 0) {
+		printf("Error: vlan insert is not supported by port %d\n",
 			port_id);
 		return;
 	}
 
 	tx_vlan_reset(port_id);
-	ports[port_id].dev_conf.txmode.offloads |= RTE_ETH_TX_OFFLOAD_VLAN_INSERT;
+	ports[port_id].dev_conf.txmode.offloads |= DEV_TX_OFFLOAD_VLAN_INSERT;
 	ports[port_id].tx_vlan_id = vlan_id;
 }
 
@@ -6756,16 +4493,15 @@ tx_qinq_set(portid_t port_id, uint16_t vlan_id, uint16_t vlan_id_outer)
 	if (ret != 0)
 		return;
 
-	if ((dev_info.tx_offload_capa & RTE_ETH_TX_OFFLOAD_QINQ_INSERT) == 0) {
-		fprintf(stderr,
-			"Error: qinq insert not supported by port %d\n",
+	if ((dev_info.tx_offload_capa & DEV_TX_OFFLOAD_QINQ_INSERT) == 0) {
+		printf("Error: qinq insert not supported by port %d\n",
 			port_id);
 		return;
 	}
 
 	tx_vlan_reset(port_id);
-	ports[port_id].dev_conf.txmode.offloads |= (RTE_ETH_TX_OFFLOAD_VLAN_INSERT |
-						    RTE_ETH_TX_OFFLOAD_QINQ_INSERT);
+	ports[port_id].dev_conf.txmode.offloads |= (DEV_TX_OFFLOAD_VLAN_INSERT |
+						    DEV_TX_OFFLOAD_QINQ_INSERT);
 	ports[port_id].tx_vlan_id = vlan_id;
 	ports[port_id].tx_vlan_id_outer = vlan_id_outer;
 }
@@ -6774,8 +4510,8 @@ void
 tx_vlan_reset(portid_t port_id)
 {
 	ports[port_id].dev_conf.txmode.offloads &=
-				~(RTE_ETH_TX_OFFLOAD_VLAN_INSERT |
-				  RTE_ETH_TX_OFFLOAD_QINQ_INSERT);
+				~(DEV_TX_OFFLOAD_VLAN_INSERT |
+				  DEV_TX_OFFLOAD_QINQ_INSERT);
 	ports[port_id].tx_vlan_id = 0;
 	ports[port_id].tx_vlan_id_outer = 0;
 }
@@ -6792,7 +4528,8 @@ tx_vlan_pvid_set(portid_t port_id, uint16_t vlan_id, int on)
 void
 set_qmap(portid_t port_id, uint8_t is_rx, uint16_t queue_id, uint8_t map_value)
 {
-	int ret;
+	uint16_t i;
+	uint8_t existing_mapping_found = 0;
 
 	if (port_id_is_invalid(port_id, ENABLED_WARN))
 		return;
@@ -6801,26 +4538,41 @@ set_qmap(portid_t port_id, uint8_t is_rx, uint16_t queue_id, uint8_t map_value)
 		return;
 
 	if (map_value >= RTE_ETHDEV_QUEUE_STAT_CNTRS) {
-		fprintf(stderr, "map_value not in required range 0..%d\n",
-			RTE_ETHDEV_QUEUE_STAT_CNTRS - 1);
+		printf("map_value not in required range 0..%d\n",
+				RTE_ETHDEV_QUEUE_STAT_CNTRS - 1);
 		return;
 	}
 
-	if (!is_rx) { /* tx */
-		ret = rte_eth_dev_set_tx_queue_stats_mapping(port_id, queue_id,
-							     map_value);
-		if (ret) {
-			fprintf(stderr,
-				"failed to set tx queue stats mapping.\n");
-			return;
+	if (!is_rx) { /*then tx*/
+		for (i = 0; i < nb_tx_queue_stats_mappings; i++) {
+			if ((tx_queue_stats_mappings[i].port_id == port_id) &&
+			    (tx_queue_stats_mappings[i].queue_id == queue_id)) {
+				tx_queue_stats_mappings[i].stats_counter_id = map_value;
+				existing_mapping_found = 1;
+				break;
+			}
 		}
-	} else { /* rx */
-		ret = rte_eth_dev_set_rx_queue_stats_mapping(port_id, queue_id,
-							     map_value);
-		if (ret) {
-			fprintf(stderr,
-				"failed to set rx queue stats mapping.\n");
-			return;
+		if (!existing_mapping_found) { /* A new additional mapping... */
+			tx_queue_stats_mappings[nb_tx_queue_stats_mappings].port_id = port_id;
+			tx_queue_stats_mappings[nb_tx_queue_stats_mappings].queue_id = queue_id;
+			tx_queue_stats_mappings[nb_tx_queue_stats_mappings].stats_counter_id = map_value;
+			nb_tx_queue_stats_mappings++;
+		}
+	}
+	else { /*rx*/
+		for (i = 0; i < nb_rx_queue_stats_mappings; i++) {
+			if ((rx_queue_stats_mappings[i].port_id == port_id) &&
+			    (rx_queue_stats_mappings[i].queue_id == queue_id)) {
+				rx_queue_stats_mappings[i].stats_counter_id = map_value;
+				existing_mapping_found = 1;
+				break;
+			}
+		}
+		if (!existing_mapping_found) { /* A new additional mapping... */
+			rx_queue_stats_mappings[nb_rx_queue_stats_mappings].port_id = port_id;
+			rx_queue_stats_mappings[nb_rx_queue_stats_mappings].queue_id = queue_id;
+			rx_queue_stats_mappings[nb_rx_queue_stats_mappings].stats_counter_id = map_value;
+			nb_rx_queue_stats_mappings++;
 		}
 	}
 }
@@ -6843,39 +4595,40 @@ set_record_burst_stats(uint8_t on_off)
 	record_burst_stats = on_off;
 }
 
-uint16_t
-str_to_flowtype(const char *string)
+static inline void
+print_fdir_mask(struct rte_eth_fdir_masks *mask)
 {
-	uint8_t i;
+	printf("\n    vlan_tci: 0x%04x", rte_be_to_cpu_16(mask->vlan_tci_mask));
 
-	for (i = 0; i < RTE_DIM(flowtype_str_table); i++) {
-		if (!strcmp(flowtype_str_table[i].str, string))
-			return flowtype_str_table[i].ftype;
+	if (fdir_conf.mode == RTE_FDIR_MODE_PERFECT_TUNNEL)
+		printf(", mac_addr: 0x%02x, tunnel_type: 0x%01x,"
+			" tunnel_id: 0x%08x",
+			mask->mac_addr_byte_mask, mask->tunnel_type_mask,
+			rte_be_to_cpu_32(mask->tunnel_id_mask));
+	else if (fdir_conf.mode != RTE_FDIR_MODE_PERFECT_MAC_VLAN) {
+		printf(", src_ipv4: 0x%08x, dst_ipv4: 0x%08x",
+			rte_be_to_cpu_32(mask->ipv4_mask.src_ip),
+			rte_be_to_cpu_32(mask->ipv4_mask.dst_ip));
+
+		printf("\n    src_port: 0x%04x, dst_port: 0x%04x",
+			rte_be_to_cpu_16(mask->src_port_mask),
+			rte_be_to_cpu_16(mask->dst_port_mask));
+
+		printf("\n    src_ipv6: 0x%08x,0x%08x,0x%08x,0x%08x",
+			rte_be_to_cpu_32(mask->ipv6_mask.src_ip[0]),
+			rte_be_to_cpu_32(mask->ipv6_mask.src_ip[1]),
+			rte_be_to_cpu_32(mask->ipv6_mask.src_ip[2]),
+			rte_be_to_cpu_32(mask->ipv6_mask.src_ip[3]));
+
+		printf("\n    dst_ipv6: 0x%08x,0x%08x,0x%08x,0x%08x",
+			rte_be_to_cpu_32(mask->ipv6_mask.dst_ip[0]),
+			rte_be_to_cpu_32(mask->ipv6_mask.dst_ip[1]),
+			rte_be_to_cpu_32(mask->ipv6_mask.dst_ip[2]),
+			rte_be_to_cpu_32(mask->ipv6_mask.dst_ip[3]));
 	}
 
-	if (isdigit(string[0])) {
-		int val = atoi(string);
-		if (val > 0 && val < 64)
-			return (uint16_t)val;
-	}
-
-	return RTE_ETH_FLOW_UNKNOWN;
+	printf("\n");
 }
-
-const char*
-flowtype_to_str(uint16_t flow_type)
-{
-	uint8_t i;
-
-	for (i = 0; i < RTE_DIM(flowtype_str_table); i++) {
-		if (flowtype_str_table[i].ftype == flow_type)
-			return flowtype_str_table[i].str;
-	}
-
-	return NULL;
-}
-
-#if defined(RTE_NET_I40E) || defined(RTE_NET_IXGBE)
 
 static inline void
 print_fdir_flex_payload(struct rte_eth_fdir_flex_conf *flex_conf, uint32_t num)
@@ -6901,12 +4654,53 @@ print_fdir_flex_payload(struct rte_eth_fdir_flex_conf *flex_conf, uint32_t num)
 	printf("\n");
 }
 
+static char *
+flowtype_to_str(uint16_t flow_type)
+{
+	struct flow_type_info {
+		char str[32];
+		uint16_t ftype;
+	};
+
+	uint8_t i;
+	static struct flow_type_info flowtype_str_table[] = {
+		{"raw", RTE_ETH_FLOW_RAW},
+		{"ipv4", RTE_ETH_FLOW_IPV4},
+		{"ipv4-frag", RTE_ETH_FLOW_FRAG_IPV4},
+		{"ipv4-tcp", RTE_ETH_FLOW_NONFRAG_IPV4_TCP},
+		{"ipv4-udp", RTE_ETH_FLOW_NONFRAG_IPV4_UDP},
+		{"ipv4-sctp", RTE_ETH_FLOW_NONFRAG_IPV4_SCTP},
+		{"ipv4-other", RTE_ETH_FLOW_NONFRAG_IPV4_OTHER},
+		{"ipv6", RTE_ETH_FLOW_IPV6},
+		{"ipv6-frag", RTE_ETH_FLOW_FRAG_IPV6},
+		{"ipv6-tcp", RTE_ETH_FLOW_NONFRAG_IPV6_TCP},
+		{"ipv6-udp", RTE_ETH_FLOW_NONFRAG_IPV6_UDP},
+		{"ipv6-sctp", RTE_ETH_FLOW_NONFRAG_IPV6_SCTP},
+		{"ipv6-other", RTE_ETH_FLOW_NONFRAG_IPV6_OTHER},
+		{"l2_payload", RTE_ETH_FLOW_L2_PAYLOAD},
+		{"port", RTE_ETH_FLOW_PORT},
+		{"vxlan", RTE_ETH_FLOW_VXLAN},
+		{"geneve", RTE_ETH_FLOW_GENEVE},
+		{"nvgre", RTE_ETH_FLOW_NVGRE},
+		{"vxlan-gpe", RTE_ETH_FLOW_VXLAN_GPE},
+	};
+
+	for (i = 0; i < RTE_DIM(flowtype_str_table); i++) {
+		if (flowtype_str_table[i].ftype == flow_type)
+			return flowtype_str_table[i].str;
+	}
+
+	return NULL;
+}
+
+#if defined(RTE_NET_I40E) || defined(RTE_NET_IXGBE)
+
 static inline void
 print_fdir_flex_mask(struct rte_eth_fdir_flex_conf *flex_conf, uint32_t num)
 {
 	struct rte_eth_fdir_flex_mask *mask;
 	uint32_t i, j;
-	const char *p;
+	char *p;
 
 	for (i = 0; i < flex_conf->nb_flexmasks; i++) {
 		mask = &flex_conf->flex_mask[i];
@@ -6922,7 +4716,7 @@ static inline void
 print_fdir_flow_type(uint32_t flow_types_mask)
 {
 	int i;
-	const char *p;
+	char *p;
 
 	for (i = RTE_ETH_FLOW_UNKNOWN; i < RTE_ETH_FLOW_MAX; i++) {
 		if (!(flow_types_mask & (1 << i)))
@@ -6960,11 +4754,11 @@ get_fdir_info(portid_t port_id, struct rte_eth_fdir_info *fdir_info,
 	case 0:
 		break;
 	case -ENOTSUP:
-		fprintf(stderr, "\n FDIR is not supported on port %-2d\n",
+		printf("\n FDIR is not supported on port %-2d\n",
 			port_id);
 		break;
 	default:
-		fprintf(stderr, "programming error: (%s)\n", strerror(-ret));
+		printf("programming error: (%s)\n", strerror(-ret));
 		break;
 	}
 	return ret;
@@ -7012,6 +4806,8 @@ fdir_get_infos(portid_t port_id)
 		fdir_info.flex_payload_unit,
 		fdir_info.max_flex_payload_segment_num,
 		fdir_info.flex_bitmask_unit, fdir_info.max_flex_bitmask_num);
+	printf("  MASK: ");
+	print_fdir_mask(&fdir_info.mask);
 	if (fdir_info.flex_conf.nb_payloads > 0) {
 		printf("  FLEX PAYLOAD SRC OFFSET:");
 		print_fdir_flex_payload(&fdir_info.flex_conf, fdir_info.max_flexpayload);
@@ -7039,6 +4835,67 @@ fdir_get_infos(portid_t port_id)
 #endif /* RTE_NET_I40E || RTE_NET_IXGBE */
 
 void
+fdir_set_flex_mask(portid_t port_id, struct rte_eth_fdir_flex_mask *cfg)
+{
+	struct rte_port *port;
+	struct rte_eth_fdir_flex_conf *flex_conf;
+	int i, idx = 0;
+
+	port = &ports[port_id];
+	flex_conf = &port->dev_conf.fdir_conf.flex_conf;
+	for (i = 0; i < RTE_ETH_FLOW_MAX; i++) {
+		if (cfg->flow_type == flex_conf->flex_mask[i].flow_type) {
+			idx = i;
+			break;
+		}
+	}
+	if (i >= RTE_ETH_FLOW_MAX) {
+		if (flex_conf->nb_flexmasks < RTE_DIM(flex_conf->flex_mask)) {
+			idx = flex_conf->nb_flexmasks;
+			flex_conf->nb_flexmasks++;
+		} else {
+			printf("The flex mask table is full. Can not set flex"
+				" mask for flow_type(%u).", cfg->flow_type);
+			return;
+		}
+	}
+	rte_memcpy(&flex_conf->flex_mask[idx],
+			 cfg,
+			 sizeof(struct rte_eth_fdir_flex_mask));
+}
+
+void
+fdir_set_flex_payload(portid_t port_id, struct rte_eth_flex_payload_cfg *cfg)
+{
+	struct rte_port *port;
+	struct rte_eth_fdir_flex_conf *flex_conf;
+	int i, idx = 0;
+
+	port = &ports[port_id];
+	flex_conf = &port->dev_conf.fdir_conf.flex_conf;
+	for (i = 0; i < RTE_ETH_PAYLOAD_MAX; i++) {
+		if (cfg->type == flex_conf->flex_set[i].type) {
+			idx = i;
+			break;
+		}
+	}
+	if (i >= RTE_ETH_PAYLOAD_MAX) {
+		if (flex_conf->nb_payloads < RTE_DIM(flex_conf->flex_set)) {
+			idx = flex_conf->nb_payloads;
+			flex_conf->nb_payloads++;
+		} else {
+			printf("The flex payload table is full. Can not set"
+				" flex payload for type(%u).", cfg->type);
+			return;
+		}
+	}
+	rte_memcpy(&flex_conf->flex_set[idx],
+			 cfg,
+			 sizeof(struct rte_eth_flex_payload_cfg));
+
+}
+
+void
 set_vf_traffic(portid_t port_id, uint8_t is_rx, uint16_t vf, uint8_t on)
 {
 #ifdef RTE_NET_IXGBE
@@ -7051,19 +4908,18 @@ set_vf_traffic(portid_t port_id, uint8_t is_rx, uint16_t vf, uint8_t on)
 
 	if (diag == 0)
 		return;
-	fprintf(stderr,
-		"rte_pmd_ixgbe_set_vf_%s for port_id=%d failed diag=%d\n",
-		is_rx ? "rx" : "tx", port_id, diag);
+	printf("rte_pmd_ixgbe_set_vf_%s for port_id=%d failed diag=%d\n",
+			is_rx ? "rx" : "tx", port_id, diag);
 	return;
 #endif
-	fprintf(stderr, "VF %s setting not supported for port %d\n",
-		is_rx ? "Rx" : "Tx", port_id);
+	printf("VF %s setting not supported for port %d\n",
+			is_rx ? "Rx" : "Tx", port_id);
 	RTE_SET_USED(vf);
 	RTE_SET_USED(on);
 }
 
 int
-set_queue_rate_limit(portid_t port_id, uint16_t queue_idx, uint32_t rate)
+set_queue_rate_limit(portid_t port_id, uint16_t queue_idx, uint16_t rate)
 {
 	int diag;
 	struct rte_eth_link link;
@@ -7074,24 +4930,22 @@ set_queue_rate_limit(portid_t port_id, uint16_t queue_idx, uint32_t rate)
 	ret = eth_link_get_nowait_print_err(port_id, &link);
 	if (ret < 0)
 		return 1;
-	if (link.link_speed != RTE_ETH_SPEED_NUM_UNKNOWN &&
+	if (link.link_speed != ETH_SPEED_NUM_UNKNOWN &&
 	    rate > link.link_speed) {
-		fprintf(stderr,
-			"Invalid rate value:%u bigger than link speed: %u\n",
+		printf("Invalid rate value:%u bigger than link speed: %u\n",
 			rate, link.link_speed);
 		return 1;
 	}
 	diag = rte_eth_set_queue_rate_limit(port_id, queue_idx, rate);
 	if (diag == 0)
 		return diag;
-	fprintf(stderr,
-		"rte_eth_set_queue_rate_limit for port_id=%d failed diag=%d\n",
+	printf("rte_eth_set_queue_rate_limit for port_id=%d failed diag=%d\n",
 		port_id, diag);
 	return diag;
 }
 
 int
-set_vf_rate_limit(portid_t port_id, uint16_t vf, uint32_t rate, uint64_t q_msk)
+set_vf_rate_limit(portid_t port_id, uint16_t vf, uint16_t rate, uint64_t q_msk)
 {
 	int diag = -ENOTSUP;
 
@@ -7111,19 +4965,9 @@ set_vf_rate_limit(portid_t port_id, uint16_t vf, uint32_t rate, uint64_t q_msk)
 	if (diag == 0)
 		return diag;
 
-	fprintf(stderr,
-		"%s for port_id=%d failed diag=%d\n",
-		__func__, port_id, diag);
+	printf("set_vf_rate_limit for port_id=%d failed diag=%d\n",
+		port_id, diag);
 	return diag;
-}
-
-int
-set_rxq_avail_thresh(portid_t port_id, uint16_t queue_id, uint8_t avail_thresh)
-{
-	if (port_id_is_invalid(port_id, ENABLED_WARN))
-		return -EINVAL;
-
-	return rte_eth_rx_avail_thresh_set(port_id, queue_id, avail_thresh);
 }
 
 /*
@@ -7169,9 +5013,8 @@ mcast_addr_pool_extend(struct rte_port *port)
 	mc_pool = (struct rte_ether_addr *) realloc(port->mc_addr_pool,
 						mc_pool_size);
 	if (mc_pool == NULL) {
-		fprintf(stderr,
-			"allocation of pool of %u multicast addresses failed\n",
-			port->mc_addr_nb + MCAST_POOL_INC);
+		printf("allocation of pool of %u multicast addresses failed\n",
+		       port->mc_addr_nb + MCAST_POOL_INC);
 		return -ENOMEM;
 	}
 
@@ -7194,7 +5037,7 @@ mcast_addr_pool_remove(struct rte_port *port, uint32_t addr_idx)
 {
 	port->mc_addr_nb--;
 	if (addr_idx == port->mc_addr_nb) {
-		/* No need to recompact the set of multicast addresses. */
+		/* No need to recompact the set of multicast addressses. */
 		if (port->mc_addr_nb == 0) {
 			/* free the pool of multicast addresses. */
 			free(port->mc_addr_pool);
@@ -7207,25 +5050,6 @@ mcast_addr_pool_remove(struct rte_port *port, uint32_t addr_idx)
 		sizeof(struct rte_ether_addr) * (port->mc_addr_nb - addr_idx));
 }
 
-int
-mcast_addr_pool_destroy(portid_t port_id)
-{
-	struct rte_port *port;
-
-	if (port_id_is_invalid(port_id, ENABLED_WARN) ||
-	    port_id == (portid_t)RTE_PORT_ALL)
-		return -EINVAL;
-	port = &ports[port_id];
-
-	if (port->mc_addr_nb != 0) {
-		/* free the pool of multicast addresses. */
-		free(port->mc_addr_pool);
-		port->mc_addr_pool = NULL;
-		port->mc_addr_nb = 0;
-	}
-	return 0;
-}
-
 static int
 eth_port_multicast_addr_list_set(portid_t port_id)
 {
@@ -7236,8 +5060,7 @@ eth_port_multicast_addr_list_set(portid_t port_id)
 	diag = rte_eth_dev_set_mc_addr_list(port_id, port->mc_addr_pool,
 					    port->mc_addr_nb);
 	if (diag < 0)
-		fprintf(stderr,
-			"rte_eth_dev_set_mc_addr_list(port=%d, nb=%u) failed. diag=%d\n",
+		printf("rte_eth_dev_set_mc_addr_list(port=%d, nb=%u) failed. diag=%d\n",
 			port_id, port->mc_addr_nb, diag);
 
 	return diag;
@@ -7260,8 +5083,7 @@ mcast_addr_add(portid_t port_id, struct rte_ether_addr *mc_addr)
 	 */
 	for (i = 0; i < port->mc_addr_nb; i++) {
 		if (rte_is_same_ether_addr(mc_addr, &port->mc_addr_pool[i])) {
-			fprintf(stderr,
-				"multicast address already filtered by port\n");
+			printf("multicast address already filtered by port\n");
 			return;
 		}
 	}
@@ -7291,8 +5113,7 @@ mcast_addr_remove(portid_t port_id, struct rte_ether_addr *mc_addr)
 			break;
 	}
 	if (i == port->mc_addr_nb) {
-		fprintf(stderr, "multicast address not filtered by port %d\n",
-			port_id);
+		printf("multicast address not filtered by port %d\n", port_id);
 		return;
 	}
 
@@ -7300,24 +5121,6 @@ mcast_addr_remove(portid_t port_id, struct rte_ether_addr *mc_addr)
 	if (eth_port_multicast_addr_list_set(port_id) < 0)
 		/* Rollback on failure, add the address back into the pool */
 		mcast_addr_pool_append(port, mc_addr);
-}
-
-void
-mcast_addr_flush(portid_t port_id)
-{
-	int ret;
-
-	if (port_id_is_invalid(port_id, ENABLED_WARN))
-		return;
-
-	ret = rte_eth_dev_set_mc_addr_list(port_id, NULL, 0);
-	if (ret != 0) {
-		fprintf(stderr,
-			"Failed to flush all multicast MAC addresses on port_id %u\n",
-			port_id);
-		return;
-	}
-	mcast_addr_pool_destroy(port_id);
 }
 
 void
@@ -7333,7 +5136,7 @@ port_dcb_info_display(portid_t port_id)
 
 	ret = rte_eth_dev_get_dcb_info(port_id, &dcb_info);
 	if (ret) {
-		fprintf(stderr, "\n Failed to get dcb infos on port %-2d\n",
+		printf("\n Failed to get dcb infos on port %-2d\n",
 			port_id);
 		return;
 	}
@@ -7342,8 +5145,8 @@ port_dcb_info_display(portid_t port_id)
 	printf("\n  TC :        ");
 	for (i = 0; i < dcb_info.nb_tcs; i++)
 		printf("\t%4d", i);
-	printf("\n  Prio2TC :  ");
-	for (i = 0; i < RTE_ETH_DCB_NUM_USER_PRIORITIES; i++)
+	printf("\n  Priority :  ");
+	for (i = 0; i < dcb_info.nb_tcs; i++)
 		printf("\t%4d", dcb_info.prio_tc[i]);
 	printf("\n  BW percent :");
 	for (i = 0; i < dcb_info.nb_tcs; i++)
@@ -7376,34 +5179,34 @@ open_file(const char *file_path, uint32_t *size)
 		*size = 0;
 
 	if (fd == -1) {
-		fprintf(stderr, "%s: Failed to open %s\n", __func__, file_path);
+		printf("%s: Failed to open %s\n", __func__, file_path);
 		return buf;
 	}
 
 	if ((fstat(fd, &st_buf) != 0) || (!S_ISREG(st_buf.st_mode))) {
 		close(fd);
-		fprintf(stderr, "%s: File operations failed\n", __func__);
+		printf("%s: File operations failed\n", __func__);
 		return buf;
 	}
 
 	pkg_size = st_buf.st_size;
 	if (pkg_size < 0) {
 		close(fd);
-		fprintf(stderr, "%s: File operations failed\n", __func__);
+		printf("%s: File operations failed\n", __func__);
 		return buf;
 	}
 
 	buf = (uint8_t *)malloc(pkg_size);
 	if (!buf) {
 		close(fd);
-		fprintf(stderr, "%s: Failed to malloc memory\n", __func__);
+		printf("%s: Failed to malloc memory\n",	__func__);
 		return buf;
 	}
 
 	ret = read(fd, buf, pkg_size);
 	if (ret < 0) {
 		close(fd);
-		fprintf(stderr, "%s: File read operation failed\n", __func__);
+		printf("%s: File read operation failed\n", __func__);
 		close_file(buf);
 		return NULL;
 	}
@@ -7422,13 +5225,13 @@ save_file(const char *file_path, uint8_t *buf, uint32_t size)
 	FILE *fh = fopen(file_path, "wb");
 
 	if (fh == NULL) {
-		fprintf(stderr, "%s: Failed to open %s\n", __func__, file_path);
+		printf("%s: Failed to open %s\n", __func__, file_path);
 		return -1;
 	}
 
 	if (fwrite(buf, 1, size, fh) != size) {
 		fclose(fh);
-		fprintf(stderr, "%s: File write operation failed\n", __func__);
+		printf("%s: File write operation failed\n", __func__);
 		return -1;
 	}
 
@@ -7449,24 +5252,66 @@ close_file(uint8_t *buf)
 }
 
 void
+port_queue_region_info_display(portid_t port_id, void *buf)
+{
+#ifdef RTE_NET_I40E
+	uint16_t i, j;
+	struct rte_pmd_i40e_queue_regions *info =
+		(struct rte_pmd_i40e_queue_regions *)buf;
+	static const char *queue_region_info_stats_border = "-------";
+
+	if (!info->queue_region_number)
+		printf("there is no region has been set before");
+
+	printf("\n	%s All queue region info for port=%2d %s",
+			queue_region_info_stats_border, port_id,
+			queue_region_info_stats_border);
+	printf("\n	queue_region_number: %-14u \n",
+			info->queue_region_number);
+
+	for (i = 0; i < info->queue_region_number; i++) {
+		printf("\n	region_id: %-14u queue_number: %-14u "
+			"queue_start_index: %-14u \n",
+			info->region[i].region_id,
+			info->region[i].queue_num,
+			info->region[i].queue_start_index);
+
+		printf("  user_priority_num is	%-14u :",
+					info->region[i].user_priority_num);
+		for (j = 0; j < info->region[i].user_priority_num; j++)
+			printf(" %-14u ", info->region[i].user_priority[j]);
+
+		printf("\n	flowtype_num is  %-14u :",
+				info->region[i].flowtype_num);
+		for (j = 0; j < info->region[i].flowtype_num; j++)
+			printf(" %-14u ", info->region[i].hw_flowtype[j]);
+	}
+#else
+	RTE_SET_USED(port_id);
+	RTE_SET_USED(buf);
+#endif
+
+	printf("\n\n");
+}
+
+void
 show_macs(portid_t port_id)
 {
 	char buf[RTE_ETHER_ADDR_FMT_SIZE];
 	struct rte_eth_dev_info dev_info;
-	int32_t i, rc, num_macs = 0;
+	struct rte_ether_addr *addr;
+	uint32_t i, num_macs = 0;
+	struct rte_eth_dev *dev;
 
-	if (eth_dev_info_get_print_err(port_id, &dev_info))
-		return;
+	dev = &rte_eth_devices[port_id];
 
-	struct rte_ether_addr addr[dev_info.max_mac_addrs];
-	rc = rte_eth_macaddrs_get(port_id, addr, dev_info.max_mac_addrs);
-	if (rc < 0)
-		return;
+	rte_eth_dev_info_get(port_id, &dev_info);
 
-	for (i = 0; i < rc; i++) {
+	for (i = 0; i < dev_info.max_mac_addrs; i++) {
+		addr = &dev->data->mac_addrs[i];
 
 		/* skip zero address */
-		if (rte_is_zero_ether_addr(&addr[i]))
+		if (rte_is_zero_ether_addr(addr))
 			continue;
 
 		num_macs++;
@@ -7474,13 +5319,14 @@ show_macs(portid_t port_id)
 
 	printf("Number of MAC address added: %d\n", num_macs);
 
-	for (i = 0; i < rc; i++) {
+	for (i = 0; i < dev_info.max_mac_addrs; i++) {
+		addr = &dev->data->mac_addrs[i];
 
 		/* skip zero address */
-		if (rte_is_zero_ether_addr(&addr[i]))
+		if (rte_is_zero_ether_addr(addr))
 			continue;
 
-		rte_ether_format_addr(buf, RTE_ETHER_ADDR_FMT_SIZE, &addr[i]);
+		rte_ether_format_addr(buf, RTE_ETHER_ADDR_FMT_SIZE, addr);
 		printf("  %s\n", buf);
 	}
 }

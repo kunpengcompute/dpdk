@@ -3,11 +3,17 @@
  */
 
 #include <stdlib.h>
-#include <errno.h>
 
-#include <rte_atomic.h>
 #include <rte_common.h>
+#include <rte_cycles.h>
 #include <rte_lcore.h>
+#include <rte_ring.h>
+
+#include <rte_table_acl.h>
+#include <rte_table_array.h>
+#include <rte_table_hash.h>
+#include <rte_table_lpm.h>
+#include <rte_table_lpm_ipv6.h>
 
 #include "obj.h"
 #include "thread.h"
@@ -16,361 +22,526 @@
 #define THREAD_PIPELINES_MAX                               256
 #endif
 
-#ifndef THREAD_BLOCKS_MAX
-#define THREAD_BLOCKS_MAX                                  256
+#ifndef THREAD_MSGQ_SIZE
+#define THREAD_MSGQ_SIZE                                   64
 #endif
 
-/* Pipeline instruction quanta: Needs to be big enough to do some meaningful
- * work, but not too big to avoid starving any other pipelines mapped to the
- * same thread. For a pipeline that executes 10 instructions per packet, a
- * quanta of 1000 instructions equates to processing 100 packets.
- */
-#ifndef PIPELINE_INSTR_QUANTA
-#define PIPELINE_INSTR_QUANTA                              1000
+#ifndef THREAD_TIMER_PERIOD_MS
+#define THREAD_TIMER_PERIOD_MS                             100
 #endif
 
 /**
- * In this design, there is a single control plane (CP) thread and one or multiple data plane (DP)
- * threads. Each DP thread can run up to THREAD_PIPELINES_MAX pipelines and up to THREAD_BLOCKS_MAX
- * blocks.
- *
- * The pipelines and blocks are single threaded, meaning that a given pipeline/block can be run by a
- * single thread at any given time, so the same pipeline/block cannot show up in the list of
- * pipelines/blocks of more than one thread at any specific moment.
- *
- * Each DP thread has its own context (struct thread instance), which it shares with the CP thread:
- *  - Read-write by the CP thread;
- *  - Read-only by the DP thread.
+ * Control thread: data plane thread context
  */
-struct block {
-	block_run_f block_func;
-	void *block;
+struct thread {
+	struct rte_ring *msgq_req;
+	struct rte_ring *msgq_rsp;
+
+	uint32_t enabled;
 };
 
-struct __rte_cache_aligned thread {
-	struct rte_swx_pipeline *pipelines[THREAD_PIPELINES_MAX];
-	struct block *blocks[THREAD_BLOCKS_MAX];
-	volatile uint64_t n_pipelines;
-	volatile uint64_t n_blocks;
-	int enabled;
-};
-
-static struct thread threads[RTE_MAX_LCORE];
+static struct thread thread[RTE_MAX_LCORE];
 
 /**
- * Control plane (CP) thread.
+ * Data plane threads: context
  */
+struct pipeline_data {
+	struct rte_swx_pipeline *p;
+	uint64_t timer_period; /* Measured in CPU cycles. */
+	uint64_t time_next;
+};
+
+struct thread_data {
+	struct rte_swx_pipeline *p[THREAD_PIPELINES_MAX];
+	uint32_t n_pipelines;
+
+	struct pipeline_data pipeline_data[THREAD_PIPELINES_MAX];
+	struct rte_ring *msgq_req;
+	struct rte_ring *msgq_rsp;
+	uint64_t timer_period; /* Measured in CPU cycles. */
+	uint64_t time_next;
+	uint64_t time_next_min;
+} __rte_cache_aligned;
+
+static struct thread_data thread_data[RTE_MAX_LCORE];
+
+/**
+ * Control thread: data plane thread init
+ */
+static void
+thread_free(void)
+{
+	uint32_t i;
+
+	for (i = 0; i < RTE_MAX_LCORE; i++) {
+		struct thread *t = &thread[i];
+
+		if (!rte_lcore_is_enabled(i))
+			continue;
+
+		/* MSGQs */
+		if (t->msgq_req)
+			rte_ring_free(t->msgq_req);
+
+		if (t->msgq_rsp)
+			rte_ring_free(t->msgq_rsp);
+	}
+}
+
 int
 thread_init(void)
 {
-	uint32_t thread_id;
-	int status = 0;
+	uint32_t i;
 
-	RTE_LCORE_FOREACH_WORKER(thread_id) {
-		struct thread *t = &threads[thread_id];
-		uint32_t i;
+	RTE_LCORE_FOREACH_WORKER(i) {
+		char name[NAME_MAX];
+		struct rte_ring *msgq_req, *msgq_rsp;
+		struct thread *t = &thread[i];
+		struct thread_data *t_data = &thread_data[i];
+		uint32_t cpu_id = rte_lcore_to_socket_id(i);
 
+		/* MSGQs */
+		snprintf(name, sizeof(name), "THREAD-%04x-MSGQ-REQ", i);
+
+		msgq_req = rte_ring_create(name,
+			THREAD_MSGQ_SIZE,
+			cpu_id,
+			RING_F_SP_ENQ | RING_F_SC_DEQ);
+
+		if (msgq_req == NULL) {
+			thread_free();
+			return -1;
+		}
+
+		snprintf(name, sizeof(name), "THREAD-%04x-MSGQ-RSP", i);
+
+		msgq_rsp = rte_ring_create(name,
+			THREAD_MSGQ_SIZE,
+			cpu_id,
+			RING_F_SP_ENQ | RING_F_SC_DEQ);
+
+		if (msgq_rsp == NULL) {
+			thread_free();
+			return -1;
+		}
+
+		/* Control thread records */
+		t->msgq_req = msgq_req;
+		t->msgq_rsp = msgq_rsp;
 		t->enabled = 1;
 
-		for (i = 0; i < THREAD_BLOCKS_MAX; i++) {
-			struct block *b;
+		/* Data plane thread records */
+		t_data->n_pipelines = 0;
+		t_data->msgq_req = msgq_req;
+		t_data->msgq_rsp = msgq_rsp;
+		t_data->timer_period =
+			(rte_get_tsc_hz() * THREAD_TIMER_PERIOD_MS) / 1000;
+		t_data->time_next = rte_get_tsc_cycles() + t_data->timer_period;
+		t_data->time_next_min = t_data->time_next;
+	}
 
-			b = calloc(1, sizeof(struct block));
-			if (!b) {
-				status = -ENOMEM;
-				goto error;
+	return 0;
+}
+
+static inline int
+thread_is_running(uint32_t thread_id)
+{
+	enum rte_lcore_state_t thread_state;
+
+	thread_state = rte_eal_get_lcore_state(thread_id);
+	return (thread_state == RUNNING) ? 1 : 0;
+}
+
+/**
+ * Control thread & data plane threads: message passing
+ */
+enum thread_req_type {
+	THREAD_REQ_PIPELINE_ENABLE = 0,
+	THREAD_REQ_PIPELINE_DISABLE,
+	THREAD_REQ_MAX
+};
+
+struct thread_msg_req {
+	enum thread_req_type type;
+
+	union {
+		struct {
+			struct rte_swx_pipeline *p;
+			uint32_t timer_period_ms;
+		} pipeline_enable;
+
+		struct {
+			struct rte_swx_pipeline *p;
+		} pipeline_disable;
+	};
+};
+
+struct thread_msg_rsp {
+	int status;
+};
+
+/**
+ * Control thread
+ */
+static struct thread_msg_req *
+thread_msg_alloc(void)
+{
+	size_t size = RTE_MAX(sizeof(struct thread_msg_req),
+		sizeof(struct thread_msg_rsp));
+
+	return calloc(1, size);
+}
+
+static void
+thread_msg_free(struct thread_msg_rsp *rsp)
+{
+	free(rsp);
+}
+
+static struct thread_msg_rsp *
+thread_msg_send_recv(uint32_t thread_id,
+	struct thread_msg_req *req)
+{
+	struct thread *t = &thread[thread_id];
+	struct rte_ring *msgq_req = t->msgq_req;
+	struct rte_ring *msgq_rsp = t->msgq_rsp;
+	struct thread_msg_rsp *rsp;
+	int status;
+
+	/* send */
+	do {
+		status = rte_ring_sp_enqueue(msgq_req, req);
+	} while (status == -ENOBUFS);
+
+	/* recv */
+	do {
+		status = rte_ring_sc_dequeue(msgq_rsp, (void **) &rsp);
+	} while (status != 0);
+
+	return rsp;
+}
+
+int
+thread_pipeline_enable(uint32_t thread_id,
+	struct obj *obj,
+	const char *pipeline_name)
+{
+	struct pipeline *p = pipeline_find(obj, pipeline_name);
+	struct thread *t;
+	struct thread_msg_req *req;
+	struct thread_msg_rsp *rsp;
+	int status;
+
+	/* Check input params */
+	if ((thread_id >= RTE_MAX_LCORE) ||
+		(p == NULL))
+		return -1;
+
+	t = &thread[thread_id];
+	if (t->enabled == 0)
+		return -1;
+
+	if (!thread_is_running(thread_id)) {
+		struct thread_data *td = &thread_data[thread_id];
+		struct pipeline_data *tdp = &td->pipeline_data[td->n_pipelines];
+
+		if (td->n_pipelines >= THREAD_PIPELINES_MAX)
+			return -1;
+
+		/* Data plane thread */
+		td->p[td->n_pipelines] = p->p;
+
+		tdp->p = p->p;
+		tdp->timer_period =
+			(rte_get_tsc_hz() * p->timer_period_ms) / 1000;
+		tdp->time_next = rte_get_tsc_cycles() + tdp->timer_period;
+
+		td->n_pipelines++;
+
+		/* Pipeline */
+		p->thread_id = thread_id;
+		p->enabled = 1;
+
+		return 0;
+	}
+
+	/* Allocate request */
+	req = thread_msg_alloc();
+	if (req == NULL)
+		return -1;
+
+	/* Write request */
+	req->type = THREAD_REQ_PIPELINE_ENABLE;
+	req->pipeline_enable.p = p->p;
+	req->pipeline_enable.timer_period_ms = p->timer_period_ms;
+
+	/* Send request and wait for response */
+	rsp = thread_msg_send_recv(thread_id, req);
+
+	/* Read response */
+	status = rsp->status;
+
+	/* Free response */
+	thread_msg_free(rsp);
+
+	/* Request completion */
+	if (status)
+		return status;
+
+	p->thread_id = thread_id;
+	p->enabled = 1;
+
+	return 0;
+}
+
+int
+thread_pipeline_disable(uint32_t thread_id,
+	struct obj *obj,
+	const char *pipeline_name)
+{
+	struct pipeline *p = pipeline_find(obj, pipeline_name);
+	struct thread *t;
+	struct thread_msg_req *req;
+	struct thread_msg_rsp *rsp;
+	int status;
+
+	/* Check input params */
+	if ((thread_id >= RTE_MAX_LCORE) ||
+		(p == NULL))
+		return -1;
+
+	t = &thread[thread_id];
+	if (t->enabled == 0)
+		return -1;
+
+	if (p->enabled == 0)
+		return 0;
+
+	if (p->thread_id != thread_id)
+		return -1;
+
+	if (!thread_is_running(thread_id)) {
+		struct thread_data *td = &thread_data[thread_id];
+		uint32_t i;
+
+		for (i = 0; i < td->n_pipelines; i++) {
+			struct pipeline_data *tdp = &td->pipeline_data[i];
+
+			if (tdp->p != p->p)
+				continue;
+
+			/* Data plane thread */
+			if (i < td->n_pipelines - 1) {
+				struct rte_swx_pipeline *pipeline_last =
+					td->p[td->n_pipelines - 1];
+				struct pipeline_data *tdp_last =
+					&td->pipeline_data[td->n_pipelines - 1];
+
+				td->p[i] = pipeline_last;
+				memcpy(tdp, tdp_last, sizeof(*tdp));
 			}
 
-			t->blocks[i] = b;
+			td->n_pipelines--;
+
+			/* Pipeline */
+			p->enabled = 0;
+
+			break;
 		}
+
+		return 0;
 	}
 
-	return 0;
+	/* Allocate request */
+	req = thread_msg_alloc();
+	if (req == NULL)
+		return -1;
 
-error:
-	RTE_LCORE_FOREACH_WORKER(thread_id) {
-		struct thread *t = &threads[thread_id];
-		uint32_t i;
+	/* Write request */
+	req->type = THREAD_REQ_PIPELINE_DISABLE;
+	req->pipeline_disable.p = p->p;
 
-		t->enabled = 0;
+	/* Send request and wait for response */
+	rsp = thread_msg_send_recv(thread_id, req);
 
-		for (i = 0; i < THREAD_BLOCKS_MAX; i++) {
-			free(t->blocks[i]);
-			t->blocks[i] = NULL;
-		}
-	}
+	/* Read response */
+	status = rsp->status;
 
-	return status;
-}
+	/* Free response */
+	thread_msg_free(rsp);
 
-static uint32_t
-pipeline_find(struct rte_swx_pipeline *p)
-{
-	uint32_t thread_id;
+	/* Request completion */
+	if (status)
+		return status;
 
-	for (thread_id = 0; thread_id < RTE_MAX_LCORE; thread_id++) {
-		struct thread *t = &threads[thread_id];
-		uint32_t i;
-
-		if (!t->enabled)
-			continue;
-
-		for (i = 0; i < t->n_pipelines; i++)
-			if (t->pipelines[i] == p)
-				break;
-	}
-
-	return thread_id;
-}
-
-static uint32_t
-block_find(void *b)
-{
-	uint32_t thread_id;
-
-	for (thread_id = 0; thread_id < RTE_MAX_LCORE; thread_id++) {
-		struct thread *t = &threads[thread_id];
-		uint32_t i;
-
-		if (!t->enabled)
-			continue;
-
-		for (i = 0; i < t->n_blocks; i++)
-			if (t->blocks[i]->block == b)
-				break;
-	}
-
-	return thread_id;
-}
-
-/**
- * Enable a given pipeline to run on a specific DP thread.
- *
- * CP thread:
- *  - Adds a new pipeline to the end of the DP thread pipeline list (t->pipelines[]);
- *  - Increments the DP thread number of pipelines (t->n_pipelines). It is important to make sure
- *    that t->pipelines[] update is completed BEFORE the t->n_pipelines update, hence the memory
- *    write barrier used below.
- *
- * DP thread:
- *  - Reads t->n_pipelines before starting every new iteration through t->pipelines[]. It detects
- *    the new pipeline when it sees the updated t->n_pipelines value;
- *  - If somehow the above condition is not met, so t->n_pipelines update is incorrectly taking
- *    place before the t->pipelines[] update is completed, then the DP thread will use an incorrect
- *    handle for the new pipeline, which can result in memory corruption or segmentation fault.
- */
-int
-pipeline_enable(struct rte_swx_pipeline *p, uint32_t thread_id)
-{
-	struct thread *t;
-	uint64_t n_pipelines;
-
-	/* Check input params */
-	if (!p || thread_id >= RTE_MAX_LCORE)
-		return -EINVAL;
-
-	if (pipeline_find(p) < RTE_MAX_LCORE)
-		return -EEXIST;
-
-	t = &threads[thread_id];
-	if (!t->enabled)
-		return -EINVAL;
-
-	n_pipelines = t->n_pipelines;
-
-	/* Check there is room for at least one more pipeline. */
-	if (n_pipelines >= THREAD_PIPELINES_MAX)
-		return -ENOSPC;
-
-	/* Install the new pipeline. */
-	t->pipelines[n_pipelines] = p;
-	rte_wmb();
-	t->n_pipelines = n_pipelines + 1;
+	p->enabled = 0;
 
 	return 0;
 }
 
 /**
- * Disable a given pipeline from running on any DP thread.
- *
- * CP thread:
- *  - Detects the thread that is running the given pipeline, if any;
- *  - Writes the last pipeline handle (pipeline_last = t->pipelines[t->n_pipelines - 1]) on the
- *    position of the pipeline to be disabled (t->pipelines[i] = pipeline_last) and decrements the
- *    number of pipelines running on the current thread (t->n_pipelines--). This approach makes sure
- *    that no holes with invalid locations are ever developed within the t->pipelines[] array.
- *  - If the memory barrier below is present, then t->n_pipelines update is guaranteed to take place
- *    after the t->pipelines[] update is completed. The possible DP thread behaviors are detailed
- *    below, which are all valid:
- *     - Not run the removed pipeline at all, run all the other pipelines (including pipeline_last)
- *       exactly one time during the current dispatch loop iteration. This takes place when the DP
- *       thread sees the final value of t->n_pipelines;
- *     - Not run the removed pipeline at all, run all the other pipelines, except pipeline_last,
- *       exactly one time and the pipeline_last exactly two times during the current dispatch loop
- *       iteration. This takes place when the DP thread sees the initial value of t->n_pipelines.
- *  - If the memory barrier below is not present, then the t->n_pipelines update may be reordered by
- *    the CPU, so that it takes place before the t->pipelines[] update. The possible DP thread
- *    behaviors are detailed below, which are all valid:
- *     - Not run the removed pipeline at all, run all the other pipelines (including pipeline_last)
- *       exactly one time during the current dispatch loop iteration. This takes place when the DP
- *       thread sees the final values of the t->pipeline[] array;
- *     - Run the removed pipeline one last time, run all the other pipelines exactly one time, with
- *       the exception of the pipeline_last, which is not run during the current dispatch loop
- *       iteration. This takes place when the DP thread sees the initial values of t->pipeline[].
- *
- * DP thread:
- *  - Reads t->n_pipelines before starting every new iteration through t->pipelines[].
+ * Data plane threads: message handling
  */
-void
-pipeline_disable(struct rte_swx_pipeline *p)
+static inline struct thread_msg_req *
+thread_msg_recv(struct rte_ring *msgq_req)
 {
-	struct thread *t;
-	uint64_t n_pipelines;
-	uint32_t thread_id, i;
+	struct thread_msg_req *req;
 
-	/* Check input params */
-	if (!p)
-		return;
+	int status = rte_ring_sc_dequeue(msgq_req, (void **) &req);
 
-	/* Find the thread that runs this pipeline. */
-	thread_id = pipeline_find(p);
-	if (thread_id == RTE_MAX_LCORE)
-		return;
+	if (status != 0)
+		return NULL;
 
-	t = &threads[thread_id];
-	n_pipelines = t->n_pipelines;
+	return req;
+}
 
+static inline void
+thread_msg_send(struct rte_ring *msgq_rsp,
+	struct thread_msg_rsp *rsp)
+{
+	int status;
+
+	do {
+		status = rte_ring_sp_enqueue(msgq_rsp, rsp);
+	} while (status == -ENOBUFS);
+}
+
+static struct thread_msg_rsp *
+thread_msg_handle_pipeline_enable(struct thread_data *t,
+	struct thread_msg_req *req)
+{
+	struct thread_msg_rsp *rsp = (struct thread_msg_rsp *) req;
+	struct pipeline_data *p = &t->pipeline_data[t->n_pipelines];
+
+	/* Request */
+	if (t->n_pipelines >= THREAD_PIPELINES_MAX) {
+		rsp->status = -1;
+		return rsp;
+	}
+
+	t->p[t->n_pipelines] = req->pipeline_enable.p;
+
+	p->p = req->pipeline_enable.p;
+	p->timer_period = (rte_get_tsc_hz() *
+		req->pipeline_enable.timer_period_ms) / 1000;
+	p->time_next = rte_get_tsc_cycles() + p->timer_period;
+
+	t->n_pipelines++;
+
+	/* Response */
+	rsp->status = 0;
+	return rsp;
+}
+
+static struct thread_msg_rsp *
+thread_msg_handle_pipeline_disable(struct thread_data *t,
+	struct thread_msg_req *req)
+{
+	struct thread_msg_rsp *rsp = (struct thread_msg_rsp *) req;
+	uint32_t n_pipelines = t->n_pipelines;
+	struct rte_swx_pipeline *pipeline = req->pipeline_disable.p;
+	uint32_t i;
+
+	/* find pipeline */
 	for (i = 0; i < n_pipelines; i++) {
-		struct rte_swx_pipeline *pipeline = t->pipelines[i];
+		struct pipeline_data *p = &t->pipeline_data[i];
 
-		if (pipeline != p)
+		if (p->p != pipeline)
 			continue;
 
 		if (i < n_pipelines - 1) {
-			struct rte_swx_pipeline *pipeline_last = t->pipelines[n_pipelines - 1];
+			struct rte_swx_pipeline *pipeline_last =
+				t->p[n_pipelines - 1];
+			struct pipeline_data *p_last =
+				&t->pipeline_data[n_pipelines - 1];
 
-			t->pipelines[i] = pipeline_last;
+			t->p[i] = pipeline_last;
+			memcpy(p, p_last, sizeof(*p));
 		}
 
-		rte_wmb();
-		t->n_pipelines = n_pipelines - 1;
+		t->n_pipelines--;
 
-		return;
+		rsp->status = 0;
+		return rsp;
 	}
 
-	return;
+	/* should not get here */
+	rsp->status = 0;
+	return rsp;
 }
 
-int
-block_enable(block_run_f block_func, void *block, uint32_t thread_id)
+static void
+thread_msg_handle(struct thread_data *t)
 {
-	struct thread *t;
-	uint64_t n_blocks;
+	for ( ; ; ) {
+		struct thread_msg_req *req;
+		struct thread_msg_rsp *rsp;
 
-	/* Check input params */
-	if (!block_func || !block || thread_id >= RTE_MAX_LCORE)
-		return -EINVAL;
+		req = thread_msg_recv(t->msgq_req);
+		if (req == NULL)
+			break;
 
-	if (block_find(block) < RTE_MAX_LCORE)
-		return -EEXIST;
+		switch (req->type) {
+		case THREAD_REQ_PIPELINE_ENABLE:
+			rsp = thread_msg_handle_pipeline_enable(t, req);
+			break;
 
-	t = &threads[thread_id];
-	if (!t->enabled)
-		return -EINVAL;
+		case THREAD_REQ_PIPELINE_DISABLE:
+			rsp = thread_msg_handle_pipeline_disable(t, req);
+			break;
 
-	n_blocks = t->n_blocks;
-
-	/* Check there is room for at least one more block. */
-	if (n_blocks >= THREAD_BLOCKS_MAX)
-		return -ENOSPC;
-
-	/* Install the new block. */
-	t->blocks[n_blocks]->block_func = block_func;
-	t->blocks[n_blocks]->block = block;
-
-	rte_wmb();
-	t->n_blocks = n_blocks + 1;
-
-	return 0;
-}
-
-void
-block_disable(void *block)
-{
-	struct thread *t;
-	uint64_t n_blocks;
-	uint32_t thread_id, i;
-
-	/* Check input params */
-	if (!block)
-		return;
-
-	/* Find the thread that runs this block. */
-	thread_id = block_find(block);
-	if (thread_id == RTE_MAX_LCORE)
-		return;
-
-	t = &threads[thread_id];
-	n_blocks = t->n_blocks;
-
-	for (i = 0; i < n_blocks; i++) {
-		struct block *b = t->blocks[i];
-
-		if (block != b->block)
-			continue;
-
-		if (i < n_blocks - 1) {
-			struct block *block_last = t->blocks[n_blocks - 1];
-
-			t->blocks[i] = block_last;
+		default:
+			rsp = (struct thread_msg_rsp *) req;
+			rsp->status = -1;
 		}
 
-		rte_wmb();
-		t->n_blocks = n_blocks - 1;
-
-		rte_wmb();
-		t->blocks[n_blocks - 1] = b;
-
-		return;
+		thread_msg_send(t->msgq_rsp, rsp);
 	}
 }
 
 /**
- * Data plane (DP) threads.
- *
-
-
- * The t->n_pipelines variable is modified by the CP thread every time changes to the t->pipeline[]
- * array are operated, so it is therefore very important that the latest value of t->n_pipelines is
- * read by the DP thread at the beginning of every new dispatch loop iteration, otherwise a stale
- * t->n_pipelines value may result in new pipelines not being detected, running pipelines that have
- * been removed and are possibly no longer valid (e.g. when the pipeline_last is removed), running
- * one pipeline (pipeline_last) twice as frequently than the rest of the pipelines (e.g. when a
- * pipeline other than pipeline_last is removed), etc. This is the reason why t->n_pipelines is
- * marked as volatile.
+ * Data plane threads: main
  */
 int
 thread_main(void *arg __rte_unused)
 {
-	struct thread *t;
-	uint32_t thread_id;
+	struct thread_data *t;
+	uint32_t thread_id, i;
 
 	thread_id = rte_lcore_id();
-	t = &threads[thread_id];
+	t = &thread_data[thread_id];
 
-	/* Dispatch loop. */
-	for ( ; ; ) {
-		uint32_t i;
+	/* Dispatch loop */
+	for (i = 0; ; i++) {
+		uint32_t j;
 
-		/* Pipelines. */
-		for (i = 0; i < t->n_pipelines; i++)
-			rte_swx_pipeline_run(t->pipelines[i], PIPELINE_INSTR_QUANTA);
+		/* Data Plane */
+		for (j = 0; j < t->n_pipelines; j++)
+			rte_swx_pipeline_run(t->p[j], 1000000);
 
-		/* Blocks. */
-		for (i = 0; i < t->n_blocks; i++) {
-			struct block *b = t->blocks[i];
+		/* Control Plane */
+		if ((i & 0xF) == 0) {
+			uint64_t time = rte_get_tsc_cycles();
+			uint64_t time_next_min = UINT64_MAX;
 
-			b->block_func(b->block);
+			if (time < t->time_next_min)
+				continue;
+
+			/* Thread message queues */
+			{
+				uint64_t time_next = t->time_next;
+
+				if (time_next <= time) {
+					thread_msg_handle(t);
+					time_next = time + t->timer_period;
+					t->time_next = time_next;
+				}
+
+				if (time_next < time_next_min)
+					time_next_min = time_next;
+			}
+
+			t->time_next_min = time_next_min;
 		}
 	}
 

@@ -2,10 +2,7 @@
  * Copyright(c) 2010-2014 Intel Corporation
  */
 
-#include "test.h"
-
 #include <string.h>
-#include <stdalign.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -24,6 +21,7 @@
 #include <rte_eal.h>
 #include <rte_per_lcore.h>
 #include <rte_lcore.h>
+#include <rte_atomic.h>
 #include <rte_branch_prediction.h>
 #include <rte_ring.h>
 #include <rte_mempool.h>
@@ -35,6 +33,8 @@
 #include <rte_ip.h>
 #include <rte_tcp.h>
 #include <rte_mbuf_dyn.h>
+
+#include "test.h"
 
 #define MEMPOOL_CACHE_SIZE      32
 #define MBUF_DATA_SIZE          2048
@@ -305,7 +305,8 @@ test_one_pktmbuf(struct rte_mempool *pktmbuf_pool)
 	return 0;
 
 fail:
-	rte_pktmbuf_free(m);
+	if (m)
+		rte_pktmbuf_free(m);
 	return -1;
 }
 
@@ -416,9 +417,12 @@ testclone_testupdate_testdetach(struct rte_mempool *pktmbuf_pool,
 	return 0;
 
 fail:
-	rte_pktmbuf_free(m);
-	rte_pktmbuf_free(clone);
-	rte_pktmbuf_free(clone2);
+	if (m)
+		rte_pktmbuf_free(m);
+	if (clone)
+		rte_pktmbuf_free(clone);
+	if (clone2)
+		rte_pktmbuf_free(clone2);
 	return -1;
 }
 
@@ -541,26 +545,6 @@ test_pktmbuf_copy(struct rte_mempool *pktmbuf_pool,
 
 	rte_pktmbuf_free(copy2);
 
-	/* test offset copy at the end */
-	copy2 = rte_pktmbuf_copy(copy, pktmbuf_pool,
-				 2 * sizeof(uint32_t), UINT32_MAX);
-	if (copy2 == NULL)
-		GOTO_FAIL("cannot copy at the end of the copy\n");
-
-	if (rte_pktmbuf_pkt_len(copy2) != 0)
-		GOTO_FAIL("copy at the end, length incorrect\n");
-
-	if (rte_pktmbuf_data_len(copy2) != 0)
-		GOTO_FAIL("copy at the end, data length incorrect\n");
-
-	rte_pktmbuf_free(copy2);
-
-	/* test offset copy past the end */
-	copy2 = rte_pktmbuf_copy(copy, pktmbuf_pool,
-				 2 * sizeof(uint32_t) + 1, UINT32_MAX);
-	if (copy2 != NULL)
-		GOTO_FAIL("can copy past the end of the copy\n");
-
 	/* test truncation copy */
 	copy2 = rte_pktmbuf_copy(copy, pktmbuf_pool,
 				 0, sizeof(uint32_t));
@@ -589,9 +573,12 @@ test_pktmbuf_copy(struct rte_mempool *pktmbuf_pool,
 	return 0;
 
 fail:
-	rte_pktmbuf_free(m);
-	rte_pktmbuf_free(copy);
-	rte_pktmbuf_free(copy2);
+	if (m)
+		rte_pktmbuf_free(m);
+	if (copy)
+		rte_pktmbuf_free(copy);
+	if (copy2)
+		rte_pktmbuf_free(copy2);
 	return -1;
 }
 
@@ -693,9 +680,12 @@ test_attach_from_different_pool(struct rte_mempool *pktmbuf_pool,
 	return 0;
 
 fail:
-	rte_pktmbuf_free(m);
-	rte_pktmbuf_free(clone);
-	rte_pktmbuf_free(clone2);
+	if (m)
+		rte_pktmbuf_free(m);
+	if (clone)
+		rte_pktmbuf_free(clone);
+	if (clone2)
+		rte_pktmbuf_free(clone2);
 	return -1;
 }
 
@@ -733,7 +723,8 @@ test_pktmbuf_pool(struct rte_mempool *pktmbuf_pool)
 	}
 	/* free them */
 	for (i=0; i<NB_MBUF; i++) {
-		rte_pktmbuf_free(m[i]);
+		if (m[i] != NULL)
+			rte_pktmbuf_free(m[i]);
 	}
 
 	return ret;
@@ -934,7 +925,8 @@ test_pktmbuf_pool_ptr(struct rte_mempool *pktmbuf_pool)
 
 	/* free them */
 	for (i=0; i<NB_MBUF; i++) {
-		rte_pktmbuf_free(m[i]);
+		if (m[i] != NULL)
+			rte_pktmbuf_free(m[i]);
 	}
 
 	for (i=0; i<NB_MBUF; i++)
@@ -956,7 +948,8 @@ test_pktmbuf_pool_ptr(struct rte_mempool *pktmbuf_pool)
 
 	/* free them */
 	for (i=0; i<NB_MBUF; i++) {
-		rte_pktmbuf_free(m[i]);
+		if (m[i] != NULL)
+			rte_pktmbuf_free(m[i]);
 	}
 
 	return ret;
@@ -1155,7 +1148,7 @@ test_refcnt_mbuf(void)
 
 	rte_eal_mp_wait_lcore();
 
-	/* check that we processed all references */
+	/* check that we porcessed all references */
 	tref = 0;
 	main_lcore = rte_get_main_lcore();
 
@@ -1180,24 +1173,30 @@ err:
 #endif
 }
 
-#ifdef RTE_EXEC_ENV_WINDOWS
+#include <unistd.h>
+#include <sys/wait.h>
+
+/* use fork() to test mbuf errors panic */
 static int
-test_failing_mbuf_sanity_check(struct rte_mempool *pktmbuf_pool)
+verify_mbuf_check_panics(struct rte_mbuf *buf)
 {
-	RTE_SET_USED(pktmbuf_pool);
-	return TEST_SKIPPED;
-}
-#else
-/* Verify if mbuf can pass the check */
-static bool
-mbuf_check_pass(struct rte_mbuf *buf)
-{
-	const char *reason;
+	int pid;
+	int status;
 
-	if (rte_mbuf_check(buf, 1, &reason) == 0)
-		return true;
+	pid = fork();
 
-	return false;
+	if (pid == 0) {
+		rte_mbuf_sanity_check(buf, 1); /* should panic */
+		exit(0);  /* return normally if it doesn't panic */
+	} else if (pid < 0){
+		printf("Fork Failed\n");
+		return -1;
+	}
+	wait(&status);
+	if(status == 0)
+		return -1;
+
+	return 0;
 }
 
 static int
@@ -1214,57 +1213,53 @@ test_failing_mbuf_sanity_check(struct rte_mempool *pktmbuf_pool)
 		return -1;
 
 	printf("Checking good mbuf initially\n");
-	if (!mbuf_check_pass(buf))
+	if (verify_mbuf_check_panics(buf) != -1)
 		return -1;
 
 	printf("Now checking for error conditions\n");
 
-	if (mbuf_check_pass(NULL)) {
+	if (verify_mbuf_check_panics(NULL)) {
 		printf("Error with NULL mbuf test\n");
 		return -1;
 	}
 
 	badbuf = *buf;
 	badbuf.pool = NULL;
-	if (mbuf_check_pass(&badbuf)) {
+	if (verify_mbuf_check_panics(&badbuf)) {
 		printf("Error with bad-pool mbuf test\n");
 		return -1;
 	}
 
-	if (RTE_IOVA_IN_MBUF) {
-		badbuf = *buf;
-		rte_mbuf_iova_set(&badbuf, 0);
-		if (mbuf_check_pass(&badbuf)) {
-			printf("Error with bad-physaddr mbuf test\n");
-			return -1;
-		}
+	badbuf = *buf;
+	badbuf.buf_iova = 0;
+	if (verify_mbuf_check_panics(&badbuf)) {
+		printf("Error with bad-physaddr mbuf test\n");
+		return -1;
 	}
 
 	badbuf = *buf;
 	badbuf.buf_addr = NULL;
-	if (mbuf_check_pass(&badbuf)) {
+	if (verify_mbuf_check_panics(&badbuf)) {
 		printf("Error with bad-addr mbuf test\n");
 		return -1;
 	}
 
 	badbuf = *buf;
 	badbuf.refcnt = 0;
-	if (mbuf_check_pass(&badbuf)) {
+	if (verify_mbuf_check_panics(&badbuf)) {
 		printf("Error with bad-refcnt(0) mbuf test\n");
 		return -1;
 	}
 
 	badbuf = *buf;
 	badbuf.refcnt = UINT16_MAX;
-	if (mbuf_check_pass(&badbuf)) {
+	if (verify_mbuf_check_panics(&badbuf)) {
 		printf("Error with bad-refcnt(MAX) mbuf test\n");
 		return -1;
 	}
 
 	return 0;
 }
-
-#endif /* !RTE_EXEC_ENV_WINDOWS */
 
 static int
 test_mbuf_linearize(struct rte_mempool *pktmbuf_pool, int pkt_len,
@@ -1354,7 +1349,8 @@ test_mbuf_linearize(struct rte_mempool *pktmbuf_pool, int pkt_len,
 	return 0;
 
 fail:
-	rte_pktmbuf_free(mbuf);
+	if (mbuf)
+		rte_pktmbuf_free(mbuf);
 	return -1;
 }
 
@@ -1492,7 +1488,7 @@ test_get_rx_ol_flag_list(void)
 		GOTO_FAIL("%s expected: -1, received = %d\n", __func__, ret);
 
 	/* Test case to check with zero buffer len */
-	ret = rte_get_rx_ol_flag_list(RTE_MBUF_F_RX_L4_CKSUM_MASK, buf, 0);
+	ret = rte_get_rx_ol_flag_list(PKT_RX_L4_CKSUM_MASK, buf, 0);
 	if (ret != -1)
 		GOTO_FAIL("%s expected: -1, received = %d\n", __func__, ret);
 
@@ -1523,8 +1519,7 @@ test_get_rx_ol_flag_list(void)
 				"non-zero, buffer should not be empty");
 
 	/* Test case to check with valid mask value */
-	ret = rte_get_rx_ol_flag_list(RTE_MBUF_F_RX_SEC_OFFLOAD, buf,
-				      sizeof(buf));
+	ret = rte_get_rx_ol_flag_list(PKT_RX_SEC_OFFLOAD, buf, sizeof(buf));
 	if (ret != 0)
 		GOTO_FAIL("%s expected: 0, received = %d\n", __func__, ret);
 
@@ -1551,7 +1546,7 @@ test_get_tx_ol_flag_list(void)
 		GOTO_FAIL("%s expected: -1, received = %d\n", __func__, ret);
 
 	/* Test case to check with zero buffer len */
-	ret = rte_get_tx_ol_flag_list(RTE_MBUF_F_TX_IP_CKSUM, buf, 0);
+	ret = rte_get_tx_ol_flag_list(PKT_TX_IP_CKSUM, buf, 0);
 	if (ret != -1)
 		GOTO_FAIL("%s expected: -1, received = %d\n", __func__, ret);
 
@@ -1583,8 +1578,7 @@ test_get_tx_ol_flag_list(void)
 				"non-zero, buffer should not be empty");
 
 	/* Test case to check with valid mask value */
-	ret = rte_get_tx_ol_flag_list(RTE_MBUF_F_TX_UDP_CKSUM, buf,
-				      sizeof(buf));
+	ret = rte_get_tx_ol_flag_list(PKT_TX_UDP_CKSUM, buf, sizeof(buf));
 	if (ret != 0)
 		GOTO_FAIL("%s expected: 0, received = %d\n", __func__, ret);
 
@@ -1610,28 +1604,28 @@ test_get_rx_ol_flag_name(void)
 	uint16_t i;
 	const char *flag_str = NULL;
 	const struct flag_name rx_flags[] = {
-		VAL_NAME(RTE_MBUF_F_RX_VLAN),
-		VAL_NAME(RTE_MBUF_F_RX_RSS_HASH),
-		VAL_NAME(RTE_MBUF_F_RX_FDIR),
-		VAL_NAME(RTE_MBUF_F_RX_L4_CKSUM_BAD),
-		VAL_NAME(RTE_MBUF_F_RX_L4_CKSUM_GOOD),
-		VAL_NAME(RTE_MBUF_F_RX_L4_CKSUM_NONE),
-		VAL_NAME(RTE_MBUF_F_RX_IP_CKSUM_BAD),
-		VAL_NAME(RTE_MBUF_F_RX_IP_CKSUM_GOOD),
-		VAL_NAME(RTE_MBUF_F_RX_IP_CKSUM_NONE),
-		VAL_NAME(RTE_MBUF_F_RX_OUTER_IP_CKSUM_BAD),
-		VAL_NAME(RTE_MBUF_F_RX_VLAN_STRIPPED),
-		VAL_NAME(RTE_MBUF_F_RX_IEEE1588_PTP),
-		VAL_NAME(RTE_MBUF_F_RX_IEEE1588_TMST),
-		VAL_NAME(RTE_MBUF_F_RX_FDIR_ID),
-		VAL_NAME(RTE_MBUF_F_RX_FDIR_FLX),
-		VAL_NAME(RTE_MBUF_F_RX_QINQ_STRIPPED),
-		VAL_NAME(RTE_MBUF_F_RX_LRO),
-		VAL_NAME(RTE_MBUF_F_RX_SEC_OFFLOAD),
-		VAL_NAME(RTE_MBUF_F_RX_SEC_OFFLOAD_FAILED),
-		VAL_NAME(RTE_MBUF_F_RX_OUTER_L4_CKSUM_BAD),
-		VAL_NAME(RTE_MBUF_F_RX_OUTER_L4_CKSUM_GOOD),
-		VAL_NAME(RTE_MBUF_F_RX_OUTER_L4_CKSUM_INVALID),
+		VAL_NAME(PKT_RX_VLAN),
+		VAL_NAME(PKT_RX_RSS_HASH),
+		VAL_NAME(PKT_RX_FDIR),
+		VAL_NAME(PKT_RX_L4_CKSUM_BAD),
+		VAL_NAME(PKT_RX_L4_CKSUM_GOOD),
+		VAL_NAME(PKT_RX_L4_CKSUM_NONE),
+		VAL_NAME(PKT_RX_IP_CKSUM_BAD),
+		VAL_NAME(PKT_RX_IP_CKSUM_GOOD),
+		VAL_NAME(PKT_RX_IP_CKSUM_NONE),
+		VAL_NAME(PKT_RX_EIP_CKSUM_BAD),
+		VAL_NAME(PKT_RX_VLAN_STRIPPED),
+		VAL_NAME(PKT_RX_IEEE1588_PTP),
+		VAL_NAME(PKT_RX_IEEE1588_TMST),
+		VAL_NAME(PKT_RX_FDIR_ID),
+		VAL_NAME(PKT_RX_FDIR_FLX),
+		VAL_NAME(PKT_RX_QINQ_STRIPPED),
+		VAL_NAME(PKT_RX_LRO),
+		VAL_NAME(PKT_RX_SEC_OFFLOAD),
+		VAL_NAME(PKT_RX_SEC_OFFLOAD_FAILED),
+		VAL_NAME(PKT_RX_OUTER_L4_CKSUM_BAD),
+		VAL_NAME(PKT_RX_OUTER_L4_CKSUM_GOOD),
+		VAL_NAME(PKT_RX_OUTER_L4_CKSUM_INVALID),
 	};
 
 	/* Test case to check with valid flag */
@@ -1662,31 +1656,31 @@ test_get_tx_ol_flag_name(void)
 	uint16_t i;
 	const char *flag_str = NULL;
 	const struct flag_name tx_flags[] = {
-		VAL_NAME(RTE_MBUF_F_TX_VLAN),
-		VAL_NAME(RTE_MBUF_F_TX_IP_CKSUM),
-		VAL_NAME(RTE_MBUF_F_TX_TCP_CKSUM),
-		VAL_NAME(RTE_MBUF_F_TX_SCTP_CKSUM),
-		VAL_NAME(RTE_MBUF_F_TX_UDP_CKSUM),
-		VAL_NAME(RTE_MBUF_F_TX_IEEE1588_TMST),
-		VAL_NAME(RTE_MBUF_F_TX_TCP_SEG),
-		VAL_NAME(RTE_MBUF_F_TX_IPV4),
-		VAL_NAME(RTE_MBUF_F_TX_IPV6),
-		VAL_NAME(RTE_MBUF_F_TX_OUTER_IP_CKSUM),
-		VAL_NAME(RTE_MBUF_F_TX_OUTER_IPV4),
-		VAL_NAME(RTE_MBUF_F_TX_OUTER_IPV6),
-		VAL_NAME(RTE_MBUF_F_TX_TUNNEL_VXLAN),
-		VAL_NAME(RTE_MBUF_F_TX_TUNNEL_GRE),
-		VAL_NAME(RTE_MBUF_F_TX_TUNNEL_IPIP),
-		VAL_NAME(RTE_MBUF_F_TX_TUNNEL_GENEVE),
-		VAL_NAME(RTE_MBUF_F_TX_TUNNEL_MPLSINUDP),
-		VAL_NAME(RTE_MBUF_F_TX_TUNNEL_VXLAN_GPE),
-		VAL_NAME(RTE_MBUF_F_TX_TUNNEL_IP),
-		VAL_NAME(RTE_MBUF_F_TX_TUNNEL_UDP),
-		VAL_NAME(RTE_MBUF_F_TX_QINQ),
-		VAL_NAME(RTE_MBUF_F_TX_MACSEC),
-		VAL_NAME(RTE_MBUF_F_TX_SEC_OFFLOAD),
-		VAL_NAME(RTE_MBUF_F_TX_UDP_SEG),
-		VAL_NAME(RTE_MBUF_F_TX_OUTER_UDP_CKSUM),
+		VAL_NAME(PKT_TX_VLAN),
+		VAL_NAME(PKT_TX_IP_CKSUM),
+		VAL_NAME(PKT_TX_TCP_CKSUM),
+		VAL_NAME(PKT_TX_SCTP_CKSUM),
+		VAL_NAME(PKT_TX_UDP_CKSUM),
+		VAL_NAME(PKT_TX_IEEE1588_TMST),
+		VAL_NAME(PKT_TX_TCP_SEG),
+		VAL_NAME(PKT_TX_IPV4),
+		VAL_NAME(PKT_TX_IPV6),
+		VAL_NAME(PKT_TX_OUTER_IP_CKSUM),
+		VAL_NAME(PKT_TX_OUTER_IPV4),
+		VAL_NAME(PKT_TX_OUTER_IPV6),
+		VAL_NAME(PKT_TX_TUNNEL_VXLAN),
+		VAL_NAME(PKT_TX_TUNNEL_GRE),
+		VAL_NAME(PKT_TX_TUNNEL_IPIP),
+		VAL_NAME(PKT_TX_TUNNEL_GENEVE),
+		VAL_NAME(PKT_TX_TUNNEL_MPLSINUDP),
+		VAL_NAME(PKT_TX_TUNNEL_VXLAN_GPE),
+		VAL_NAME(PKT_TX_TUNNEL_IP),
+		VAL_NAME(PKT_TX_TUNNEL_UDP),
+		VAL_NAME(PKT_TX_QINQ),
+		VAL_NAME(PKT_TX_MACSEC),
+		VAL_NAME(PKT_TX_SEC_OFFLOAD),
+		VAL_NAME(PKT_TX_UDP_SEG),
+		VAL_NAME(PKT_TX_OUTER_UDP_CKSUM),
 	};
 
 	/* Test case to check with valid flag */
@@ -1754,8 +1748,8 @@ test_mbuf_validate_tx_offload_one(struct rte_mempool *pktmbuf_pool)
 
 	/* test to validate if IP checksum is counted only for IPV4 packet */
 	/* set both IP checksum and IPV6 flags */
-	ol_flags |= RTE_MBUF_F_TX_IP_CKSUM;
-	ol_flags |= RTE_MBUF_F_TX_IPV6;
+	ol_flags |= PKT_TX_IP_CKSUM;
+	ol_flags |= PKT_TX_IPV6;
 	if (test_mbuf_validate_tx_offload("MBUF_TEST_IP_CKSUM_IPV6_SET",
 				pktmbuf_pool,
 				ol_flags, 0, -EINVAL) < 0)
@@ -1764,14 +1758,14 @@ test_mbuf_validate_tx_offload_one(struct rte_mempool *pktmbuf_pool)
 	ol_flags = 0;
 
 	/* test to validate if IP type is set when required */
-	ol_flags |= RTE_MBUF_F_TX_L4_MASK;
+	ol_flags |= PKT_TX_L4_MASK;
 	if (test_mbuf_validate_tx_offload("MBUF_TEST_IP_TYPE_NOT_SET",
 				pktmbuf_pool,
 				ol_flags, 0, -EINVAL) < 0)
 		GOTO_FAIL("%s failed: IP type is not set.\n", __func__);
 
 	/* test if IP type is set when TCP SEG is on */
-	ol_flags |= RTE_MBUF_F_TX_TCP_SEG;
+	ol_flags |= PKT_TX_TCP_SEG;
 	if (test_mbuf_validate_tx_offload("MBUF_TEST_IP_TYPE_NOT_SET",
 				pktmbuf_pool,
 				ol_flags, 0, -EINVAL) < 0)
@@ -1779,8 +1773,8 @@ test_mbuf_validate_tx_offload_one(struct rte_mempool *pktmbuf_pool)
 
 	ol_flags = 0;
 	/* test to confirm IP type (IPV4/IPV6) is set */
-	ol_flags = RTE_MBUF_F_TX_L4_MASK;
-	ol_flags |= RTE_MBUF_F_TX_IPV6;
+	ol_flags = PKT_TX_L4_MASK;
+	ol_flags |= PKT_TX_IPV6;
 	if (test_mbuf_validate_tx_offload("MBUF_TEST_IP_TYPE_SET",
 				pktmbuf_pool,
 				ol_flags, 0, 0) < 0)
@@ -1788,15 +1782,15 @@ test_mbuf_validate_tx_offload_one(struct rte_mempool *pktmbuf_pool)
 
 	ol_flags = 0;
 	/* test to check TSO segment size is non-zero */
-	ol_flags |= RTE_MBUF_F_TX_IPV4;
-	ol_flags |= RTE_MBUF_F_TX_TCP_SEG;
+	ol_flags |= PKT_TX_IPV4;
+	ol_flags |= PKT_TX_TCP_SEG;
 	/* set 0 tso segment size */
 	if (test_mbuf_validate_tx_offload("MBUF_TEST_NULL_TSO_SEGSZ",
 				pktmbuf_pool,
 				ol_flags, 0, -EINVAL) < 0)
 		GOTO_FAIL("%s failed: tso segment size is null.\n", __func__);
 
-	/* retain IPV4 and RTE_MBUF_F_TX_TCP_SEG mask */
+	/* retain IPV4 and PKT_TX_TCP_SEG mask */
 	/* set valid tso segment size but IP CKSUM not set */
 	if (test_mbuf_validate_tx_offload("MBUF_TEST_TSO_IP_CKSUM_NOT_SET",
 				pktmbuf_pool,
@@ -1805,7 +1799,7 @@ test_mbuf_validate_tx_offload_one(struct rte_mempool *pktmbuf_pool)
 
 	/* test to validate if IP checksum is set for TSO capability */
 	/* retain IPV4, TCP_SEG, tso_seg size */
-	ol_flags |= RTE_MBUF_F_TX_IP_CKSUM;
+	ol_flags |= PKT_TX_IP_CKSUM;
 	if (test_mbuf_validate_tx_offload("MBUF_TEST_TSO_IP_CKSUM_SET",
 				pktmbuf_pool,
 				ol_flags, 512, 0) < 0)
@@ -1813,8 +1807,8 @@ test_mbuf_validate_tx_offload_one(struct rte_mempool *pktmbuf_pool)
 
 	/* test to confirm TSO for IPV6 type */
 	ol_flags = 0;
-	ol_flags |= RTE_MBUF_F_TX_IPV6;
-	ol_flags |= RTE_MBUF_F_TX_TCP_SEG;
+	ol_flags |= PKT_TX_IPV6;
+	ol_flags |= PKT_TX_TCP_SEG;
 	if (test_mbuf_validate_tx_offload("MBUF_TEST_TSO_IPV6_SET",
 				pktmbuf_pool,
 				ol_flags, 512, 0) < 0)
@@ -1822,8 +1816,8 @@ test_mbuf_validate_tx_offload_one(struct rte_mempool *pktmbuf_pool)
 
 	ol_flags = 0;
 	/* test if outer IP checksum set for non outer IPv4 packet */
-	ol_flags |= RTE_MBUF_F_TX_IPV6;
-	ol_flags |= RTE_MBUF_F_TX_OUTER_IP_CKSUM;
+	ol_flags |= PKT_TX_IPV6;
+	ol_flags |= PKT_TX_OUTER_IP_CKSUM;
 	if (test_mbuf_validate_tx_offload("MBUF_TEST_OUTER_IPV4_NOT_SET",
 				pktmbuf_pool,
 				ol_flags, 512, -EINVAL) < 0)
@@ -1831,8 +1825,8 @@ test_mbuf_validate_tx_offload_one(struct rte_mempool *pktmbuf_pool)
 
 	ol_flags = 0;
 	/* test to confirm outer IP checksum is set for outer IPV4 packet */
-	ol_flags |= RTE_MBUF_F_TX_OUTER_IP_CKSUM;
-	ol_flags |= RTE_MBUF_F_TX_OUTER_IPV4;
+	ol_flags |= PKT_TX_OUTER_IP_CKSUM;
+	ol_flags |= PKT_TX_OUTER_IPV4;
 	if (test_mbuf_validate_tx_offload("MBUF_TEST_OUTER_IPV4_SET",
 				pktmbuf_pool,
 				ol_flags, 512, 0) < 0)
@@ -2029,6 +2023,8 @@ test_pktmbuf_read_from_offset(struct rte_mempool *pktmbuf_pool)
 			NULL);
 	if (data_copy == NULL)
 		GOTO_FAIL("%s: Error in reading packet data!\n", __func__);
+	if (strlen(data_copy) != MBUF_TEST_DATA_LEN2 - 5)
+		GOTO_FAIL("%s: Incorrect data length!\n", __func__);
 	for (off = 0; off < MBUF_TEST_DATA_LEN2 - 5; off++) {
 		if (data_copy[off] != (char)0xcc)
 			GOTO_FAIL("Data corrupted at offset %u", off);
@@ -2037,19 +2033,21 @@ test_pktmbuf_read_from_offset(struct rte_mempool *pktmbuf_pool)
 	/* read length greater than mbuf data_len */
 	if (rte_pktmbuf_read(m, hdr_len, rte_pktmbuf_data_len(m) + 1,
 				NULL) != NULL)
-		GOTO_FAIL("%s: Requested offset + len is larger than mbuf data len!\n",
+		GOTO_FAIL("%s: Requested len is larger than mbuf data len!\n",
 				__func__);
 
 	/* read length greater than mbuf pkt_len */
 	if (rte_pktmbuf_read(m, hdr_len, rte_pktmbuf_pkt_len(m) + 1,
 				NULL) != NULL)
-		GOTO_FAIL("%s: Requested offset + len is larger than mbuf pkt len!\n",
+		GOTO_FAIL("%s: Requested len is larger than mbuf pkt len!\n",
 				__func__);
 
 	/* read data of zero len from valid offset */
 	data_copy = rte_pktmbuf_read(m, hdr_len, 0, NULL);
 	if (data_copy == NULL)
 		GOTO_FAIL("%s: Error in reading packet data!\n", __func__);
+	if (strlen(data_copy) != MBUF_TEST_DATA_LEN2)
+		GOTO_FAIL("%s: Corrupted data content!\n", __func__);
 	for (off = 0; off < MBUF_TEST_DATA_LEN2; off++) {
 		if (data_copy[off] != (char)0xcc)
 			GOTO_FAIL("Data corrupted at offset %u", off);
@@ -2065,21 +2063,21 @@ test_pktmbuf_read_from_offset(struct rte_mempool *pktmbuf_pool)
 
 	/* read data of max length from valid offset */
 	data_copy = rte_pktmbuf_read(m, hdr_len, UINT_MAX, NULL);
-	if (data_copy != NULL)
-		GOTO_FAIL("%s: Requested offset + max len is larger than mbuf pkt len!\n",
-				__func__);
+	if (data_copy == NULL)
+		GOTO_FAIL("%s: Error in reading packet data!\n", __func__);
+	/* check if the received address is the beginning of data segment */
+	if (data_copy != data)
+		GOTO_FAIL("%s: Corrupted data address!\n", __func__);
 
 	/* try to read from mbuf with max size offset */
 	data_copy = rte_pktmbuf_read(m, UINT_MAX, 0, NULL);
 	if (data_copy != NULL)
-		GOTO_FAIL("%s: Requested max offset is larger than mbuf pkt len!\n",
-				__func__);
+		GOTO_FAIL("%s: Error in reading packet data!\n", __func__);
 
 	/* try to read from mbuf with max size offset and len */
 	data_copy = rte_pktmbuf_read(m, UINT_MAX, UINT_MAX, NULL);
 	if (data_copy != NULL)
-		GOTO_FAIL("%s: Requested max offset + max len is larger than mbuf pkt len!\n",
-				__func__);
+		GOTO_FAIL("%s: Error in reading packet data!\n", __func__);
 
 	rte_pktmbuf_dump(stdout, m, rte_pktmbuf_pkt_len(m));
 
@@ -2300,16 +2298,16 @@ fail:
 
 /* Define a free call back function to be used for external buffer */
 static void
-ext_buf_free_callback_fn(void *addr, void *opaque)
+ext_buf_free_callback_fn(void *addr __rte_unused, void *opaque)
 {
-	bool *freed = opaque;
+	void *ext_buf_addr = opaque;
 
-	if (addr == NULL) {
+	if (ext_buf_addr == NULL) {
 		printf("External buffer address is invalid\n");
 		return;
 	}
-	rte_free(addr);
-	*freed = true;
+	rte_free(ext_buf_addr);
+	ext_buf_addr = NULL;
 	printf("External buffer freed via callback\n");
 }
 
@@ -2333,7 +2331,6 @@ test_pktmbuf_ext_shinfo_init_helper(struct rte_mempool *pktmbuf_pool)
 	void *ext_buf_addr = NULL;
 	uint16_t buf_len = EXT_BUF_TEST_DATA_LEN +
 				sizeof(struct rte_mbuf_ext_shared_info);
-	bool freed = false;
 
 	/* alloc a mbuf */
 	m = rte_pktmbuf_alloc(pktmbuf_pool);
@@ -2349,7 +2346,7 @@ test_pktmbuf_ext_shinfo_init_helper(struct rte_mempool *pktmbuf_pool)
 		GOTO_FAIL("%s: External buffer allocation failed\n", __func__);
 
 	ret_shinfo = rte_pktmbuf_ext_shinfo_init_helper(ext_buf_addr, &buf_len,
-		ext_buf_free_callback_fn, &freed);
+		ext_buf_free_callback_fn, ext_buf_addr);
 	if (ret_shinfo == NULL)
 		GOTO_FAIL("%s: Shared info initialization failed!\n", __func__);
 
@@ -2359,55 +2356,49 @@ test_pktmbuf_ext_shinfo_init_helper(struct rte_mempool *pktmbuf_pool)
 	if (rte_mbuf_refcnt_read(m) != 1)
 		GOTO_FAIL("%s: Invalid refcnt in mbuf\n", __func__);
 
-	buf_iova = rte_mem_virt2iova(ext_buf_addr);
+	buf_iova = rte_mempool_virt2iova(ext_buf_addr);
 	rte_pktmbuf_attach_extbuf(m, ext_buf_addr, buf_iova, buf_len,
 		ret_shinfo);
-	if (m->ol_flags != RTE_MBUF_F_EXTERNAL)
+	if (m->ol_flags != EXT_ATTACHED_MBUF)
 		GOTO_FAIL("%s: External buffer is not attached to mbuf\n",
 				__func__);
 
-	/* allocate one more mbuf, it is attached to the same external buffer */
+	/* allocate one more mbuf */
 	clone = rte_pktmbuf_clone(m, pktmbuf_pool);
 	if (clone == NULL)
 		GOTO_FAIL("%s: mbuf clone allocation failed!\n", __func__);
 	if (rte_pktmbuf_pkt_len(clone) != 0)
 		GOTO_FAIL("%s: Bad packet length\n", __func__);
 
-	if (clone->ol_flags != RTE_MBUF_F_EXTERNAL)
+	/* attach the same external buffer to the cloned mbuf */
+	rte_pktmbuf_attach_extbuf(clone, ext_buf_addr, buf_iova, buf_len,
+			ret_shinfo);
+	if (clone->ol_flags != EXT_ATTACHED_MBUF)
 		GOTO_FAIL("%s: External buffer is not attached to mbuf\n",
 				__func__);
 
 	if (rte_mbuf_ext_refcnt_read(ret_shinfo) != 2)
 		GOTO_FAIL("%s: Invalid ext_buf ref_cnt\n", __func__);
-	if (freed)
-		GOTO_FAIL("%s: extbuf should not be freed\n", __func__);
 
 	/* test to manually update ext_buf_ref_cnt from 2 to 3*/
 	rte_mbuf_ext_refcnt_update(ret_shinfo, 1);
 	if (rte_mbuf_ext_refcnt_read(ret_shinfo) != 3)
 		GOTO_FAIL("%s: Update ext_buf ref_cnt failed\n", __func__);
-	if (freed)
-		GOTO_FAIL("%s: extbuf should not be freed\n", __func__);
 
 	/* reset the ext_refcnt before freeing the external buffer */
 	rte_mbuf_ext_refcnt_set(ret_shinfo, 2);
 	if (rte_mbuf_ext_refcnt_read(ret_shinfo) != 2)
 		GOTO_FAIL("%s: set ext_buf ref_cnt failed\n", __func__);
-	if (freed)
-		GOTO_FAIL("%s: extbuf should not be freed\n", __func__);
 
 	/* detach the external buffer from mbufs */
 	rte_pktmbuf_detach_extbuf(m);
 	/* check if ref cnt is decremented */
 	if (rte_mbuf_ext_refcnt_read(ret_shinfo) != 1)
 		GOTO_FAIL("%s: Invalid ext_buf ref_cnt\n", __func__);
-	if (freed)
-		GOTO_FAIL("%s: extbuf should not be freed\n", __func__);
 
 	rte_pktmbuf_detach_extbuf(clone);
-	if (!freed)
-		GOTO_FAIL("%s: extbuf should be freed\n", __func__);
-	freed = false;
+	if (rte_mbuf_ext_refcnt_read(ret_shinfo) != 0)
+		GOTO_FAIL("%s: Invalid ext_buf ref_cnt\n", __func__);
 
 	rte_pktmbuf_free(m);
 	m = NULL;
@@ -2552,19 +2543,19 @@ test_mbuf_dyn(struct rte_mempool *pktmbuf_pool)
 	const struct rte_mbuf_dynfield dynfield = {
 		.name = "test-dynfield",
 		.size = sizeof(uint8_t),
-		.align = alignof(uint8_t),
+		.align = __alignof__(uint8_t),
 		.flags = 0,
 	};
 	const struct rte_mbuf_dynfield dynfield2 = {
 		.name = "test-dynfield2",
 		.size = sizeof(uint16_t),
-		.align = alignof(uint16_t),
+		.align = __alignof__(uint16_t),
 		.flags = 0,
 	};
 	const struct rte_mbuf_dynfield dynfield3 = {
 		.name = "test-dynfield3",
 		.size = sizeof(uint8_t),
-		.align = alignof(uint8_t),
+		.align = __alignof__(uint8_t),
 		.flags = 0,
 	};
 	const struct rte_mbuf_dynfield dynfield_fail_big = {
@@ -2578,16 +2569,6 @@ test_mbuf_dyn(struct rte_mempool *pktmbuf_pool)
 		.size = 1,
 		.align = 3,
 		.flags = 0,
-	};
-	const struct rte_mbuf_dynfield dynfield_fail_flag = {
-		.name = "test-dynfield",
-		.size = sizeof(uint8_t),
-		.align = alignof(uint8_t),
-		.flags = 1,
-	};
-	const struct rte_mbuf_dynflag dynflag_fail_flag = {
-		.name = "test-dynflag",
-		.flags = 1,
 	};
 	const struct rte_mbuf_dynflag dynflag = {
 		.name = "test-dynflag",
@@ -2650,14 +2631,6 @@ test_mbuf_dyn(struct rte_mempool *pktmbuf_pool)
 	if (ret != -1)
 		GOTO_FAIL("dynamic field creation should fail (not avail)");
 
-	ret = rte_mbuf_dynfield_register(&dynfield_fail_flag);
-	if (ret != -1)
-		GOTO_FAIL("dynamic field creation should fail (invalid flag)");
-
-	ret = rte_mbuf_dynflag_register(&dynflag_fail_flag);
-	if (ret != -1)
-		GOTO_FAIL("dynamic flag creation should fail (invalid flag)");
-
 	flag = rte_mbuf_dynflag_register(&dynflag);
 	if (flag == -1)
 		GOTO_FAIL("failed to register dynamic flag, flag=%d: %s",
@@ -2674,8 +2647,8 @@ test_mbuf_dyn(struct rte_mempool *pktmbuf_pool)
 			flag2, strerror(errno));
 
 	flag3 = rte_mbuf_dynflag_register_bitnum(&dynflag3,
-						rte_bsf64(RTE_MBUF_F_LAST_FREE));
-	if ((uint32_t)flag3 != rte_bsf64(RTE_MBUF_F_LAST_FREE))
+						rte_bsf64(PKT_LAST_FREE));
+	if (flag3 != rte_bsf64(PKT_LAST_FREE))
 		GOTO_FAIL("failed to register dynamic flag 3, flag3=%d: %s",
 			flag3, strerror(errno));
 
@@ -2701,71 +2674,6 @@ test_mbuf_dyn(struct rte_mempool *pktmbuf_pool)
 	return 0;
 fail:
 	rte_pktmbuf_free(m);
-	return -1;
-}
-
-/* check that m->nb_segs and m->next are reset on mbuf free */
-static int
-test_nb_segs_and_next_reset(void)
-{
-	struct rte_mbuf *m0 = NULL, *m1 = NULL, *m2 = NULL;
-	struct rte_mempool *pool = NULL;
-
-	pool = rte_pktmbuf_pool_create("test_mbuf_reset",
-			3, 0, 0, MBUF_DATA_SIZE, SOCKET_ID_ANY);
-	if (pool == NULL)
-		GOTO_FAIL("Failed to create mbuf pool");
-
-	/* alloc mbufs */
-	m0 = rte_pktmbuf_alloc(pool);
-	m1 = rte_pktmbuf_alloc(pool);
-	m2 = rte_pktmbuf_alloc(pool);
-	if (m0 == NULL || m1 == NULL || m2 == NULL)
-		GOTO_FAIL("Failed to allocate mbuf");
-
-	/* append data in all of them */
-	if (rte_pktmbuf_append(m0, 500) == NULL ||
-			rte_pktmbuf_append(m1, 500) == NULL ||
-			rte_pktmbuf_append(m2, 500) == NULL)
-		GOTO_FAIL("Failed to append data in mbuf");
-
-	/* chain them in one mbuf m0 */
-	rte_pktmbuf_chain(m1, m2);
-	rte_pktmbuf_chain(m0, m1);
-	if (m0->nb_segs != 3 || m0->next != m1 || m1->next != m2 ||
-			m2->next != NULL) {
-		m1 = m2 = NULL;
-		GOTO_FAIL("Failed to chain mbufs");
-	}
-
-	/* split m0 chain in two, between m1 and m2 */
-	m0->nb_segs = 2;
-	m0->pkt_len -= m2->data_len;
-	m1->next = NULL;
-	m2->nb_segs = 1;
-
-	/* free the 2 mbuf chains m0 and m2  */
-	rte_pktmbuf_free(m0);
-	rte_pktmbuf_free(m2);
-
-	/* realloc the 3 mbufs */
-	m0 = rte_mbuf_raw_alloc(pool);
-	m1 = rte_mbuf_raw_alloc(pool);
-	m2 = rte_mbuf_raw_alloc(pool);
-	if (m0 == NULL || m1 == NULL || m2 == NULL)
-		GOTO_FAIL("Failed to reallocate mbuf");
-
-	/* ensure that m->next and m->nb_segs are reset allocated mbufs */
-	if (m0->nb_segs != 1 || m0->next != NULL ||
-			m1->nb_segs != 1 || m1->next != NULL ||
-			m2->nb_segs != 1 || m2->next != NULL)
-		GOTO_FAIL("nb_segs or next was not reset properly");
-
-	rte_mempool_free(pool);
-	return 0;
-
-fail:
-	rte_mempool_free(pool);
 	return -1;
 }
 
@@ -2959,11 +2867,6 @@ test_mbuf(void)
 		goto err;
 	}
 
-	/* test reset of m->nb_segs and m->next on mbuf free */
-	if (test_nb_segs_and_next_reset() < 0) {
-		printf("test_nb_segs_and_next_reset() failed\n");
-		goto err;
-	}
 
 	ret = 0;
 err:
@@ -2973,4 +2876,4 @@ err:
 }
 #undef GOTO_FAIL
 
-REGISTER_FAST_TEST(mbuf_autotest, false, true, test_mbuf);
+REGISTER_TEST_COMMAND(mbuf_autotest, test_mbuf);

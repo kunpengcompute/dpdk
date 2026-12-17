@@ -9,8 +9,7 @@
 #define __NETCFG_H
 
 #include <fman.h>
-
-#include <rte_compat.h>
+#include <argp.h>
 
 /* Configuration information related to a specific ethernet port */
 struct fm_eth_port_cfg {
@@ -25,7 +24,7 @@ struct fm_eth_port_cfg {
 struct netcfg_info {
 	uint8_t num_ethports;
 	/**< Number of ports */
-	struct fm_eth_port_cfg port_cfg[];
+	struct fm_eth_port_cfg port_cfg[0];
 	/**< Variable structure array of size num_ethports */
 };
 
@@ -40,7 +39,7 @@ struct interface_info {
 struct netcfg_interface {
 	uint8_t numof_netcfg_interface;
 	uint8_t numof_fman_enabled_macless;
-	struct interface_info interface_info[];
+	struct interface_info interface_info[0];
 };
 
 /* pcd_file: FMC netpcd XML ("policy") file, that contains PCD information.
@@ -60,7 +59,7 @@ void netcfg_release(struct netcfg_info *cfg_ptr);
 /* cfg_ptr: configuration information pointer.
  * This function dumps configuration data to stdout.
  */
-void dump_netcfg(struct netcfg_info *cfg_ptr, FILE *f);
+void dump_netcfg(struct netcfg_info *cfg_ptr);
 #endif
 
 #endif /* __NETCFG_H */

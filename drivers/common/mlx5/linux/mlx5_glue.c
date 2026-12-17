@@ -19,10 +19,6 @@
 static int
 mlx5_glue_fork_init(void)
 {
-#ifdef HAVE_IBV_FORK_UNNEEDED
-	if (ibv_is_fork_initialized() == IBV_FORK_UNNEEDED)
-		return 0; /* ibv_fork_init() not needed */
-#endif
 	return ibv_fork_init();
 }
 
@@ -36,32 +32,6 @@ static int
 mlx5_glue_dealloc_pd(struct ibv_pd *pd)
 {
 	return ibv_dealloc_pd(pd);
-}
-
-static struct ibv_pd *
-mlx5_glue_import_pd(struct ibv_context *context, uint32_t pd_handle)
-{
-#ifdef HAVE_MLX5_IBV_IMPORT_CTX_PD_AND_MR
-	return ibv_import_pd(context, pd_handle);
-#else
-	(void)context;
-	(void)pd_handle;
-	errno = ENOTSUP;
-	return NULL;
-#endif
-}
-
-static int
-mlx5_glue_unimport_pd(struct ibv_pd *pd)
-{
-#ifdef HAVE_MLX5_IBV_IMPORT_CTX_PD_AND_MR
-	ibv_unimport_pd(pd);
-	return 0;
-#else
-	(void)pd;
-	errno = ENOTSUP;
-	return -errno;
-#endif
 }
 
 static struct ibv_device **
@@ -80,18 +50,6 @@ static struct ibv_context *
 mlx5_glue_open_device(struct ibv_device *device)
 {
 	return ibv_open_device(device);
-}
-
-static struct ibv_context *
-mlx5_glue_import_device(int cmd_fd)
-{
-#ifdef HAVE_MLX5_IBV_IMPORT_CTX_PD_AND_MR
-	return ibv_import_device(cmd_fd);
-#else
-	(void)cmd_fd;
-	errno = ENOTSUP;
-	return NULL;
-#endif
 }
 
 static int
@@ -113,12 +71,6 @@ mlx5_glue_query_device_ex(struct ibv_context *context,
 			  struct ibv_device_attr_ex *attr)
 {
 	return ibv_query_device_ex(context, input, attr);
-}
-
-static const char *
-mlx5_glue_get_device_name(struct ibv_device *device)
-{
-	return ibv_get_device_name(device);
 }
 
 static int
@@ -270,23 +222,6 @@ static struct ibv_mr *
 mlx5_glue_reg_mr(struct ibv_pd *pd, void *addr, size_t length, int access)
 {
 	return ibv_reg_mr(pd, addr, length, access);
-}
-
-static struct ibv_mr *
-mlx5_glue_reg_mr_iova(struct ibv_pd *pd, void *addr, size_t length,
-		      uint64_t iova, int access)
-{
-#ifdef HAVE_MLX5_IBV_REG_MR_IOVA
-		return ibv_reg_mr_iova(pd, addr, length, iova, access);
-#else
-	(void)pd;
-	(void)addr;
-	(void)length;
-	(void)iova;
-	(void)access;
-	errno = ENOTSUP;
-	return NULL;
-#endif
 }
 
 static struct ibv_mr *
@@ -456,7 +391,7 @@ mlx5_glue_dr_create_flow_action_dest_flow_tbl(void *tbl)
 static void *
 mlx5_glue_dr_create_flow_action_dest_port(void *domain, uint32_t port)
 {
-#ifdef HAVE_MLX5DV_DR_CREATE_DEST_IB_PORT
+#ifdef HAVE_MLX5DV_DR_DEVX_PORT
 	return mlx5dv_dr_action_create_dest_ib_port(domain, port);
 #else
 #ifdef HAVE_MLX5DV_DR_ESWITCH
@@ -631,20 +566,6 @@ mlx5_glue_dv_create_qp(struct ibv_context *context,
 }
 
 static void *
-__mlx5_glue_dv_create_flow_matcher(struct ibv_context *context,
-		struct mlx5dv_flow_matcher_attr *matcher_attr)
-{
-#ifdef HAVE_IBV_FLOW_DV_SUPPORT
-	return mlx5dv_create_flow_matcher(context, matcher_attr);
-#else
-	(void)context;
-	(void)matcher_attr;
-	errno = ENOTSUP;
-	return NULL;
-#endif
-}
-
-static void *
 mlx5_glue_dv_create_flow_matcher(struct ibv_context *context,
 				 struct mlx5dv_flow_matcher_attr *matcher_attr,
 				 void *tbl)
@@ -657,33 +578,13 @@ mlx5_glue_dv_create_flow_matcher(struct ibv_context *context,
 					matcher_attr->match_mask);
 #else
 	(void)tbl;
-	return __mlx5_glue_dv_create_flow_matcher(context, matcher_attr);
+	return mlx5dv_create_flow_matcher(context, matcher_attr);
 #endif
 #else
 	(void)context;
 	(void)matcher_attr;
 	(void)tbl;
 	errno = ENOTSUP;
-	return NULL;
-#endif
-}
-
-static void *
-__mlx5_glue_dv_create_flow(void *matcher,
-			   void *match_value,
-			   size_t num_actions,
-			   void *actions)
-{
-#ifdef HAVE_IBV_FLOW_DV_SUPPORT
-	return mlx5dv_create_flow(matcher,
-				  match_value,
-				  num_actions,
-				  (struct mlx5dv_flow_action_attr *)actions);
-#else
-	(void)matcher;
-	(void)match_value;
-	(void)num_actions;
-	(void)actions;
 	return NULL;
 #endif
 }
@@ -707,8 +608,8 @@ mlx5_glue_dv_create_flow(void *matcher,
 	for (i = 0; i < num_actions; i++)
 		actions_attr[i] =
 			*((struct mlx5dv_flow_action_attr *)(actions[i]));
-	return __mlx5_glue_dv_create_flow(matcher, match_value,
-					  num_actions, actions_attr);
+	return mlx5dv_create_flow(matcher, match_value,
+				  num_actions, actions_attr);
 #endif
 #else
 	(void)matcher;
@@ -780,26 +681,6 @@ mlx5_glue_dv_create_flow_action_dest_devx_tir(void *tir)
 }
 
 static void *
-__mlx5_glue_dv_create_flow_action_modify_header
-					(struct ibv_context *ctx,
-					 size_t actions_sz,
-					 uint64_t actions[],
-					 enum mlx5dv_flow_table_type ft_type)
-{
-#ifdef HAVE_IBV_FLOW_DV_SUPPORT
-	return mlx5dv_create_flow_action_modify_header
-		(ctx, actions_sz, actions, ft_type);
-#else
-	(void)ctx;
-	(void)ft_type;
-	(void)actions_sz;
-	(void)actions;
-	errno = ENOTSUP;
-	return NULL;
-#endif
-}
-
-static void *
 mlx5_glue_dv_create_flow_action_modify_header
 					(struct ibv_context *ctx,
 					 enum mlx5dv_flow_table_type ft_type,
@@ -822,7 +703,7 @@ mlx5_glue_dv_create_flow_action_modify_header
 	if (!action)
 		return NULL;
 	action->type = MLX5DV_FLOW_ACTION_IBV_FLOW_ACTION;
-	action->action = __mlx5_glue_dv_create_flow_action_modify_header
+	action->action = mlx5dv_create_flow_action_modify_header
 		(ctx, actions_sz, actions, ft_type);
 	return action;
 #endif
@@ -833,27 +714,6 @@ mlx5_glue_dv_create_flow_action_modify_header
 	(void)flags;
 	(void)actions_sz;
 	(void)actions;
-	errno = ENOTSUP;
-	return NULL;
-#endif
-}
-
-static void *
-__mlx5_glue_dv_create_flow_action_packet_reformat
-		(struct ibv_context *ctx,
-		 size_t data_sz, void *data,
-		 enum mlx5dv_flow_action_packet_reformat_type reformat_type,
-		 enum mlx5dv_flow_table_type ft_type)
-{
-#ifdef HAVE_IBV_FLOW_DV_SUPPORT
-	return mlx5dv_create_flow_action_packet_reformat
-		(ctx, data_sz, data, reformat_type, ft_type);
-#else
-	(void)ctx;
-	(void)reformat_type;
-	(void)ft_type;
-	(void)data_sz;
-	(void)data;
 	errno = ENOTSUP;
 	return NULL;
 #endif
@@ -883,7 +743,7 @@ mlx5_glue_dv_create_flow_action_packet_reformat
 	if (!action)
 		return NULL;
 	action->type = MLX5DV_FLOW_ACTION_IBV_FLOW_ACTION;
-	action->action = __mlx5_glue_dv_create_flow_action_packet_reformat
+	action->action = mlx5dv_create_flow_action_packet_reformat
 		(ctx, data_sz, data, reformat_type, ft_type);
 	return action;
 #endif
@@ -994,25 +854,13 @@ mlx5_glue_dv_destroy_flow(void *flow_id)
 }
 
 static int
-__mlx5_glue_dv_destroy_flow_matcher(void *matcher)
-{
-#ifdef HAVE_IBV_FLOW_DV_SUPPORT
-	return mlx5dv_destroy_flow_matcher(matcher);
-#else
-	(void)matcher;
-	errno = ENOTSUP;
-	return errno;
-#endif
-}
-
-static int
 mlx5_glue_dv_destroy_flow_matcher(void *matcher)
 {
 #ifdef HAVE_IBV_FLOW_DV_SUPPORT
 #ifdef HAVE_MLX5DV_DR
 	return mlx5dv_dr_matcher_destroy(matcher);
 #else
-	return __mlx5_glue_dv_destroy_flow_matcher(matcher);
+	return mlx5dv_destroy_flow_matcher(matcher);
 #endif
 #else
 	(void)matcher;
@@ -1220,90 +1068,18 @@ mlx5_glue_devx_qp_query(struct ibv_qp *qp,
 }
 
 static int
-mlx5_glue_devx_wq_query(struct ibv_wq *wq, const void *in, size_t inlen,
-			void *out, size_t outlen)
-{
-#ifdef HAVE_IBV_DEVX_QP
-	return mlx5dv_devx_wq_query(wq, in, inlen, out, outlen);
-#else
-	(void)wq;
-	(void)in;
-	(void)inlen;
-	(void)out;
-	(void)outlen;
-	errno = ENOTSUP;
-	return errno;
-#endif
-}
-
-static int
 mlx5_glue_devx_port_query(struct ibv_context *ctx,
 			  uint32_t port_num,
-			  struct mlx5_port_info *info)
+			  struct mlx5dv_devx_port *mlx5_devx_port)
 {
-	int err = 0;
-
-	info->query_flags = 0;
-#ifdef HAVE_MLX5DV_DR_DEVX_PORT_V35
-	/* The DevX port query API is implemented (rdma-core v35 and above). */
-	struct mlx5_ib_uapi_query_port devx_port;
-
-	memset(&devx_port, 0, sizeof(devx_port));
-	err = mlx5dv_query_port(ctx, port_num, &devx_port);
-	if (err)
-		return err;
-	if (devx_port.flags & MLX5DV_QUERY_PORT_VPORT_REG_C0) {
-		info->vport_meta_tag = devx_port.reg_c0.value;
-		info->vport_meta_mask = devx_port.reg_c0.mask;
-		info->query_flags |= MLX5_PORT_QUERY_REG_C0;
-	}
-	if (devx_port.flags & MLX5DV_QUERY_PORT_VPORT) {
-		info->vport_id = devx_port.vport;
-		info->query_flags |= MLX5_PORT_QUERY_VPORT;
-	}
-	if (devx_port.flags & MLX5DV_QUERY_PORT_ESW_OWNER_VHCA_ID) {
-		info->esw_owner_vhca_id = devx_port.esw_owner_vhca_id;
-		info->query_flags |= MLX5_PORT_QUERY_ESW_OWNER_VHCA_ID;
-	}
-#else
 #ifdef HAVE_MLX5DV_DR_DEVX_PORT
-	/* The legacy DevX port query API is implemented (prior v35). */
-	struct mlx5dv_devx_port devx_port = {
-		.comp_mask = MLX5DV_DEVX_PORT_VPORT |
-			     MLX5DV_DEVX_PORT_MATCH_REG_C_0 |
-			     MLX5DV_DEVX_PORT_VPORT_VHCA_ID |
-			     MLX5DV_DEVX_PORT_ESW_OWNER_VHCA_ID
-	};
-
-	err = mlx5dv_query_devx_port(ctx, port_num, &devx_port);
-	if (err)
-		return err;
-	if (devx_port.comp_mask & MLX5DV_DEVX_PORT_MATCH_REG_C_0) {
-		info->vport_meta_tag = devx_port.reg_c_0.value;
-		info->vport_meta_mask = devx_port.reg_c_0.mask;
-		info->query_flags |= MLX5_PORT_QUERY_REG_C0;
-	}
-	if (devx_port.comp_mask & MLX5DV_DEVX_PORT_VPORT) {
-		info->vport_id = devx_port.vport_num;
-		info->query_flags |= MLX5_PORT_QUERY_VPORT;
-	}
+	return mlx5dv_query_devx_port(ctx, port_num, mlx5_devx_port);
 #else
-	RTE_SET_USED(ctx);
-	RTE_SET_USED(port_num);
-#endif /* HAVE_MLX5DV_DR_DEVX_PORT */
-#endif /* HAVE_MLX5DV_DR_DEVX_PORT_V35 */
-	return err;
-}
-
-static int
-mlx5_glue_dr_dump_single_rule(FILE *file, void *rule)
-{
-#ifdef HAVE_MLX5_DR_FLOW_DUMP_RULE
-	return mlx5dv_dump_dr_rule(file, rule);
-#else
-	RTE_SET_USED(file);
-	RTE_SET_USED(rule);
-	return -ENOTSUP;
+	(void)ctx;
+	(void)port_num;
+	(void)mlx5_devx_port;
+	errno = ENOTSUP;
+	return errno;
 #endif
 }
 
@@ -1517,17 +1293,6 @@ mlx5_glue_dv_alloc_pp(struct ibv_context *context,
 }
 
 static void
-mlx5_glue_dr_allow_duplicate_rules(void *domain, uint32_t allow)
-{
-#ifdef HAVE_MLX5_DR_ALLOW_DUPLICATE
-	mlx5dv_dr_domain_allow_duplicate_rules(domain, allow);
-#else
-	(void)(allow);
-	(void)(domain);
-#endif
-}
-
-static void
 mlx5_glue_dv_free_pp(struct mlx5dv_pp *pp)
 {
 #ifdef HAVE_MLX5DV_PP_ALLOC
@@ -1537,63 +1302,18 @@ mlx5_glue_dv_free_pp(struct mlx5dv_pp *pp)
 #endif
 }
 
-static void *
-mlx5_glue_dr_create_flow_action_send_to_kernel(void *tbl, uint16_t priority)
-{
-#ifdef HAVE_MLX5DV_DR_ACTION_CREATE_DEST_ROOT_TABLE
-	struct mlx5dv_dr_table *table = (struct mlx5dv_dr_table *)tbl;
-
-	return mlx5dv_dr_action_create_dest_root_table(table, priority);
-#else
-	RTE_SET_USED(tbl);
-	RTE_SET_USED(priority);
-	errno = ENOTSUP;
-	return NULL;
-#endif
-}
-
-static struct mlx5dv_steering_anchor *
-mlx5_glue_dv_create_steering_anchor(struct ibv_context *context,
-				    struct mlx5dv_steering_anchor_attr *attr)
-{
-#ifdef HAVE_MLX5DV_CREATE_STEERING_ANCHOR
-	return mlx5dv_create_steering_anchor(context, attr);
-#else
-	(void)context;
-	(void)attr;
-	errno = ENOTSUP;
-	return NULL;
-#endif
-}
-
-static int
-mlx5_glue_dv_destroy_steering_anchor(struct mlx5dv_steering_anchor *sa)
-{
-#ifdef HAVE_MLX5DV_CREATE_STEERING_ANCHOR
-	return mlx5dv_destroy_steering_anchor(sa);
-#else
-	(void)sa;
-	errno = ENOTSUP;
-	return -ENOTSUP;
-#endif
-}
-
-alignas(RTE_CACHE_LINE_SIZE)
+__rte_cache_aligned
 const struct mlx5_glue *mlx5_glue = &(const struct mlx5_glue) {
 	.version = MLX5_GLUE_VERSION,
 	.fork_init = mlx5_glue_fork_init,
 	.alloc_pd = mlx5_glue_alloc_pd,
 	.dealloc_pd = mlx5_glue_dealloc_pd,
-	.import_pd = mlx5_glue_import_pd,
-	.unimport_pd = mlx5_glue_unimport_pd,
 	.get_device_list = mlx5_glue_get_device_list,
 	.free_device_list = mlx5_glue_free_device_list,
 	.open_device = mlx5_glue_open_device,
-	.import_device = mlx5_glue_import_device,
 	.close_device = mlx5_glue_close_device,
 	.query_device = mlx5_glue_query_device,
 	.query_device_ex = mlx5_glue_query_device_ex,
-	.get_device_name = mlx5_glue_get_device_name,
 	.query_rt_values_ex = mlx5_glue_query_rt_values_ex,
 	.query_port = mlx5_glue_query_port,
 	.create_comp_channel = mlx5_glue_create_comp_channel,
@@ -1615,7 +1335,6 @@ const struct mlx5_glue *mlx5_glue = &(const struct mlx5_glue) {
 	.destroy_qp = mlx5_glue_destroy_qp,
 	.modify_qp = mlx5_glue_modify_qp,
 	.reg_mr = mlx5_glue_reg_mr,
-	.reg_mr_iova = mlx5_glue_reg_mr_iova,
 	.alloc_null_mr = mlx5_glue_alloc_null_mr,
 	.dereg_mr = mlx5_glue_dereg_mr,
 	.create_counter_set = mlx5_glue_create_counter_set,
@@ -1652,9 +1371,7 @@ const struct mlx5_glue *mlx5_glue = &(const struct mlx5_glue) {
 	.dv_init_obj = mlx5_glue_dv_init_obj,
 	.dv_create_qp = mlx5_glue_dv_create_qp,
 	.dv_create_flow_matcher = mlx5_glue_dv_create_flow_matcher,
-	.dv_create_flow_matcher_root = __mlx5_glue_dv_create_flow_matcher,
 	.dv_create_flow = mlx5_glue_dv_create_flow,
-	.dv_create_flow_root = __mlx5_glue_dv_create_flow,
 	.dv_create_flow_action_counter =
 		mlx5_glue_dv_create_flow_action_counter,
 	.dv_create_flow_action_dest_ibv_qp =
@@ -1663,12 +1380,8 @@ const struct mlx5_glue *mlx5_glue = &(const struct mlx5_glue) {
 		mlx5_glue_dv_create_flow_action_dest_devx_tir,
 	.dv_create_flow_action_modify_header =
 		mlx5_glue_dv_create_flow_action_modify_header,
-	.dv_create_flow_action_modify_header_root =
-		__mlx5_glue_dv_create_flow_action_modify_header,
 	.dv_create_flow_action_packet_reformat =
 		mlx5_glue_dv_create_flow_action_packet_reformat,
-	.dv_create_flow_action_packet_reformat_root =
-		__mlx5_glue_dv_create_flow_action_packet_reformat,
 	.dv_create_flow_action_tag =  mlx5_glue_dv_create_flow_action_tag,
 	.dv_create_flow_action_meter = mlx5_glue_dv_create_flow_action_meter,
 	.dv_modify_flow_action_meter = mlx5_glue_dv_modify_flow_action_meter,
@@ -1677,7 +1390,6 @@ const struct mlx5_glue *mlx5_glue = &(const struct mlx5_glue) {
 		mlx5_glue_dr_create_flow_action_default_miss,
 	.dv_destroy_flow = mlx5_glue_dv_destroy_flow,
 	.dv_destroy_flow_matcher = mlx5_glue_dv_destroy_flow_matcher,
-	.dv_destroy_flow_matcher_root = __mlx5_glue_dv_destroy_flow_matcher,
 	.dv_open_device = mlx5_glue_dv_open_device,
 	.devx_obj_create = mlx5_glue_devx_obj_create,
 	.devx_obj_destroy = mlx5_glue_devx_obj_destroy,
@@ -1691,16 +1403,13 @@ const struct mlx5_glue *mlx5_glue = &(const struct mlx5_glue) {
 	.devx_umem_reg = mlx5_glue_devx_umem_reg,
 	.devx_umem_dereg = mlx5_glue_devx_umem_dereg,
 	.devx_qp_query = mlx5_glue_devx_qp_query,
-	.devx_wq_query = mlx5_glue_devx_wq_query,
 	.devx_port_query = mlx5_glue_devx_port_query,
 	.dr_dump_domain = mlx5_glue_dr_dump_domain,
-	.dr_dump_rule = mlx5_glue_dr_dump_single_rule,
 	.dr_reclaim_domain_memory = mlx5_glue_dr_reclaim_domain_memory,
 	.dr_create_flow_action_sampler =
 		mlx5_glue_dr_create_flow_action_sampler,
 	.dr_create_flow_action_dest_array =
 		mlx5_glue_dr_action_create_dest_array,
-	.dr_allow_duplicate_rules = mlx5_glue_dr_allow_duplicate_rules,
 	.devx_query_eqn = mlx5_glue_devx_query_eqn,
 	.devx_create_event_channel = mlx5_glue_devx_create_event_channel,
 	.devx_destroy_event_channel = mlx5_glue_devx_destroy_event_channel,
@@ -1713,8 +1422,4 @@ const struct mlx5_glue *mlx5_glue = &(const struct mlx5_glue) {
 	.dv_free_var = mlx5_glue_dv_free_var,
 	.dv_alloc_pp = mlx5_glue_dv_alloc_pp,
 	.dv_free_pp = mlx5_glue_dv_free_pp,
-	.dr_create_flow_action_send_to_kernel =
-		mlx5_glue_dr_create_flow_action_send_to_kernel,
-	.create_steering_anchor = mlx5_glue_dv_create_steering_anchor,
-	.destroy_steering_anchor = mlx5_glue_dv_destroy_steering_anchor,
 };

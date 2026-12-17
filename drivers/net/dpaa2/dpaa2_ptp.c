@@ -1,5 +1,5 @@
 /* SPDX-License-Identifier: BSD-3-Clause
- * Copyright 2019, 2023 NXP
+ * Copyright 2019 NXP
  */
 
 #include <sys/queue.h>
@@ -10,13 +10,13 @@
 #include <unistd.h>
 #include <stdarg.h>
 
-#include <ethdev_driver.h>
+#include <rte_ethdev.h>
 #include <rte_log.h>
 #include <rte_eth_ctrl.h>
 #include <rte_malloc.h>
 #include <rte_time.h>
 
-#include <bus_fslmc_driver.h>
+#include <rte_fslmc.h>
 #include <fsl_dprtc.h>
 #include <fsl_dpkg.h>
 
@@ -111,12 +111,10 @@ int dpaa2_timesync_read_tx_timestamp(struct rte_eth_dev *dev,
 {
 	struct dpaa2_dev_priv *priv = dev->data->dev_private;
 
-	if (priv->next_tx_conf_queue) {
-		while (!priv->tx_timestamp)
-			dpaa2_dev_tx_conf(priv->next_tx_conf_queue);
-	} else {
+	if (priv->next_tx_conf_queue)
+		dpaa2_dev_tx_conf(priv->next_tx_conf_queue);
+	else
 		return -1;
-	}
 	*timestamp = rte_ns_to_timespec(priv->tx_timestamp);
 
 	return 0;
@@ -134,11 +132,11 @@ int dpaa2_timesync_read_rx_timestamp(struct rte_eth_dev *dev,
 #if defined(RTE_LIBRTE_IEEE1588)
 static int
 dpaa2_create_dprtc_device(int vdev_fd __rte_unused,
-	struct vfio_device_info *obj_info __rte_unused,
-	struct rte_dpaa2_device *obj)
+			   struct vfio_device_info *obj_info __rte_unused,
+			   int dprtc_id)
 {
 	struct dprtc_attr attr;
-	int ret, dprtc_id = obj->object_id;
+	int ret;
 
 	PMD_INIT_FUNC_TRACE();
 
@@ -170,7 +168,8 @@ dpaa2_create_dprtc_device(int vdev_fd __rte_unused,
 	return 0;
 
 init_err:
-	rte_free(dprtc_dev);
+	if (dprtc_dev)
+		rte_free(dprtc_dev);
 
 	return -1;
 }

@@ -33,16 +33,16 @@
 #include <rte_memzone.h>
 #include <rte_ether.h>
 #include <rte_ethdev.h>
-#include <dev_driver.h>
+#include <rte_dev.h>
 #include <rte_errno.h>
-#include <ethdev_pci.h>
+#include <rte_ethdev_pci.h>
 #include <rte_common.h>
 #include <rte_cycles.h>
 #include <rte_io.h>
 
 #define BIT(nr)	                       (1 << (nr))
 #ifndef ARRAY_SIZE
-#define ARRAY_SIZE(arr) RTE_DIM(arr)
+#define ARRAY_SIZE(arr) (sizeof(arr) / sizeof((arr)[0]))
 #endif
 
 #define AXGBE_HZ				250
@@ -259,7 +259,6 @@
 #define MAC_HWF0R			0x011c
 #define MAC_HWF1R			0x0120
 #define MAC_HWF2R			0x0124
-#define MAC_HWF3R			0x0128
 #define MAC_MDIOSCAR			0x0200
 #define MAC_MDIOSCCDR			0x0204
 #define MAC_MDIOISR			0x0214
@@ -284,19 +283,6 @@
 #define MAC_TSSR			0x0d20
 #define MAC_TXSNR			0x0d30
 #define MAC_TXSSR			0x0d34
-
-/*VLAN control bit mask*/
-#define AXGBE_VLNCTRL_MASK		0x0000FFFF
-#define VLAN_PRIO_MASK			0xe000 /* Priority Code Point */
-#define VLAN_PRIO_SHIFT			13
-#define VLAN_CFI_MASK			0x1000 /* Canonical Format Indicator */
-#define VLAN_TAG_PRESENT		VLAN_CFI_MASK
-#define VLAN_VID_MASK			0x0fff /* VLAN Identifier */
-#define VLAN_N_VID			4096
-#define VLAN_TABLE_SIZE			64
-#define VLAN_TABLE_BIT(vlan_id)	(1UL << ((vlan_id) & 0x3F))
-#define VLAN_TABLE_IDX(vlan_id)	((vlan_id) >> 6)
-#define RX_CVLAN_TAG_PRESENT                   9
 
 #define MAC_QTFCR_INC			4
 #define MAC_MACA_INC			4
@@ -375,10 +361,6 @@
 #define MAC_HWF2R_TXCHCNT_WIDTH		4
 #define MAC_HWF2R_TXQCNT_INDEX		6
 #define MAC_HWF2R_TXQCNT_WIDTH		4
-#define MAC_HWF3R_CBTISEL_INDEX		4
-#define MAC_HWF3R_CBTISEL_WIDTH		1
-#define MAC_HWF3R_NRVF_INDEX		0
-#define MAC_HWF3R_NRVF_WIDTH		3
 #define MAC_IER_TSIE_INDEX		12
 #define MAC_IER_TSIE_WIDTH		1
 #define MAC_ISR_MMCRXIS_INDEX		9
@@ -407,6 +389,8 @@
 #define MAC_MDIOSCAR_PA_WIDTH		5
 #define MAC_MDIOSCAR_RA_INDEX		0
 #define MAC_MDIOSCAR_RA_WIDTH		16
+#define MAC_MDIOSCAR_REG_INDEX		0
+#define MAC_MDIOSCAR_REG_WIDTH		21
 #define MAC_MDIOSCCDR_BUSY_INDEX	22
 #define MAC_MDIOSCCDR_BUSY_WIDTH	1
 #define MAC_MDIOSCCDR_CMD_INDEX		16
@@ -488,7 +472,7 @@
 #define MAC_SSIR_SSINC_INDEX		16
 #define MAC_SSIR_SSINC_WIDTH		8
 #define MAC_TCR_SS_INDEX		29
-#define MAC_TCR_SS_WIDTH		3
+#define MAC_TCR_SS_WIDTH		2
 #define MAC_TCR_TE_INDEX		0
 #define MAC_TCR_TE_WIDTH		1
 #define MAC_TSCR_AV8021ASMEN_INDEX	28
@@ -535,8 +519,6 @@
 #define MAC_VLANIR_VLTI_WIDTH		1
 #define MAC_VLANIR_CSVL_INDEX		19
 #define MAC_VLANIR_CSVL_WIDTH		1
-#define MAC_VLANIR_VLC_INDEX		16
-#define MAC_VLANIR_VLC_WIDTH		2
 #define MAC_VLANTR_DOVLTC_INDEX		20
 #define MAC_VLANTR_DOVLTC_WIDTH		1
 #define MAC_VLANTR_ERSVLM_INDEX		19
@@ -547,18 +529,12 @@
 #define MAC_VLANTR_ETV_WIDTH		1
 #define MAC_VLANTR_EVLS_INDEX		21
 #define MAC_VLANTR_EVLS_WIDTH		2
-#define MAC_VLANTR_EIVLS_INDEX		21
-#define MAC_VLANTR_EIVLS_WIDTH		2
 #define MAC_VLANTR_EVLRXS_INDEX		24
 #define MAC_VLANTR_EVLRXS_WIDTH		1
-#define MAC_VLANTR_EIVLRXS_INDEX	31
-#define MAC_VLANTR_EIVLRXS_WIDTH	1
 #define MAC_VLANTR_VL_INDEX		0
 #define MAC_VLANTR_VL_WIDTH		16
 #define MAC_VLANTR_VTHM_INDEX		25
 #define MAC_VLANTR_VTHM_WIDTH		1
-#define MAC_VLANTR_EDVLP_INDEX		26
-#define MAC_VLANTR_EDVLP_WIDTH		1
 #define MAC_VLANTR_VTIM_INDEX		17
 #define MAC_VLANTR_VTIM_WIDTH		1
 #define MAC_VR_DEVID_INDEX		8
@@ -567,10 +543,6 @@
 #define MAC_VR_SNPSVER_WIDTH		8
 #define MAC_VR_USERVER_INDEX		16
 #define MAC_VR_USERVER_WIDTH		8
-#define MAC_VLANIR_VLT_INDEX		0
-#define MAC_VLANIR_VLT_WIDTH		16
-#define MAC_VLANTR_ERIVLT_INDEX		27
-#define MAC_VLANTR_ERIVLT_WIDTH		1
 
 
 /* MMC register offsets */
@@ -899,8 +871,6 @@
 #define PCS_V2_WINDOW_SELECT		0x9064
 #define PCS_V2_RV_WINDOW_DEF		0x1060
 #define PCS_V2_RV_WINDOW_SELECT		0x1064
-#define PCS_V2_YC_WINDOW_DEF		0x18060
-#define PCS_V2_YC_WINDOW_SELECT		0x18064
 
 /* PCS register entry bit positions and sizes */
 #define PCS_V2_WINDOW_DEF_OFFSET_INDEX	6
@@ -1032,8 +1002,8 @@
 #define XP_PROP_0_PORT_ID_WIDTH			8
 #define XP_PROP_0_PORT_MODE_INDEX		8
 #define XP_PROP_0_PORT_MODE_WIDTH		4
-#define XP_PROP_0_PORT_SPEEDS_INDEX		22
-#define XP_PROP_0_PORT_SPEEDS_WIDTH		5
+#define XP_PROP_0_PORT_SPEEDS_INDEX		23
+#define XP_PROP_0_PORT_SPEEDS_WIDTH		4
 #define XP_PROP_1_MAX_RX_DMA_INDEX		24
 #define XP_PROP_1_MAX_RX_DMA_WIDTH		5
 #define XP_PROP_1_MAX_RX_QUEUES_INDEX		8
@@ -1270,32 +1240,8 @@
 #define MDIO_PMA_10GBR_FECCTRL		0x00ab
 #endif
 
-#ifndef MDIO_PMA_RX_CTRL1
-#define MDIO_PMA_RX_CTRL1		0x8051
-#endif
-
-#ifndef MDIO_PMA_RX_LSTS
-#define MDIO_PMA_RX_LSTS		0x018020
-#endif
-
-#ifndef MDIO_PMA_RX_EQ_CTRL4
-#define MDIO_PMA_RX_EQ_CTRL4		0x0001805C
-#endif
-
-#ifndef MDIO_PMA_MP_MISC_STS
-#define MDIO_PMA_MP_MISC_STS		0x0078
-#endif
-
-#ifndef MDIO_PMA_PHY_RX_EQ_CEU
-#define MDIO_PMA_PHY_RX_EQ_CEU		0x1800E
-#endif
-
 #ifndef MDIO_PCS_DIG_CTRL
 #define MDIO_PCS_DIG_CTRL		0x8000
-#endif
-
-#ifndef MDIO_PCS_DIGITAL_STAT
-#define MDIO_PCS_DIGITAL_STAT		0x8010
 #endif
 
 #ifndef MDIO_AN_XNP
@@ -1338,11 +1284,6 @@
 #define MDIO_VEND2_PMA_CDR_CONTROL	0x8056
 #endif
 
-#ifndef MDIO_VEND2_PMA_MISC_CTRL0
-#define MDIO_VEND2_PMA_MISC_CTRL0	0x8090
-#endif
-
-
 #ifndef MDIO_CTRL1_SPEED1G
 #define MDIO_CTRL1_SPEED1G		(MDIO_CTRL1_SPEED10G & ~BMCR_SPEED100)
 #endif
@@ -1378,8 +1319,6 @@
 #define AXGBE_KR_TRAINING_ENABLE	BIT(1)
 
 #define AXGBE_PCS_CL37_BP		BIT(12)
-#define XGBE_PCS_PSEQ_STATE_MASK	0x1c
-#define XGBE_PCS_PSEQ_STATE_POWER_GOOD	0x10
 
 #define AXGBE_AN_CL37_INT_CMPLT		BIT(0)
 #define AXGBE_AN_CL37_INT_MASK		0x01
@@ -1422,36 +1361,6 @@ static inline uint32_t high32_value(uint64_t addr)
 {
 	return (addr >> 32) & 0x0ffffffff;
 }
-
-#define XGBE_PMA_PLL_CTRL_MASK         BIT(15)
-#define XGBE_PMA_PLL_CTRL_SET          BIT(15)
-#define XGBE_PMA_PLL_CTRL_CLEAR                0x0000
-
-#define XGBE_PMA_RX_RST_0_MASK         BIT(4)
-#define XGBE_PMA_RX_RST_0_RESET_ON     0x10
-#define XGBE_PMA_RX_RST_0_RESET_OFF    0x00
-
-#define XGBE_PMA_RX_SIG_DET_0_MASK	BIT(4)
-#define XGBE_PMA_RX_SIG_DET_0_ENABLE	BIT(4)
-#define XGBE_PMA_RX_SIG_DET_0_DISABLE	0x0000
-
-#define XGBE_PMA_RX_VALID_0_MASK	BIT(12)
-#define XGBE_PMA_RX_VALID_0_ENABLE	BIT(12)
-#define XGBE_PMA_RX_VALID_0_DISABLE	0x0000
-
-#define XGBE_PMA_RX_AD_REQ_MASK		BIT(12)
-#define XGBE_PMA_RX_AD_REQ_ENABLE	BIT(12)
-#define XGBE_PMA_RX_AD_REQ_DISABLE	0x0000
-
-#define XGBE_PMA_RX_ADPT_ACK_MASK	BIT(12)
-#define XGBE_PMA_RX_ADPT_ACK		BIT(12)
-
-#define XGBE_PMA_CFF_UPDTM1_VLD		BIT(8)
-#define XGBE_PMA_CFF_UPDT0_VLD		BIT(9)
-#define XGBE_PMA_CFF_UPDT1_VLD		BIT(10)
-#define XGBE_PMA_CFF_UPDT_MASK		(XGBE_PMA_CFF_UPDTM1_VLD |\
-					 XGBE_PMA_CFF_UPDT0_VLD | \
-					 XGBE_PMA_CFF_UPDT1_VLD)
 
 /*END*/
 
@@ -1770,14 +1679,14 @@ do {									\
  */
 #define XMDIO_READ(_pdata, _mmd, _reg)					\
 	((_pdata)->hw_if.read_mmd_regs((_pdata), 0,			\
-		AXGBE_ADDR_C45 | ((_mmd) << 16) | ((_reg) & 0xffff)))
+		MII_ADDR_C45 | ((_mmd) << 16) | ((_reg) & 0xffff)))
 
 #define XMDIO_READ_BITS(_pdata, _mmd, _reg, _mask)			\
 	(XMDIO_READ((_pdata), _mmd, _reg) & _mask)
 
 #define XMDIO_WRITE(_pdata, _mmd, _reg, _val)				\
 	((_pdata)->hw_if.write_mmd_regs((_pdata), 0,			\
-		AXGBE_ADDR_C45 | ((_mmd) << 16) | ((_reg) & 0xffff), (_val)))
+		MII_ADDR_C45 | ((_mmd) << 16) | ((_reg) & 0xffff), (_val)))
 
 #define XMDIO_WRITE_BITS(_pdata, _mmd, _reg, _mask, _val)		\
 do {									\

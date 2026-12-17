@@ -1,13 +1,11 @@
 /* SPDX-License-Identifier: BSD-3-Clause
  *
- * Copyright(c) 2019-2021 Xilinx, Inc.
+ * Copyright(c) 2019-2020 Xilinx, Inc.
  * Copyright(c) 2006-2019 Solarflare Communications Inc.
  */
 
 #ifndef	_SYS_EFX_H
 #define	_SYS_EFX_H
-
-#include <assert.h>
 
 #include "efx_annote.h"
 #include "efsys.h"
@@ -19,20 +17,14 @@
 extern "C" {
 #endif
 
-/*
- * Triggers an error at compilation time if the condition is false.
- *
- * The  { } exists to workaround a bug in clang (#55821)
- * where it would not handle _Static_assert in a switch case.
- */
-#define	EFX_STATIC_ASSERT(_cond) \
-	{ static_assert((_cond), #_cond); }
+#define	EFX_STATIC_ASSERT(_cond)		\
+	((void)sizeof (char[(_cond) ? 1 : -1]))
 
 #define	EFX_ARRAY_SIZE(_array)			\
 	(sizeof (_array) / sizeof ((_array)[0]))
 
 #define	EFX_FIELD_OFFSET(_type, _field)		\
-	offsetof(_type, _field)
+	((size_t)&(((_type *)0)->_field))
 
 /* The macro expands divider twice */
 #define	EFX_DIV_ROUND_UP(_n, _d)		(((_n) + (_d) - 1) / (_d))
@@ -89,13 +81,6 @@ efx_family(
 	__out		unsigned int *membarp);
 
 #if EFSYS_OPT_PCI
-
-/* PCIe interface numbers for multi-host configurations. */
-typedef enum efx_pcie_interface_e {
-	EFX_PCIE_INTERFACE_CALLER = 1000,
-	EFX_PCIE_INTERFACE_HOST_PRIMARY,
-	EFX_PCIE_INTERFACE_NIC_EMBEDDED,
-} efx_pcie_interface_t;
 
 typedef struct efx_pci_ops_s {
 	/*
@@ -319,14 +304,6 @@ efx_nic_check_pcie_link_speed(
 	__in		uint32_t pcie_link_gen,
 	__out		efx_pcie_link_performance_t *resultp);
 
-typedef enum efx_port_usage_e {
-	EFX_PORT_USAGE_UNKNOWN = 0,
-	EFX_PORT_USAGE_EXCLUSIVE,	/* Port only used by this PF */
-	EFX_PORT_USAGE_SHARED,		/* Port shared with other PFs */
-} efx_port_usage_t;
-
-#define	EFX_MAC_ADDR_LEN 6
-
 #if EFSYS_OPT_MCDI
 
 #if EFSYS_OPT_RIVERHEAD || EFX_OPTS_EF10()
@@ -406,35 +383,6 @@ LIBEFX_API
 extern	__checkReturn	boolean_t
 efx_mcdi_request_abort(
 	__in		efx_nic_t *enp);
-
-LIBEFX_API
-extern	__checkReturn	efx_rc_t
-efx_mcdi_get_client_handle(
-	__in		efx_nic_t *enp,
-	__in		efx_pcie_interface_t intf,
-	__in		uint16_t pf,
-	__in		uint16_t vf,
-	__out		uint32_t *handle);
-
-LIBEFX_API
-extern	__checkReturn	efx_rc_t
-efx_mcdi_get_own_client_handle(
-	__in		efx_nic_t *enp,
-	__out		uint32_t *handle);
-
-LIBEFX_API
-extern	__checkReturn	efx_rc_t
-efx_mcdi_client_mac_addr_get(
-	__in		efx_nic_t *enp,
-	__in		uint32_t client_handle,
-	__out		uint8_t addr_bytes[EFX_MAC_ADDR_LEN]);
-
-LIBEFX_API
-extern	__checkReturn	efx_rc_t
-efx_mcdi_client_mac_addr_set(
-	__in		efx_nic_t *enp,
-	__in		uint32_t client_handle,
-	__in		const uint8_t addr_bytes[EFX_MAC_ADDR_LEN]);
 
 LIBEFX_API
 extern			void
@@ -646,10 +594,11 @@ typedef enum efx_link_mode_e {
 	EFX_LINK_NMODES
 } efx_link_mode_t;
 
+#define	EFX_MAC_ADDR_LEN 6
+
 #define	EFX_VNI_OR_VSID_LEN 3
 
-#define	EFX_MAC_ADDR_IS_MULTICAST(_address)	\
-	(((const uint8_t *)_address)[0] & 0x01)
+#define	EFX_MAC_ADDR_IS_MULTICAST(_address) (((uint8_t *)_address)[0] & 0x01)
 
 #define	EFX_MAC_MULTICAST_LIST_MAX	256
 
@@ -755,11 +704,6 @@ efx_mac_fcntl_get(
 	__out		unsigned int *fcntl_wantedp,
 	__out		unsigned int *fcntl_linkp);
 
-LIBEFX_API
-extern	__checkReturn	efx_rc_t
-efx_mac_include_fcs_set(
-	__in efx_nic_t *enp,
-	__in boolean_t enabled);
 
 #if EFSYS_OPT_MAC_STATS
 
@@ -1167,12 +1111,6 @@ efx_port_poll(
 	__out_opt	efx_link_mode_t	*link_modep);
 
 LIBEFX_API
-extern	__checkReturn	efx_rc_t
-efx_port_vlan_strip_set(
-	__in		efx_nic_t *enp,
-	__in		boolean_t enabled);
-
-LIBEFX_API
 extern		void
 efx_port_fini(
 	__in	efx_nic_t *enp);
@@ -1484,14 +1422,6 @@ typedef enum efx_vi_window_shift_e {
 	EFX_VI_WINDOW_SHIFT_64K = 16,
 } efx_vi_window_shift_t;
 
-typedef enum efx_nic_dma_mapping_e {
-	EFX_NIC_DMA_MAPPING_UNKNOWN = 0,
-	EFX_NIC_DMA_MAPPING_FLAT,
-	EFX_NIC_DMA_MAPPING_REGIONED,
-
-	EFX_NIC_DMA_MAPPING_NTYPES
-} efx_nic_dma_mapping_t;
-
 typedef struct efx_nic_cfg_s {
 	uint32_t		enc_board_type;
 	uint32_t		enc_phy_type;
@@ -1535,22 +1465,6 @@ typedef struct efx_nic_cfg_s {
 	uint32_t		enc_rx_buf_align_start;
 	uint32_t		enc_rx_buf_align_end;
 #if EFSYS_OPT_RX_SCALE
-	/*
-	 * The limit on how many queues an RSS context in the even spread
-	 * mode can span. When this mode is not supported, the value is 0.
-	 */
-	uint32_t		enc_rx_scale_even_spread_max_nqueues;
-	/*
-	 * The limit on how many queues an RSS indirection table can address.
-	 *
-	 * Indirection table entries are offsets relative to a base queue ID.
-	 * This means that the maximum offset has to be less than this value.
-	 */
-	uint32_t		enc_rx_scale_indirection_max_nqueues;
-	/* Minimum number of entries an RSS indirection table can contain. */
-	uint32_t		enc_rx_scale_tbl_min_nentries;
-	/* Maximum number of entries an RSS indirection table can contain. */
-	uint32_t		enc_rx_scale_tbl_max_nentries;
 	uint32_t		enc_rx_scale_max_exclusive_contexts;
 	/*
 	 * Mask of supported hash algorithms.
@@ -1563,11 +1477,6 @@ typedef struct efx_nic_cfg_s {
 	 */
 	boolean_t		enc_rx_scale_l4_hash_supported;
 	boolean_t		enc_rx_scale_additional_modes_supported;
-	/*
-	 * Indicates whether the user can decide how many entries to
-	 * have in the indirection table of an exclusive RSS context.
-	 */
-	boolean_t		enc_rx_scale_tbl_entry_count_is_selectable;
 #endif /* EFSYS_OPT_RX_SCALE */
 #if EFSYS_OPT_LOOPBACK
 	efx_qword_t		enc_loopback_types[EFX_LINK_NMODES];
@@ -1595,7 +1504,6 @@ typedef struct efx_nic_cfg_s {
 	uint32_t		enc_bist_mask;
 #endif	/* EFSYS_OPT_BIST */
 #if EFSYS_OPT_RIVERHEAD || EFX_OPTS_EF10()
-	efx_pcie_interface_t	enc_intf;
 	uint32_t		enc_pf;
 	uint32_t		enc_vf;
 	uint32_t		enc_privilege_mask;
@@ -1612,7 +1520,6 @@ typedef struct efx_nic_cfg_s {
 	/* Number of rx descriptors the hardware requires for a push. */
 	uint32_t		enc_rx_push_align;
 	/* Maximum amount of data in DMA descriptor */
-	uint32_t		enc_rx_dma_desc_size_max;
 	uint32_t		enc_tx_dma_desc_size_max;
 	/*
 	 * Boundary which DMA descriptor data must not cross or 0 if no
@@ -1641,7 +1548,6 @@ typedef struct efx_nic_cfg_s {
 	/* Number of TSO contexts on the NIC (FATSOv2) */
 	uint32_t		enc_fw_assisted_tso_v2_n_contexts;
 	boolean_t		enc_hw_tx_insert_vlan_enabled;
-	boolean_t		enc_rx_vlan_stripping_supported;
 	/* Number of PFs on the NIC */
 	uint32_t		enc_hw_pf_count;
 	/* Datapath firmware vadapter/vport/vswitch support */
@@ -1649,7 +1555,6 @@ typedef struct efx_nic_cfg_s {
 	/* Datapath firmware vport reconfigure support */
 	boolean_t		enc_vport_reconfigure_supported;
 	boolean_t		enc_rx_disable_scatter_supported;
-	boolean_t		enc_rx_include_fcs_supported;
 	/* Maximum number of Rx scatter segments supported by HW */
 	uint32_t		enc_rx_scatter_max;
 	boolean_t		enc_allow_set_mac_with_installed_filters;
@@ -1690,27 +1595,12 @@ typedef struct efx_nic_cfg_s {
 	boolean_t		enc_hlb_counters;
 	/* NIC support for Match-Action Engine (MAE). */
 	boolean_t		enc_mae_supported;
-	/*
-	 * NIC is privileged, i.e. it is the MAE admin.
-	 * Only privileged MAE clients can manage MAE flow rules,
-	 * for example, modify, count and route traffic to selected
-	 * destination (a MAE client or network port).
-	 */
-	boolean_t		enc_mae_admin;
-	/* NIC support for MAE action set v2 features. */
-	boolean_t		enc_mae_aset_v2_supported;
-	/* NIC support for MCDI Table Access API. */
-	boolean_t		enc_table_api_supported;
 	/* Firmware support for "FLAG" and "MARK" filter actions */
 	boolean_t		enc_filter_action_flag_supported;
 	boolean_t		enc_filter_action_mark_supported;
 	uint32_t		enc_filter_action_mark_max;
 	/* Port assigned to this PCI function */
 	uint32_t		enc_assigned_port;
-	/* NIC DMA mapping type */
-	efx_nic_dma_mapping_t	enc_dma_mapping;
-	/* Physical ports shared by PFs */
-	efx_port_usage_t	enc_port_usage;
 } efx_nic_cfg_t;
 
 #define	EFX_PCI_VF_INVALID 0xffff
@@ -2444,19 +2334,6 @@ efx_ev_qcreate(
 	__deref_out	efx_evq_t **eepp);
 
 LIBEFX_API
-extern	__checkReturn	efx_rc_t
-efx_ev_qcreate_irq(
-	__in		efx_nic_t *enp,
-	__in		unsigned int index,
-	__in		efsys_mem_t *esmp,
-	__in		size_t ndescs,
-	__in		uint32_t id,
-	__in		uint32_t us,
-	__in		uint32_t flags,
-	__in		uint32_t irq,
-	__deref_out	efx_evq_t **eepp);
-
-LIBEFX_API
 extern		void
 efx_ev_qpost(
 	__in		efx_evq_t *eep,
@@ -2836,8 +2713,7 @@ typedef enum efx_rx_hash_support_e {
 typedef enum efx_rx_scale_context_type_e {
 	EFX_RX_SCALE_UNAVAILABLE = 0,	/* No RX scale context */
 	EFX_RX_SCALE_EXCLUSIVE,		/* Writable key/indirection table */
-	EFX_RX_SCALE_SHARED,		/* Read-only key/indirection table */
-	EFX_RX_SCALE_EVEN_SPREAD,	/* No indirection table, writable key */
+	EFX_RX_SCALE_SHARED		/* Read-only key/indirection table */
 } efx_rx_scale_context_type_t;
 
 /*
@@ -2951,15 +2827,6 @@ efx_rx_scale_context_alloc(
 
 LIBEFX_API
 extern	__checkReturn	efx_rc_t
-efx_rx_scale_context_alloc_v2(
-	__in		efx_nic_t *enp,
-	__in		efx_rx_scale_context_type_t type,
-	__in		uint32_t num_queues,
-	__in		uint32_t table_nentries,
-	__out		uint32_t *rss_contextp);
-
-LIBEFX_API
-extern	__checkReturn	efx_rc_t
 efx_rx_scale_context_free(
 	__in		efx_nic_t *enp,
 	__in		uint32_t rss_context);
@@ -2974,12 +2841,12 @@ efx_rx_scale_mode_set(
 	__in	boolean_t insert);
 
 LIBEFX_API
-extern	__checkReturn		efx_rc_t
+extern	__checkReturn	efx_rc_t
 efx_rx_scale_tbl_set(
-	__in			efx_nic_t *enp,
-	__in			uint32_t rss_context,
-	__in_ecount(nentries)	unsigned int *table,
-	__in			size_t nentries);
+	__in		efx_nic_t *enp,
+	__in		uint32_t rss_context,
+	__in_ecount(n)	unsigned int *table,
+	__in		size_t n);
 
 LIBEFX_API
 extern	__checkReturn	efx_rc_t
@@ -3045,7 +2912,6 @@ typedef enum efx_rx_prefix_field_e {
 	EFX_RX_PREFIX_FIELD_USER_MARK_VALID,
 	EFX_RX_PREFIX_FIELD_CSUM_FRAME,
 	EFX_RX_PREFIX_FIELD_INGRESS_VPORT,
-	EFX_RX_PREFIX_FIELD_INGRESS_MPORT = EFX_RX_PREFIX_FIELD_INGRESS_VPORT,
 	EFX_RX_PREFIX_NFIELDS
 } efx_rx_prefix_field_t;
 
@@ -3119,24 +2985,6 @@ typedef enum efx_rxq_type_e {
  * the driver.
  */
 #define	EFX_RXQ_FLAG_RSS_HASH		0x4
-/*
- * Request ingress mport field in the Rx prefix of a queue.
- */
-#define	EFX_RXQ_FLAG_INGRESS_MPORT	0x8
-/*
- * Request user mark field in the Rx prefix of a queue.
- */
-#define	EFX_RXQ_FLAG_USER_MARK		0x10
-/*
- * Request user flag field in the Rx prefix of a queue.
- */
-#define	EFX_RXQ_FLAG_USER_FLAG		0x20
-/*
- * Request VLAN TCI field in the Rx prefix. The flag just
- * controls delivery of the stripped VLAN TCI if VLAN stripping
- * is enabled and done.
- */
-#define	EFX_RXQ_FLAG_VLAN_STRIPPED_TCI		0x40
 
 LIBEFX_API
 extern	__checkReturn	efx_rc_t
@@ -3519,8 +3367,6 @@ typedef uint8_t efx_filter_flags_t;
 #define	EFX_FILTER_MATCH_OUTER_VID		0x00000100
 /* Match by IP transport protocol */
 #define	EFX_FILTER_MATCH_IP_PROTO		0x00000200
-/* Match by ingress MPORT */
-#define	EFX_FILTER_MATCH_MPORT			0x00000400
 /* Match by VNI or VSID */
 #define	EFX_FILTER_MATCH_VNI_OR_VSID		0x00000800
 /* For encapsulated packets, match by inner frame local MAC address */
@@ -3583,7 +3429,6 @@ typedef struct efx_filter_spec_s {
 	efx_oword_t			efs_loc_host;
 	uint8_t				efs_vni_or_vsid[EFX_VNI_OR_VSID_LEN];
 	uint8_t				efs_ifrm_loc_mac[EFX_MAC_ADDR_LEN];
-	uint32_t			efs_ingress_mport;
 } efx_filter_spec_t;
 
 
@@ -3995,15 +3840,6 @@ typedef enum efx_phy_fec_type_e {
 	EFX_PHY_FEC_RS
 } efx_phy_fec_type_t;
 
-#define EFX_PHY_CAP_FEC_BIT(_fec_bit) (1U << EFX_PHY_CAP_##_fec_bit)
-#define EFX_PHY_CAP_FEC_MASK \
-	(EFX_PHY_CAP_FEC_BIT(BASER_FEC) |		\
-	 EFX_PHY_CAP_FEC_BIT(25G_BASER_FEC) |		\
-	 EFX_PHY_CAP_FEC_BIT(BASER_FEC_REQUESTED) |	\
-	 EFX_PHY_CAP_FEC_BIT(25G_BASER_FEC_REQUESTED) |	\
-	 EFX_PHY_CAP_FEC_BIT(RS_FEC) |			\
-	 EFX_PHY_CAP_FEC_BIT(RS_FEC_REQUESTED))
-
 LIBEFX_API
 extern	__checkReturn	efx_rc_t
 efx_phy_fec_type_get(
@@ -4234,12 +4070,6 @@ typedef struct efx_mae_limits_s {
 	uint32_t			eml_max_n_action_prios;
 	uint32_t			eml_max_n_outer_prios;
 	uint32_t			eml_encap_types_supported;
-	uint32_t			eml_encap_header_size_limit;
-	union {
-		uint32_t		eml_max_n_counters;
-		uint32_t		eml_max_n_action_counters;
-	};
-	uint32_t			eml_max_n_conntrack_counters;
 } efx_mae_limits_t;
 
 LIBEFX_API
@@ -4272,10 +4102,6 @@ efx_mae_match_spec_fini(
 	__in				efx_mae_match_spec_t *spec);
 
 typedef enum efx_mae_field_id_e {
-	/*
-	 * Fields which can be set by efx_mae_match_spec_field_set()
-	 * or by using dedicated field-specific helper APIs.
-	 */
 	EFX_MAE_FIELD_INGRESS_MPORT_SELECTOR = 0,
 	EFX_MAE_FIELD_ETHER_TYPE_BE,
 	EFX_MAE_FIELD_ETH_SADDR_BE,
@@ -4313,22 +4139,6 @@ typedef enum efx_mae_field_id_e {
 	EFX_MAE_FIELD_ENC_VNET_ID_BE,
 	EFX_MAE_FIELD_OUTER_RULE_ID,
 
-	/* Single bits which can be set by efx_mae_match_spec_bit_set(). */
-	EFX_MAE_FIELD_HAS_OVLAN,
-	EFX_MAE_FIELD_HAS_IVLAN,
-	EFX_MAE_FIELD_ENC_HAS_OVLAN,
-	EFX_MAE_FIELD_ENC_HAS_IVLAN,
-
-	/*
-	 * Fields which can be set by efx_mae_match_spec_field_set()
-	 * or by using dedicated field-specific helper APIs.
-	 */
-	EFX_MAE_FIELD_RECIRC_ID,
-	EFX_MAE_FIELD_CT_MARK,
-
-	/* Single bits which can be set by efx_mae_match_spec_bit_set(). */
-	EFX_MAE_FIELD_IS_IP_FRAG,
-	EFX_MAE_FIELD_IP_FIRST_FRAG,
 	EFX_MAE_FIELD_NIDS
 } efx_mae_field_id_t;
 
@@ -4337,67 +4147,7 @@ typedef struct efx_mport_sel_s {
 	uint32_t sel;
 } efx_mport_sel_t;
 
-/*
- * MPORT ID. Used to refer dynamically to a specific MPORT.
- * The difference between MPORT selector and MPORT ID is that
- * selector can specify an exact MPORT ID or it can specify a
- * pattern by which an exact MPORT ID can be selected. For example,
- * static MPORT selector can specify MPORT of a current PF, which
- * will be translated to the dynamic MPORT ID based on which PF is
- * using that MPORT selector.
- */
-typedef struct efx_mport_id_s {
-	uint32_t id;
-} efx_mport_id_t;
-
-typedef enum efx_mport_type_e {
-	EFX_MPORT_TYPE_NET_PORT = 0,
-	EFX_MPORT_TYPE_ALIAS,
-	EFX_MPORT_TYPE_VNIC,
-} efx_mport_type_t;
-
-typedef enum efx_mport_vnic_client_type_e {
-	EFX_MPORT_VNIC_CLIENT_FUNCTION = 1,
-	EFX_MPORT_VNIC_CLIENT_PLUGIN,
-} efx_mport_vnic_client_type_t;
-
-typedef struct efx_mport_desc_s {
-	efx_mport_id_t			emd_id;
-	boolean_t			emd_can_receive_on;
-	boolean_t			emd_can_deliver_to;
-	boolean_t			emd_can_delete;
-	boolean_t			emd_zombie;
-	efx_mport_type_t		emd_type;
-	union {
-		struct {
-			uint32_t	ep_index;
-		} emd_net_port;
-		struct {
-			efx_mport_id_t	ea_target_mport_id;
-		} emd_alias;
-		struct {
-			efx_mport_vnic_client_type_t	ev_client_type;
-			efx_pcie_interface_t		ev_intf;
-			uint16_t			ev_pf;
-			uint16_t			ev_vf;
-			/* MCDI client handle for this VNIC. */
-			uint32_t			ev_handle;
-		} emd_vnic;
-	};
-} efx_mport_desc_t;
-
 #define	EFX_MPORT_NULL			(0U)
-
-/*
- * Generate an invalid MPORT selector.
- *
- * The resulting MPORT selector is opaque to the caller. Requests
- * that attempt to use it will be rejected.
- */
-LIBEFX_API
-extern	__checkReturn			efx_rc_t
-efx_mae_mport_invalid(
-	__out				efx_mport_sel_t *mportp);
 
 /*
  * Get MPORT selector of a physical port.
@@ -4427,42 +4177,6 @@ efx_mae_mport_by_pcie_function(
 	__out				efx_mport_sel_t *mportp);
 
 /*
- * Get MPORT selector of a multi-host PCIe function.
- *
- * The resulting MPORT selector is opaque to the caller and can be
- * passed as an argument to efx_mae_match_spec_mport_set()
- * and efx_mae_action_set_populate_deliver().
- */
-LIBEFX_API
-extern	__checkReturn			efx_rc_t
-efx_mae_mport_by_pcie_mh_function(
-	__in				efx_pcie_interface_t intf,
-	__in				uint32_t pf,
-	__in				uint32_t vf,
-	__out				efx_mport_sel_t *mportp);
-
-/*
- * Get MPORT selector by an MPORT ID
- *
- * The resulting MPORT selector is opaque to the caller and can be
- * passed as an argument to efx_mae_match_spec_mport_set()
- * and efx_mae_action_set_populate_deliver().
- */
-LIBEFX_API
-extern	__checkReturn			efx_rc_t
-efx_mae_mport_by_id(
-	__in				const efx_mport_id_t *mport_idp,
-	__out				efx_mport_sel_t *mportp);
-
-/* Get MPORT ID by an MPORT selector */
-LIBEFX_API
-extern	__checkReturn			efx_rc_t
-efx_mae_mport_id_by_selector(
-	__in				efx_nic_t *enp,
-	__in				const efx_mport_sel_t *mport_selectorp,
-	__out				efx_mport_id_t *mport_idp);
-
-/*
  * Fields which have BE postfix in their named constants are expected
  * to be passed by callers in big-endian byte order. They will appear
  * in the MCDI buffer, which is a part of the match specification, in
@@ -4483,24 +4197,6 @@ efx_mae_match_spec_field_set(
 	__in				size_t mask_size,
 	__in_bcount(mask_size)		const uint8_t *mask);
 
-LIBEFX_API
-extern	__checkReturn			efx_rc_t
-efx_mae_match_spec_field_get(
-	__in				const efx_mae_match_spec_t *spec,
-	__in				efx_mae_field_id_t field_id,
-	__in				size_t value_size,
-	__out_bcount_opt(value_size)	uint8_t *value,
-	__in				size_t mask_size,
-	__out_bcount_opt(mask_size)	uint8_t *mask);
-
-/* The corresponding mask will be set to B_TRUE. */
-LIBEFX_API
-extern	__checkReturn			efx_rc_t
-efx_mae_match_spec_bit_set(
-	__in				efx_mae_match_spec_t *spec,
-	__in				efx_mae_field_id_t field_id,
-	__in				boolean_t value);
-
 /* If the mask argument is NULL, the API will use full mask by default. */
 LIBEFX_API
 extern	__checkReturn			efx_rc_t
@@ -4508,25 +4204,6 @@ efx_mae_match_spec_mport_set(
 	__in				efx_mae_match_spec_t *spec,
 	__in				const efx_mport_sel_t *valuep,
 	__in_opt			const efx_mport_sel_t *maskp);
-
-LIBEFX_API
-extern	__checkReturn			efx_rc_t
-efx_mae_match_spec_recirc_id_set(
-	__in				efx_mae_match_spec_t *spec,
-	__in				uint8_t recirc_id);
-
-LIBEFX_API
-extern	__checkReturn			efx_rc_t
-efx_mae_match_spec_ct_mark_set(
-	__in				efx_mae_match_spec_t *spec,
-	__in				uint32_t ct_mark);
-
-LIBEFX_API
-extern	__checkReturn			efx_rc_t
-efx_mae_match_spec_clone(
-	__in				efx_nic_t *enp,
-	__in				efx_mae_match_spec_t *orig,
-	__out				efx_mae_match_spec_t **clonep);
 
 LIBEFX_API
 extern	__checkReturn			boolean_t
@@ -4564,65 +4241,7 @@ efx_mae_action_set_spec_fini(
 
 LIBEFX_API
 extern	__checkReturn			efx_rc_t
-efx_mae_action_set_populate_decap(
-	__in				efx_mae_actions_t *spec);
-
-LIBEFX_API
-extern	__checkReturn			efx_rc_t
 efx_mae_action_set_populate_vlan_pop(
-	__in				efx_mae_actions_t *spec);
-
-/*
- * This always amends the outermost header. This way, for a tunnel
- * packet, if action DECAP is not requested, this will affect the
- * outer header; otherwise, the inner header will be updated.
- *
- * Use efx_mae_action_set_fill_in_dst_mac_id() to set ID of
- * the allocated MAC address entry in the specification
- * prior to action set allocation.
- */
-LIBEFX_API
-extern	__checkReturn			efx_rc_t
-efx_mae_action_set_populate_set_dst_mac(
-	__in				efx_mae_actions_t *spec);
-
-/*
- * This always amends the outermost header. This way, for a tunnel
- * packet, if action DECAP is not requested, this will affect the
- * outer header; otherwise, the inner header will be updated.
- *
- * Use efx_mae_action_set_fill_in_src_mac_id() to set ID of
- * the allocated MAC address entry in the specification
- * prior to action set allocation.
- */
-LIBEFX_API
-extern	__checkReturn			efx_rc_t
-efx_mae_action_set_populate_set_src_mac(
-	__in				efx_mae_actions_t *spec);
-
-/*
- * This always amends the outermost header. This way, for a tunnel
- * packet, if action DECAP is not requested, this will affect the
- * outer header; otherwise, the inner header will be updated.
- *
- * This will also take care to update IPv4 checksum accordingly.
- */
-LIBEFX_API
-extern	__checkReturn			efx_rc_t
-efx_mae_action_set_populate_decr_ip_ttl(
-	__in				efx_mae_actions_t *spec);
-
-/*
- * This only requests NAT action. The replacement IP address and
- * L4 port number, as well as the edit direction (DST/SRC), come
- * from the response to a hit in the conntrack assistance table.
- *
- * The action amends the outermost frame. In the case of prior
- * decapsulation, that maps to the (originally) inner frame.
- */
-LIBEFX_API
-extern	__checkReturn			efx_rc_t
-efx_mae_action_set_populate_nat(
 	__in				efx_mae_actions_t *spec);
 
 LIBEFX_API
@@ -4631,36 +4250,6 @@ efx_mae_action_set_populate_vlan_push(
 	__in				efx_mae_actions_t *spec,
 	__in				uint16_t tpid_be,
 	__in				uint16_t tci_be);
-
-/*
- * Use efx_mae_action_set_fill_in_eh_id() to set ID of the allocated
- * encap. header in the specification prior to action set allocation.
- */
-LIBEFX_API
-extern	__checkReturn			efx_rc_t
-efx_mae_action_set_populate_encap(
-	__in				efx_mae_actions_t *spec);
-
-/*
- * Use efx_mae_action_set_fill_in_counter_id() to set ID of a counter
- * in the specification prior to action set allocation.
- *
- * NOTICE: the HW will conduct action COUNT after actions DECAP,
- * VLAN_POP, VLAN_PUSH (if any) have been applied to the packet,
- * but, as a workaround, this order is not validated by the API.
- *
- * The workaround helps to unblock DPDK + Open vSwitch use case.
- * In Open vSwitch, this action is always the first to be added,
- * in particular, it's known to be inserted before action DECAP,
- * so enforcing the right order here would cause runtime errors.
- * The existing behaviour in Open vSwitch is unlikely to change
- * any time soon, and the workaround is a good solution because
- * in fact the real COUNT order is a don't care to Open vSwitch.
- */
-LIBEFX_API
-extern	__checkReturn			efx_rc_t
-efx_mae_action_set_populate_count(
-	__in				efx_mae_actions_t *spec);
 
 LIBEFX_API
 extern	__checkReturn			efx_rc_t
@@ -4672,24 +4261,6 @@ extern	__checkReturn			efx_rc_t
 efx_mae_action_set_populate_mark(
 	__in				efx_mae_actions_t *spec,
 	__in				uint32_t mark_value);
-
-/*
- * Whilst efx_mae_action_set_populate_mark() can be used to request setting
- * a user mark in matching packets and demands that the request come before
- * setting the final destination (deliver action), this API can be invoked
- * after deliver action has been added in order to request mark reset if
- * the user's own mark request has not been added as a result of parsing.
- *
- * It is useful when the driver chains an outer rule (OR) with an action
- * rule (AR) by virtue of a recirculation ID. The OR may set mark from
- * this ID to help the driver identify packets that hit the OR and do
- * not hit the AR. But, for packets that do hit the AR, the driver
- * wants to reset the mark value to avoid confusing recipients.
- */
-LIBEFX_API
-extern					void
-efx_mae_action_set_populate_mark_reset(
-	__in				efx_mae_actions_t *spec);
 
 LIBEFX_API
 extern	__checkReturn			efx_rc_t
@@ -4712,11 +4283,6 @@ efx_mae_action_set_specs_equal(
  * Conduct a comparison to check whether two match specifications
  * of equal rule type (action / outer) and priority would map to
  * the very same rule class from the firmware's standpoint.
- *
- * For match specification fields that are not supported by firmware,
- * the rule class only matches if the mask/value pairs for that field
- * are equal. Clients should use efx_mae_match_spec_is_valid() before
- * calling this API to detect usage of unsupported fields.
  */
 LIBEFX_API
 extern	__checkReturn			efx_rc_t
@@ -4732,26 +4298,6 @@ efx_mae_match_specs_class_cmp(
 typedef struct efx_mae_rule_id_s {
 	uint32_t id;
 } efx_mae_rule_id_t;
-
-/*
- * Set the initial recirculation ID. It goes to action rule (AR) lookup.
- *
- * To match on this ID in an AR, use efx_mae_match_spec_recirc_id_set().
- */
-LIBEFX_API
-extern	__checkReturn			efx_rc_t
-efx_mae_outer_rule_recirc_id_set(
-	__in				efx_mae_match_spec_t *spec,
-	__in				uint8_t recirc_id);
-
-/*
- * Request that packets hitting this rule be submitted
- * for a lookup in the conntrack assistance table.
- */
-LIBEFX_API
-extern	__checkReturn			efx_rc_t
-efx_mae_outer_rule_do_ct_set(
-	__in				efx_mae_match_spec_t *spec);
 
 LIBEFX_API
 extern	__checkReturn		efx_rc_t
@@ -4773,113 +4319,6 @@ efx_mae_match_spec_outer_rule_id_set(
 	__in				efx_mae_match_spec_t *spec,
 	__in				const efx_mae_rule_id_t *or_idp);
 
-/* MAC address entry ID */
-typedef struct efx_mae_mac_id_s {
-	uint32_t id;
-} efx_mae_mac_id_t;
-
-LIBEFX_API
-extern	__checkReturn	efx_rc_t
-efx_mae_mac_addr_alloc(
-	__in		efx_nic_t *enp,
-	__in		uint8_t addr_bytes[EFX_MAC_ADDR_LEN],
-	__out		efx_mae_mac_id_t *mac_idp);
-
-LIBEFX_API
-extern	__checkReturn	efx_rc_t
-efx_mae_mac_addr_free(
-	__in		efx_nic_t *enp,
-	__in		const efx_mae_mac_id_t *mac_idp);
-
-/* See description before efx_mae_action_set_populate_set_dst_mac(). */
-LIBEFX_API
-extern	__checkReturn			efx_rc_t
-efx_mae_action_set_fill_in_dst_mac_id(
-	__in				efx_mae_actions_t *spec,
-	__in				const efx_mae_mac_id_t *mac_idp);
-
-/* See description before efx_mae_action_set_populate_set_src_mac(). */
-LIBEFX_API
-extern	__checkReturn			efx_rc_t
-efx_mae_action_set_fill_in_src_mac_id(
-	__in				efx_mae_actions_t *spec,
-	__in				const efx_mae_mac_id_t *mac_idp);
-
-/* Encap. header ID */
-typedef struct efx_mae_eh_id_s {
-	uint32_t id;
-} efx_mae_eh_id_t;
-
-LIBEFX_API
-extern	__checkReturn			efx_rc_t
-efx_mae_encap_header_alloc(
-	__in				efx_nic_t *enp,
-	__in				efx_tunnel_protocol_t encap_type,
-	__in_bcount(header_size)	uint8_t *header_data,
-	__in				size_t header_size,
-	__out				efx_mae_eh_id_t *eh_idp);
-
-LIBEFX_API
-extern	__checkReturn			efx_rc_t
-efx_mae_encap_header_update(
-	__in				efx_nic_t *enp,
-	__in				efx_mae_eh_id_t *eh_idp,
-	__in				efx_tunnel_protocol_t encap_type,
-	__in_bcount(header_size)	const uint8_t *header_data,
-	__in				size_t header_size);
-
-LIBEFX_API
-extern	__checkReturn			efx_rc_t
-efx_mae_encap_header_free(
-	__in				efx_nic_t *enp,
-	__in				const efx_mae_eh_id_t *eh_idp);
-
-/* See description before efx_mae_action_set_populate_encap(). */
-LIBEFX_API
-extern	__checkReturn			efx_rc_t
-efx_mae_action_set_fill_in_eh_id(
-	__in				efx_mae_actions_t *spec,
-	__in				const efx_mae_eh_id_t *eh_idp);
-
-/*
- * Counter types that may be supported by the match-action engine.
- * Each counter type maintains its own counter ID namespace in FW.
- */
-typedef enum efx_counter_type_e {
-	EFX_COUNTER_TYPE_ACTION = 0,
-	EFX_COUNTER_TYPE_CONNTRACK,
-} efx_counter_type_t;
-
-typedef struct efx_counter_s {
-	uint32_t id;
-} efx_counter_t;
-
-LIBEFX_API
-extern	__checkReturn			unsigned int
-efx_mae_action_set_get_nb_count(
-	__in				const efx_mae_actions_t *spec);
-
-/* See description before efx_mae_action_set_populate_count(). */
-LIBEFX_API
-extern	__checkReturn			efx_rc_t
-efx_mae_action_set_fill_in_counter_id(
-	__in				efx_mae_actions_t *spec,
-	__in				const efx_counter_t *counter_idp);
-
-/*
- * Clears dangling FW object IDs (counter ID, for instance) in
- * the action set specification. Useful for adapter restarts,
- * when all MAE objects need to be reallocated by the driver.
- *
- * This method only clears the IDs in the specification.
- * The driver is still responsible for keeping the IDs
- * separately and freeing them when stopping the port.
- */
-LIBEFX_API
-extern					void
-efx_mae_action_set_clear_fw_rsrc_ids(
-	__in				efx_mae_actions_t *spec);
-
 /* Action set ID */
 typedef struct efx_mae_aset_id_s {
 	uint32_t id;
@@ -4891,97 +4330,6 @@ efx_mae_action_set_alloc(
 	__in				efx_nic_t *enp,
 	__in				const efx_mae_actions_t *spec,
 	__out				efx_mae_aset_id_t *aset_idp);
-
-/*
- * Allocates MAE counter(s) of type EFX_COUNTER_TYPE_ACTION.
- *
- * Generation count has two purposes:
- *
- * 1) Distinguish between counter packets that belong to freed counter
- *    and the packets that belong to reallocated counter (with the same ID);
- * 2) Make sure that all packets are received for a counter that was freed;
- *
- * API users should provide generation count out parameter in allocation
- * function if counters can be reallocated and consistent counter values are
- * required.
- *
- * API users that need consistent final counter values after counter
- * deallocation or counter stream stop should provide the parameter in
- * functions that free the counters and stop the counter stream.
- */
-LIBEFX_API
-extern	__checkReturn			efx_rc_t
-efx_mae_counters_alloc(
-	__in				efx_nic_t *enp,
-	__in				uint32_t n_counters,
-	__out				uint32_t *n_allocatedp,
-	__out_ecount(n_counters)	efx_counter_t *countersp,
-	__out_opt			uint32_t *gen_countp);
-
-/*
- * Allocates MAE counter(s) of the specified type. Other
- * than that, behaves like efx_mae_counters_alloc().
- */
-LIBEFX_API
-extern	__checkReturn			efx_rc_t
-efx_mae_counters_alloc_type(
-	__in				efx_nic_t *enp,
-	__in				efx_counter_type_t type,
-	__in				uint32_t n_counters,
-	__out				uint32_t *n_allocatedp,
-	__out_ecount(n_counters)	efx_counter_t *countersp,
-	__out_opt			uint32_t *gen_countp);
-
-LIBEFX_API
-extern	__checkReturn			efx_rc_t
-efx_mae_counters_free(
-	__in				efx_nic_t *enp,
-	__in				uint32_t n_counters,
-	__out				uint32_t *n_freedp,
-	__in_ecount(n_counters)		const efx_counter_t *countersp,
-	__out_opt			uint32_t *gen_countp);
-
-LIBEFX_API
-extern	__checkReturn			efx_rc_t
-efx_mae_counters_free_type(
-	__in				efx_nic_t *enp,
-	__in				efx_counter_type_t type,
-	__in				uint32_t n_counters,
-	__out				uint32_t *n_freedp,
-	__in_ecount(n_counters)		const efx_counter_t *countersp,
-	__out_opt			uint32_t *gen_countp);
-
-/* When set, include counters with a value of zero */
-#define	EFX_MAE_COUNTERS_STREAM_IN_ZERO_SQUASH_DISABLE	(1U << 0)
-
-/*
- * Set if credit-based flow control is used. In this case the driver
- * must call efx_mae_counters_stream_give_credits() to notify the
- * packetiser of descriptors written.
- */
-#define	EFX_MAE_COUNTERS_STREAM_OUT_USES_CREDITS	(1U << 0)
-
-LIBEFX_API
-extern	__checkReturn			efx_rc_t
-efx_mae_counters_stream_start(
-	__in				efx_nic_t *enp,
-	__in				uint16_t rxq_id,
-	__in				uint16_t packet_size,
-	__in				uint32_t flags_in,
-	__out				uint32_t *flags_out);
-
-LIBEFX_API
-extern	__checkReturn			efx_rc_t
-efx_mae_counters_stream_stop(
-	__in				efx_nic_t *enp,
-	__in				uint16_t rxq_id,
-	__out_opt			uint32_t *gen_countp);
-
-LIBEFX_API
-extern	__checkReturn			efx_rc_t
-efx_mae_counters_stream_give_credits(
-	__in				efx_nic_t *enp,
-	__in				uint32_t n_credits);
 
 LIBEFX_API
 extern	__checkReturn			efx_rc_t
@@ -5013,359 +4361,7 @@ efx_mae_action_rule_remove(
 	__in				efx_nic_t *enp,
 	__in				const efx_mae_rule_id_t *ar_idp);
 
-LIBEFX_API
-extern	__checkReturn			efx_rc_t
-efx_mcdi_mport_alloc_alias(
-	__in				efx_nic_t *enp,
-	__out				efx_mport_id_t *mportp,
-	__out_opt			uint32_t *labelp);
-
-LIBEFX_API
-extern	__checkReturn			efx_rc_t
-efx_mae_mport_free(
-	__in				efx_nic_t *enp,
-	__in				const efx_mport_id_t *mportp);
-
-typedef __checkReturn	efx_rc_t
-(efx_mae_read_mport_journal_cb)(
-	__in		void *cb_datap,
-	__in		efx_mport_desc_t *mportp,
-	__in		size_t mport_len);
-
-/*
- * Read mport descriptions from the MAE journal (which describes added and
- * removed mports) and pass them to a user-supplied callback. The user gets
- * only one chance to process the data it's given. Once the callback function
- * finishes, that particular mport description will be gone.
- * The journal will be fully repopulated on PCI reset (efx_nic_reset function).
- */
-LIBEFX_API
-extern	__checkReturn			efx_rc_t
-efx_mae_read_mport_journal(
-	__in				efx_nic_t *enp,
-	__in				efx_mae_read_mport_journal_cb *cbp,
-	__in				void *cb_datap);
-
 #endif /* EFSYS_OPT_MAE */
-
-#if EFSYS_OPT_VIRTIO
-
-/* A Virtio net device can have one or more pairs of Rx/Tx virtqueues
- * while virtio block device has a single virtqueue,
- * for further details refer section of 4.2.3 of SF-120734
- */
-typedef enum efx_virtio_vq_type_e {
-	EFX_VIRTIO_VQ_TYPE_NET_RXQ,
-	EFX_VIRTIO_VQ_TYPE_NET_TXQ,
-	EFX_VIRTIO_VQ_TYPE_BLOCK,
-	EFX_VIRTIO_VQ_NTYPES
-} efx_virtio_vq_type_t;
-
-typedef struct efx_virtio_vq_dyncfg_s {
-	/*
-	 * If queue is being created to be migrated then this should be
-	 * the FINAL_AVAIL_IDX value returned by MC_CMD_VIRTIO_FINI_QUEUE
-	 * of the queue being migrated from. Otherwise, it should be zero.
-	 */
-	uint32_t		evvd_vq_avail_idx;
-	/*
-	 * If queue is being created to be migrated then this should be
-	 * the FINAL_USED_IDX value returned by MC_CMD_VIRTIO_FINI_QUEUE
-	 * of the queue being migrated from. Otherwise, it should be zero.
-	 */
-	uint32_t		evvd_vq_used_idx;
-} efx_virtio_vq_dyncfg_t;
-
-/*
- * Virtqueue size must be a power of 2, maximum size is 32768
- * (see VIRTIO v1.1 section 2.6)
- */
-#define EFX_VIRTIO_MAX_VQ_SIZE	0x8000
-
-typedef struct efx_virtio_vq_cfg_s {
-	unsigned int		evvc_vq_num;
-	efx_virtio_vq_type_t	evvc_type;
-	/*
-	 * vDPA as VF : It is target VF number if queue is being created on VF.
-	 * vDPA as PF : If queue to be created on PF then it should be
-	 * EFX_PCI_VF_INVALID.
-	 */
-	uint16_t		evvc_target_vf;
-	/*
-	 * Maximum virtqueue size is EFX_VIRTIO_MAX_VQ_SIZE and
-	 * virtqueue size 0 means the queue is unavailable.
-	 */
-	uint32_t		evvc_vq_size;
-	efsys_dma_addr_t        evvc_desc_tbl_addr;
-	efsys_dma_addr_t	evvc_avail_ring_addr;
-	efsys_dma_addr_t	evvc_used_ring_addr;
-	/* MSIX vector number for the virtqueue or 0xFFFF if MSIX is not used */
-	uint16_t                evvc_msix_vector;
-	/*
-	 * evvc_pas_id contains a PCIe address space identifier if the queue
-	 * uses PASID.
-	 */
-	boolean_t               evvc_use_pasid;
-	uint32_t		evvc_pas_id;
-	/* Negotiated virtio features to be applied to this virtqueue */
-	uint64_t		evcc_features;
-} efx_virtio_vq_cfg_t;
-
-typedef struct efx_virtio_vq_s	efx_virtio_vq_t;
-
-typedef enum efx_virtio_device_type_e {
-	EFX_VIRTIO_DEVICE_TYPE_RESERVED,
-	EFX_VIRTIO_DEVICE_TYPE_NET,
-	EFX_VIRTIO_DEVICE_TYPE_BLOCK,
-	EFX_VIRTIO_DEVICE_NTYPES
-} efx_virtio_device_type_t;
-
-LIBEFX_API
-extern	__checkReturn	efx_rc_t
-efx_virtio_init(
-	__in		efx_nic_t *enp);
-
-LIBEFX_API
-extern			void
-efx_virtio_fini(
-	__in		efx_nic_t *enp);
-
-/*
- * When virtio net driver in the guest sets VIRTIO_CONFIG_STATUS_DRIVER_OK bit,
- * hypervisor starts configuring all the virtqueues in the device. When the
- * vhost_user has received VHOST_USER_SET_VRING_ENABLE for all the virtqueues,
- * then it invokes VDPA driver callback dev_conf. APIs qstart and qcreate would
- * be invoked from dev_conf callback to create the virtqueues, For further
- * details refer SF-122427.
- */
-LIBEFX_API
-extern	__checkReturn	efx_rc_t
-efx_virtio_qcreate(
-	__in		efx_nic_t *enp,
-	__deref_out	efx_virtio_vq_t **evvpp);
-
-LIBEFX_API
-extern	__checkReturn	efx_rc_t
-efx_virtio_qstart(
-	__in		efx_virtio_vq_t *evvp,
-	__in		efx_virtio_vq_cfg_t *evvcp,
-	__in_opt	efx_virtio_vq_dyncfg_t *evvdp);
-
-LIBEFX_API
-extern	__checkReturn	efx_rc_t
-efx_virtio_qstop(
-	__in		efx_virtio_vq_t *evvp,
-	__out_opt	efx_virtio_vq_dyncfg_t *evvdp);
-
-LIBEFX_API
-extern			void
-efx_virtio_qdestroy(
-	__in		efx_virtio_vq_t *evvp);
-
-/*
- * Get the offset in the BAR of the doorbells for a VI.
- * net device : doorbell offset of RX & TX queues
- * block device : request doorbell offset in the BAR.
- * For further details refer section of 4 of SF-119689
- */
-LIBEFX_API
-extern	__checkReturn	efx_rc_t
-efx_virtio_get_doorbell_offset(
-	__in		efx_virtio_vq_t *evvp,
-	__out		uint32_t *offsetp);
-
-LIBEFX_API
-extern	__checkReturn	efx_rc_t
-efx_virtio_get_features(
-	__in		efx_nic_t *enp,
-	__in		efx_virtio_device_type_t type,
-	__out		uint64_t *featuresp);
-
-LIBEFX_API
-extern	__checkReturn	efx_rc_t
-efx_virtio_verify_features(
-	__in		efx_nic_t *enp,
-	__in		efx_virtio_device_type_t type,
-	__in		uint64_t features);
-
-#endif /* EFSYS_OPT_VIRTIO */
-
-LIBEFX_API
-extern	 __checkReturn	efx_rc_t
-efx_nic_dma_config_add(
-	__in		efx_nic_t *enp,
-	__in		efsys_dma_addr_t trgt_addr,
-	__in		size_t len,
-	__out_opt	efsys_dma_addr_t *nic_basep,
-	__out_opt	efsys_dma_addr_t *trgt_basep,
-	__out_opt	size_t *map_lenp);
-
-LIBEFX_API
-extern	 __checkReturn	efx_rc_t
-efx_nic_dma_reconfigure(
-	__in		efx_nic_t *enp);
-
-typedef enum efx_nic_dma_addr_type_e {
-	EFX_NIC_DMA_ADDR_MCDI_BUF,
-	EFX_NIC_DMA_ADDR_MAC_STATS_BUF,
-	EFX_NIC_DMA_ADDR_EVENT_RING,
-	EFX_NIC_DMA_ADDR_RX_RING,
-	EFX_NIC_DMA_ADDR_TX_RING,
-	EFX_NIC_DMA_ADDR_RX_BUF,
-	EFX_NIC_DMA_ADDR_TX_BUF,
-
-	EFX_NIC_DMA_ADDR_NTYPES
-} efx_nic_dma_addr_type_t;
-
-LIBEFX_API
-extern	__checkReturn	efx_rc_t
-efx_nic_dma_map(
-	__in		efx_nic_t *enp,
-	__in		efx_nic_dma_addr_type_t addr_type,
-	__in		efsys_dma_addr_t tgt_addr,
-	__in		size_t len,
-	__out		efsys_dma_addr_t *nic_addrp);
-
-/* Unique IDs for HW tables */
-typedef enum efx_table_id_e {
-	EFX_TABLE_ID_CONNTRACK = 0x10300,
-} efx_table_id_t;
-
-LIBEFX_API
-extern	__checkReturn				efx_rc_t
-efx_table_list(
-	__in					efx_nic_t *enp,
-	__in					uint32_t entry_ofst,
-	__out_opt				unsigned int *total_n_tablesp,
-	__out_ecount_opt(n_table_ids)		efx_table_id_t *table_ids,
-	__in					unsigned int n_table_ids,
-	__out_opt				unsigned int *n_table_ids_writtenp);
-
-LIBEFX_API
-extern	__checkReturn		size_t
-efx_table_supported_num_get(
-	__in			void);
-
-LIBEFX_API
-extern	__checkReturn		boolean_t
-efx_table_is_supported(
-	__in			efx_table_id_t table_id);
-
-/* Unique IDs for table fields */
-typedef enum efx_table_field_id_e {
-	EFX_TABLE_FIELD_ID_UNUSED = 0x0,
-	EFX_TABLE_FIELD_ID_COUNTER_ID = 0xa,
-	EFX_TABLE_FIELD_ID_ETHER_TYPE = 0x1c,
-	EFX_TABLE_FIELD_ID_SRC_IP = 0x1d,
-	EFX_TABLE_FIELD_ID_DST_IP = 0x1e,
-	EFX_TABLE_FIELD_ID_IP_PROTO = 0x20,
-	EFX_TABLE_FIELD_ID_SRC_PORT = 0x21,
-	EFX_TABLE_FIELD_ID_DST_PORT = 0x22,
-	EFX_TABLE_FIELD_ID_NAT_PORT = 0x7a,
-	EFX_TABLE_FIELD_ID_NAT_IP = 0x7b,
-	EFX_TABLE_FIELD_ID_NAT_DIR = 0x7c,
-	EFX_TABLE_FIELD_ID_CT_MARK = 0x7d,
-} efx_table_field_id_t;
-
-/* Table fields mask types */
-typedef enum efx_table_field_mask_type_e {
-	EFX_TABLE_FIELD_MASK_NEVER = 0x0,
-	EFX_TABLE_FIELD_MASK_EXACT = 0x1,
-} efx_table_field_mask_type_t;
-
-typedef struct efx_table_field_desc_s {
-	efx_table_field_id_t		field_id;
-	uint16_t			lbn;
-	uint16_t			width;
-	efx_table_field_mask_type_t	mask_type;
-	uint8_t				scheme;
-} efx_table_field_descriptor_t;
-
-/* Types of HW tables */
-typedef enum efx_table_type_e {
-	/* Exact match to all key fields of table entry. */
-	EFX_TABLE_TYPE_BCAM = 0x2,
-} efx_table_type_t;
-
-typedef struct efx_table_descriptor_s {
-	efx_table_type_t	type;
-	uint16_t		key_width;
-	uint16_t		resp_width;
-	/* Number of key's fields to match data */
-	uint16_t		n_key_fields;
-	/* Number of fields in match response */
-	uint16_t		n_resp_fields;
-} efx_table_descriptor_t;
-
-LIBEFX_API
-extern	__checkReturn				efx_rc_t
-efx_table_describe(
-	__in					efx_nic_t *enp,
-	__in					efx_table_id_t table_id,
-	__in					uint32_t field_offset,
-	__out_opt				efx_table_descriptor_t *table_descp,
-	__out_ecount_opt(n_field_descs)		efx_table_field_descriptor_t *fields_descs,
-	__in					unsigned int n_field_descs,
-	__out_opt				unsigned int *n_field_descs_writtenp);
-
-/* Maximum possible size of data for manipulation of the tables */
-#define EFX_TABLE_ENTRY_LENGTH_MAX	1008
-
-LIBEFX_API
-extern	__checkReturn			efx_rc_t
-efx_table_entry_insert(
-	__in				efx_nic_t *enp,
-	__in				efx_table_id_t table_id,
-	__in				uint16_t priority,
-	__in				uint16_t mask_id,
-	__in				uint16_t key_width,
-	__in				uint16_t mask_width,
-	__in				uint16_t resp_width,
-	__in_bcount(data_size)		uint8_t *entry_datap,
-	__in				unsigned int data_size);
-
-LIBEFX_API
-extern	__checkReturn			efx_rc_t
-efx_table_entry_delete(
-	__in				efx_nic_t *enp,
-	__in				efx_table_id_t table_id,
-	__in				uint16_t mask_id,
-	__in				uint16_t key_width,
-	__in				uint16_t mask_width,
-	__in_bcount(data_size)		uint8_t *entry_datap,
-	__in				unsigned int data_size);
-
-/*
- * Clone the given MAE action set specification
- * and drop actions COUNT and DELIVER from it.
- */
-LIBEFX_API
-extern	__checkReturn		efx_rc_t
-efx_mae_action_set_replay(
-	__in			efx_nic_t *enp,
-	__in			const efx_mae_actions_t *spec_orig,
-	__out			efx_mae_actions_t **spec_clonep);
-
-/*
- * The actual limit may be lower than this.
- * This define merely limits the number of
- * entries in a single allocation request.
- */
-#define EFX_MAE_ACTION_SET_LIST_MAX_NENTRIES	254
-
-LIBEFX_API
-extern	__checkReturn		efx_rc_t
-efx_mae_action_set_list_alloc(
-	__in			efx_nic_t *enp,
-	__in			unsigned int n_asets,
-	__in_ecount(n_asets)	const efx_mae_aset_id_t *aset_ids,
-	__out			efx_mae_aset_list_id_t *aset_list_idp);
-
-LIBEFX_API
-extern	__checkReturn		efx_rc_t
-efx_mae_action_set_list_free(
-	__in			efx_nic_t *enp,
-	__in			const efx_mae_aset_list_id_t *aset_list_idp);
 
 #ifdef	__cplusplus
 }

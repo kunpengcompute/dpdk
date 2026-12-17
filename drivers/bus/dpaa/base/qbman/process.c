@@ -1,7 +1,7 @@
 /* SPDX-License-Identifier: (BSD-3-Clause OR GPL-2.0)
  *
  * Copyright 2011-2016 Freescale Semiconductor Inc.
- * Copyright 2017,2020,2022,2024 NXP
+ * Copyright 2017,2020 NXP
  *
  */
 #include <assert.h>
@@ -13,7 +13,6 @@
 #include "process.h"
 
 #include <fsl_usd.h>
-#include "rte_dpaa_logs.h"
 
 /* As higher-level drivers will be built on top of this (dma_mem, qbman, ...),
  * it's preferable that the process driver itself not provide any exported API.
@@ -28,16 +27,15 @@ static int check_fd(void)
 {
 	int ret;
 
+	if (fd >= 0)
+		return 0;
 	ret = pthread_mutex_lock(&fd_init_lock);
 	assert(!ret);
-
 	/* check again with the lock held */
 	if (fd < 0)
 		fd = open(PROCESS_PATH, O_RDWR);
-
 	ret = pthread_mutex_unlock(&fd_init_lock);
 	assert(!ret);
-
 	return (fd >= 0) ? 0 : -ENODEV;
 }
 
@@ -101,12 +99,12 @@ void process_release(enum dpaa_id_type id_type, uint32_t base, uint32_t num)
 	int ret = check_fd();
 
 	if (ret) {
-		DPAA_BUS_ERR("Process FD failure");
+		fprintf(stderr, "Process FD failure\n");
 		return;
 	}
 	ret = ioctl(fd, DPAA_IOCTL_ID_RELEASE, &id);
 	if (ret)
-		DPAA_BUS_ERR("Process FD ioctl failure type %d base 0x%x num %d",
+		fprintf(stderr, "Process FD ioctl failure type %d base 0x%x num %d\n",
 			id_type, base, num);
 }
 
@@ -304,7 +302,7 @@ int bman_free_raw_portal(struct dpaa_raw_portal *portal)
 	_IOW(DPAA_IOCTL_MAGIC, 0x0E, struct usdpaa_ioctl_link_status)
 
 #define DPAA_IOCTL_DISABLE_LINK_STATUS_INTERRUPT \
-	_IOW(DPAA_IOCTL_MAGIC, 0x0F, char[IF_NAME_MAX_LEN])
+	_IOW(DPAA_IOCTL_MAGIC, 0x0F, char*)
 
 int dpaa_intr_enable(char *if_name, int efd)
 {
@@ -332,12 +330,12 @@ int dpaa_intr_disable(char *if_name)
 	if (ret)
 		return ret;
 
-	ret = ioctl(fd, DPAA_IOCTL_DISABLE_LINK_STATUS_INTERRUPT, if_name);
+	ret = ioctl(fd, DPAA_IOCTL_DISABLE_LINK_STATUS_INTERRUPT, &if_name);
 	if (ret) {
 		if (errno == EINVAL)
-			DPAA_BUS_ERR("Failed to disable interrupt: Not Supported");
+			printf("Failed to disable interrupt: Not Supported\n");
 		else
-			DPAA_BUS_ERR("Failed to disable interrupt");
+			printf("Failed to disable interrupt\n");
 		return ret;
 	}
 
@@ -359,7 +357,7 @@ int dpaa_get_ioctl_version_number(void)
 		if (errno == EINVAL) {
 			version_num = 1;
 		} else {
-			DPAA_BUS_ERR("Failed to get ioctl version number");
+			printf("Failed to get ioctl version number\n");
 			version_num = -1;
 		}
 	}
@@ -390,7 +388,7 @@ int dpaa_get_link_status(char *if_name, struct rte_eth_link *link)
 
 		ret = ioctl(fd, DPAA_IOCTL_GET_LINK_STATUS, &args);
 		if (ret) {
-			DPAA_BUS_ERR("Failed to get link status");
+			printf("Failed to get link status\n");
 			return ret;
 		}
 
@@ -406,9 +404,9 @@ int dpaa_get_link_status(char *if_name, struct rte_eth_link *link)
 		ret = ioctl(fd, DPAA_IOCTL_GET_LINK_STATUS_OLD, &args);
 		if (ret) {
 			if (errno == EINVAL)
-				DPAA_BUS_ERR("Get link status: Not Supported");
+				printf("Get link status: Not Supported\n");
 			else
-				DPAA_BUS_ERR("Failed to get link status");
+				printf("Failed to get link status\n");
 			return ret;
 		}
 
@@ -436,9 +434,9 @@ int dpaa_update_link_status(char *if_name, int link_status)
 	ret = ioctl(fd, DPAA_IOCTL_UPDATE_LINK_STATUS, &args);
 	if (ret) {
 		if (errno == EINVAL)
-			DPAA_BUS_ERR("Failed to set link status: Not Supported");
+			printf("Failed to set link status: Not Supported\n");
 		else
-			DPAA_BUS_ERR("Failed to set link status");
+			printf("Failed to set link status");
 		return ret;
 	}
 
@@ -464,9 +462,9 @@ int dpaa_update_link_speed(char *if_name, int link_speed, int link_duplex)
 	ret = ioctl(fd, DPAA_IOCTL_UPDATE_LINK_SPEED, &args);
 	if (ret) {
 		if (errno == EINVAL)
-			DPAA_BUS_ERR("Failed to set link speed: Not Supported");
+			printf("Failed to set link speed: Not Supported\n");
 		else
-			DPAA_BUS_ERR("Failed to set link speed");
+			printf("Failed to set link speed\n");
 		return ret;
 	}
 
@@ -474,7 +472,7 @@ int dpaa_update_link_speed(char *if_name, int link_speed, int link_duplex)
 }
 
 #define DPAA_IOCTL_RESTART_LINK_AUTONEG \
-	_IOW(DPAA_IOCTL_MAGIC, 0x13, char[IF_NAME_MAX_LEN])
+	_IOW(DPAA_IOCTL_MAGIC, 0x13, char *)
 
 int dpaa_restart_link_autoneg(char *if_name)
 {
@@ -483,12 +481,12 @@ int dpaa_restart_link_autoneg(char *if_name)
 	if (ret)
 		return ret;
 
-	ret = ioctl(fd, DPAA_IOCTL_RESTART_LINK_AUTONEG, if_name);
+	ret = ioctl(fd, DPAA_IOCTL_RESTART_LINK_AUTONEG, &if_name);
 	if (ret) {
 		if (errno == EINVAL)
-			DPAA_BUS_ERR("Failed to restart autoneg: Not Supported");
+			printf("Failed to restart autoneg: Not Supported\n");
 		else
-			DPAA_BUS_ERR("Failed to restart autoneg");
+			printf("Failed to restart autoneg\n");
 		return ret;
 	}
 

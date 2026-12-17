@@ -1,10 +1,8 @@
 /* SPDX-License-Identifier: BSD-3-Clause
- * Copyright(c) 2001-2023 Intel Corporation
+ * Copyright(c) 2001-2020 Intel Corporation
  */
 
 #include "ice_common.h"
-
-#define GL_MNG_DEF_DEVID 0x000B611C
 
 /**
  * ice_aq_read_nvm
@@ -19,7 +17,7 @@
  *
  * Read the NVM using the admin queue commands (0x0701)
  */
-int
+enum ice_status
 ice_aq_read_nvm(struct ice_hw *hw, u16 module_typeid, u32 offset, u16 length,
 		void *data, bool last_command, bool read_shadow_ram,
 		struct ice_sq_cd *cd)
@@ -65,15 +63,14 @@ ice_aq_read_nvm(struct ice_hw *hw, u16 module_typeid, u32 offset, u16 length,
  * Returns a status code on failure. Note that the data pointer may be
  * partially updated if some reads succeed before a failure.
  */
-int
+enum ice_status
 ice_read_flat_nvm(struct ice_hw *hw, u32 offset, u32 *length, u8 *data,
 		  bool read_shadow_ram)
 {
+	enum ice_status status;
 	u32 inlen = *length;
 	u32 bytes_read = 0;
-	int retry_cnt = 0;
 	bool last_cmd;
-	int status;
 
 	ice_debug(hw, ICE_DBG_TRACE, "%s\n", __func__);
 
@@ -107,24 +104,11 @@ ice_read_flat_nvm(struct ice_hw *hw, u32 offset, u32 *length, u8 *data,
 					 offset, (u16)read_size,
 					 data + bytes_read, last_cmd,
 					 read_shadow_ram, NULL);
-		if (status) {
-			if (hw->adminq.sq_last_status != ICE_AQ_RC_EBUSY ||
-			    retry_cnt > ICE_SQ_SEND_MAX_EXECUTE)
-				break;
-			ice_debug(hw, ICE_DBG_NVM,
-				  "NVM read EBUSY error, retry %d\n",
-				  retry_cnt + 1);
-			ice_release_nvm(hw);
-			msleep(ICE_SQ_SEND_DELAY_TIME_MS);
-			status = ice_acquire_nvm(hw, ICE_RES_READ);
-			if (status)
-				break;
-			retry_cnt++;
-		} else {
-			bytes_read += read_size;
-			offset += read_size;
-			retry_cnt = 0;
-		}
+		if (status)
+			break;
+
+		bytes_read += read_size;
+		offset += read_size;
 	} while (!last_cmd);
 
 	*length = bytes_read;
@@ -139,11 +123,12 @@ ice_read_flat_nvm(struct ice_hw *hw, u32 offset, u32 *length, u8 *data,
  *
  * Reads one 16 bit word from the Shadow RAM using ice_read_flat_nvm.
  */
-static int ice_read_sr_word_aq(struct ice_hw *hw, u16 offset, u16 *data)
+static enum ice_status
+ice_read_sr_word_aq(struct ice_hw *hw, u16 offset, u16 *data)
 {
 	u32 bytes = sizeof(u16);
+	enum ice_status status;
 	__le16 data_local;
-	int status;
 
 	ice_debug(hw, ICE_DBG_TRACE, "%s\n", __func__);
 
@@ -157,7 +142,7 @@ static int ice_read_sr_word_aq(struct ice_hw *hw, u16 offset, u16 *data)
 		return status;
 
 	*data = LE16_TO_CPU(data_local);
-	return 0;
+	return ICE_SUCCESS;
 }
 
 /**
@@ -170,11 +155,11 @@ static int ice_read_sr_word_aq(struct ice_hw *hw, u16 offset, u16 *data)
  * Reads 16 bit words (data buf) from the Shadow RAM. Ownership of the NVM is
  * taken before reading the buffer and later released.
  */
-static int
+static enum ice_status
 ice_read_sr_buf_aq(struct ice_hw *hw, u16 offset, u16 *words, u16 *data)
 {
 	u32 bytes = *words * 2, i;
-	int status;
+	enum ice_status status;
 
 	ice_debug(hw, ICE_DBG_TRACE, "%s\n", __func__);
 
@@ -184,7 +169,7 @@ ice_read_sr_buf_aq(struct ice_hw *hw, u16 offset, u16 *words, u16 *data)
 	status = ice_read_flat_nvm(hw, offset * 2, &bytes, (u8 *)data, true);
 
 	/* Report the number of words successfully read */
-	*words = (u16)(bytes / 2);
+	*words = bytes / 2;
 
 	/* Byte swap the words up to the amount we actually read */
 	for (i = 0; i < *words; i++)
@@ -200,12 +185,13 @@ ice_read_sr_buf_aq(struct ice_hw *hw, u16 offset, u16 *words, u16 *data)
  *
  * This function will request NVM ownership.
  */
-int ice_acquire_nvm(struct ice_hw *hw, enum ice_aq_res_access_type access)
+enum ice_status
+ice_acquire_nvm(struct ice_hw *hw, enum ice_aq_res_access_type access)
 {
 	ice_debug(hw, ICE_DBG_TRACE, "%s\n", __func__);
 
 	if (hw->flash.blank_nvm_mode)
-		return 0;
+		return ICE_SUCCESS;
 
 	return ice_acquire_res(hw, ICE_NVM_RES_ID, access, ICE_NVM_TIMEOUT);
 }
@@ -227,103 +213,56 @@ void ice_release_nvm(struct ice_hw *hw)
 }
 
 /**
- * ice_get_flash_bank_offset - Get offset into requested flash bank
- * @hw: pointer to the HW structure
- * @bank: whether to read from the active or inactive flash bank
- * @module: the module to read from
- *
- * Based on the module, lookup the module offset from the beginning of the
- * flash.
- *
- * Returns the flash offset. Note that a value of zero is invalid and must be
- * treated as an error.
- */
-static u32 ice_get_flash_bank_offset(struct ice_hw *hw, enum ice_bank_select bank, u16 module)
-{
-	struct ice_bank_info *banks = &hw->flash.banks;
-	enum ice_flash_bank active_bank;
-	bool second_bank_active;
-	u32 offset, size;
-
-	switch (module) {
-	case ICE_SR_1ST_NVM_BANK_PTR:
-		offset = banks->nvm_ptr;
-		size = banks->nvm_size;
-		active_bank = banks->nvm_bank;
-		break;
-	case ICE_SR_1ST_OROM_BANK_PTR:
-		offset = banks->orom_ptr;
-		size = banks->orom_size;
-		active_bank = banks->orom_bank;
-		break;
-	case ICE_SR_NETLIST_BANK_PTR:
-		offset = banks->netlist_ptr;
-		size = banks->netlist_size;
-		active_bank = banks->netlist_bank;
-		break;
-	default:
-		ice_debug(hw, ICE_DBG_NVM, "Unexpected value for flash module: 0x%04x\n", module);
-		return 0;
-	}
-
-	switch (active_bank) {
-	case ICE_1ST_FLASH_BANK:
-		second_bank_active = false;
-		break;
-	case ICE_2ND_FLASH_BANK:
-		second_bank_active = true;
-		break;
-	default:
-		ice_debug(hw, ICE_DBG_NVM, "Unexpected value for active flash bank: %u\n",
-			  active_bank);
-		return 0;
-	}
-
-	/* The second flash bank is stored immediately following the first
-	 * bank. Based on whether the 1st or 2nd bank is active, and whether
-	 * we want the active or inactive bank, calculate the desired offset.
-	 */
-	switch (bank) {
-	case ICE_ACTIVE_FLASH_BANK:
-		return offset + (second_bank_active ? size : 0);
-	case ICE_INACTIVE_FLASH_BANK:
-		return offset + (second_bank_active ? 0 : size);
-	}
-
-	ice_debug(hw, ICE_DBG_NVM, "Unexpected value for flash bank selection: %u\n", bank);
-	return 0;
-}
-
-/**
  * ice_read_flash_module - Read a word from one of the main NVM modules
  * @hw: pointer to the HW structure
  * @bank: which bank of the module to read
  * @module: the module to read
- * @offset: the offset into the module in bytes
+ * @offset: the offset into the module in words
  * @data: storage for the word read from the flash
- * @length: bytes of data to read
  *
- * Read data from the specified flash module. The bank parameter indicates
- * whether or not to read from the active bank or the inactive bank of that
- * module.
- *
- * The word will be read using flat NVM access, and relies on the
- * hw->flash.banks data being setup by ice_determine_active_flash_banks()
- * during initialization.
+ * Read a word from the specified bank of the module. The bank must be either
+ * the 1st or 2nd bank. The word will be read using flat NVM access, and
+ * relies on the hw->flash.banks data being setup by
+ * ice_determine_active_flash_banks() during initialization.
  */
-static int
-ice_read_flash_module(struct ice_hw *hw, enum ice_bank_select bank, u16 module,
-		      u32 offset, u8 *data, u32 length)
+static enum ice_status
+ice_read_flash_module(struct ice_hw *hw, enum ice_flash_bank bank, u16 module,
+		      u32 offset, u16 *data)
 {
-	int status;
+	struct ice_bank_info *banks = &hw->flash.banks;
+	u32 bytes = sizeof(u16);
+	enum ice_status status;
+	__le16 data_local;
+	bool second_bank;
 	u32 start;
 
 	ice_debug(hw, ICE_DBG_TRACE, "%s\n", __func__);
 
-	start = ice_get_flash_bank_offset(hw, bank, module);
-	if (!start) {
-		ice_debug(hw, ICE_DBG_NVM, "Unable to calculate flash bank offset for module 0x%04x\n",
-			  module);
+	switch (bank) {
+	case ICE_1ST_FLASH_BANK:
+		second_bank = false;
+		break;
+	case ICE_2ND_FLASH_BANK:
+		second_bank = true;
+		break;
+	case ICE_INVALID_FLASH_BANK:
+	default:
+		ice_debug(hw, ICE_DBG_NVM, "Unexpected flash bank %u\n", bank);
+		return ICE_ERR_PARAM;
+	}
+
+	switch (module) {
+	case ICE_SR_1ST_NVM_BANK_PTR:
+		start = banks->nvm_ptr + (second_bank ? banks->nvm_size : 0);
+		break;
+	case ICE_SR_1ST_OROM_BANK_PTR:
+		start = banks->orom_ptr + (second_bank ? banks->orom_size : 0);
+		break;
+	case ICE_SR_NETLIST_BANK_PTR:
+		start = banks->netlist_ptr + (second_bank ? banks->netlist_size : 0);
+		break;
+	default:
+		ice_debug(hw, ICE_DBG_NVM, "Unexpected flash module 0x%04x\n", module);
 		return ICE_ERR_PARAM;
 	}
 
@@ -331,7 +270,10 @@ ice_read_flash_module(struct ice_hw *hw, enum ice_bank_select bank, u16 module,
 	if (status)
 		return status;
 
-	status = ice_read_flat_nvm(hw, start + offset, &length, data, false);
+	status = ice_read_flat_nvm(hw, start + offset * sizeof(u16), &bytes,
+				   (_FORCE_ u8 *)&data_local, false);
+	if (!status)
+		*data = LE16_TO_CPU(data_local);
 
 	ice_release_nvm(hw);
 
@@ -339,94 +281,24 @@ ice_read_flash_module(struct ice_hw *hw, enum ice_bank_select bank, u16 module,
 }
 
 /**
- * ice_read_nvm_module - Read from the active main NVM module
+ * ice_read_active_nvm_module - Read from the active main NVM module
  * @hw: pointer to the HW structure
- * @bank: whether to read from active or inactive NVM module
  * @offset: offset into the NVM module to read, in words
  * @data: storage for returned word value
  *
  * Read the specified word from the active NVM module. This includes the CSS
  * header at the start of the NVM module.
  */
-static int
-ice_read_nvm_module(struct ice_hw *hw, enum ice_bank_select bank, u32 offset, u16 *data)
+static enum ice_status
+ice_read_active_nvm_module(struct ice_hw *hw, u32 offset, u16 *data)
 {
-	__le16 data_local;
-	int status;
-
-	status = ice_read_flash_module(hw, bank, ICE_SR_1ST_NVM_BANK_PTR, offset * sizeof(u16),
-				       (_FORCE_ u8 *)&data_local, sizeof(u16));
-	if (!status)
-		*data = LE16_TO_CPU(data_local);
-
-	return status;
+	return ice_read_flash_module(hw, hw->flash.banks.nvm_bank,
+				     ICE_SR_1ST_NVM_BANK_PTR, offset, data);
 }
 
 /**
- * ice_get_nvm_css_hdr_len - Read the CSS header length from the NVM CSS header
- * @hw: pointer to the HW struct
- * @bank: whether to read from the active or inactive flash bank
- * @hdr_len: storage for header length in words
- *
- * Read the CSS header length from the NVM CSS header and add the Authentication
- * header size, and then convert to words.
- */
-static int
-ice_get_nvm_css_hdr_len(struct ice_hw *hw, enum ice_bank_select bank,
-			u32 *hdr_len)
-{
-	u16 hdr_len_l, hdr_len_h;
-	u32 hdr_len_dword;
-	int status;
-
-	status = ice_read_nvm_module(hw, bank, ICE_NVM_CSS_HDR_LEN_L,
-				     &hdr_len_l);
-	if (status)
-		return status;
-
-	status = ice_read_nvm_module(hw, bank, ICE_NVM_CSS_HDR_LEN_H,
-				     &hdr_len_h);
-	if (status)
-		return status;
-
-	/* CSS header length is in DWORD, so convert to words and add
-	 * authentication header size
-	 */
-	hdr_len_dword = hdr_len_h << 16 | hdr_len_l;
-	*hdr_len = (hdr_len_dword * 2) + ICE_NVM_AUTH_HEADER_LEN;
-
-	return 0;
-}
-
-/**
- * ice_read_nvm_sr_copy - Read a word from the Shadow RAM copy in the NVM bank
+ * ice_read_active_orom_module - Read from the active Option ROM module
  * @hw: pointer to the HW structure
- * @bank: whether to read from the active or inactive NVM module
- * @offset: offset into the Shadow RAM copy to read, in words
- * @data: storage for returned word value
- *
- * Read the specified word from the copy of the Shadow RAM found in the
- * specified NVM module.
- */
-static int
-ice_read_nvm_sr_copy(struct ice_hw *hw, enum ice_bank_select bank, u32 offset, u16 *data)
-{
-	u32 hdr_len;
-	int status;
-
-	status = ice_get_nvm_css_hdr_len(hw, bank, &hdr_len);
-	if (status)
-		return status;
-
-	hdr_len = ROUND_UP(hdr_len, 32);
-
-	return ice_read_nvm_module(hw, bank, hdr_len + offset, data);
-}
-
-/**
- * ice_read_orom_module - Read from the active Option ROM module
- * @hw: pointer to the HW structure
- * @bank: whether to read from active or inactive OROM module
  * @offset: offset into the OROM module to read, in words
  * @data: storage for returned word value
  *
@@ -434,18 +306,11 @@ ice_read_nvm_sr_copy(struct ice_hw *hw, enum ice_bank_select bank, u32 offset, u
  * Note that unlike the NVM module, the CSS data is stored at the end of the
  * module instead of at the beginning.
  */
-static int
-ice_read_orom_module(struct ice_hw *hw, enum ice_bank_select bank, u32 offset, u16 *data)
+static enum ice_status
+ice_read_active_orom_module(struct ice_hw *hw, u32 offset, u16 *data)
 {
-	__le16 data_local;
-	int status;
-
-	status = ice_read_flash_module(hw, bank, ICE_SR_1ST_OROM_BANK_PTR, offset * sizeof(u16),
-				       (_FORCE_ u8 *)&data_local, sizeof(u16));
-	if (!status)
-		*data = LE16_TO_CPU(data_local);
-
-	return status;
+	return ice_read_flash_module(hw, hw->flash.banks.orom_bank,
+				     ICE_SR_1ST_OROM_BANK_PTR, offset, data);
 }
 
 /**
@@ -456,9 +321,9 @@ ice_read_orom_module(struct ice_hw *hw, enum ice_bank_select bank, u32 offset, u
  *
  * Reads one 16 bit word from the Shadow RAM using the ice_read_sr_word_aq.
  */
-int ice_read_sr_word(struct ice_hw *hw, u16 offset, u16 *data)
+enum ice_status ice_read_sr_word(struct ice_hw *hw, u16 offset, u16 *data)
 {
-	int status;
+	enum ice_status status;
 
 	status = ice_acquire_nvm(hw, ICE_RES_READ);
 	if (!status) {
@@ -468,8 +333,6 @@ int ice_read_sr_word(struct ice_hw *hw, u16 offset, u16 *data)
 
 	return status;
 }
-
-#define check_add_overflow __builtin_add_overflow
 
 /**
  * ice_get_pfa_module_tlv - Reads sub module TLV from NVM PFA
@@ -482,71 +345,56 @@ int ice_read_sr_word(struct ice_hw *hw, u16 offset, u16 *data)
  * Area (PFA) and returns the TLV pointer and length. The caller can
  * use these to read the variable length TLV value.
  */
-int
+enum ice_status
 ice_get_pfa_module_tlv(struct ice_hw *hw, u16 *module_tlv, u16 *module_tlv_len,
 		       u16 module_type)
 {
-	u16 pfa_len, pfa_ptr, next_tlv, max_tlv;
-	int status;
+	enum ice_status status;
+	u16 pfa_len, pfa_ptr;
+	u16 next_tlv;
 
 	status = ice_read_sr_word(hw, ICE_SR_PFA_PTR, &pfa_ptr);
-	if (status) {
+	if (status != ICE_SUCCESS) {
 		ice_debug(hw, ICE_DBG_INIT, "Preserved Field Array pointer.\n");
 		return status;
 	}
 	status = ice_read_sr_word(hw, pfa_ptr, &pfa_len);
-	if (status) {
+	if (status != ICE_SUCCESS) {
 		ice_debug(hw, ICE_DBG_INIT, "Failed to read PFA length.\n");
 		return status;
 	}
-
-	if (check_add_overflow(pfa_ptr, (u16)(pfa_len - 1), &max_tlv)) {
-		ice_debug(hw, ICE_DBG_INIT, "PFA starts at offset %u. PFA length of %u caused 16-bit arithmetic overflow.\n",
-				  pfa_ptr, pfa_len);
-		return ICE_ERR_INVAL_SIZE;
-	}
-
-	/* The Preserved Fields Area contains a sequence of TLVs which define
-	 * its contents. The PFA length includes all of the TLVs, plus its
-	 * initial length word itself, *and* one final word at the end of all
-	 * of the TLVs.
-	 *
-	 * Starting with first TLV after PFA length, iterate through the list
+	/* Starting with first TLV after PFA length, iterate through the list
 	 * of TLVs to find the requested one.
 	 */
 	next_tlv = pfa_ptr + 1;
-	while (next_tlv < max_tlv) {
+	while (next_tlv < pfa_ptr + pfa_len) {
 		u16 tlv_sub_module_type;
 		u16 tlv_len;
 
 		/* Read TLV type */
-		status = ice_read_sr_word(hw, (u16)next_tlv,
-					  &tlv_sub_module_type);
-		if (status) {
+		status = ice_read_sr_word(hw, next_tlv, &tlv_sub_module_type);
+		if (status != ICE_SUCCESS) {
 			ice_debug(hw, ICE_DBG_INIT, "Failed to read TLV type.\n");
 			break;
 		}
 		/* Read TLV length */
-		status = ice_read_sr_word(hw, (u16)(next_tlv + 1), &tlv_len);
-		if (status) {
+		status = ice_read_sr_word(hw, next_tlv + 1, &tlv_len);
+		if (status != ICE_SUCCESS) {
 			ice_debug(hw, ICE_DBG_INIT, "Failed to read TLV length.\n");
 			break;
 		}
 		if (tlv_sub_module_type == module_type) {
 			if (tlv_len) {
-				*module_tlv = (u16)next_tlv;
+				*module_tlv = next_tlv;
 				*module_tlv_len = tlv_len;
-				return 0;
+				return ICE_SUCCESS;
 			}
 			return ICE_ERR_INVAL_SIZE;
 		}
-
-		if (check_add_overflow(next_tlv, (u16)2, &next_tlv) ||
-		    check_add_overflow(next_tlv, tlv_len, &next_tlv)) {
-			ice_debug(hw, ICE_DBG_INIT, "TLV of type %u and length 0x%04x caused 16-bit arithmetic overflow. The PFA starts at 0x%04x and has length of 0x%04x\n",
-					  tlv_sub_module_type, tlv_len, pfa_ptr, pfa_len);
-			return ICE_ERR_INVAL_SIZE;
-		}
+		/* Check next TLV, i.e. current TLV pointer + length + 2 words
+		 * (for current TLV's type and length)
+		 */
+		next_tlv = next_tlv + tlv_len + 2;
 	}
 	/* Module does not exist */
 	return ICE_ERR_DOES_NOT_EXIST;
@@ -560,23 +408,24 @@ ice_get_pfa_module_tlv(struct ice_hw *hw, u16 *module_tlv, u16 *module_tlv_len,
  *
  * Reads the part number string from the NVM.
  */
-int ice_read_pba_string(struct ice_hw *hw, u8 *pba_num, u32 pba_num_size)
+enum ice_status
+ice_read_pba_string(struct ice_hw *hw, u8 *pba_num, u32 pba_num_size)
 {
 	u16 pba_tlv, pba_tlv_len;
+	enum ice_status status;
 	u16 pba_word, pba_size;
-	int status;
 	u16 i;
 
 	status = ice_get_pfa_module_tlv(hw, &pba_tlv, &pba_tlv_len,
 					ICE_SR_PBA_BLOCK_PTR);
-	if (status) {
+	if (status != ICE_SUCCESS) {
 		ice_debug(hw, ICE_DBG_INIT, "Failed to read PBA Block TLV.\n");
 		return status;
 	}
 
 	/* pba_size is the next word */
 	status = ice_read_sr_word(hw, (pba_tlv + 2), &pba_size);
-	if (status) {
+	if (status != ICE_SUCCESS) {
 		ice_debug(hw, ICE_DBG_INIT, "Failed to read PBA Section size.\n");
 		return status;
 	}
@@ -597,7 +446,7 @@ int ice_read_pba_string(struct ice_hw *hw, u8 *pba_num, u32 pba_num_size)
 
 	for (i = 0; i < pba_size; i++) {
 		status = ice_read_sr_word(hw, (pba_tlv + 2 + 1) + i, &pba_word);
-		if (status) {
+		if (status != ICE_SUCCESS) {
 			ice_debug(hw, ICE_DBG_INIT, "Failed to read PBA Block word %d.\n", i);
 			return status;
 		}
@@ -613,60 +462,57 @@ int ice_read_pba_string(struct ice_hw *hw, u8 *pba_num, u32 pba_num_size)
 /**
  * ice_get_nvm_srev - Read the security revision from the NVM CSS header
  * @hw: pointer to the HW struct
- * @bank: whether to read from the active or inactive flash bank
  * @srev: storage for security revision
  *
  * Read the security revision out of the CSS header of the active NVM module
  * bank.
  */
-static int ice_get_nvm_srev(struct ice_hw *hw, enum ice_bank_select bank, u32 *srev)
+static enum ice_status ice_get_nvm_srev(struct ice_hw *hw, u32 *srev)
 {
+	enum ice_status status;
 	u16 srev_l, srev_h;
-	int status;
 
-	status = ice_read_nvm_module(hw, bank, ICE_NVM_CSS_SREV_L, &srev_l);
+	status = ice_read_active_nvm_module(hw, ICE_NVM_CSS_SREV_L, &srev_l);
 	if (status)
 		return status;
 
-	status = ice_read_nvm_module(hw, bank, ICE_NVM_CSS_SREV_H, &srev_h);
+	status = ice_read_active_nvm_module(hw, ICE_NVM_CSS_SREV_H, &srev_h);
 	if (status)
 		return status;
 
 	*srev = srev_h << 16 | srev_l;
 
-	return 0;
+	return ICE_SUCCESS;
 }
 
 /**
  * ice_get_nvm_ver_info - Read NVM version information
  * @hw: pointer to the HW struct
- * @bank: whether to read from the active or inactive flash bank
  * @nvm: pointer to NVM info structure
  *
  * Read the NVM EETRACK ID and map version of the main NVM image bank, filling
- * in the NVM info structure.
+ * in the nvm info structure.
  */
-static int
-ice_get_nvm_ver_info(struct ice_hw *hw, enum ice_bank_select bank, struct ice_nvm_info *nvm)
+static enum ice_status
+ice_get_nvm_ver_info(struct ice_hw *hw, struct ice_nvm_info *nvm)
 {
 	u16 eetrack_lo, eetrack_hi, ver;
-	int status;
+	enum ice_status status;
 
-	status = ice_read_nvm_sr_copy(hw, bank, ICE_SR_NVM_DEV_STARTER_VER, &ver);
+	status = ice_read_sr_word(hw, ICE_SR_NVM_DEV_STARTER_VER, &ver);
 	if (status) {
 		ice_debug(hw, ICE_DBG_NVM, "Failed to read DEV starter version.\n");
 		return status;
 	}
-
 	nvm->major = (ver & ICE_NVM_VER_HI_MASK) >> ICE_NVM_VER_HI_SHIFT;
 	nvm->minor = (ver & ICE_NVM_VER_LO_MASK) >> ICE_NVM_VER_LO_SHIFT;
 
-	status = ice_read_nvm_sr_copy(hw, bank, ICE_SR_NVM_EETRACK_LO, &eetrack_lo);
+	status = ice_read_sr_word(hw, ICE_SR_NVM_EETRACK_LO, &eetrack_lo);
 	if (status) {
 		ice_debug(hw, ICE_DBG_NVM, "Failed to read EETRACK lo.\n");
 		return status;
 	}
-	status = ice_read_nvm_sr_copy(hw, bank, ICE_SR_NVM_EETRACK_HI, &eetrack_hi);
+	status = ice_read_sr_word(hw, ICE_SR_NVM_EETRACK_HI, &eetrack_hi);
 	if (status) {
 		ice_debug(hw, ICE_DBG_NVM, "Failed to read EETRACK hi.\n");
 		return status;
@@ -674,212 +520,123 @@ ice_get_nvm_ver_info(struct ice_hw *hw, enum ice_bank_select bank, struct ice_nv
 
 	nvm->eetrack = (eetrack_hi << 16) | eetrack_lo;
 
-	status = ice_get_nvm_srev(hw, bank, &nvm->srev);
+	status = ice_get_nvm_srev(hw, &nvm->srev);
 	if (status)
 		ice_debug(hw, ICE_DBG_NVM, "Failed to read NVM security revision.\n");
 
-	return 0;
-}
-
-/**
- * ice_get_inactive_nvm_ver - Read Option ROM version from the inactive bank
- * @hw: pointer to the HW structure
- * @nvm: storage for Option ROM version information
- *
- * Reads the NVM EETRACK ID, Map version, and security revision of the
- * inactive NVM bank. Used to access version data for a pending update that
- * has not yet been activated.
- */
-int ice_get_inactive_nvm_ver(struct ice_hw *hw, struct ice_nvm_info *nvm)
-{
-	return ice_get_nvm_ver_info(hw, ICE_INACTIVE_FLASH_BANK, nvm);
+	return ICE_SUCCESS;
 }
 
 /**
  * ice_get_orom_srev - Read the security revision from the OROM CSS header
  * @hw: pointer to the HW struct
- * @bank: whether to read from active or inactive flash module
  * @srev: storage for security revision
  *
  * Read the security revision out of the CSS header of the active OROM module
  * bank.
  */
-static int ice_get_orom_srev(struct ice_hw *hw, enum ice_bank_select bank, u32 *srev)
+static enum ice_status ice_get_orom_srev(struct ice_hw *hw, u32 *srev)
 {
-	u32 orom_size_word = hw->flash.banks.orom_size / 2;
+	enum ice_status status;
 	u16 srev_l, srev_h;
 	u32 css_start;
-	u32 hdr_len;
-	int status;
 
-	status = ice_get_nvm_css_hdr_len(hw, bank, &hdr_len);
-	if (status)
-		return status;
-
-	if (orom_size_word < hdr_len) {
+	if (hw->flash.banks.orom_size < ICE_NVM_OROM_TRAILER_LENGTH) {
 		ice_debug(hw, ICE_DBG_NVM, "Unexpected Option ROM Size of %u\n",
 			  hw->flash.banks.orom_size);
 		return ICE_ERR_CFG;
 	}
 
 	/* calculate how far into the Option ROM the CSS header starts. Note
-	 * that ice_read_orom_module takes a word offset
+	 * that ice_read_active_orom_module takes a word offset so we need to
+	 * divide by 2 here.
 	 */
-	css_start = orom_size_word - hdr_len;
-	status = ice_read_orom_module(hw, bank, css_start + ICE_NVM_CSS_SREV_L, &srev_l);
+	css_start = (hw->flash.banks.orom_size - ICE_NVM_OROM_TRAILER_LENGTH) / 2;
+
+	status = ice_read_active_orom_module(hw, css_start + ICE_NVM_CSS_SREV_L, &srev_l);
 	if (status)
 		return status;
 
-	status = ice_read_orom_module(hw, bank, css_start + ICE_NVM_CSS_SREV_H, &srev_h);
+	status = ice_read_active_orom_module(hw, css_start + ICE_NVM_CSS_SREV_H, &srev_h);
 	if (status)
 		return status;
 
 	*srev = srev_h << 16 | srev_l;
 
-	return 0;
-}
-
-/**
- * ice_get_orom_civd_data - Get the combo version information from Option ROM
- * @hw: pointer to the HW struct
- * @bank: whether to read from the active or inactive flash module
- * @civd: storage for the Option ROM CIVD data.
- *
- * Searches through the Option ROM flash contents to locate the CIVD data for
- * the image.
- */
-static int
-ice_get_orom_civd_data(struct ice_hw *hw, enum ice_bank_select bank,
-		       struct ice_orom_civd_info *civd)
-{
-	struct ice_orom_civd_info civd_data_section;
-	int status;
-	u32 offset;
-	u32 tmp;
-
-	/* The CIVD section is located in the Option ROM aligned to 512 bytes.
-	 * The first 4 bytes must contain the ASCII characters "$CIV".
-	 * A simple modulo 256 sum of all of the bytes of the structure must
-	 * equal 0.
-	 *
-	 * The exact location is unknown and varies between images but is
-	 * usually somewhere in the middle of the bank. We need to scan the
-	 * Option ROM bank to locate it.
-	 *
-	 */
-
-	/* Scan the memory buffer to locate the CIVD data section */
-	for (offset = 0; (offset + 512) <= hw->flash.banks.orom_size; offset += 512) {
-		u8 sum = 0, i;
-
-		status = ice_read_flash_module(hw, bank, ICE_SR_1ST_OROM_BANK_PTR,
-					       offset, (u8 *)&tmp, sizeof(tmp));
-		if (status) {
-			ice_debug(hw, ICE_DBG_NVM, "Unable to read Option ROM data\n");
-			return status;
-		}
-
-		/* Skip forward until we find a matching signature */
-		if (memcmp("$CIV", &tmp, sizeof(tmp)) != 0)
-			continue;
-
-		ice_debug(hw, ICE_DBG_NVM, "Found CIVD section at offset %u\n",
-			  offset);
-
-		status = ice_read_flash_module(hw, bank, ICE_SR_1ST_OROM_BANK_PTR,
-					       offset, (u8 *)&civd_data_section,
-					       sizeof(civd_data_section));
-		if (status) {
-			ice_debug(hw, ICE_DBG_NVM, "Unable to read CIVD data\n");
-			goto exit_error;
-		}
-
-		/* Verify that the simple checksum is zero */
-		for (i = 0; i < sizeof(civd_data_section); i++)
-			sum += ((u8 *)&civd_data_section)[i];
-
-		if (sum) {
-			ice_debug(hw, ICE_DBG_NVM, "Found CIVD data with invalid checksum of %u\n",
-				  sum);
-			status = ICE_ERR_NVM;
-			goto exit_error;
-		}
-
-		*civd = civd_data_section;
-
-		return 0;
-	}
-
-	status = ICE_ERR_NVM;
-	ice_debug(hw, ICE_DBG_NVM, "Unable to locate CIVD data within the Option ROM\n");
-
-exit_error:
-	return status;
+	return ICE_SUCCESS;
 }
 
 /**
  * ice_get_orom_ver_info - Read Option ROM version information
  * @hw: pointer to the HW struct
- * @bank: whether to read from the active or inactive flash module
  * @orom: pointer to Option ROM info structure
  *
- * Read Option ROM version and security revision from the Option ROM flash
- * section.
+ * Read the Combo Image version data from the Boot Configuration TLV and fill
+ * in the option ROM version data.
  */
-static int
-ice_get_orom_ver_info(struct ice_hw *hw, enum ice_bank_select bank, struct ice_orom_info *orom)
+static enum ice_status
+ice_get_orom_ver_info(struct ice_hw *hw, struct ice_orom_info *orom)
 {
-	struct ice_orom_civd_info civd;
+	u16 combo_hi, combo_lo, boot_cfg_tlv, boot_cfg_tlv_len;
+	enum ice_status status;
 	u32 combo_ver;
-	int status;
 
-	status = ice_get_orom_civd_data(hw, bank, &civd);
+	status = ice_get_pfa_module_tlv(hw, &boot_cfg_tlv, &boot_cfg_tlv_len,
+					ICE_SR_BOOT_CFG_PTR);
 	if (status) {
-		ice_debug(hw, ICE_DBG_NVM, "Failed to locate valid Option ROM CIVD data\n");
+		ice_debug(hw, ICE_DBG_INIT, "Failed to read Boot Configuration Block TLV.\n");
 		return status;
 	}
 
-	combo_ver = LE32_TO_CPU(civd.combo_ver);
+	/* Boot Configuration Block must have length at least 2 words
+	 * (Combo Image Version High and Combo Image Version Low)
+	 */
+	if (boot_cfg_tlv_len < 2) {
+		ice_debug(hw, ICE_DBG_INIT, "Invalid Boot Configuration Block TLV size.\n");
+		return ICE_ERR_INVAL_SIZE;
+	}
 
-	orom->major = (u8)((combo_ver & ICE_OROM_VER_MASK) >> ICE_OROM_VER_SHIFT);
+	status = ice_read_sr_word(hw, (boot_cfg_tlv + ICE_NVM_OROM_VER_OFF),
+				  &combo_hi);
+	if (status) {
+		ice_debug(hw, ICE_DBG_INIT, "Failed to read OROM_VER hi.\n");
+		return status;
+	}
+
+	status = ice_read_sr_word(hw, (boot_cfg_tlv + ICE_NVM_OROM_VER_OFF + 1),
+				  &combo_lo);
+	if (status) {
+		ice_debug(hw, ICE_DBG_INIT, "Failed to read OROM_VER lo.\n");
+		return status;
+	}
+
+	combo_ver = ((u32)combo_hi << 16) | combo_lo;
+
+	orom->major = (u8)((combo_ver & ICE_OROM_VER_MASK) >>
+			   ICE_OROM_VER_SHIFT);
 	orom->patch = (u8)(combo_ver & ICE_OROM_VER_PATCH_MASK);
-	orom->build = (u16)((combo_ver & ICE_OROM_VER_BUILD_MASK) >> ICE_OROM_VER_BUILD_SHIFT);
+	orom->build = (u16)((combo_ver & ICE_OROM_VER_BUILD_MASK) >>
+			    ICE_OROM_VER_BUILD_SHIFT);
 
-	status = ice_get_orom_srev(hw, bank, &orom->srev);
-	if (status) {
+	status = ice_get_orom_srev(hw, &orom->srev);
+	if (status)
 		ice_debug(hw, ICE_DBG_NVM, "Failed to read Option ROM security revision.\n");
-		return status;
-	}
 
-	return 0;
+	return ICE_SUCCESS;
 }
 
 /**
- * ice_get_inactive_orom_ver - Read Option ROM version from the inactive bank
- * @hw: pointer to the HW structure
- * @orom: storage for Option ROM version information
- *
- * Reads the Option ROM version and security revision data for the inactive
- * section of flash. Used to access version data for a pending update that has
- * not yet been activated.
- */
-int ice_get_inactive_orom_ver(struct ice_hw *hw, struct ice_orom_info *orom)
-{
-	return ice_get_orom_ver_info(hw, ICE_INACTIVE_FLASH_BANK, orom);
-}
-
-/**
- * ice_discover_flash_size - Discover the available flash size
+ * ice_discover_flash_size - Discover the available flash size.
  * @hw: pointer to the HW struct
  *
  * The device flash could be up to 16MB in size. However, it is possible that
  * the actual size is smaller. Use bisection to determine the accessible size
  * of flash memory.
  */
-static int ice_discover_flash_size(struct ice_hw *hw)
+static enum ice_status ice_discover_flash_size(struct ice_hw *hw)
 {
 	u32 min_size = 0, max_size = ICE_AQC_NVM_MAX_OFFSET + 1;
-	int status;
+	enum ice_status status;
 
 	ice_debug(hw, ICE_DBG_TRACE, "%s\n", __func__);
 
@@ -897,7 +654,7 @@ static int ice_discover_flash_size(struct ice_hw *hw)
 		    hw->adminq.sq_last_status == ICE_AQ_RC_EINVAL) {
 			ice_debug(hw, ICE_DBG_NVM, "%s: New upper bound of %u bytes\n",
 				  __func__, offset);
-			status = 0;
+			status = ICE_SUCCESS;
 			max_size = offset;
 		} else if (!status) {
 			ice_debug(hw, ICE_DBG_NVM, "%s: New lower bound of %u bytes\n",
@@ -933,9 +690,10 @@ err_read_flat_nvm:
  * sector size by using the highest bit. The reported pointer value will be in
  * bytes, intended for flat NVM reads.
  */
-static int ice_read_sr_pointer(struct ice_hw *hw, u16 offset, u32 *pointer)
+static enum ice_status
+ice_read_sr_pointer(struct ice_hw *hw, u16 offset, u32 *pointer)
 {
-	int status;
+	enum ice_status status;
 	u16 value;
 
 	status = ice_read_sr_word(hw, offset, &value);
@@ -948,7 +706,7 @@ static int ice_read_sr_pointer(struct ice_hw *hw, u16 offset, u32 *pointer)
 	else
 		*pointer = value * 2;
 
-	return 0;
+	return ICE_SUCCESS;
 }
 
 /**
@@ -964,9 +722,10 @@ static int ice_read_sr_pointer(struct ice_hw *hw, u16 offset, u32 *pointer)
  * Each area size word is specified in 4KB sector units. This function reports
  * the size in bytes, intended for flat NVM reads.
  */
-static int ice_read_sr_area_size(struct ice_hw *hw, u16 offset, u32 *size)
+static enum ice_status
+ice_read_sr_area_size(struct ice_hw *hw, u16 offset, u32 *size)
 {
-	int status;
+	enum ice_status status;
 	u16 value;
 
 	status = ice_read_sr_word(hw, offset, &value);
@@ -976,7 +735,7 @@ static int ice_read_sr_area_size(struct ice_hw *hw, u16 offset, u32 *size)
 	/* Area sizes are always specified in 4KB units */
 	*size = value * 4 * 1024;
 
-	return 0;
+	return ICE_SUCCESS;
 }
 
 /**
@@ -989,11 +748,12 @@ static int ice_read_sr_area_size(struct ice_hw *hw, u16 offset, u32 *size)
  * structure for later use in order to calculate the correct offset to read
  * from the active module.
  */
-static int ice_determine_active_flash_banks(struct ice_hw *hw)
+static enum ice_status
+ice_determine_active_flash_banks(struct ice_hw *hw)
 {
 	struct ice_bank_info *banks = &hw->flash.banks;
+	enum ice_status status;
 	u16 ctrl_word;
-	int status;
 
 	status = ice_read_sr_word(hw, ICE_SR_NVM_CTRL_WORD, &ctrl_word);
 	if (status) {
@@ -1058,7 +818,7 @@ static int ice_determine_active_flash_banks(struct ice_hw *hw)
 		return status;
 	}
 
-	return 0;
+	return ICE_SUCCESS;
 }
 
 /**
@@ -1068,12 +828,12 @@ static int ice_determine_active_flash_banks(struct ice_hw *hw)
  * This function reads and populates NVM settings such as Shadow RAM size,
  * max_timeout, and blank_nvm_mode
  */
-int ice_init_nvm(struct ice_hw *hw)
+enum ice_status ice_init_nvm(struct ice_hw *hw)
 {
 	struct ice_flash_info *flash = &hw->flash;
+	enum ice_status status;
 	u32 fla, gens_stat;
 	u8 sr_size;
-	int status;
 
 	ice_debug(hw, ICE_DBG_TRACE, "%s\n", __func__);
 
@@ -1109,17 +869,19 @@ int ice_init_nvm(struct ice_hw *hw)
 		return status;
 	}
 
-	status = ice_get_nvm_ver_info(hw, ICE_ACTIVE_FLASH_BANK, &flash->nvm);
+	status = ice_get_nvm_ver_info(hw, &flash->nvm);
 	if (status) {
 		ice_debug(hw, ICE_DBG_INIT, "Failed to read NVM info.\n");
 		return status;
 	}
 
-	status = ice_get_orom_ver_info(hw, ICE_ACTIVE_FLASH_BANK, &flash->orom);
-	if (status)
+	status = ice_get_orom_ver_info(hw, &flash->orom);
+	if (status) {
 		ice_debug(hw, ICE_DBG_INIT, "Failed to read Option ROM info.\n");
+		return status;
+	}
 
-	return 0;
+	return ICE_SUCCESS;
 }
 
 /**
@@ -1133,10 +895,10 @@ int ice_init_nvm(struct ice_hw *hw)
  * method. The buf read is preceded by the NVM ownership take
  * and followed by the release.
  */
-int
+enum ice_status
 ice_read_sr_buf(struct ice_hw *hw, u16 offset, u16 *words, u16 *data)
 {
-	int status;
+	enum ice_status status;
 
 	status = ice_acquire_nvm(hw, ICE_RES_READ);
 	if (!status) {
@@ -1153,11 +915,11 @@ ice_read_sr_buf(struct ice_hw *hw, u16 offset, u16 *words, u16 *data)
  *
  * Verify NVM PFA checksum validity (0x0706)
  */
-int ice_nvm_validate_checksum(struct ice_hw *hw)
+enum ice_status ice_nvm_validate_checksum(struct ice_hw *hw)
 {
 	struct ice_aqc_nvm_checksum *cmd;
 	struct ice_aq_desc desc;
-	int status;
+	enum ice_status status;
 
 	status = ice_acquire_nvm(hw, ICE_RES_READ);
 	if (status)
@@ -1179,34 +941,6 @@ int ice_nvm_validate_checksum(struct ice_hw *hw)
 }
 
 /**
- * ice_nvm_recalculate_checksum
- * @hw: pointer to the HW struct
- *
- * Recalculate NVM PFA checksum (0x0706)
- */
-int ice_nvm_recalculate_checksum(struct ice_hw *hw)
-{
-	struct ice_aqc_nvm_checksum *cmd;
-	struct ice_aq_desc desc;
-	int status;
-
-	status = ice_acquire_nvm(hw, ICE_RES_READ);
-	if (status)
-		return status;
-
-	cmd = &desc.params.nvm_checksum;
-
-	ice_fill_dflt_direct_cmd_desc(&desc, ice_aqc_opc_nvm_checksum);
-	cmd->flags = ICE_AQC_NVM_CHECKSUM_RECALC;
-
-	status = ice_aq_send_cmd(hw, &desc, NULL, 0, NULL);
-
-	ice_release_nvm(hw);
-
-	return status;
-}
-
-/**
  * ice_nvm_access_get_features - Return the NVM access features structure
  * @cmd: NVM access command to process
  * @data: storage for the driver NVM features
@@ -1214,7 +948,7 @@ int ice_nvm_recalculate_checksum(struct ice_hw *hw)
  * Fill in the data section of the NVM access request with a copy of the NVM
  * features structure.
  */
-int
+enum ice_status
 ice_nvm_access_get_features(struct ice_nvm_access_cmd *cmd,
 			    union ice_nvm_access_data *data)
 {
@@ -1235,7 +969,7 @@ ice_nvm_access_get_features(struct ice_nvm_access_cmd *cmd,
 	data->drv_features.size = sizeof(struct ice_nvm_features);
 	data->drv_features.features[0] = ICE_NVM_FEATURES_0_REG_ACCESS;
 
-	return 0;
+	return ICE_SUCCESS;
 }
 
 /**
@@ -1280,7 +1014,7 @@ u32 ice_nvm_access_get_adapter(struct ice_nvm_access_cmd *cmd)
  * register offset. First validates that the module and flags are correct, and
  * then ensures that the register offset is one of the accepted registers.
  */
-static int
+static enum ice_status
 ice_validate_nvm_rw_reg(struct ice_nvm_access_cmd *cmd)
 {
 	u32 module, flags, offset;
@@ -1304,22 +1038,21 @@ ice_validate_nvm_rw_reg(struct ice_nvm_access_cmd *cmd)
 	case GLGEN_CSR_DEBUG_C:
 	case GLGEN_RSTAT:
 	case GLPCI_LBARCTRL:
-	case GL_MNG_DEF_DEVID:
 	case GLNVM_GENS:
 	case GLNVM_FLA:
 	case PF_FUNC_RID:
-		return 0;
+		return ICE_SUCCESS;
 	default:
 		break;
 	}
 
-	for (i = 0; i <= GL_HIDA_MAX_INDEX; i++)
+	for (i = 0; i <= ICE_NVM_ACCESS_GL_HIDA_MAX; i++)
 		if (offset == (u32)GL_HIDA(i))
-			return 0;
+			return ICE_SUCCESS;
 
-	for (i = 0; i <= GL_HIBA_MAX_INDEX; i++)
+	for (i = 0; i <= ICE_NVM_ACCESS_GL_HIBA_MAX; i++)
 		if (offset == (u32)GL_HIBA(i))
-			return 0;
+			return ICE_SUCCESS;
 
 	/* All other register offsets are not valid */
 	return ICE_ERR_OUT_OF_RANGE;
@@ -1333,11 +1066,11 @@ ice_validate_nvm_rw_reg(struct ice_nvm_access_cmd *cmd)
  *
  * Process an NVM access request to read a register.
  */
-int
+enum ice_status
 ice_nvm_access_read(struct ice_hw *hw, struct ice_nvm_access_cmd *cmd,
 		    union ice_nvm_access_data *data)
 {
-	int status;
+	enum ice_status status;
 
 	ice_debug(hw, ICE_DBG_TRACE, "%s\n", __func__);
 
@@ -1355,7 +1088,7 @@ ice_nvm_access_read(struct ice_hw *hw, struct ice_nvm_access_cmd *cmd,
 	/* Read the register and store the contents in the data field */
 	data->regval = rd32(hw, cmd->offset);
 
-	return 0;
+	return ICE_SUCCESS;
 }
 
 /**
@@ -1366,11 +1099,11 @@ ice_nvm_access_read(struct ice_hw *hw, struct ice_nvm_access_cmd *cmd,
  *
  * Process an NVM access request to write a register.
  */
-int
+enum ice_status
 ice_nvm_access_write(struct ice_hw *hw, struct ice_nvm_access_cmd *cmd,
 		     union ice_nvm_access_data *data)
 {
-	int status;
+	enum ice_status status;
 
 	ice_debug(hw, ICE_DBG_TRACE, "%s\n", __func__);
 
@@ -1380,16 +1113,13 @@ ice_nvm_access_write(struct ice_hw *hw, struct ice_nvm_access_cmd *cmd,
 		return status;
 
 	/* Reject requests to write to read-only registers */
-	if (hw->mac_type == ICE_MAC_E830) {
-		if (cmd->offset == E830_GL_HICR_EN)
-			return ICE_ERR_OUT_OF_RANGE;
-	} else {
-		if (cmd->offset == GL_HICR_EN)
-			return ICE_ERR_OUT_OF_RANGE;
-	}
-
-	if (cmd->offset == GLGEN_RSTAT)
+	switch (cmd->offset) {
+	case GL_HICR_EN:
+	case GLGEN_RSTAT:
 		return ICE_ERR_OUT_OF_RANGE;
+	default:
+		break;
+	}
 
 	ice_debug(hw, ICE_DBG_NVM, "NVM access: writing register %08x with value %08x\n",
 		  cmd->offset, data->regval);
@@ -1397,7 +1127,7 @@ ice_nvm_access_write(struct ice_hw *hw, struct ice_nvm_access_cmd *cmd,
 	/* Write the data field to the specified register */
 	wr32(hw, cmd->offset, data->regval);
 
-	return 0;
+	return ICE_SUCCESS;
 }
 
 /**
@@ -1413,7 +1143,7 @@ ice_nvm_access_write(struct ice_hw *hw, struct ice_nvm_access_cmd *cmd,
  * For valid commands, perform the necessary function, copying the data into
  * the provided data buffer.
  */
-int
+enum ice_status
 ice_handle_nvm_access(struct ice_hw *hw, struct ice_nvm_access_cmd *cmd,
 		      union ice_nvm_access_data *data)
 {
@@ -1450,61 +1180,4 @@ ice_handle_nvm_access(struct ice_hw *hw, struct ice_nvm_access_cmd *cmd,
 	default:
 		return ICE_ERR_PARAM;
 	}
-}
-
-/**
- * ice_nvm_sanitize_operate - Clear the user data
- * @hw: pointer to the HW struct
- *
- * Clear user data from NVM using AQ command (0x070C).
- *
- * Return: the exit code of the operation.
- */
-s32 ice_nvm_sanitize_operate(struct ice_hw *hw)
-{
-	s32 status;
-	u8 values;
-
-	u8 cmd_flags = ICE_AQ_NVM_SANITIZE_REQ_OPERATE |
-		       ICE_AQ_NVM_SANITIZE_OPERATE_SUBJECT_CLEAR;
-
-	status = ice_nvm_sanitize(hw, cmd_flags, &values);
-	if (status)
-		return status;
-	if ((!(values & ICE_AQ_NVM_SANITIZE_OPERATE_HOST_CLEAN_DONE) &&
-	     !(values & ICE_AQ_NVM_SANITIZE_OPERATE_BMC_CLEAN_DONE)) ||
-	    ((values & ICE_AQ_NVM_SANITIZE_OPERATE_HOST_CLEAN_DONE) &&
-	     !(values & ICE_AQ_NVM_SANITIZE_OPERATE_HOST_CLEAN_SUCCESS)) ||
-	    ((values & ICE_AQ_NVM_SANITIZE_OPERATE_BMC_CLEAN_DONE) &&
-	     !(values & ICE_AQ_NVM_SANITIZE_OPERATE_BMC_CLEAN_SUCCESS)))
-		return ICE_ERR_AQ_ERROR;
-
-	return ICE_SUCCESS;
-}
-
-/**
- * ice_nvm_sanitize - Sanitize NVM
- * @hw: pointer to the HW struct
- * @cmd_flags: flag to the ACI command
- * @values: values returned from the command
- *
- * Sanitize NVM using AQ command (0x070C).
- *
- * Return: the exit code of the operation.
- */
-s32 ice_nvm_sanitize(struct ice_hw *hw, u8 cmd_flags, u8 *values)
-{
-	struct ice_aqc_nvm_sanitization *cmd;
-	struct ice_aq_desc desc;
-	s32 status;
-
-	cmd = &desc.params.sanitization;
-	ice_fill_dflt_direct_cmd_desc(&desc, ice_aqc_opc_nvm_sanitization);
-	cmd->cmd_flags = cmd_flags;
-
-	status = ice_aq_send_cmd(hw, &desc, NULL, 0, NULL);
-	if (values)
-		*values = cmd->values;
-
-	return status;
 }

@@ -1,8 +1,10 @@
 ..  SPDX-License-Identifier: BSD-3-Clause
     Copyright(c) 2010-2014 Intel Corporation.
 
-Memory Pool Library
-===================
+.. _Mempool_Library:
+
+Mempool Library
+===============
 
 A memory pool is an allocator of a fixed-sized object.
 In the DPDK, it is identified by name and uses a mempool handler to store free objects.
@@ -10,7 +12,7 @@ The default mempool handler is ring based.
 It provides some other optional services such as a per-core object cache and
 an alignment helper to ensure that objects are padded to spread them equally on all DRAM or DDR3 channels.
 
-This library is used by the :doc:`mbuf_lib`.
+This library is used by the :ref:`Mbuf Library <Mbuf_Library>`.
 
 Cookies
 -------
@@ -18,17 +20,11 @@ Cookies
 In debug mode, cookies are added at the beginning and end of allocated blocks.
 The allocated objects then contain overwrite protection fields to help debugging buffer overflows.
 
-Debug mode is disabled by default,
-but can be enabled by setting ``RTE_LIBRTE_MEMPOOL_DEBUG`` in ``config/rte_config.h``.
-
 Stats
 -----
 
-In stats mode, statistics about get from/put in the pool are stored in the mempool structure.
+In debug mode, statistics about get from/put in the pool are stored in the mempool structure.
 Statistics are per-lcore to avoid concurrent access to statistics counters.
-
-Stats mode is disabled by default,
-but can be enabled by setting ``RTE_LIBRTE_MEMPOOL_STATS`` in ``config/rte_config.h``.
 
 Memory Alignment Constraints on x86 architecture
 ------------------------------------------------
@@ -72,15 +68,6 @@ no padding is required between objects (except for objects whose size are n x 3 
 
 
 When creating a new pool, the user can specify to use this feature or not.
-
-.. note::
-
-   This feature is not present for Arm systems.
-   Modern Arm Interconnects choose the SN-F (memory channel)
-   using a hash of memory address bits.
-   As a result, the load is distributed evenly in all cases,
-   including the above described, rendering this feature unnecessary.
-
 
 .. _mempool_local_cache:
 
@@ -128,7 +115,7 @@ management systems and software based memory allocators, to be used with DPDK.
 There are two aspects to a mempool handler.
 
 * Adding the code for your new mempool operations (ops). This is achieved by
-  adding a new mempool ops code, and using the ``RTE_MEMPOOL_REGISTER_OPS`` macro.
+  adding a new mempool ops code, and using the ``MEMPOOL_REGISTER_OPS`` macro.
 
 * Using the new API to call ``rte_mempool_create_empty()`` and
   ``rte_mempool_set_ops_byname()`` to create a new mempool and specifying which
@@ -162,5 +149,8 @@ Use Cases
 All allocations that require a high level of performance should use a pool-based memory allocator.
 Below are some examples:
 
-*   :doc:`mbuf_lib`
+*   :ref:`Mbuf Library <Mbuf_Library>`
+
+*   :ref:`Environment Abstraction Layer <Environment_Abstraction_Layer>` , for logging service
+
 *   Any application that needs to allocate fixed-sized objects in the data plane and that will be continuously utilized by the system.

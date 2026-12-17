@@ -40,7 +40,7 @@ l2fwd_event_device_setup_internal_port(struct l2fwd_resources *rsrc)
 		ethdev_count++;
 	}
 
-	/* Event device configuration */
+	/* Event device configurtion */
 	rte_event_dev_info_get(event_d_id, &dev_info);
 
 	/* Enable implicit release */
@@ -81,12 +81,6 @@ l2fwd_event_device_setup_internal_port(struct l2fwd_resources *rsrc)
 	evt_rsrc->evq.nb_queues = event_d_conf.nb_event_queues;
 	evt_rsrc->has_burst = !!(dev_info.event_dev_cap &
 				    RTE_EVENT_DEV_CAP_BURST_MODE);
-
-	if (dev_info.event_dev_cap & RTE_EVENT_DEV_CAP_EVENT_PRESCHEDULE)
-		event_d_conf.preschedule_type = RTE_EVENT_PRESCHEDULE;
-
-	if (dev_info.event_dev_cap & RTE_EVENT_DEV_CAP_EVENT_PRESCHEDULE_ADAPTIVE)
-		event_d_conf.preschedule_type = RTE_EVENT_PRESCHEDULE_ADAPTIVE;
 
 	ret = rte_event_dev_configure(event_d_id, &event_d_conf);
 	if (ret < 0)
@@ -232,32 +226,10 @@ l2fwd_rx_tx_adapter_setup_internal_port(struct l2fwd_resources *rsrc)
 		rte_panic("Failed to allocate memery for Rx adapter\n");
 	}
 
-	/* Assigned ethernet port. 8< */
+
 	RTE_ETH_FOREACH_DEV(port_id) {
 		if ((rsrc->enabled_port_mask & (1 << port_id)) == 0)
 			continue;
-
-		if (rsrc->evt_vec.enabled) {
-			uint32_t cap;
-
-			if (rte_event_eth_rx_adapter_caps_get(event_d_id,
-							      port_id, &cap))
-				rte_panic(
-					"Failed to get event rx adapter capability");
-
-			if (cap & RTE_EVENT_ETH_RX_ADAPTER_CAP_EVENT_VECTOR) {
-				eth_q_conf.vector_sz = rsrc->evt_vec.size;
-				eth_q_conf.vector_timeout_ns =
-					rsrc->evt_vec.timeout_ns;
-				eth_q_conf.vector_mp = rsrc->evt_vec_pool;
-				eth_q_conf.rx_queue_flags |=
-				RTE_EVENT_ETH_RX_ADAPTER_QUEUE_EVENT_VECTOR;
-			} else {
-				rte_panic(
-					"Rx adapter doesn't support event vector");
-			}
-		}
-
 		ret = rte_event_eth_rx_adapter_create(adapter_id, event_d_id,
 						&evt_rsrc->def_p_conf);
 		if (ret)
@@ -314,7 +286,6 @@ l2fwd_rx_tx_adapter_setup_internal_port(struct l2fwd_resources *rsrc)
 		evt_rsrc->tx_adptr.tx_adptr[adapter_id] = adapter_id;
 		adapter_id++;
 	}
-	/* >8 End of assigned ethernet port. */
 }
 
 void

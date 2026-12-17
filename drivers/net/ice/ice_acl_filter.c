@@ -11,7 +11,7 @@
 #include <stdarg.h>
 #include <rte_debug.h>
 #include <rte_ether.h>
-#include <ethdev_driver.h>
+#include <rte_ethdev_driver.h>
 #include <rte_log.h>
 #include <rte_malloc.h>
 #include <rte_eth_ctrl.h>
@@ -41,17 +41,19 @@
 	ICE_ACL_INSET_ETH_IPV4 | \
 	ICE_INSET_SCTP_SRC_PORT | ICE_INSET_SCTP_DST_PORT)
 
+static struct ice_flow_parser ice_acl_parser;
+
 struct acl_rule {
 	enum ice_fltr_ptype flow_type;
-	uint64_t entry_id[4];
+	uint32_t entry_id[4];
 };
 
 static struct
-ice_pattern_match_item ice_acl_supported_pattern[] = {
-	{pattern_eth_ipv4,	ICE_ACL_INSET_ETH_IPV4,		ICE_INSET_NONE,	ICE_INSET_NONE},
-	{pattern_eth_ipv4_udp,	ICE_ACL_INSET_ETH_IPV4_UDP,	ICE_INSET_NONE,	ICE_INSET_NONE},
-	{pattern_eth_ipv4_tcp,	ICE_ACL_INSET_ETH_IPV4_TCP,	ICE_INSET_NONE,	ICE_INSET_NONE},
-	{pattern_eth_ipv4_sctp,	ICE_ACL_INSET_ETH_IPV4_SCTP,	ICE_INSET_NONE,	ICE_INSET_NONE},
+ice_pattern_match_item ice_acl_pattern[] = {
+	{pattern_eth_ipv4,      ICE_ACL_INSET_ETH_IPV4,      ICE_INSET_NONE},
+	{pattern_eth_ipv4_udp,  ICE_ACL_INSET_ETH_IPV4_UDP,  ICE_INSET_NONE},
+	{pattern_eth_ipv4_tcp,  ICE_ACL_INSET_ETH_IPV4_TCP,  ICE_INSET_NONE},
+	{pattern_eth_ipv4_sctp, ICE_ACL_INSET_ETH_IPV4_SCTP, ICE_INSET_NONE},
 };
 
 static int
@@ -113,10 +115,7 @@ ice_acl_setup(struct ice_pf *pf)
 	else
 		params.width = ICE_AQC_ACL_KEY_WIDTH_BYTES * 3;
 
-	if (pf_num > 4)
-		params.depth = ICE_AQC_ACL_TCAM_DEPTH / 2;
-	else
-		params.depth = ICE_AQC_ACL_TCAM_DEPTH;
+	params.depth = ICE_AQC_ACL_TCAM_DEPTH;
 	params.entry_act_pairs = 1;
 	params.concurr = false;
 
@@ -431,7 +430,7 @@ ice_acl_hw_set_conf(struct ice_pf *pf, struct ice_fdir_fltr *input,
 	/* For IPV4_OTHER type, should add entry for all types.
 	 * For IPV4_UDP/TCP/SCTP type, only add entry for each.
 	 */
-	if (slot_id < MAX_ACL_NORMAL_ENTRIES) {
+	if (slot_id < MAX_ACL_ENTRIES) {
 		entry_id = ((uint64_t)flow_type << 32) | slot_id;
 		ret = ice_flow_add_entry(hw, blk, flow_type,
 					 entry_id, pf->main_vsi->idx,
@@ -441,11 +440,11 @@ ice_acl_hw_set_conf(struct ice_pf *pf, struct ice_fdir_fltr *input,
 			PMD_DRV_LOG(ERR, "Fail to add entry.");
 			return ret;
 		}
-		rule->entry_id[entry_idx] = entry_id;
+		rule->entry_id[entry_idx] = slot_id;
 		pf->acl.hw_entry_id[slot_id] = hw_entry;
 	} else {
 		PMD_DRV_LOG(ERR, "Exceed the maximum entry number(%d)"
-			    " HW supported!", MAX_ACL_NORMAL_ENTRIES);
+			    " HW supported!", MAX_ACL_ENTRIES);
 		return -1;
 	}
 
@@ -453,27 +452,17 @@ ice_acl_hw_set_conf(struct ice_pf *pf, struct ice_fdir_fltr *input,
 }
 
 static inline void
-ice_acl_del_entry(struct ice_hw *hw, uint64_t entry_id)
-{
-	uint64_t hw_entry;
-
-	hw_entry = ice_flow_find_entry(hw, ICE_BLK_ACL, entry_id);
-	ice_flow_rem_entry(hw, ICE_BLK_ACL, hw_entry);
-}
-
-static inline void
 ice_acl_hw_rem_conf(struct ice_pf *pf, struct acl_rule *rule, int32_t entry_idx)
 {
 	uint32_t slot_id;
 	int32_t i;
-	uint64_t entry_id;
 	struct ice_hw *hw = ICE_PF_TO_HW(pf);
 
 	for (i = 0; i < entry_idx; i++) {
-		entry_id = rule->entry_id[i];
-		slot_id = ICE_LO_DWORD(entry_id);
+		slot_id = rule->entry_id[i];
 		rte_bitmap_set(pf->acl.slots, slot_id);
-		ice_acl_del_entry(hw, entry_id);
+		ice_flow_rem_entry(hw, ICE_BLK_ACL,
+				   pf->acl.hw_entry_id[slot_id]);
 	}
 }
 
@@ -573,7 +562,6 @@ ice_acl_destroy_filter(struct ice_adapter *ad,
 {
 	struct acl_rule *rule = (struct acl_rule *)flow->rule;
 	uint32_t slot_id, i;
-	uint64_t entry_id;
 	struct ice_pf *pf = &ad->pf;
 	struct ice_hw *hw = ICE_PF_TO_HW(pf);
 	int ret = 0;
@@ -581,19 +569,19 @@ ice_acl_destroy_filter(struct ice_adapter *ad,
 	switch (rule->flow_type) {
 	case ICE_FLTR_PTYPE_NONF_IPV4_OTHER:
 		for (i = 0; i < 4; i++) {
-			entry_id = rule->entry_id[i];
-			slot_id = ICE_LO_DWORD(entry_id);
+			slot_id = rule->entry_id[i];
 			rte_bitmap_set(pf->acl.slots, slot_id);
-			ice_acl_del_entry(hw, entry_id);
+			ice_flow_rem_entry(hw, ICE_BLK_ACL,
+					   pf->acl.hw_entry_id[slot_id]);
 		}
 		break;
 	case ICE_FLTR_PTYPE_NONF_IPV4_UDP:
 	case ICE_FLTR_PTYPE_NONF_IPV4_TCP:
 	case ICE_FLTR_PTYPE_NONF_IPV4_SCTP:
-		entry_id = rule->entry_id[0];
-		slot_id = ICE_LO_DWORD(entry_id);
+		slot_id = rule->entry_id[0];
 		rte_bitmap_set(pf->acl.slots, slot_id);
-		ice_acl_del_entry(hw, entry_id);
+		ice_flow_rem_entry(hw, ICE_BLK_ACL,
+				   pf->acl.hw_entry_id[slot_id]);
 		break;
 	default:
 		rte_flow_error_set(error, EINVAL,
@@ -676,36 +664,36 @@ ice_acl_parse_pattern(__rte_unused struct ice_adapter *ad,
 			eth_mask = item->mask;
 
 			if (eth_spec && eth_mask) {
-				if (rte_is_broadcast_ether_addr(&eth_mask->hdr.src_addr) ||
-				    rte_is_broadcast_ether_addr(&eth_mask->hdr.dst_addr)) {
+				if (rte_is_broadcast_ether_addr(&eth_mask->src) ||
+				    rte_is_broadcast_ether_addr(&eth_mask->dst)) {
 					rte_flow_error_set(error, EINVAL,
 						RTE_FLOW_ERROR_TYPE_ITEM,
 						item, "Invalid mac addr mask");
 					return -rte_errno;
 				}
 
-				if (!rte_is_zero_ether_addr(&eth_spec->hdr.src_addr) &&
-				    !rte_is_zero_ether_addr(&eth_mask->hdr.src_addr)) {
+				if (!rte_is_zero_ether_addr(&eth_spec->src) &&
+				    !rte_is_zero_ether_addr(&eth_mask->src)) {
 					input_set |= ICE_INSET_SMAC;
 					ice_memcpy(&filter->input.ext_data.src_mac,
-						   &eth_spec->hdr.src_addr,
+						   &eth_spec->src,
 						   RTE_ETHER_ADDR_LEN,
 						   ICE_NONDMA_TO_NONDMA);
 					ice_memcpy(&filter->input.ext_mask.src_mac,
-						   &eth_mask->hdr.src_addr,
+						   &eth_mask->src,
 						   RTE_ETHER_ADDR_LEN,
 						   ICE_NONDMA_TO_NONDMA);
 				}
 
-				if (!rte_is_zero_ether_addr(&eth_spec->hdr.dst_addr) &&
-				    !rte_is_zero_ether_addr(&eth_mask->hdr.dst_addr)) {
+				if (!rte_is_zero_ether_addr(&eth_spec->dst) &&
+				    !rte_is_zero_ether_addr(&eth_mask->dst)) {
 					input_set |= ICE_INSET_DMAC;
 					ice_memcpy(&filter->input.ext_data.dst_mac,
-						   &eth_spec->hdr.dst_addr,
+						   &eth_spec->dst,
 						   RTE_ETHER_ADDR_LEN,
 						   ICE_NONDMA_TO_NONDMA);
 					ice_memcpy(&filter->input.ext_mask.dst_mac,
-						   &eth_mask->hdr.dst_addr,
+						   &eth_mask->dst,
 						   RTE_ETHER_ADDR_LEN,
 						   ICE_NONDMA_TO_NONDMA);
 				}
@@ -916,7 +904,6 @@ ice_acl_parse(struct ice_adapter *ad,
 	       uint32_t array_len,
 	       const struct rte_flow_item pattern[],
 	       const struct rte_flow_action actions[],
-	       uint32_t priority,
 	       void **meta,
 	       struct rte_flow_error *error)
 {
@@ -926,12 +913,8 @@ ice_acl_parse(struct ice_adapter *ad,
 	uint64_t input_set;
 	int ret;
 
-	if (priority >= 1)
-		return -rte_errno;
-
 	memset(filter, 0, sizeof(*filter));
-	item = ice_search_pattern_match_item(ad, pattern, array, array_len,
-					     error);
+	item = ice_search_pattern_match_item(pattern, array, array_len, error);
 	if (!item)
 		return -rte_errno;
 
@@ -939,7 +922,7 @@ ice_acl_parse(struct ice_adapter *ad,
 	if (ret)
 		goto error;
 	input_set = filter->input_set;
-	if (!input_set || input_set & ~item->input_set_mask_o) {
+	if (!input_set || input_set & ~item->input_set_mask) {
 		rte_flow_error_set(error, EINVAL,
 				   RTE_FLOW_ERROR_TYPE_ITEM_SPEC,
 				   pattern,
@@ -994,6 +977,10 @@ ice_acl_init(struct ice_adapter *ad)
 	int ret = 0;
 	struct ice_pf *pf = &ad->pf;
 	struct ice_hw *hw = ICE_PF_TO_HW(pf);
+	struct ice_flow_parser *parser = &ice_acl_parser;
+
+	if (!ad->hw.dcf_enabled)
+		return 0;
 
 	ret = ice_acl_prof_alloc(hw);
 	if (ret) {
@@ -1010,7 +997,11 @@ ice_acl_init(struct ice_adapter *ad)
 	if (ret)
 		return ret;
 
-	return ice_acl_prof_init(pf);
+	ret = ice_acl_prof_init(pf);
+	if (ret)
+		return ret;
+
+	return ice_register_parser(parser, ad);
 }
 
 static void
@@ -1033,8 +1024,10 @@ ice_acl_uninit(struct ice_adapter *ad)
 {
 	struct ice_pf *pf = &ad->pf;
 	struct ice_hw *hw = ICE_PF_TO_HW(pf);
+	struct ice_flow_parser *parser = &ice_acl_parser;
 
 	if (ad->hw.dcf_enabled) {
+		ice_unregister_parser(parser, ad);
 		ice_deinit_acl(pf);
 		ice_acl_prof_free(hw);
 	}
@@ -1050,11 +1043,11 @@ ice_flow_engine ice_acl_engine = {
 	.type = ICE_FLOW_ENGINE_ACL,
 };
 
-struct
+static struct
 ice_flow_parser ice_acl_parser = {
 	.engine = &ice_acl_engine,
-	.array = ice_acl_supported_pattern,
-	.array_len = RTE_DIM(ice_acl_supported_pattern),
+	.array = ice_acl_pattern,
+	.array_len = RTE_DIM(ice_acl_pattern),
 	.parse_pattern_action = ice_acl_parse,
 	.stage = ICE_FLOW_STAGE_DISTRIBUTOR,
 };

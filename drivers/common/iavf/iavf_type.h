@@ -1,5 +1,5 @@
 /* SPDX-License-Identifier: BSD-3-Clause
- * Copyright(c) 2001-2021 Intel Corporation
+ * Copyright(c) 2001-2020 Intel Corporation
  */
 
 #ifndef _IAVF_TYPE_H_
@@ -140,8 +140,6 @@ enum iavf_debug_mask {
 #define IAVF_PHY_LED_PROV_REG_1			0xC430
 #define IAVF_PHY_LED_MODE_MASK			0xFFFF
 #define IAVF_PHY_LED_MODE_ORIG			0x80000000
-
-#define IAVF_MAX_TRAFFIC_CLASS	8
 
 /* Memory types */
 enum iavf_memset_type {
@@ -474,10 +472,6 @@ enum iavf_rx_desc_status_bits {
 	IAVF_RX_DESC_STATUS_LAST /* this entry must be last!!! */
 };
 
-#define IAVF_RX_FLEX_DESC_STATUS_ERR0_DD_BIT	BIT(0)
-#define IAVF_RX_FLEX_DESC_STATUS_ERR0_EOP_BIT	BIT(1)
-#define IAVF_RX_FLEX_DESC_STATUS_ERR0_RXE_BIT	BIT(10)
-
 #define IAVF_RXD_QW1_STATUS_SHIFT	0
 #define IAVF_RXD_QW1_STATUS_MASK	((BIT(IAVF_RX_DESC_STATUS_LAST) - 1) \
 					 << IAVF_RXD_QW1_STATUS_SHIFT)
@@ -727,7 +721,6 @@ enum iavf_tx_desc_dtype_value {
 	IAVF_TX_DESC_DTYPE_NOP		= 0x1, /* same as Context desc */
 	IAVF_TX_DESC_DTYPE_CONTEXT	= 0x1,
 	IAVF_TX_DESC_DTYPE_FCOE_CTX	= 0x2,
-	IAVF_TX_DESC_DTYPE_IPSEC	= 0x3,
 	IAVF_TX_DESC_DTYPE_FILTER_PROG	= 0x8,
 	IAVF_TX_DESC_DTYPE_DDP_CTX	= 0x9,
 	IAVF_TX_DESC_DTYPE_FLEX_DATA	= 0xB,
@@ -1010,7 +1003,7 @@ struct iavf_profile_tlv_section_record {
 	u8 data[12];
 };
 
-/* Generic AQ section in profile */
+/* Generic AQ section in proflie */
 struct iavf_profile_aq_section {
 	u16 opcode;
 	u16 flags;

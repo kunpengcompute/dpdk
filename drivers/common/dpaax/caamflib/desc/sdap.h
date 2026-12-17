@@ -1,5 +1,5 @@
 /* SPDX-License-Identifier: BSD-3-Clause
- * Copyright 2020-2023 NXP
+ * Copyright 2020 NXP
  */
 
 #ifndef __DESC_SDAP_H__
@@ -19,25 +19,6 @@
 #define SDAP_BYTE_SIZE 1
 #define SDAP_BITS_SIZE (SDAP_BYTE_SIZE * 8)
 #endif
-
-/**
- * rta_inline_pdcp_query() - Provide indications if a key can be passed as
- *                           immediate data or shall be referenced in a
- *                           shared descriptor.
- * Return: 0 if data can be inlined or 1 if referenced.
- */
-static inline int
-rta_inline_pdcp_sdap_query(enum auth_type_pdcp auth_alg,
-		      enum cipher_type_pdcp cipher_alg,
-		      __rte_unused enum pdcp_sn_size sn_size,
-		      __rte_unused int8_t hfn_ovd)
-{
-	if ((cipher_alg != PDCP_CIPHER_TYPE_NULL) &&
-			(auth_alg != PDCP_AUTH_TYPE_NULL))
-		return 2;
-	else
-		return 0;
-}
 
 static inline void key_loading_opti(struct program *p,
 				    struct alginfo *cipherdata,
@@ -128,17 +109,12 @@ static inline int pdcp_sdap_insert_no_int_op(struct program *p,
 					     bool swap __maybe_unused,
 					     struct alginfo *cipherdata,
 					     unsigned int dir,
-					     enum pdcp_sn_size sn_size,
-					     enum pdb_type_e pdb_type)
+					     enum pdcp_sn_size sn_size)
 {
 	int op;
 	uint32_t sn_mask = 0;
 	uint32_t length = 0;
 	uint32_t offset = 0;
-	int hfn_bearer_dir_offset_in_descbuf =
-		(pdb_type == PDCP_PDB_TYPE_FULL_PDB) ?
-			FULL_PDB_DESCBUF_HFN_BEARER_DIR_OFFSET :
-			REDUCED_PDB_DESCBUF_HFN_BEARER_DIR_OFFSET;
 
 	if (pdcp_sdap_get_sn_parameters(sn_size, swap, &offset, &length,
 					&sn_mask))
@@ -161,8 +137,7 @@ static inline int pdcp_sdap_insert_no_int_op(struct program *p,
 	SEQSTORE(p, MATH0, offset, length, 0);
 
 	MATHB(p, MATH1, SHLD, MATH1, MATH1, 8, 0);
-	MOVEB(p, DESCBUF, hfn_bearer_dir_offset_in_descbuf,
-			MATH2, 0, 8, WAITCOMP | IMMED);
+	MOVEB(p, DESCBUF, 8, MATH2, 0, 8, WAITCOMP | IMMED);
 	MATHB(p, MATH1, OR, MATH2, MATH2, 8, 0);
 
 	MATHB(p, SEQINSZ, SUB, MATH3, VSEQINSZ, 4, 0);
@@ -187,6 +162,10 @@ static inline int pdcp_sdap_insert_no_int_op(struct program *p,
 		break;
 
 	case PDCP_CIPHER_TYPE_ZUC:
+		if (rta_sec_era < RTA_SEC_ERA_5) {
+			pr_err("Invalid era for selected algorithm\n");
+			return -ENOTSUP;
+		}
 		/* The LSB and MSB is the same for ZUC context */
 		MOVEB(p, MATH2, 0, CONTEXT1, 0, 0x08, IMMED);
 		MOVEB(p, MATH2, 0, CONTEXT1, 0x08, 0x08, WAITCOMP | IMMED);
@@ -211,13 +190,9 @@ pdcp_sdap_insert_enc_only_op(struct program *p, bool swap __maybe_unused,
 			     struct alginfo *cipherdata,
 			     struct alginfo *authdata __maybe_unused,
 			     unsigned int dir, enum pdcp_sn_size sn_size,
-			     enum pdb_type_e pdb_type)
+			     unsigned char era_2_sw_hfn_ovrd __maybe_unused)
 {
 	uint32_t offset = 0, length = 0, sn_mask = 0;
-	int hfn_bearer_dir_offset_in_descbuf =
-		(pdb_type == PDCP_PDB_TYPE_FULL_PDB) ?
-			FULL_PDB_DESCBUF_HFN_BEARER_DIR_OFFSET :
-			REDUCED_PDB_DESCBUF_HFN_BEARER_DIR_OFFSET;
 
 	if (pdcp_sdap_get_sn_parameters(sn_size, swap, &offset, &length,
 					&sn_mask))
@@ -242,15 +217,19 @@ pdcp_sdap_insert_enc_only_op(struct program *p, bool swap __maybe_unused,
 	/* Word (32 bit) swap */
 	MATHB(p, MATH1, SHLD, MATH1, MATH1, 8, 0);
 	/* Load words from PDB: word 02 (HFN) + word 03 (bearer_dir)*/
-	MOVEB(p, DESCBUF, hfn_bearer_dir_offset_in_descbuf,
-			MATH2, 0, 8, WAITCOMP | IMMED);
+	MOVEB(p, DESCBUF, 8, MATH2, 0, 8, WAITCOMP | IMMED);
 	/* Create basic IV */
 	MATHB(p, MATH1, OR, MATH2, MATH2, 8, 0);
 
 	/* Write header */
 	SEQSTORE(p, MATH0, offset, length, 0);
 
-	MATHB(p, SEQINSZ, SUB, ZERO, VSEQINSZ, 4, 0);
+	if (rta_sec_era > RTA_SEC_ERA_2) {
+		MATHB(p, SEQINSZ, SUB, ZERO, VSEQINSZ, 4, 0);
+	} else {
+		MATHB(p, SEQINSZ, SUB, ONE, MATH1, 4, 0);
+		MATHB(p, MATH1, ADD, ONE, VSEQINSZ, 4, 0);
+	}
 
 	if (dir == OP_TYPE_ENCAP_PROTOCOL)
 		MATHB(p, SEQINSZ, ADD, PDCP_MAC_I_LEN, VSEQOUTSZ, 4, IMMED2);
@@ -278,6 +257,11 @@ pdcp_sdap_insert_enc_only_op(struct program *p, bool swap __maybe_unused,
 		break;
 
 	case PDCP_CIPHER_TYPE_ZUC:
+		if (rta_sec_era < RTA_SEC_ERA_5) {
+			pr_err("Invalid era for selected algorithm\n");
+			return -ENOTSUP;
+		}
+
 		MOVEB(p, MATH2, 0, CONTEXT1, 0, 0x08, IMMED);
 		MOVEB(p, MATH2, 0, CONTEXT1, 0x08, 0x08, WAITCOMP | IMMED);
 
@@ -325,17 +309,20 @@ static inline int
 pdcp_sdap_insert_snoop_op(struct program *p, bool swap __maybe_unused,
 			  struct alginfo *cipherdata, struct alginfo *authdata,
 			  unsigned int dir, enum pdcp_sn_size sn_size,
-			  enum pdb_type_e pdb_type)
+			  unsigned char era_2_sw_hfn_ovrd __maybe_unused)
 {
 	uint32_t offset = 0, length = 0, sn_mask = 0;
 	uint32_t int_op_alg = 0;
 	uint32_t int_op_aai = 0;
 	uint32_t cipher_op_alg = 0;
 	uint32_t cipher_op_aai = 0;
-	int hfn_bearer_dir_offset_in_descbuf =
-		(pdb_type == PDCP_PDB_TYPE_FULL_PDB) ?
-			FULL_PDB_DESCBUF_HFN_BEARER_DIR_OFFSET :
-			REDUCED_PDB_DESCBUF_HFN_BEARER_DIR_OFFSET;
+
+	if (authdata->algtype == PDCP_CIPHER_TYPE_ZUC) {
+		if (rta_sec_era < RTA_SEC_ERA_5) {
+			pr_err("Invalid era for selected algorithm\n");
+			return -ENOTSUP;
+		}
+	}
 
 	if (pdcp_sdap_get_sn_parameters(sn_size, swap, &offset, &length,
 					&sn_mask))
@@ -375,13 +362,11 @@ pdcp_sdap_insert_snoop_op(struct program *p, bool swap __maybe_unused,
 
 	/* Load the HFN / Beare / Dir from the PDB
 	 * CAAM word are 32bit hence loading 8 byte loads 2 words:
-	 *  - The HFN at offset hfn_bearer_dir_offset_in_descbuf
-	 *  - The Bearer / Dir at next word
+	 *  - The HFN at offset 8
+	 *  - The Bearer / Dir at offset 12
 	 */
-	MOVEB(p, DESCBUF, hfn_bearer_dir_offset_in_descbuf,
-			MATH2, 0, 8, WAITCOMP | IMMED);
-
-	/* Create the 4 first byte of the ICV by or-ing the math registers */
+	MOVEB(p, DESCBUF, 8, MATH2, 0, 8, WAITCOMP | IMMED);
+	/* Create the 4 first byte of the ICV by oring the math registers */
 	MATHB(p, MATH1, OR, MATH2, MATH1, 8, 0);
 
 	/* Set the IV of class 1 CHA */
@@ -431,10 +416,10 @@ pdcp_sdap_insert_snoop_op(struct program *p, bool swap __maybe_unused,
 
 	/* Set the variable size of data the register will write */
 	if (dir == OP_TYPE_ENCAP_PROTOCOL) {
-		/* We will add the integrity data so add its length */
+		/* We will add the interity data so add its length */
 		MATHI(p, SEQINSZ, ADD, PDCP_MAC_I_LEN, VSEQOUTSZ, 4, IMMED2);
 	} else {
-		/* We will check the integrity data so remove its length */
+		/* We will check the interity data so remove its length */
 		MATHI(p, SEQINSZ, SUB, PDCP_MAC_I_LEN, VSEQOUTSZ, 4, IMMED2);
 		/* Do not take the ICV in the out-snooping configuration */
 		MATHI(p, SEQINSZ, SUB, PDCP_MAC_I_LEN, VSEQINSZ, 4, IMMED2);
@@ -527,7 +512,8 @@ pdcp_sdap_insert_snoop_op(struct program *p, bool swap __maybe_unused,
 		 */
 		JUMP(p, 1, LOCAL_JUMP, ALL_TRUE, CLASS1 | NOP | NIFP);
 
-		LOAD(p, 0, DCTRL, 0, LDLEN_RST_CHA_OFIFO_PTR, IMMED);
+		if (rta_sec_era >= RTA_SEC_ERA_6)
+			LOAD(p, 0, DCTRL, 0, LDLEN_RST_CHA_OFIFO_PTR, IMMED);
 
 		/* Save the content left in the Output FIFO (the ICV) to MATH0
 		 */
@@ -542,7 +528,13 @@ pdcp_sdap_insert_snoop_op(struct program *p, bool swap __maybe_unused,
 		 * Note: As configured by the altsource, this will send
 		 * the
 		 */
-		MOVE(p, MATH0, 0, IFIFO, 0, 4, WAITCOMP | IMMED);
+		if (rta_sec_era <= RTA_SEC_ERA_2) {
+			/* Shut off automatic Info FIFO entries */
+			LOAD(p, 0, DCTRL, LDOFF_DISABLE_AUTO_NFIFO, 0, IMMED);
+			MOVE(p, MATH0, 0, IFIFOAB2, 0, 4, WAITCOMP | IMMED);
+		} else {
+			MOVE(p, MATH0, 0, IFIFO, 0, 4, WAITCOMP | IMMED);
+		}
 	}
 
 	if (authdata->algtype == PDCP_CIPHER_TYPE_ZUC) {
@@ -570,15 +562,18 @@ pdcp_sdap_insert_snoop_op(struct program *p, bool swap __maybe_unused,
 static inline int pdcp_sdap_insert_no_snoop_op(
 	struct program *p, bool swap __maybe_unused, struct alginfo *cipherdata,
 	struct alginfo *authdata, unsigned int dir, enum pdcp_sn_size sn_size,
-	enum pdb_type_e pdb_type)
+	unsigned char era_2_sw_hfn_ovrd __maybe_unused)
 {
 	uint32_t offset = 0, length = 0, sn_mask = 0;
 	uint32_t cipher_alg_op = 0;
 	uint32_t cipher_alg_aai = 0;
-	int hfn_bearer_dir_offset_in_descbuf =
-		(pdb_type == PDCP_PDB_TYPE_FULL_PDB) ?
-			FULL_PDB_DESCBUF_HFN_BEARER_DIR_OFFSET :
-			REDUCED_PDB_DESCBUF_HFN_BEARER_DIR_OFFSET;
+
+	if (authdata->algtype == PDCP_CIPHER_TYPE_ZUC) {
+		if (rta_sec_era < RTA_SEC_ERA_5) {
+			pr_err("Invalid era for selected algorithm\n");
+			return -ENOTSUP;
+		}
+	}
 
 	if (pdcp_sdap_get_sn_parameters(sn_size, swap, &offset, &length,
 					&sn_mask))
@@ -597,8 +592,7 @@ static inline int pdcp_sdap_insert_no_snoop_op(
 #endif
 
 	MATHB(p, MATH1, SHLD, MATH1, MATH1, 8, 0);
-	MOVEB(p, DESCBUF, hfn_bearer_dir_offset_in_descbuf,
-			MATH2, 0, 0x08, WAITCOMP | IMMED);
+	MOVEB(p, DESCBUF, 8, MATH2, 0, 0x08, WAITCOMP | IMMED);
 	MATHB(p, MATH1, OR, MATH2, MATH2, 8, 0);
 
 	SEQSTORE(p, MATH0, offset, length, 0);
@@ -628,10 +622,6 @@ static inline int pdcp_sdap_insert_no_snoop_op(
 		/* Save the ICV generated */
 		MOVEB(p, CONTEXT1, 0, MATH3, 0, 4, WAITCOMP | IMMED);
 
-		/* conditional jump with calm added to ensure that the
-		 * previous processing has been completed
-		 */
-		JUMP(p, 1, LOCAL_JUMP, ALL_TRUE, CALM);
 		/* The CHA will be reused so we need to clear it */
 		LOAD(p, CLRW_RESET_CLS1_CHA |
 		     CLRW_CLR_C1KEY |
@@ -722,10 +712,6 @@ static inline int pdcp_sdap_insert_no_snoop_op(
 		/* Save the ICV which is stalling in output FIFO to MATH3 */
 		MOVEB(p, OFIFO, 0, MATH3, 0, 4, IMMED);
 
-		/* conditional jump with calm added to ensure that the
-		 * previous processing has been completed
-		 */
-		JUMP(p, 1, LOCAL_JUMP, ALL_TRUE, CALM);
 		/* Reset class 1 CHA */
 		LOAD(p, CLRW_RESET_CLS1_CHA |
 		     CLRW_CLR_C1KEY |
@@ -735,7 +721,7 @@ static inline int pdcp_sdap_insert_no_snoop_op(
 		     CLRW_CLR_C1MODE,
 		     CLRW, 0, 4, IMMED);
 
-		/* Load the key for authentication */
+		/* Load the key for authentcation */
 		KEY(p, KEY1, authdata->key_enc_flags, authdata->key,
 		    authdata->keylen, INLINE_KEY(authdata));
 
@@ -767,48 +753,22 @@ static inline int pdcp_sdap_insert_no_snoop_op(
 	return 0;
 }
 
-static inline int
-pdcp_sdap_insert_cplane_null_op(struct program *p,
-			   bool swap __maybe_unused,
-			   struct alginfo *cipherdata,
-			   struct alginfo *authdata,
-			   unsigned int dir,
-			   enum pdcp_sn_size sn_size,
-			   enum pdb_type_e pdb_type __maybe_unused)
-{
-	return pdcp_insert_cplane_null_op(p, swap, cipherdata, authdata, dir,
-					  sn_size);
-}
-
-static inline int
-pdcp_sdap_insert_cplane_int_only_op(struct program *p,
-			   bool swap __maybe_unused,
-			   struct alginfo *cipherdata,
-			   struct alginfo *authdata,
-			   unsigned int dir,
-			   enum pdcp_sn_size sn_size,
-			   enum pdb_type_e pdb_type __maybe_unused)
-{
-	return pdcp_insert_cplane_int_only_op(p, swap, cipherdata, authdata,
-				dir, sn_size);
-}
-
 static int pdcp_sdap_insert_with_int_op(
 	struct program *p, bool swap __maybe_unused, struct alginfo *cipherdata,
 	struct alginfo *authdata, enum pdcp_sn_size sn_size,
-	unsigned int dir,
-	enum pdb_type_e pdb_type)
+	unsigned char era_2_sw_hfn_ovrd, unsigned int dir)
 {
 	static int (
 		*pdcp_cp_fp[PDCP_CIPHER_TYPE_INVALID][PDCP_AUTH_TYPE_INVALID])(
 		struct program *, bool swap, struct alginfo *, struct alginfo *,
-		unsigned int dir, enum pdcp_sn_size, enum pdb_type_e pdb_type) = {
+		unsigned int, enum pdcp_sn_size,
+		unsigned char __maybe_unused) = {
 		{
 			/* NULL */
-			pdcp_sdap_insert_cplane_null_op,     /* NULL */
-			pdcp_sdap_insert_cplane_int_only_op, /* SNOW f9 */
-			pdcp_sdap_insert_cplane_int_only_op, /* AES CMAC */
-			pdcp_sdap_insert_cplane_int_only_op  /* ZUC-I */
+			pdcp_insert_cplane_null_op,     /* NULL */
+			pdcp_insert_cplane_int_only_op, /* SNOW f9 */
+			pdcp_insert_cplane_int_only_op, /* AES CMAC */
+			pdcp_insert_cplane_int_only_op  /* ZUC-I */
 		},
 		{
 			/* SNOW f8 */
@@ -836,7 +796,7 @@ static int pdcp_sdap_insert_with_int_op(
 
 	err = pdcp_cp_fp[cipherdata->algtype]
 			[authdata->algtype](p, swap, cipherdata, authdata, dir,
-					sn_size, pdb_type);
+					    sn_size, era_2_sw_hfn_ovrd);
 	if (err)
 		return err;
 
@@ -854,6 +814,7 @@ cnstr_shdsc_pdcp_sdap_u_plane(uint32_t *descbuf,
 			       uint32_t hfn_threshold,
 			       struct alginfo *cipherdata,
 			       struct alginfo *authdata,
+			       unsigned char era_2_sw_hfn_ovrd,
 			       uint32_t caps_mode)
 {
 	struct program prg;
@@ -865,27 +826,27 @@ cnstr_shdsc_pdcp_sdap_u_plane(uint32_t *descbuf,
 			{
 				/* NULL */
 				SHR_WAIT,   /* NULL */
-				SHR_WAIT, /* SNOW f9 */
-				SHR_WAIT, /* AES CMAC */
-				SHR_WAIT  /* ZUC-I */
+				SHR_ALWAYS, /* SNOW f9 */
+				SHR_ALWAYS, /* AES CMAC */
+				SHR_ALWAYS  /* ZUC-I */
 			},
 			{
 				/* SNOW f8 */
-				SHR_WAIT, /* NULL */
-				SHR_WAIT, /* SNOW f9 */
+				SHR_ALWAYS, /* NULL */
+				SHR_ALWAYS, /* SNOW f9 */
 				SHR_WAIT,   /* AES CMAC */
 				SHR_WAIT    /* ZUC-I */
 			},
 			{
 				/* AES CTR */
-				SHR_WAIT, /* NULL */
-				SHR_WAIT, /* SNOW f9 */
-				SHR_WAIT, /* AES CMAC */
+				SHR_ALWAYS, /* NULL */
+				SHR_ALWAYS, /* SNOW f9 */
+				SHR_ALWAYS, /* AES CMAC */
 				SHR_WAIT    /* ZUC-I */
 			},
 			{
 				/* ZUC-E */
-				SHR_WAIT, /* NULL */
+				SHR_ALWAYS, /* NULL */
 				SHR_WAIT,   /* SNOW f9 */
 				SHR_WAIT,   /* AES CMAC */
 				SHR_WAIT    /* ZUC-I */
@@ -893,6 +854,12 @@ cnstr_shdsc_pdcp_sdap_u_plane(uint32_t *descbuf,
 		};
 
 	LABEL(pdb_end);
+
+	/* Check HFN override for ERA 2 */
+	if (rta_sec_era != RTA_SEC_ERA_2 && era_2_sw_hfn_ovrd) {
+		pr_err("Cannot select SW HFN ovrd for other era than 2");
+		return -EINVAL;
+	}
 
 	/* Check the confidentiality algorithm is supported by the code */
 	switch (cipherdata->algtype) {
@@ -935,6 +902,14 @@ cnstr_shdsc_pdcp_sdap_u_plane(uint32_t *descbuf,
 		return -ENOTSUP;
 	}
 
+	/* Check that we are not performing ZUC algo on old platforms */
+	if (cipherdata->algtype == PDCP_CIPHER_TYPE_ZUC &&
+			rta_sec_era < RTA_SEC_ERA_5) {
+		pr_err("ZUC algorithm not supported for era: %d\n",
+				rta_sec_era);
+		return -ENOTSUP;
+	}
+
 	/* Initialize the program */
 	PROGRAM_CNTXT_INIT(p, descbuf, 0);
 
@@ -949,7 +924,7 @@ cnstr_shdsc_pdcp_sdap_u_plane(uint32_t *descbuf,
 		SHR_HDR(p, desc_share[cipherdata->algtype][authdata->algtype],
 			0, 0);
 	else
-		SHR_HDR(p, SHR_WAIT, 0, 0);
+		SHR_HDR(p, SHR_ALWAYS, 0, 0);
 
 	/* Construct the PDB */
 	pdb_type = cnstr_pdcp_u_plane_pdb(p, sn_size, hfn, bearer, direction,
@@ -961,7 +936,7 @@ cnstr_shdsc_pdcp_sdap_u_plane(uint32_t *descbuf,
 	SET_LABEL(p, pdb_end);
 
 	/* Inser the HFN override operation */
-	err = insert_hfn_ov_op(p, sn_size, pdb_type, false);
+	err = insert_hfn_ov_op(p, sn_size, pdb_type, era_2_sw_hfn_ovrd);
 	if (err)
 		return err;
 
@@ -973,7 +948,7 @@ cnstr_shdsc_pdcp_sdap_u_plane(uint32_t *descbuf,
 		} else {
 			err = pdcp_sdap_insert_no_int_op(p, swap, cipherdata,
 							 caps_mode,
-							 sn_size, pdb_type);
+							 sn_size);
 			if (err) {
 				pr_err("Fail pdcp_sdap_insert_no_int_op\n");
 				return err;
@@ -982,7 +957,8 @@ cnstr_shdsc_pdcp_sdap_u_plane(uint32_t *descbuf,
 	} else {
 		err = pdcp_sdap_insert_with_int_op(p, swap, cipherdata,
 						   authdata, sn_size,
-						   caps_mode, pdb_type);
+						   era_2_sw_hfn_ovrd,
+						   caps_mode);
 		if (err) {
 			pr_err("Fail pdcp_sdap_insert_with_int_op\n");
 			return err;
@@ -1009,6 +985,9 @@ cnstr_shdsc_pdcp_sdap_u_plane(uint32_t *descbuf,
  *                 keys should be renegotiated at the earliest convenience.
  * @cipherdata: pointer to block cipher transform definitions
  *              Valid algorithm values are those from cipher_type_pdcp enum.
+ * @era_2_sw_hfn_ovrd: if software HFN override mechanism is desired for
+ *                     this descriptor. Note: Can only be used for
+ *                     SEC ERA 2.
  *
  * Return: size of descriptor written in words or negative number on error.
  *         Once the function returns, the value of this parameter can be used
@@ -1028,11 +1007,12 @@ cnstr_shdsc_pdcp_sdap_u_plane_encap(uint32_t *descbuf,
 			       unsigned short direction,
 			       uint32_t hfn_threshold,
 			       struct alginfo *cipherdata,
-			       struct alginfo *authdata)
+			       struct alginfo *authdata,
+			       unsigned char era_2_sw_hfn_ovrd)
 {
 	return cnstr_shdsc_pdcp_sdap_u_plane(descbuf, ps, swap, sn_size,
 			hfn, bearer, direction, hfn_threshold, cipherdata,
-			authdata, OP_TYPE_ENCAP_PROTOCOL);
+			authdata, era_2_sw_hfn_ovrd, OP_TYPE_ENCAP_PROTOCOL);
 }
 
 /**
@@ -1050,6 +1030,9 @@ cnstr_shdsc_pdcp_sdap_u_plane_encap(uint32_t *descbuf,
  *                 keys should be renegotiated at the earliest convenience.
  * @cipherdata: pointer to block cipher transform definitions
  *              Valid algorithm values are those from cipher_type_pdcp enum.
+ * @era_2_sw_hfn_ovrd: if software HFN override mechanism is desired for
+ *                     this descriptor. Note: Can only be used for
+ *                     SEC ERA 2.
  *
  * Return: size of descriptor written in words or negative number on error.
  *         Once the function returns, the value of this parameter can be used
@@ -1069,11 +1052,12 @@ cnstr_shdsc_pdcp_sdap_u_plane_decap(uint32_t *descbuf,
 			       unsigned short direction,
 			       uint32_t hfn_threshold,
 			       struct alginfo *cipherdata,
-			       struct alginfo *authdata)
+			       struct alginfo *authdata,
+			       unsigned char era_2_sw_hfn_ovrd)
 {
 	return cnstr_shdsc_pdcp_sdap_u_plane(descbuf, ps, swap, sn_size, hfn,
 			bearer, direction, hfn_threshold, cipherdata, authdata,
-			OP_TYPE_DECAP_PROTOCOL);
+			era_2_sw_hfn_ovrd, OP_TYPE_DECAP_PROTOCOL);
 }
 
 #endif /* __DESC_SDAP_H__ */

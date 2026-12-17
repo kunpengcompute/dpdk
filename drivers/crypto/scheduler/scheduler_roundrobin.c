@@ -2,7 +2,7 @@
  * Copyright(c) 2017 Intel Corporation
  */
 
-#include <cryptodev_pmd.h>
+#include <rte_cryptodev.h>
 #include <rte_malloc.h>
 
 #include "rte_cryptodev_scheduler_operations.h"
@@ -23,17 +23,16 @@ schedule_enqueue(void *qp, struct rte_crypto_op **ops, uint16_t nb_ops)
 			((struct scheduler_qp_ctx *)qp)->private_qp_ctx;
 	uint32_t worker_idx = rr_qp_ctx->last_enq_worker_idx;
 	struct scheduler_worker *worker = &rr_qp_ctx->workers[worker_idx];
-	uint16_t processed_ops;
+	uint16_t i, processed_ops;
 
 	if (unlikely(nb_ops == 0))
 		return 0;
 
-	scheduler_set_worker_sessions(ops, nb_ops, worker_idx);
+	for (i = 0; i < nb_ops && i < 4; i++)
+		rte_prefetch0(ops[i]->sym->session);
+
 	processed_ops = rte_cryptodev_enqueue_burst(worker->dev_id,
 			worker->qp_id, ops, nb_ops);
-	if (processed_ops < nb_ops)
-		scheduler_retrieve_sessions(ops + processed_ops,
-			nb_ops - processed_ops);
 
 	worker->nb_inflight_cops += processed_ops;
 
@@ -87,7 +86,7 @@ schedule_dequeue(void *qp, struct rte_crypto_op **ops, uint16_t nb_ops)
 
 	nb_deq_ops = rte_cryptodev_dequeue_burst(worker->dev_id,
 			worker->qp_id, ops, nb_ops);
-	scheduler_retrieve_sessions(ops, nb_deq_ops);
+
 	last_worker_idx += 1;
 	last_worker_idx %= rr_qp_ctx->nb_workers;
 

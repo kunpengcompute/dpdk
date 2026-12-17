@@ -1,16 +1,6 @@
 # SPDX-License-Identifier: BSD-3-Clause
 # Copyright(c) 2017 Intel Corporation
 
-drivers = [
-        'bucket',
-        'cnxk',
-        'dpaa',
-        'dpaa2',
-        'octeontx',
-        'ring',
-        'stack',
-]
-
+drivers = ['bucket', 'dpaa', 'dpaa2', 'octeontx', 'octeontx2', 'ring', 'stack']
 std_deps = ['mempool']
-
-log_prefix = 'mempool'
+config_flag_fmt = 'RTE_LIBRTE_@0@_MEMPOOL'

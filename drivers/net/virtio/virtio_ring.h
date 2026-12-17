@@ -46,7 +46,7 @@ struct vring_desc {
 struct vring_avail {
 	uint16_t flags;
 	uint16_t idx;
-	uint16_t ring[];
+	uint16_t ring[0];
 };
 
 /* id is a 16bit index. uint32_t is used here for ids for padding reasons. */
@@ -59,8 +59,8 @@ struct vring_used_elem {
 
 struct vring_used {
 	uint16_t flags;
-	RTE_ATOMIC(uint16_t) idx;
-	struct vring_used_elem ring[];
+	uint16_t idx;
+	struct vring_used_elem ring[0];
 };
 
 /* For support of packed virtqueues in Virtio 1.1 the format of descriptors
@@ -70,7 +70,7 @@ struct vring_packed_desc {
 	uint64_t addr;
 	uint32_t len;
 	uint16_t id;
-	RTE_ATOMIC(uint16_t) flags;
+	uint16_t flags;
 };
 
 #define RING_EVENT_FLAGS_ENABLE 0x0
@@ -83,7 +83,6 @@ struct vring_packed_desc_event {
 
 struct vring_packed {
 	unsigned int num;
-	rte_iova_t desc_iova;
 	struct vring_packed_desc *desc;
 	struct vring_packed_desc_event *driver;
 	struct vring_packed_desc_event *device;
@@ -91,7 +90,6 @@ struct vring_packed {
 
 struct vring {
 	unsigned int num;
-	rte_iova_t desc_iova;
 	struct vring_desc  *desc;
 	struct vring_avail *avail;
 	struct vring_used  *used;
@@ -135,7 +133,7 @@ vring_size(struct virtio_hw *hw, unsigned int num, unsigned long align)
 {
 	size_t size;
 
-	if (virtio_with_packed_queue(hw)) {
+	if (vtpci_packed_queue(hw)) {
 		size = num * sizeof(struct vring_packed_desc);
 		size += sizeof(struct vring_packed_desc_event);
 		size = RTE_ALIGN_CEIL(size, align);
@@ -151,12 +149,11 @@ vring_size(struct virtio_hw *hw, unsigned int num, unsigned long align)
 	return size;
 }
 static inline void
-vring_init_split(struct vring *vr, uint8_t *p, rte_iova_t iova,
-		 unsigned long align, unsigned int num)
+vring_init_split(struct vring *vr, uint8_t *p, unsigned long align,
+	 unsigned int num)
 {
 	vr->num = num;
 	vr->desc = (struct vring_desc *) p;
-	vr->desc_iova = iova;
 	vr->avail = (struct vring_avail *) (p +
 		num * sizeof(struct vring_desc));
 	vr->used = (void *)
@@ -164,12 +161,11 @@ vring_init_split(struct vring *vr, uint8_t *p, rte_iova_t iova,
 }
 
 static inline void
-vring_init_packed(struct vring_packed *vr, uint8_t *p, rte_iova_t iova,
-		  unsigned long align, unsigned int num)
+vring_init_packed(struct vring_packed *vr, uint8_t *p, unsigned long align,
+		 unsigned int num)
 {
 	vr->num = num;
 	vr->desc = (struct vring_packed_desc *)p;
-	vr->desc_iova = iova;
 	vr->driver = (struct vring_packed_desc_event *)(p +
 			vr->num * sizeof(struct vring_packed_desc));
 	vr->device = (struct vring_packed_desc_event *)

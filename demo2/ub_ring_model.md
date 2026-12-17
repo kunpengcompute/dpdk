@@ -1,6 +1,6 @@
 # ub_ring 通信模型（demo2，当前实现）
 
-> 适用代码：`lib/ub_dsm/`、`lib/ub_ring/`、`drivers/net/ub_ring/`、`demo2/`
+> 适用代码：`lib/librte_ub_dsm/`、`lib/librte_ub_ring/`、`drivers/net/ub_ring/`、`demo2/`
 > 分层：`ub_ring` -> `ub_dsm` -> `ubsmem`
 
 本文描述当前（`ub-dsm-refactor`）实现，旧版的 `tx_ring/rx_ring` 双环、
@@ -67,7 +67,7 @@ provider 的 chunk 区域按 `chunk_stride` 切分：
 
 ```text
 chunk_elt_size : 应用可见的 buffer 大小（ub_ring 不解释其内容）
-chunk_stride   : UB_DSM_CHUNK_HDR_SIZE + ALIGN(chunk_elt_size, 64)
+chunk_stride   : ALIGN(UB_DSM_CHUNK_HDR_SIZE + chunk_elt_size, RTE_CACHE_LINE_SIZE)
 ```
 
 每个 chunk 的前 64B 是 dsm/ub_ring 共用的 ownership header，应用 buffer
@@ -196,7 +196,7 @@ PMD 对 user handle 的 `rte_eth_rx_queue_setup()` 直接返回 `-EINVAL`，
 2. **phase 1：META_READY + generation 握手**
    - 每个 endpoint 按 `{prefix}_e{i}` 查找并映射所有 peer shm；
    - 校验 `endpoint_index`、`nb_endpoints`、provider/user 数量、ring 几何、
-     chunk 几何、`chunk_stride == 64 + ALIGN(chunk_elt_size, 64)`，并按
+     chunk 几何、`chunk_stride == ALIGN(64 + chunk_elt_size, RTE_CACHE_LINE_SIZE)`，并按
      metadata 重算 region offset；
    - metadata 里带一个每次进程启动都重新生成的 `generation`，以及
      `peer_generation[i]`（本端接受的 peer i 的 generation）；
@@ -319,7 +319,7 @@ buffer 所有权：
 - `nb_users == 1`（ub_ring）；
 - `nb_chunks >= 2`、2 的幂、且不超过 DPDK ring 上限的一半（`shadow_tx`
   深度是 2×chunk count）；
-- `chunk_elt_size > 0`，`chunk_stride == 64 + ALIGN(chunk_elt_size, 64)`；
+- `chunk_elt_size > 0`，`chunk_stride == ALIGN(64 + chunk_elt_size, RTE_CACHE_LINE_SIZE)`；
 - 所有 provider 的 `chunk_elt_size` / `chunk_stride` 必须一致（`user_init`
   校验；跨 provider 借用依赖这一点）；
 - `data_shared_ratio` 在 `[0,100]`（ub_ring 参数，不经过 ub_dsm）；

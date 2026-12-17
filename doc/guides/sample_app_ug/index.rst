@@ -15,21 +15,23 @@ Sample Applications User Guides
     hello_world
     skeleton
     rxtx_callbacks
+    flow_classify
     flow_filtering
     ip_frag
     ipv4_multicast
     ip_reassembly
+    kernel_nic_interface
     keep_alive
-    dma
+    ioat
     l2_forward_crypto
     l2_forward_job_stats
     l2_forward_real_virtual
     l2_forward_event
     l2_forward_cat
-    l2_forward_macsec
     l3_forward
     l3_forward_graph
     l3_forward_power_man
+    l3_forward_access_ctrl
     link_status_intr
     server_node_efd
     service_cores
@@ -51,6 +53,7 @@ Sample Applications User Guides
     dist_app
     vm_power_management
     ptpclient
+    performance_thread
     fips_validation
     ipsec_secgw
     bbdev_app

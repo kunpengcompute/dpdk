@@ -1,8 +1,13 @@
-DPDK_25 {
+DPDK_21 {
 	global:
 
-	rte_pmd_softnic_manage;
 	rte_pmd_softnic_run;
 
 	local: *;
+};
+
+EXPERIMENTAL {
+	global:
+
+	rte_pmd_softnic_manage;
 };

@@ -10,42 +10,6 @@ NICs. These adapters are also referred to as vNICs below. If you are running
 or would like to run DPDK software applications on Cisco UCS servers using
 Cisco VIC adapters the following documentation is relevant.
 
-Supported Cisco VIC adapters
-----------------------------
-
-ENIC PMD supports all recent generations of Cisco VIC adapters including:
-
-- VIC 1200 series
-- VIC 1300 series
-- VIC 1400/14000 series
-- VIC 15000 series
-
-Supported features
-------------------
-
-- Unicast, multicast and broadcast transmission and reception
-- Receive queue polling
-- Port Hardware Statistics
-- Hardware VLAN acceleration
-- IP checksum offload
-- Receive side VLAN stripping
-- Multiple receive and transmit queues
-- Promiscuous mode
-- Setting RX VLAN (supported via UCSM/CIMC only)
-- VLAN filtering (supported via UCSM/CIMC only)
-- Execution of application by unprivileged system users
-- IPV4, IPV6 and TCP RSS hashing
-- UDP RSS hashing (1400 series and later adapters)
-- Scattered Rx
-- MTU update
-- SR-IOV virtual function
-- Flow API
-- Overlay offload
-
-  - Rx/Tx checksum offloads for VXLAN, NVGRE, GENEVE
-  - TSO for VXLAN and GENEVE packets
-  - Inner RSS
-
 How to obtain ENIC PMD integrated DPDK
 --------------------------------------
 
@@ -136,87 +100,103 @@ Configuration information
     TCP, IPv4, TCP-IPv4, IPv6, TCP-IPv6, IPv6 Extension, TCP-IPv6 Extension.
 
 
-SR-IOV Virtual Function
+SR-IOV mode utilization
 -----------------------
 
-VIC 1400 and later series supports SR-IOV.
-It can be enabled via both UCSM and CIMC.
-Please refer to the following guides to enable SR-IOV virtual functions (VFs).
+UCS blade servers configured with dynamic vNIC connection policies in UCSM
+are capable of supporting SR-IOV. SR-IOV virtual functions (VFs) are
+specialized vNICs, distinct from regular Ethernet vNICs. These VFs can be
+directly assigned to virtual machines (VMs) as 'passthrough' devices.
 
-  - CIMC: `Managing vNICs <https://www.cisco.com/c/en/us/td/docs/unified_computing/ucs/c/sw/gui/config/guide/4_3/b_cisco_ucs_c-series_gui_configuration_guide_43/b_Cisco_UCS_C-series_GUI_Configuration_Guide_41_chapter_01011.html#d77871e5874a1635>`_
+In UCS, SR-IOV VFs require the use of the Cisco Virtual Machine Fabric Extender
+(VM-FEX), which gives the VM a dedicated
+interface on the Fabric Interconnect (FI). Layer 2 switching is done at
+the FI. This may eliminate the requirement for software switching on the
+host to route intra-host VM traffic.
 
-  - UCSM: `Configuring SRIOV HPN Connection Policies <https://www.cisco.com/c/en/us/td/docs/unified_computing/ucs/ucs-manager/GUI-User-Guides/Network-Mgmt/4-3/b_UCSM_Network_Mgmt_Guide_4_3/b_UCSM_Network_Mgmt_Guide_chapter_01010.html#d21438e9555a1635>`_
+Please refer to `Creating a Dynamic vNIC Connection Policy
+<http://www.cisco.com/c/en/us/td/docs/unified_computing/ucs/sw/vm_fex/vmware/gui/config_guide/b_GUI_VMware_VM-FEX_UCSM_Configuration_Guide/b_GUI_VMware_VM-FEX_UCSM_Configuration_Guide_chapter_010.html#task_433E01651F69464783A68E66DA8A47A5>`_
+for information on configuring SR-IOV adapter policies and port profiles
+using UCSM.
 
-Note that the previous SR-IOV implementation that is tied to VM-FEX
-(Cisco Virtual Machine Fabric Extender) has been discontinued,
-and ENIC PMD no longer supports it.
-The current SR-IOV implementation does not require the Fabric Interconnect (FI),
-as layer 2 switching is done within the VIC adapter.
-
-Once SR-IOV is enabled, reboot the host OS and follow OS specific steps to create VFs
-and assign them to virtual machines (VMs) or containers as necessary.
-The VIC physical function (PF) drivers for ESXi and Linux support SR-IOV.
-The following shows simplified steps for Linux.
-
-.. code-block:: console
-
-   # echo 4 > /sys/class/net/<pf-interface>/device/sriov_numvfs
-
-   # lspci | grep Cisco | grep Ethernet
-   12:00.0 Ethernet controller: Cisco Systems Inc VIC Ethernet NIC (rev a2)
-   12:00.1 Ethernet controller: Cisco Systems Inc Device 02b7 (rev a2)
-   12:00.2 Ethernet controller: Cisco Systems Inc Device 02b7 (rev a2)
-   12:00.3 Ethernet controller: Cisco Systems Inc Device 02b7 (rev a2)
-   12:00.4 Ethernet controller: Cisco Systems Inc Device 02b7 (rev a2)
-
-Writing 4 to ``sriov_numvfs`` creates 4 VFs.
-``lspci`` shows VFs and their PCI locations.
-Interfaces with device ID ``02b7`` are the VFs.
-The following snippet for libvirt XML assigns VF at ``12:00.1`` to VM.
+Once the policies are in place and the host OS is rebooted, VFs should be
+visible on the host, E.g.:
 
 .. code-block:: console
 
-    <interface type="hostdev" managed="yes">
-      <mac address="fa:16:3e:46:39:c5"/>
+     # lspci | grep Cisco | grep Ethernet
+     0d:00.0 Ethernet controller: Cisco Systems Inc VIC Ethernet NIC (rev a2)
+     0d:00.1 Ethernet controller: Cisco Systems Inc VIC SR-IOV VF (rev a2)
+     0d:00.2 Ethernet controller: Cisco Systems Inc VIC SR-IOV VF (rev a2)
+     0d:00.3 Ethernet controller: Cisco Systems Inc VIC SR-IOV VF (rev a2)
+     0d:00.4 Ethernet controller: Cisco Systems Inc VIC SR-IOV VF (rev a2)
+     0d:00.5 Ethernet controller: Cisco Systems Inc VIC SR-IOV VF (rev a2)
+     0d:00.6 Ethernet controller: Cisco Systems Inc VIC SR-IOV VF (rev a2)
+     0d:00.7 Ethernet controller: Cisco Systems Inc VIC SR-IOV VF (rev a2)
+
+Enable Intel IOMMU on the host and install KVM and libvirt, and reboot again as
+required. Then, using libvirt, create a VM instance with an assigned device.
+Below is an example ``interface`` block (part of the domain configuration XML)
+that adds the host VF 0d:00:01 to the VM. ``profileid='pp-vlan-25'`` indicates
+the port profile that has been configured in UCSM.
+
+.. code-block:: console
+
+    <interface type='hostdev' managed='yes'>
+      <mac address='52:54:00:ac:ff:b6'/>
       <driver name='vfio'/>
       <source>
-        <address type="pci" domain="0x0000" bus="0x12" slot="0x00" function="0x1"/>
+        <address type='pci' domain='0x0000' bus='0x0d' slot='0x00' function='0x1'/>
       </source>
-      <vlan>
-        <tag id="1000"/>
-      </vlan>
+      <virtualport type='802.1Qbh'>
+        <parameters profileid='pp-vlan-25'/>
+      </virtualport>
     </interface>
 
-When the VM instance is started, libvirt will bind the host VF to vfio-pci.
-In the VM instance, the VF will now be visible.
-In this example, VF at ``07:00.0`` is seen on the VM instance
-and is available for binding to DPDK.
 
-.. code-block:: console
+Alternatively, the configuration can be done in a separate file using the
+``network`` keyword. These methods are described in the libvirt documentation for
+`Network XML format <https://libvirt.org/formatnetwork.html>`_.
 
-   # lspci | grep Cisco
-   07:00.0 Ethernet controller: Cisco Systems Inc Device 02b7 (rev a2)
-
-There are two known limitations of the current SR-IOV implementation.
-
-  - Software Rx statistics
-
-    VF on old VIC models does not have hardware Rx counters. In this case,
-    ENIC PMD counts packets/bytes and reports them as device statistics.
-
-  - Backward compatibility mode
-
-    Old PF drivers on ESXi may lack full admin channel support.
-    ENIC PMD detects such PF driver during initialization
-    and reverts to the compatibility mode.
-    In this mode, ENIC PMD does not use the admin channel,
-    and trust mode (e.g. enabling promiscuous mode on VF) is not supported.
+When the VM instance is started, libvirt will bind the host VF to
+vfio, complete provisioning on the FI and bring up the link.
 
 .. note::
 
-   Passthrough does not require SR-IOV.
-   If SR-IOV is not desired, the user may create as many regular vNICs as necessary
-   and assign them to VMs as passthrough devices.
+    It is not possible to use a VF directly from the host because it is not
+    fully provisioned until libvirt brings up the VM that it is assigned
+    to.
+
+In the VM instance, the VF will now be visible. E.g., here the VF 00:04.0 is
+seen on the VM instance and should be available for binding to a DPDK.
+
+.. code-block:: console
+
+     # lspci | grep Ether
+     00:04.0 Ethernet controller: Cisco Systems Inc VIC SR-IOV VF (rev a2)
+
+Follow the normal DPDK install procedure, binding the VF to either ``igb_uio``
+or ``vfio`` in non-IOMMU mode.
+
+In the VM, the kernel enic driver may be automatically bound to the VF during
+boot. Unbinding it currently hangs due to a known issue with the driver. To
+work around the issue, block the enic module as follows.
+Please see :ref:`Limitations <enic_limitations>` for limitations in
+the use of SR-IOV.
+
+.. code-block:: console
+
+     # cat /etc/modprobe.d/enic.conf
+     blacklist enic
+
+     # dracut --force
+
+.. note::
+
+    Passthrough does not require SR-IOV. If VM-FEX is not desired, the user
+    may create as many regular vNICs as necessary and assign them to VMs as
+    passthrough devices. Since these vNICs are not SR-IOV VFs, using them as
+    passthrough devices do not require libvirt, port profiles, and VM-FEX.
 
 
 .. _enic-generic-flow-api:
@@ -299,9 +279,9 @@ inner and outer packets can be IPv4 or IPv6.
 - Rx checksum offloads.
 
   The NIC validates IPv4/UDP/TCP checksums of both inner and outer packets.
-  Good checksum flags (e.g. ``RTE_MBUF_F_RX_L4_CKSUM_GOOD``) indicate that the inner
+  Good checksum flags (e.g. ``PKT_RX_L4_CKSUM_GOOD``) indicate that the inner
   packet has the correct checksum, and if applicable, the outer packet also
-  has the correct checksum. Bad checksum flags (e.g. ``RTE_MBUF_F_RX_L4_CKSUM_BAD``)
+  has the correct checksum. Bad checksum flags (e.g. ``PKT_RX_L4_CKSUM_BAD``)
   indicate that the inner and/or outer packets have invalid checksum values.
 
 - Inner Rx packet type classification
@@ -314,31 +294,35 @@ inner and outer packets can be IPv4 or IPv6.
 
   RSS hash calculation, therefore queue selection, is done on inner packets.
 
-In order to enable overlay offload, enable VXLAN and/or Geneve on vNIC
+In order to enable overlay offload, the 'Enable VXLAN' box should be checked
 via CIMC or UCSM followed by a reboot of the server. When PMD successfully
-enables overlay offload, it prints one of the following messages on the console.
+enables overlay offload, it prints the following message on the console.
 
 .. code-block:: console
 
-    Overlay offload is enabled (VxLAN)
-    Overlay offload is enabled (Geneve)
-    Overlay offload is enabled (VxLAN, Geneve)
+    Overlay offload is enabled
 
 By default, PMD enables overlay offload if hardware supports it. To disable
 it, set ``devargs`` parameter ``disable-overlay=1``. For example::
 
     -a 12:00.0,disable-overlay=1
 
-By default, the NIC uses 4789 and 6081 as the VXLAN and Geneve ports,
-respectively. The user may change them through
-``rte_eth_dev_udp_tunnel_port_{add,delete}``. However, as the current
-NIC has a single VXLAN port number and a single Geneve port number,
-the user cannot configure multiple port numbers for each tunnel type.
+By default, the NIC uses 4789 as the VXLAN port. The user may change
+it through ``rte_eth_dev_udp_tunnel_port_{add,delete}``. However, as
+the current NIC has a single VXLAN port number, the user cannot
+configure multiple port numbers.
 
-Geneve offload support has evolved over VIC models. On older models,
-Geneve offload and advanced filters are mutually exclusive.  This is
-enforced by UCSM and CIMC, which only allow one of the two features
-to be selected at one time. Newer VIC models do not have this restriction.
+Geneve headers with non-zero options are not supported by default. To
+use Geneve with options, update the VIC firmware to the latest version
+and then set ``devargs`` parameter ``geneve-opt=1``. When Geneve with
+options is enabled, flow API cannot be used as the features are
+currently mutually exclusive. When this feature is successfully
+enabled, PMD prints the following message.
+
+.. code-block:: console
+
+    Geneve with options is enabled
+
 
 Ingress VLAN Rewrite
 --------------------
@@ -404,31 +388,6 @@ vectorized handler is selected, enable debug logging
 
     enic_use_vector_rx_handler use the non-scatter avx2 Rx handler
 
-64B Completion Queue Entry
---------------------------
-
-Recent VIC adapters support 64B completion queue entries, as well as
-16B entries that are available on all adapter models. ENIC PMD enables
-and uses 64B entries by default, if available. 64B entries generally
-lower CPU cycles per Rx packet, as they avoid partial DMA writes and
-reduce cache contention between DMA and polling CPU. The effect is
-most pronounced when multiple Rx queues are used on Intel platforms
-with Data Direct I/O Technology (DDIO).
-
-If 64B entries are not available, PMD uses 16B entries. The user may
-explicitly disable 64B entries and use 16B entries by setting
-``devarg`` parameter ``cq64=0``. For example::
-
-    -a 12:00.0,cq64=0
-
-To verify the selected entry size, enable debug logging
-(``--log-level=enic,debug``) and check the following messages.
-
-.. code-block:: console
-
-    PMD: rte_enic_pmd: Supported CQ entry sizes: 16 32
-    PMD: rte_enic_pmd: Using 16B CQ entry size
-
 .. _enic_limitations:
 
 Limitations
@@ -452,13 +411,13 @@ Limitations
 .. code-block:: console
 
      vlan_offload = rte_eth_dev_get_vlan_offload(port);
-     vlan_offload |= RTE_ETH_VLAN_STRIP_OFFLOAD;
+     vlan_offload |= ETH_VLAN_STRIP_OFFLOAD;
      rte_eth_dev_set_vlan_offload(port, vlan_offload);
 
 Another alternative is modify the adapter's ingress VLAN rewrite mode so that
 packets with the default VLAN tag are stripped by the adapter and presented to
-DPDK as untagged packets. In this case mbuf->vlan_tci and the RTE_MBUF_F_RX_VLAN and
-RTE_MBUF_F_RX_VLAN_STRIPPED mbuf flags would not be set. This mode is enabled with the
+DPDK as untagged packets. In this case mbuf->vlan_tci and the PKT_RX_VLAN and
+PKT_RX_VLAN_STRIPPED mbuf flags would not be set. This mode is enabled with the
 ``devargs`` parameter ``ig-vlan-rewrite=untag``. For example::
 
     -a 12:00.0,ig-vlan-rewrite=untag
@@ -493,8 +452,6 @@ RTE_MBUF_F_RX_VLAN_STRIPPED mbuf flags would not be set. This mode is enabled wi
     packets and then receive them normally. These require 1400 series VIC adapters
     and latest firmware.
   - RAW items are limited to matching UDP tunnel headers like VXLAN.
-  - GTP, GTP-C and GTP-U header matching is enabled, however matching items within
-    the tunnel is not supported.
   - For 1400 VICs, all flows using the RSS action on a port use same hash
     configuration. The RETA is ignored. The queues used in the RSS group must be
     sequential. There is a performance hit if the number of queues is not a power of 2.
@@ -530,11 +487,46 @@ Refer to the document :ref:`compiling and testing a PMD for a NIC
 For configuring and using UIO and VFIO frameworks, please refer to the
 documentation that comes with DPDK suite.
 
+Supported Cisco VIC adapters
+----------------------------
+
+ENIC PMD supports all recent generations of Cisco VIC adapters including:
+
+- VIC 1200 series
+- VIC 1300 series
+- VIC 1400 series
+
 Supported Operating Systems
 ---------------------------
 
 Any Linux distribution fulfilling the conditions described in Dependencies
 section of DPDK documentation.
+
+Supported features
+------------------
+
+- Unicast, multicast and broadcast transmission and reception
+- Receive queue polling
+- Port Hardware Statistics
+- Hardware VLAN acceleration
+- IP checksum offload
+- Receive side VLAN stripping
+- Multiple receive and transmit queues
+- Promiscuous mode
+- Setting RX VLAN (supported via UCSM/CIMC only)
+- VLAN filtering (supported via UCSM/CIMC only)
+- Execution of application by unprivileged system users
+- IPV4, IPV6 and TCP RSS hashing
+- UDP RSS hashing (1400 series and later adapters)
+- Scattered Rx
+- MTU update
+- SR-IOV on UCS managed servers connected to Fabric Interconnects
+- Flow API
+- Overlay offload
+
+  - Rx/Tx checksum offloads for VXLAN, NVGRE, GENEVE
+  - TSO for VXLAN and GENEVE packets
+  - Inner RSS
 
 Known bugs and unsupported features in this release
 ---------------------------------------------------
@@ -589,3 +581,12 @@ Additional Reference
 
 - https://www.cisco.com/c/en/us/products/servers-unified-computing/index.html
 - https://www.cisco.com/c/en/us/products/interfaces-modules/unified-computing-system-adapters/index.html
+
+Contact Information
+-------------------
+
+Any questions or bugs should be reported to DPDK community and to the ENIC PMD
+maintainers:
+
+- John Daley <johndale@cisco.com>
+- Hyong Youb Kim <hyonkim@cisco.com>

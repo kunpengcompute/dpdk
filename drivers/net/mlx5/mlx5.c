@@ -9,44 +9,41 @@
 #include <stdint.h>
 #include <stdlib.h>
 #include <errno.h>
-#include <fcntl.h>
 
 #include <rte_malloc.h>
-#include <ethdev_driver.h>
+#include <rte_ethdev_driver.h>
+#include <rte_ethdev_pci.h>
 #include <rte_pci.h>
-#include <bus_pci_driver.h>
+#include <rte_bus_pci.h>
 #include <rte_common.h>
 #include <rte_kvargs.h>
 #include <rte_rwlock.h>
 #include <rte_spinlock.h>
 #include <rte_string_fns.h>
-#include <rte_eal_paging.h>
 #include <rte_alarm.h>
-#include <rte_cycles.h>
-#include <rte_interrupts.h>
 
 #include <mlx5_glue.h>
 #include <mlx5_devx_cmds.h>
 #include <mlx5_common.h>
 #include <mlx5_common_os.h>
 #include <mlx5_common_mp.h>
+#include <mlx5_common_pci.h>
 #include <mlx5_malloc.h>
 
 #include "mlx5_defs.h"
 #include "mlx5.h"
 #include "mlx5_utils.h"
 #include "mlx5_rxtx.h"
-#include "mlx5_rx.h"
-#include "mlx5_tx.h"
 #include "mlx5_autoconf.h"
+#include "mlx5_mr.h"
 #include "mlx5_flow.h"
-#include "mlx5_flow_os.h"
 #include "rte_pmd_mlx5.h"
-
-#define MLX5_ETH_DRIVER_NAME mlx5_eth
 
 /* Device parameter to enable RX completion queue compression. */
 #define MLX5_RXQ_CQE_COMP_EN "rxq_cqe_comp_en"
+
+/* Device parameter to enable RX completion entry padding to 128B. */
+#define MLX5_RXQ_CQE_PAD_EN "rxq_cqe_pad_en"
 
 /* Device parameter to enable padding Rx packet to cacheline size. */
 #define MLX5_RXQ_PKT_PAD_EN "rxq_pkt_pad_en"
@@ -94,6 +91,12 @@
 #define MLX5_TXQ_MPW_EN "txq_mpw_en"
 
 /*
+ * Device parameter to force doorbell register mapping
+ * to non-cahed region eliminating the extra write memory barrier.
+ */
+#define MLX5_TX_DB_NC "tx_db_nc"
+
+/*
  * Device parameter to include 2 dsegs in the title WQEBB.
  * Deprecated, ignored.
  */
@@ -139,11 +142,14 @@
 /* Enable extensive flow metadata support. */
 #define MLX5_DV_XMETA_EN "dv_xmeta_en"
 
-/* Device parameter to let the user manage the lacp traffic of bonding device */
+/* Device parameter to let the user manage the lacp traffic of bonded device */
 #define MLX5_LACP_BY_USER "lacp_by_user"
 
 /* Activate Netlink support in VF mode. */
 #define MLX5_VF_NL_EN "vf_nl_en"
+
+/* Enable extending memsegs when creating a MR. */
+#define MLX5_MR_EXT_MEMSEG_EN "mr_ext_memseg_en"
 
 /* Select port representors to instantiate. */
 #define MLX5_REPRESENTOR "representor"
@@ -163,26 +169,10 @@
 /* Flow memory reclaim mode. */
 #define MLX5_RECLAIM_MEM "reclaim_mem_mode"
 
+/* The default memory allocator used in PMD. */
+#define MLX5_SYS_MEM_EN "sys_mem_en"
 /* Decap will be used or not. */
 #define MLX5_DECAP_EN "decap_en"
-
-/* Device parameter to configure allow or prevent duplicate rules pattern. */
-#define MLX5_ALLOW_DUPLICATE_PATTERN "allow_duplicate_pattern"
-
-/* Device parameter to configure the delay drop when creating Rxqs. */
-#define MLX5_DELAY_DROP "delay_drop"
-
-/* Device parameter to create the fdb default rule in PMD */
-#define MLX5_FDB_DEFAULT_RULE_EN "fdb_def_rule_en"
-
-/* HW steering counter configuration. */
-#define MLX5_HWS_CNT_SERVICE_CORE "service_core"
-
-/* HW steering counter's query interval. */
-#define MLX5_HWS_CNT_CYCLE_TIME "svc_cycle_time"
-
-/* Device parameter to control representor matching in ingress/egress flows with HWS. */
-#define MLX5_REPR_MATCHING_EN "repr_matching_en"
 
 /* Shared memory between primary and secondary processes. */
 struct mlx5_shared_data *mlx5_shared_data;
@@ -190,12 +180,12 @@ struct mlx5_shared_data *mlx5_shared_data;
 /** Driver-specific log messages type. */
 int mlx5_logtype;
 
-static LIST_HEAD(mlx5_dev_ctx_list, mlx5_dev_ctx_shared) dev_ctx_list = LIST_HEAD_INITIALIZER();
-static LIST_HEAD(mlx5_phdev_list, mlx5_physical_device) phdev_list = LIST_HEAD_INITIALIZER();
-static pthread_mutex_t mlx5_dev_ctx_list_mutex;
+static LIST_HEAD(, mlx5_dev_ctx_shared) mlx5_dev_ctx_list =
+						LIST_HEAD_INITIALIZER();
+static pthread_mutex_t mlx5_dev_ctx_list_mutex = PTHREAD_MUTEX_INITIALIZER;
 
 static const struct mlx5_indexed_pool_config mlx5_ipool_cfg[] = {
-#if defined(HAVE_IBV_FLOW_DV_SUPPORT) || !defined(HAVE_INFINIBAND_VERBS_H)
+#ifdef HAVE_IBV_FLOW_DV_SUPPORT
 	[MLX5_IPOOL_DECAP_ENCAP] = {
 		.size = sizeof(struct mlx5_flow_dv_encap_decap_resource),
 		.trunk_size = 64,
@@ -224,8 +214,7 @@ static const struct mlx5_indexed_pool_config mlx5_ipool_cfg[] = {
 		.grow_trunk = 3,
 		.grow_shift = 2,
 		.need_lock = 1,
-		.release_mem_en = 0,
-		.per_core_cache = (1 << 16),
+		.release_mem_en = 1,
 		.malloc = mlx5_malloc,
 		.free = mlx5_free,
 		.type = "mlx5_tag_ipool",
@@ -242,12 +231,7 @@ static const struct mlx5_indexed_pool_config mlx5_ipool_cfg[] = {
 		.type = "mlx5_port_id_ipool",
 	},
 	[MLX5_IPOOL_JUMP] = {
-		/*
-		 * MLX5_IPOOL_JUMP ipool entry size depends on selected flow engine.
-		 * When HW steering is enabled mlx5_flow_group struct is used.
-		 * Otherwise mlx5_flow_tbl_data_entry struct is used.
-		 */
-		.size = 0,
+		.size = sizeof(struct mlx5_flow_tbl_data_entry),
 		.trunk_size = 64,
 		.grow_trunk = 3,
 		.grow_shift = 2,
@@ -281,7 +265,6 @@ static const struct mlx5_indexed_pool_config mlx5_ipool_cfg[] = {
 	},
 	[MLX5_IPOOL_TUNNEL_ID] = {
 		.size = sizeof(struct mlx5_flow_tunnel),
-		.trunk_size = MLX5_MAX_TUNNELS,
 		.need_lock = 1,
 		.release_mem_en = 1,
 		.type = "mlx5_tunnel_offload",
@@ -293,13 +276,10 @@ static const struct mlx5_indexed_pool_config mlx5_ipool_cfg[] = {
 	},
 #endif
 	[MLX5_IPOOL_MTR] = {
-		/**
-		 * The ipool index should grow continually from small to big,
-		 * for meter idx, so not set grow_trunk to avoid meter index
-		 * not jump continually.
-		 */
-		.size = sizeof(struct mlx5_legacy_flow_meter),
+		.size = sizeof(struct mlx5_flow_meter),
 		.trunk_size = 64,
+		.grow_trunk = 3,
+		.grow_shift = 2,
 		.need_lock = 1,
 		.release_mem_en = 1,
 		.malloc = mlx5_malloc,
@@ -338,8 +318,7 @@ static const struct mlx5_indexed_pool_config mlx5_ipool_cfg[] = {
 		.grow_trunk = 3,
 		.grow_shift = 2,
 		.need_lock = 1,
-		.release_mem_en = 0,
-		.per_core_cache = 1 << 19,
+		.release_mem_en = 1,
 		.malloc = mlx5_malloc,
 		.free = mlx5_free,
 		.type = "mlx5_flow_handle_ipool",
@@ -369,63 +348,13 @@ static const struct mlx5_indexed_pool_config mlx5_ipool_cfg[] = {
 		.free = mlx5_free,
 		.type = "mlx5_shared_action_rss",
 	},
-	[MLX5_IPOOL_MTR_POLICY] = {
-		/**
-		 * The ipool index should grow continually from small to big,
-		 * for policy idx, so not set grow_trunk to avoid policy index
-		 * not jump continually.
-		 */
-		.size = sizeof(struct mlx5_flow_meter_sub_policy),
-		.trunk_size = 64,
-		.need_lock = 1,
-		.release_mem_en = 1,
-		.malloc = mlx5_malloc,
-		.free = mlx5_free,
-		.type = "mlx5_meter_policy_ipool",
-	},
 };
 
-#define MLX5_FLOW_TABLE_HLIST_ARRAY_SIZE 1024
 
-#define MLX5_RXQ_ENH_CQE_COMP_MASK 0x80
+#define MLX5_FLOW_MIN_ID_POOL_SIZE 512
+#define MLX5_ID_GENERATION_ARRAY_FACTOR 16
 
-/**
- * Decide whether representor ID is a HPF(host PF) port on BF2.
- *
- * @param dev
- *   Pointer to Ethernet device structure.
- *
- * @return
- *   Non-zero if HPF, otherwise 0.
- */
-bool
-mlx5_is_hpf(struct rte_eth_dev *dev)
-{
-	struct mlx5_priv *priv = dev->data->dev_private;
-	uint16_t repr = MLX5_REPRESENTOR_REPR(priv->representor_id);
-	int type = MLX5_REPRESENTOR_TYPE(priv->representor_id);
-
-	return priv->representor != 0 && type == RTE_ETH_REPRESENTOR_VF &&
-	       MLX5_REPRESENTOR_REPR(-1) == repr;
-}
-
-/**
- * Decide whether representor ID is a SF port representor.
- *
- * @param dev
- *   Pointer to Ethernet device structure.
- *
- * @return
- *   Non-zero if HPF, otherwise 0.
- */
-bool
-mlx5_is_sf_repr(struct rte_eth_dev *dev)
-{
-	struct mlx5_priv *priv = dev->data->dev_private;
-	int type = MLX5_REPRESENTOR_TYPE(priv->representor_id);
-
-	return priv->representor != 0 && type == RTE_ETH_REPRESENTOR_SF;
-}
+#define MLX5_FLOW_TABLE_HLIST_ARRAY_SIZE 4096
 
 /**
  * Initialize the ASO aging management structure.
@@ -450,13 +379,12 @@ mlx5_flow_aso_age_mng_init(struct mlx5_dev_ctx_shared *sh)
 		rte_errno = ENOMEM;
 		return -ENOMEM;
 	}
-	err = mlx5_aso_queue_init(sh, ASO_OPC_MOD_FLOW_HIT, 1);
+	err = mlx5_aso_queue_init(sh);
 	if (err) {
 		mlx5_free(sh->aso_age_mng);
-		sh->aso_age_mng = NULL;
 		return -1;
 	}
-	rte_rwlock_init(&sh->aso_age_mng->resize_rwl);
+	rte_spinlock_init(&sh->aso_age_mng->resize_sl);
 	rte_spinlock_init(&sh->aso_age_mng->free_sl);
 	LIST_INIT(&sh->aso_age_mng->free);
 	return 0;
@@ -473,8 +401,8 @@ mlx5_flow_aso_age_mng_close(struct mlx5_dev_ctx_shared *sh)
 {
 	int i, j;
 
-	mlx5_aso_flow_hit_queue_poll_stop(sh);
-	mlx5_aso_queue_uninit(sh, ASO_OPC_MOD_FLOW_HIT);
+	mlx5_aso_queue_stop(sh);
+	mlx5_aso_queue_uninit(sh);
 	if (sh->aso_age_mng->pools) {
 		struct mlx5_aso_age_pool *pool;
 
@@ -485,8 +413,8 @@ mlx5_flow_aso_age_mng_close(struct mlx5_dev_ctx_shared *sh)
 			for (j = 0; j < MLX5_COUNTERS_PER_POOL; ++j)
 				if (pool->actions[j].dr_action)
 					claim_zero
-					    (mlx5_flow_os_destroy_flow_action
-					      (pool->actions[j].dr_action));
+						(mlx5_glue->destroy_flow_action
+						  (pool->actions[j].dr_action));
 			mlx5_free(pool);
 		}
 		mlx5_free(sh->aso_age_mng->pools);
@@ -506,12 +434,6 @@ mlx5_flow_aging_init(struct mlx5_dev_ctx_shared *sh)
 	uint32_t i;
 	struct mlx5_age_info *age_info;
 
-	/*
-	 * In HW steering, aging information structure is initialized later
-	 * during configure function.
-	 */
-	if (sh->config.dv_flow_en == 2)
-		return;
 	for (i = 0; i < sh->max_port; i++) {
 		age_info = &sh->port[i].age_info;
 		age_info->flags = 0;
@@ -523,104 +445,26 @@ mlx5_flow_aging_init(struct mlx5_dev_ctx_shared *sh)
 }
 
 /**
- * DV flow counter mode detect and config.
- *
- * @param dev
- *   Pointer to rte_eth_dev structure.
- *
- */
-void
-mlx5_flow_counter_mode_config(struct rte_eth_dev *dev __rte_unused)
-{
-#ifdef HAVE_IBV_FLOW_DV_SUPPORT
-	struct mlx5_priv *priv = dev->data->dev_private;
-	struct mlx5_dev_ctx_shared *sh = priv->sh;
-	struct mlx5_hca_attr *hca_attr = &sh->cdev->config.hca_attr;
-	bool fallback;
-
-#ifndef HAVE_IBV_DEVX_ASYNC
-	fallback = true;
-#else
-	fallback = false;
-	if (!sh->cdev->config.devx || !sh->config.dv_flow_en ||
-	    !hca_attr->flow_counters_dump ||
-	    !(hca_attr->flow_counter_bulk_alloc_bitmap & 0x4) ||
-	    (mlx5_flow_dv_discover_counter_offset_support(dev) == -ENOTSUP))
-		fallback = true;
-#endif
-	if (fallback)
-		DRV_LOG(INFO, "Use fall-back DV counter management. Flow "
-			"counter dump:%d, bulk_alloc_bitmap:0x%hhx.",
-			hca_attr->flow_counters_dump,
-			hca_attr->flow_counter_bulk_alloc_bitmap);
-	/* Initialize fallback mode only on the port initializes sh. */
-	if (sh->refcnt == 1)
-		sh->sws_cmng.counter_fallback = fallback;
-	else if (fallback != sh->sws_cmng.counter_fallback)
-		DRV_LOG(WARNING, "Port %d in sh has different fallback mode "
-			"with others:%d.", PORT_ID(priv), fallback);
-#endif
-}
-
-/**
  * Initialize the counters management structure.
  *
  * @param[in] sh
  *   Pointer to mlx5_dev_ctx_shared object to free
- *
- * @return
- *   0 on success, otherwise negative errno value and rte_errno is set.
  */
-static int
+static void
 mlx5_flow_counters_mng_init(struct mlx5_dev_ctx_shared *sh)
 {
-	int i, j;
+	int i;
 
-	if (sh->config.dv_flow_en < 2) {
-		void *pools;
-
-		pools = mlx5_malloc(MLX5_MEM_ZERO,
-				    sizeof(struct mlx5_flow_counter_pool *) *
-				    MLX5_COUNTER_POOLS_MAX_NUM,
-				    0, SOCKET_ID_ANY);
-		if (!pools) {
-			DRV_LOG(ERR,
-				"Counter management allocation was failed.");
-			rte_errno = ENOMEM;
-			return -rte_errno;
-		}
-		memset(&sh->sws_cmng, 0, sizeof(sh->sws_cmng));
-		TAILQ_INIT(&sh->sws_cmng.flow_counters);
-		sh->sws_cmng.min_id = MLX5_CNT_BATCH_OFFSET;
-		sh->sws_cmng.max_id = -1;
-		sh->sws_cmng.last_pool_idx = POOL_IDX_INVALID;
-		sh->sws_cmng.pools = pools;
-		rte_spinlock_init(&sh->sws_cmng.pool_update_sl);
-		for (i = 0; i < MLX5_COUNTER_TYPE_MAX; i++) {
-			TAILQ_INIT(&sh->sws_cmng.counters[i]);
-			rte_spinlock_init(&sh->sws_cmng.csl[i]);
-		}
-	} else {
-		struct mlx5_hca_attr *attr = &sh->cdev->config.hca_attr;
-		uint32_t fw_max_nb_cnts = attr->max_flow_counter;
-		uint8_t log_dcs = log2above(fw_max_nb_cnts) - 1;
-		uint32_t max_nb_cnts = 0;
-
-		for (i = 0, j = 0; j < MLX5_HWS_CNT_DCS_NUM; ++i) {
-			int log_dcs_i = log_dcs - i;
-
-			if (log_dcs_i < 0)
-				break;
-			if ((max_nb_cnts | RTE_BIT32(log_dcs_i)) >
-			    fw_max_nb_cnts)
-				continue;
-			max_nb_cnts |= RTE_BIT32(log_dcs_i);
-			j++;
-		}
-		sh->hws_max_log_bulk_sz = log_dcs;
-		sh->hws_max_nb_counters = max_nb_cnts;
+	memset(&sh->cmng, 0, sizeof(sh->cmng));
+	TAILQ_INIT(&sh->cmng.flow_counters);
+	sh->cmng.min_id = MLX5_CNT_BATCH_OFFSET;
+	sh->cmng.max_id = -1;
+	sh->cmng.last_pool_idx = POOL_IDX_INVALID;
+	rte_spinlock_init(&sh->cmng.pool_update_sl);
+	for (i = 0; i < MLX5_COUNTER_TYPE_MAX; i++) {
+		TAILQ_INIT(&sh->cmng.counters[i]);
+		rte_spinlock_init(&sh->cmng.csl[i]);
 	}
-	return 0;
 }
 
 /**
@@ -635,7 +479,8 @@ mlx5_flow_destroy_counter_stat_mem_mng(struct mlx5_counter_stats_mem_mng *mng)
 	uint8_t *mem = (uint8_t *)(uintptr_t)mng->raws[0].data;
 
 	LIST_REMOVE(mng, next);
-	mlx5_os_wrapped_mkey_destroy(&mng->wm);
+	claim_zero(mlx5_devx_cmd_destroy(mng->dm));
+	claim_zero(mlx5_glue->devx_umem_dereg(mng->umem));
 	mlx5_free(mem);
 }
 
@@ -660,13 +505,13 @@ mlx5_flow_counters_mng_close(struct mlx5_dev_ctx_shared *sh)
 		rte_pause();
 	}
 
-	if (sh->sws_cmng.pools) {
+	if (sh->cmng.pools) {
 		struct mlx5_flow_counter_pool *pool;
-		uint16_t n_valid = sh->sws_cmng.n_valid;
-		bool fallback = sh->sws_cmng.counter_fallback;
+		uint16_t n_valid = sh->cmng.n_valid;
+		bool fallback = sh->cmng.counter_fallback;
 
 		for (i = 0; i < n_valid; ++i) {
-			pool = sh->sws_cmng.pools[i];
+			pool = sh->cmng.pools[i];
 			if (!fallback && pool->min_dcs)
 				claim_zero(mlx5_devx_cmd_destroy
 							       (pool->min_dcs));
@@ -676,98 +521,23 @@ mlx5_flow_counters_mng_close(struct mlx5_dev_ctx_shared *sh)
 
 				if (cnt->action)
 					claim_zero
-					 (mlx5_flow_os_destroy_flow_action
+					 (mlx5_glue->destroy_flow_action
 					  (cnt->action));
-				if (fallback && cnt->dcs_when_free)
+				if (fallback && MLX5_POOL_GET_CNT
+				    (pool, j)->dcs_when_free)
 					claim_zero(mlx5_devx_cmd_destroy
 						   (cnt->dcs_when_free));
 			}
 			mlx5_free(pool);
 		}
-		mlx5_free(sh->sws_cmng.pools);
+		mlx5_free(sh->cmng.pools);
 	}
-	mng = LIST_FIRST(&sh->sws_cmng.mem_mngs);
+	mng = LIST_FIRST(&sh->cmng.mem_mngs);
 	while (mng) {
 		mlx5_flow_destroy_counter_stat_mem_mng(mng);
-		mng = LIST_FIRST(&sh->sws_cmng.mem_mngs);
+		mng = LIST_FIRST(&sh->cmng.mem_mngs);
 	}
-	memset(&sh->sws_cmng, 0, sizeof(sh->sws_cmng));
-}
-
-/**
- * Initialize the aso flow meters management structure.
- *
- * @param[in] sh
- *   Pointer to mlx5_dev_ctx_shared object to free
- */
-int
-mlx5_aso_flow_mtrs_mng_init(struct mlx5_dev_ctx_shared *sh)
-{
-	if (!sh->mtrmng) {
-		sh->mtrmng = mlx5_malloc(MLX5_MEM_ZERO,
-			sizeof(*sh->mtrmng),
-			RTE_CACHE_LINE_SIZE, SOCKET_ID_ANY);
-		if (!sh->mtrmng) {
-			DRV_LOG(ERR,
-			"meter management allocation was failed.");
-			rte_errno = ENOMEM;
-			return -ENOMEM;
-		}
-		if (sh->meter_aso_en) {
-			rte_spinlock_init(&sh->mtrmng->pools_mng.mtrsl);
-			rte_rwlock_init(&sh->mtrmng->pools_mng.resize_mtrwl);
-			LIST_INIT(&sh->mtrmng->pools_mng.meters);
-		}
-		sh->mtrmng->def_policy_id = MLX5_INVALID_POLICY_ID;
-	}
-	return 0;
-}
-
-/**
- * Close and release all the resources of
- * the ASO flow meter management structure.
- *
- * @param[in] sh
- *   Pointer to mlx5_dev_ctx_shared object to free.
- */
-static void
-mlx5_aso_flow_mtrs_mng_close(struct mlx5_dev_ctx_shared *sh)
-{
-	struct mlx5_aso_mtr_pool *mtr_pool;
-	struct mlx5_flow_mtr_mng *mtrmng = sh->mtrmng;
-	uint32_t idx;
-#ifdef HAVE_MLX5_DR_CREATE_ACTION_ASO
-	struct mlx5_aso_mtr *aso_mtr;
-	int i;
-#endif /* HAVE_MLX5_DR_CREATE_ACTION_ASO */
-
-	if (sh->meter_aso_en) {
-		mlx5_aso_queue_uninit(sh, ASO_OPC_MOD_POLICER);
-		idx = mtrmng->pools_mng.n_valid;
-		while (idx--) {
-			mtr_pool = mtrmng->pools_mng.pools[idx];
-#ifdef HAVE_MLX5_DR_CREATE_ACTION_ASO
-			for (i = 0; i < MLX5_ASO_MTRS_PER_POOL; i++) {
-				aso_mtr = &mtr_pool->mtrs[i];
-				if (aso_mtr->fm.meter_action_g)
-					claim_zero
-					(mlx5_glue->destroy_flow_action
-					(aso_mtr->fm.meter_action_g));
-				if (aso_mtr->fm.meter_action_y)
-					claim_zero
-					(mlx5_glue->destroy_flow_action
-					(aso_mtr->fm.meter_action_y));
-			}
-#endif /* HAVE_MLX5_DR_CREATE_ACTION_ASO */
-			claim_zero(mlx5_devx_cmd_destroy
-						(mtr_pool->devx_obj));
-			mtrmng->pools_mng.n_valid--;
-			mlx5_free(mtr_pool);
-		}
-		mlx5_free(sh->mtrmng->pools_mng.pools);
-	}
-	mlx5_free(sh->mtrmng);
-	sh->mtrmng = NULL;
+	memset(&sh->cmng, 0, sizeof(sh->cmng));
 }
 
 /* Send FLOW_AGED event if needed. */
@@ -781,106 +551,12 @@ mlx5_age_event_prepare(struct mlx5_dev_ctx_shared *sh)
 		age_info = &sh->port[i].age_info;
 		if (!MLX5_AGE_GET(age_info, MLX5_AGE_EVENT_NEW))
 			continue;
-		MLX5_AGE_UNSET(age_info, MLX5_AGE_EVENT_NEW);
-		if (MLX5_AGE_GET(age_info, MLX5_AGE_TRIGGER)) {
-			MLX5_AGE_UNSET(age_info, MLX5_AGE_TRIGGER);
+		if (MLX5_AGE_GET(age_info, MLX5_AGE_TRIGGER))
 			rte_eth_dev_callback_process
 				(&rte_eth_devices[sh->port[i].devx_ih_port_id],
 				RTE_ETH_EVENT_FLOW_AGED, NULL);
-		}
+		age_info->flags = 0;
 	}
-}
-
-/*
- * Initialize the ASO connection tracking structure.
- *
- * @param[in] sh
- *   Pointer to mlx5_dev_ctx_shared object.
- *
- * @return
- *   0 on success, a negative errno value otherwise and rte_errno is set.
- */
-int
-mlx5_flow_aso_ct_mng_init(struct mlx5_dev_ctx_shared *sh)
-{
-	int err;
-
-	if (sh->ct_mng)
-		return 0;
-	sh->ct_mng = mlx5_malloc(MLX5_MEM_ZERO, sizeof(*sh->ct_mng) +
-				 sizeof(struct mlx5_aso_sq) * MLX5_ASO_CT_SQ_NUM,
-				 RTE_CACHE_LINE_SIZE, SOCKET_ID_ANY);
-	if (!sh->ct_mng) {
-		DRV_LOG(ERR, "ASO CT management allocation failed.");
-		rte_errno = ENOMEM;
-		return -rte_errno;
-	}
-	err = mlx5_aso_queue_init(sh, ASO_OPC_MOD_CONNECTION_TRACKING, MLX5_ASO_CT_SQ_NUM);
-	if (err) {
-		mlx5_free(sh->ct_mng);
-		sh->ct_mng = NULL;
-		/* rte_errno should be extracted from the failure. */
-		rte_errno = EINVAL;
-		return -rte_errno;
-	}
-	rte_spinlock_init(&sh->ct_mng->ct_sl);
-	rte_rwlock_init(&sh->ct_mng->resize_rwl);
-	LIST_INIT(&sh->ct_mng->free_cts);
-	return 0;
-}
-
-/*
- * Close and release all the resources of the
- * ASO connection tracking management structure.
- *
- * @param[in] sh
- *   Pointer to mlx5_dev_ctx_shared object to free.
- */
-static void
-mlx5_flow_aso_ct_mng_close(struct mlx5_dev_ctx_shared *sh)
-{
-	struct mlx5_aso_ct_pools_mng *mng = sh->ct_mng;
-	struct mlx5_aso_ct_pool *ct_pool;
-	struct mlx5_aso_ct_action *ct;
-	uint32_t idx;
-	uint32_t val;
-	uint32_t cnt;
-	int i;
-
-	mlx5_aso_queue_uninit(sh, ASO_OPC_MOD_CONNECTION_TRACKING);
-	idx = mng->next;
-	while (idx--) {
-		cnt = 0;
-		ct_pool = mng->pools[idx];
-		for (i = 0; i < MLX5_ASO_CT_ACTIONS_PER_POOL; i++) {
-			ct = &ct_pool->actions[i];
-			val = rte_atomic_fetch_sub_explicit(&ct->refcnt, 1,
-						 rte_memory_order_relaxed);
-			MLX5_ASSERT(val == 1);
-			if (val > 1)
-				cnt++;
-#ifdef HAVE_MLX5_DR_ACTION_ASO_CT
-			if (ct->dr_action_orig)
-				claim_zero(mlx5_glue->destroy_flow_action
-							(ct->dr_action_orig));
-			if (ct->dr_action_rply)
-				claim_zero(mlx5_glue->destroy_flow_action
-							(ct->dr_action_rply));
-#endif
-		}
-		claim_zero(mlx5_devx_cmd_destroy(ct_pool->devx_obj));
-		if (cnt) {
-			DRV_LOG(DEBUG, "%u ASO CT objects are being used in the pool %u",
-				cnt, i);
-		}
-		mlx5_free(ct_pool);
-		/* in case of failure. */
-		mng->next--;
-	}
-	mlx5_free(mng->pools);
-	mlx5_free(mng);
-	/* Management structure must be cleared to 0s during allocation. */
-	sh->ct_mng = NULL;
 }
 
 /**
@@ -888,9 +564,12 @@ mlx5_flow_aso_ct_mng_close(struct mlx5_dev_ctx_shared *sh)
  *
  * @param[in] sh
  *   Pointer to mlx5_dev_ctx_shared object.
+ * @param[in] sh
+ *   Pointer to user dev config.
  */
 static void
-mlx5_flow_ipool_create(struct mlx5_dev_ctx_shared *sh)
+mlx5_flow_ipool_create(struct mlx5_dev_ctx_shared *sh,
+		       const struct mlx5_dev_config *config)
 {
 	uint8_t i;
 	struct mlx5_indexed_pool_config cfg;
@@ -905,29 +584,16 @@ mlx5_flow_ipool_create(struct mlx5_dev_ctx_shared *sh)
 		 * according to PCI function flow configuration.
 		 */
 		case MLX5_IPOOL_MLX5_FLOW:
-			cfg.size = sh->config.dv_flow_en ?
-				RTE_ALIGN_MUL_CEIL(sizeof(struct mlx5_flow_handle), 8) :
+			cfg.size = config->dv_flow_en ?
+				sizeof(struct mlx5_flow_handle) :
 				MLX5_FLOW_HANDLE_VERBS_SIZE;
 			break;
-#if defined(HAVE_IBV_FLOW_DV_SUPPORT) || !defined(HAVE_INFINIBAND_VERBS_H)
-		/* Set MLX5_IPOOL_JUMP ipool entry size depending on selected flow engine. */
-		case MLX5_IPOOL_JUMP:
-			cfg.size = sh->config.dv_flow_en == 2 ?
-				sizeof(struct mlx5_flow_group) :
-				sizeof(struct mlx5_flow_tbl_data_entry);
-			break;
-#endif
 		}
-		if (sh->config.reclaim_mode) {
+		if (config->reclaim_mode)
 			cfg.release_mem_en = 1;
-			cfg.per_core_cache = 0;
-		} else {
-			cfg.release_mem_en = 0;
-		}
 		sh->ipool[i] = mlx5_ipool_create(&cfg);
 	}
 }
-
 
 /**
  * Release the flow resources' indexed mempool.
@@ -942,9 +608,6 @@ mlx5_flow_ipool_destroy(struct mlx5_dev_ctx_shared *sh)
 
 	for (i = 0; i < MLX5_IPOOL_MAX; ++i)
 		mlx5_ipool_destroy(sh->ipool[i]);
-	for (i = 0; i < MLX5_MAX_MODIFY_NUM; ++i)
-		if (sh->mdh_ipools[i])
-			mlx5_ipool_destroy(sh->mdh_ipools[i]);
 }
 
 /*
@@ -960,7 +623,8 @@ bool
 mlx5_flex_parser_ecpri_exist(struct rte_eth_dev *dev)
 {
 	struct mlx5_priv *priv = dev->data->dev_private;
-	struct mlx5_ecpri_parser_profile *prf = &priv->sh->ecpri_parser;
+	struct mlx5_flex_parser_profiles *prf =
+				&priv->sh->fp[MLX5_FLEX_PARSER_ECPRI_0];
 
 	return !!prf->obj;
 }
@@ -979,21 +643,20 @@ int
 mlx5_flex_parser_ecpri_alloc(struct rte_eth_dev *dev)
 {
 	struct mlx5_priv *priv = dev->data->dev_private;
-	struct mlx5_hca_flex_attr *attr = &priv->sh->cdev->config.hca_attr.flex;
-	struct mlx5_ecpri_parser_profile *prf =	&priv->sh->ecpri_parser;
+	struct mlx5_flex_parser_profiles *prf =
+				&priv->sh->fp[MLX5_FLEX_PARSER_ECPRI_0];
 	struct mlx5_devx_graph_node_attr node = {
 		.modify_field_select = 0,
 	};
 	uint32_t ids[8];
 	int ret;
 
-	if (!priv->sh->cdev->config.hca_attr.parse_graph_flex_node) {
+	if (!priv->config.hca_attr.parse_graph_flex_node) {
 		DRV_LOG(ERR, "Dynamic flex parser is not supported "
 			"for device %s.", priv->dev_data->name);
 		return -ENOTSUP;
 	}
 	node.header_length_mode = MLX5_GRAPH_NODE_LEN_FIXED;
-	node.header_length_field_offset_mode = !attr->header_length_field_mode_wa;
 	/* 8 bytes now: 4B common header + 4B message body header. */
 	node.header_length_base_value = 0x8;
 	/* After MAC layer: Ether / VLAN. */
@@ -1015,31 +678,23 @@ mlx5_flex_parser_ecpri_alloc(struct rte_eth_dev *dev)
 	 * start after the common header that with the length of a DW(u32).
 	 */
 	node.sample[1].flow_match_sample_field_base_offset = sizeof(uint32_t);
-	prf->obj = mlx5_devx_cmd_create_flex_parser(priv->sh->cdev->ctx, &node);
+	prf->obj = mlx5_devx_cmd_create_flex_parser(priv->sh->ctx, &node);
 	if (!prf->obj) {
 		DRV_LOG(ERR, "Failed to create flex parser node object.");
 		return (rte_errno == 0) ? -ENODEV : -rte_errno;
 	}
 	prf->num = 2;
-	ret = mlx5_devx_cmd_query_parse_samples(prf->obj, ids, prf->num, NULL);
+	ret = mlx5_devx_cmd_query_parse_samples(prf->obj, ids, prf->num);
 	if (ret) {
 		DRV_LOG(ERR, "Failed to query sample IDs.");
-		goto error;
+		return (rte_errno == 0) ? -ENODEV : -rte_errno;
 	}
 	prf->offset[0] = 0x0;
 	prf->offset[1] = sizeof(uint32_t);
 	prf->ids[0] = ids[0];
 	prf->ids[1] = ids[1];
 	return 0;
-error:
-	mlx5_devx_cmd_destroy(prf->obj);
-	return (rte_errno == 0) ? -ENODEV : -rte_errno;
 }
-
-/* IPv6 SRH header is defined in RFC 8754 */
-#define MLX5_SRH_HEADER_LENGTH_FIELD_OFFSET 8
-#define MLX5_SRH_HEADER_LENGTH_FIELD_SIZE 8
-#define MLX5_SRH_HEADER_LENGTH_SHIFT 3
 
 /*
  * Destroy the flex parser node, including the parser itself, input / output
@@ -1052,7 +707,8 @@ static void
 mlx5_flex_parser_ecpri_release(struct rte_eth_dev *dev)
 {
 	struct mlx5_priv *priv = dev->data->dev_private;
-	struct mlx5_ecpri_parser_profile *prf = &priv->sh->ecpri_parser;
+	struct mlx5_flex_parser_profiles *prf =
+				&priv->sh->fp[MLX5_FLEX_PARSER_ECPRI_0];
 
 	if (prf->obj)
 		mlx5_devx_cmd_destroy(prf->obj);
@@ -1060,762 +716,141 @@ mlx5_flex_parser_ecpri_release(struct rte_eth_dev *dev)
 }
 
 /*
- * Allocation of a flex parser for srh. Once refcnt is zero, the resources held
- * by this parser will be freed.
- * @param dev
- *   Pointer to Ethernet device structure.
+ * Allocate Rx and Tx UARs in robust fashion.
+ * This routine handles the following UAR allocation issues:
  *
- * @return
- *   0 on success, a negative errno value otherwise and rte_errno is set.
- */
-int
-mlx5_alloc_srh_flex_parser(struct rte_eth_dev *dev)
-{
-	static rte_spinlock_t srh_init_sl = RTE_SPINLOCK_INITIALIZER;
-	struct mlx5_devx_graph_node_attr node = {
-		.modify_field_select = 0,
-	};
-	uint32_t i;
-	uint32_t ids[MLX5_GRAPH_NODE_SAMPLE_NUM];
-	struct mlx5_priv *priv = dev->data->dev_private;
-	struct mlx5_common_dev_config *config = &priv->sh->cdev->config;
-	struct mlx5_hca_flex_attr *attr = &priv->sh->cdev->config.hca_attr.flex;
-	void *fp = NULL, *ibv_ctx = priv->sh->cdev->ctx;
-	int ret;
-
-	memset(ids, 0xff, sizeof(ids));
-	if (!config->hca_attr.parse_graph_flex_node ||
-	    !config->hca_attr.flex.query_match_sample_info) {
-		DRV_LOG(ERR, "Dynamic flex parser is not supported on HWS");
-		return -ENOTSUP;
-	}
-	rte_spinlock_lock(&srh_init_sl);
-	if (rte_atomic_load_explicit(&priv->sh->srh_flex_parser.refcnt,
-				     rte_memory_order_relaxed) > 0)
-		goto end;
-	priv->sh->srh_flex_parser.flex.devx_fp = mlx5_malloc(MLX5_MEM_ZERO,
-			sizeof(struct mlx5_flex_parser_devx), 0, SOCKET_ID_ANY);
-	if (!priv->sh->srh_flex_parser.flex.devx_fp) {
-		rte_errno = ENOMEM;
-		goto error;
-	}
-	node.header_length_mode = MLX5_GRAPH_NODE_LEN_FIELD;
-	node.header_length_field_offset_mode = !attr->header_length_field_mode_wa;
-	/* Srv6 first two DW are not counted in. */
-	node.header_length_base_value = 0x8;
-	/* The unit is uint64_t. */
-	node.header_length_field_shift = MLX5_SRH_HEADER_LENGTH_SHIFT;
-	node.header_length_field_offset_mode = !attr->header_length_field_mode_wa;
-	/* Header length is the 2nd byte. */
-	node.header_length_field_offset = MLX5_SRH_HEADER_LENGTH_FIELD_OFFSET;
-	if (attr->header_length_mask_width < MLX5_SRH_HEADER_LENGTH_FIELD_SIZE)
-		node.header_length_field_offset +=
-			MLX5_SRH_HEADER_LENGTH_FIELD_SIZE - attr->header_length_mask_width;
-	node.header_length_field_mask = mlx5_flex_hdr_len_mask(MLX5_SRH_HEADER_LENGTH_SHIFT, attr);
-	/* One byte next header protocol. */
-	node.next_header_field_size = 0x8;
-	node.in[0].arc_parse_graph_node = MLX5_GRAPH_ARC_NODE_IP;
-	node.in[0].compare_condition_value = IPPROTO_ROUTING;
-	/* Final IPv6 address. */
-	for (i = 0; i <= MLX5_SRV6_SAMPLE_NUM - 1 && i < MLX5_GRAPH_NODE_SAMPLE_NUM; i++) {
-		node.sample[i].flow_match_sample_en = 1;
-		node.sample[i].flow_match_sample_offset_mode =
-					MLX5_GRAPH_SAMPLE_OFFSET_FIXED;
-		/* First come first serve no matter inner or outer. */
-		node.sample[i].flow_match_sample_tunnel_mode =
-					MLX5_GRAPH_SAMPLE_TUNNEL_FIRST;
-		node.sample[i].flow_match_sample_field_base_offset =
-					(i + 1) * sizeof(uint32_t); /* in bytes */
-	}
-	node.sample[0].flow_match_sample_field_base_offset = 0;
-	node.out[0].arc_parse_graph_node = MLX5_GRAPH_ARC_NODE_TCP;
-	node.out[0].compare_condition_value = IPPROTO_TCP;
-	node.out[1].arc_parse_graph_node = MLX5_GRAPH_ARC_NODE_UDP;
-	node.out[1].compare_condition_value = IPPROTO_UDP;
-	node.out[2].arc_parse_graph_node = MLX5_GRAPH_ARC_NODE_IPV6;
-	node.out[2].compare_condition_value = IPPROTO_IPV6;
-	fp = mlx5_devx_cmd_create_flex_parser(ibv_ctx, &node);
-	if (!fp) {
-		DRV_LOG(ERR, "Failed to create flex parser node object.");
-		goto error;
-	}
-	priv->sh->srh_flex_parser.flex.devx_fp->devx_obj = fp;
-	priv->sh->srh_flex_parser.flex.mapnum = MLX5_SRV6_SAMPLE_NUM;
-	priv->sh->srh_flex_parser.flex.devx_fp->num_samples = MLX5_SRV6_SAMPLE_NUM;
-
-	ret = mlx5_devx_cmd_query_parse_samples(fp, ids, priv->sh->srh_flex_parser.flex.mapnum,
-						&priv->sh->srh_flex_parser.flex.devx_fp->anchor_id);
-	if (ret) {
-		DRV_LOG(ERR, "Failed to query sample IDs.");
-		goto error;
-	}
-	for (i = 0; i <= MLX5_SRV6_SAMPLE_NUM - 1 && i < MLX5_GRAPH_NODE_SAMPLE_NUM; i++) {
-		ret = mlx5_devx_cmd_match_sample_info_query(ibv_ctx, ids[i],
-					&priv->sh->srh_flex_parser.flex.devx_fp->sample_info[i]);
-		if (ret) {
-			DRV_LOG(ERR, "Failed to query sample id %u information.", ids[i]);
-			goto error;
-		}
-	}
-	for (i = 0; i <= MLX5_SRV6_SAMPLE_NUM - 1 && i < MLX5_GRAPH_NODE_SAMPLE_NUM; i++) {
-		priv->sh->srh_flex_parser.flex.devx_fp->sample_ids[i] = ids[i];
-		priv->sh->srh_flex_parser.flex.map[i].width = sizeof(uint32_t) * CHAR_BIT;
-		priv->sh->srh_flex_parser.flex.map[i].reg_id = i;
-		priv->sh->srh_flex_parser.flex.map[i].shift =
-						(i + 1) * sizeof(uint32_t) * CHAR_BIT;
-	}
-	priv->sh->srh_flex_parser.flex.map[0].shift = 0;
-	DRV_LOG(NOTICE,
-		"SRH flex parser node object is created successfully. "
-		"Header extension length field size: %d bits\n",
-		attr->header_length_mask_width > MLX5_SRH_HEADER_LENGTH_FIELD_SIZE ?
-		MLX5_SRH_HEADER_LENGTH_FIELD_SIZE : attr->header_length_mask_width);
-end:
-	rte_atomic_fetch_add_explicit(&priv->sh->srh_flex_parser.refcnt, 1,
-				      rte_memory_order_relaxed);
-	rte_spinlock_unlock(&srh_init_sl);
-	return 0;
-error:
-	if (fp)
-		mlx5_devx_cmd_destroy(fp);
-	if (priv->sh->srh_flex_parser.flex.devx_fp)
-		mlx5_free(priv->sh->srh_flex_parser.flex.devx_fp);
-	rte_spinlock_unlock(&srh_init_sl);
-	return (rte_errno == 0) ? -ENODEV : -rte_errno;
-}
-
-/*
- * Destroy the flex parser node, including the parser itself, input / output
- * arcs and DW samples. Resources could be reused then.
+ *  - tries to allocate the UAR with the most appropriate memory
+ *    mapping type from the ones supported by the host
  *
- * @param dev
- *   Pointer to Ethernet device structure
- */
-void
-mlx5_free_srh_flex_parser(struct rte_eth_dev *dev)
-{
-	struct mlx5_priv *priv = dev->data->dev_private;
-	struct mlx5_internal_flex_parser_profile *fp = &priv->sh->srh_flex_parser;
-
-	if (rte_atomic_fetch_sub_explicit(&fp->refcnt, 1, rte_memory_order_relaxed) > 1)
-		return;
-	mlx5_devx_cmd_destroy(fp->flex.devx_fp->devx_obj);
-	mlx5_free(fp->flex.devx_fp);
-	fp->flex.devx_fp = NULL;
-}
-
-uint32_t
-mlx5_get_supported_sw_parsing_offloads(const struct mlx5_hca_attr *attr)
-{
-	uint32_t sw_parsing_offloads = 0;
-
-	if (attr->swp) {
-		sw_parsing_offloads |= MLX5_SW_PARSING_CAP;
-		if (attr->swp_csum)
-			sw_parsing_offloads |= MLX5_SW_PARSING_CSUM_CAP;
-
-		if (attr->swp_lso)
-			sw_parsing_offloads |= MLX5_SW_PARSING_TSO_CAP;
-	}
-	return sw_parsing_offloads;
-}
-
-uint32_t
-mlx5_get_supported_tunneling_offloads(const struct mlx5_hca_attr *attr)
-{
-	uint32_t tn_offloads = 0;
-
-	if (attr->tunnel_stateless_vxlan)
-		tn_offloads |= MLX5_TUNNELED_OFFLOADS_VXLAN_CAP;
-	if (attr->tunnel_stateless_gre)
-		tn_offloads |= MLX5_TUNNELED_OFFLOADS_GRE_CAP;
-	if (attr->tunnel_stateless_geneve_rx)
-		tn_offloads |= MLX5_TUNNELED_OFFLOADS_GENEVE_CAP;
-	return tn_offloads;
-}
-
-/* Fill all fields of UAR structure. */
-static int
-mlx5_rxtx_uars_prepare(struct mlx5_dev_ctx_shared *sh)
-{
-	int ret;
-
-	ret = mlx5_devx_uar_prepare(sh->cdev, &sh->tx_uar);
-	if (ret) {
-		DRV_LOG(ERR, "Failed to prepare Tx DevX UAR.");
-		return -rte_errno;
-	}
-	MLX5_ASSERT(sh->tx_uar.obj);
-	MLX5_ASSERT(mlx5_os_get_devx_uar_base_addr(sh->tx_uar.obj));
-	ret = mlx5_devx_uar_prepare(sh->cdev, &sh->rx_uar);
-	if (ret) {
-		DRV_LOG(ERR, "Failed to prepare Rx DevX UAR.");
-		mlx5_devx_uar_release(&sh->tx_uar);
-		return -rte_errno;
-	}
-	MLX5_ASSERT(sh->rx_uar.obj);
-	MLX5_ASSERT(mlx5_os_get_devx_uar_base_addr(sh->rx_uar.obj));
-	return 0;
-}
-
-static void
-mlx5_rxtx_uars_release(struct mlx5_dev_ctx_shared *sh)
-{
-	mlx5_devx_uar_release(&sh->rx_uar);
-	mlx5_devx_uar_release(&sh->tx_uar);
-}
-
-/**
- * rte_mempool_walk() callback to unregister Rx mempools.
- * It used when implicit mempool registration is disabled.
- *
- * @param mp
- *   The mempool being walked.
- * @param arg
- *   Pointer to the device shared context.
- */
-static void
-mlx5_dev_ctx_shared_rx_mempool_unregister_cb(struct rte_mempool *mp, void *arg)
-{
-	struct mlx5_dev_ctx_shared *sh = arg;
-
-	mlx5_dev_mempool_unregister(sh->cdev, mp);
-}
-
-/**
- * Callback used when implicit mempool registration is disabled
- * in order to track Rx mempool destruction.
- *
- * @param event
- *   Mempool life cycle event.
- * @param mp
- *   An Rx mempool registered explicitly when the port is started.
- * @param arg
- *   Pointer to a device shared context.
- */
-static void
-mlx5_dev_ctx_shared_rx_mempool_event_cb(enum rte_mempool_event event,
-					struct rte_mempool *mp, void *arg)
-{
-	struct mlx5_dev_ctx_shared *sh = arg;
-
-	if (event == RTE_MEMPOOL_EVENT_DESTROY)
-		mlx5_dev_mempool_unregister(sh->cdev, mp);
-}
-
-int
-mlx5_dev_ctx_shared_mempool_subscribe(struct rte_eth_dev *dev)
-{
-	struct mlx5_priv *priv = dev->data->dev_private;
-	struct mlx5_dev_ctx_shared *sh = priv->sh;
-	int ret;
-
-	/* Check if we only need to track Rx mempool destruction. */
-	if (!sh->cdev->config.mr_mempool_reg_en) {
-		ret = rte_mempool_event_callback_register
-				(mlx5_dev_ctx_shared_rx_mempool_event_cb, sh);
-		return ret == 0 || rte_errno == EEXIST ? 0 : ret;
-	}
-	return mlx5_dev_mempool_subscribe(sh->cdev);
-}
-
-/**
- * Set up multiple TISs with different affinities according to
- * number of bonding ports
- *
- * @param priv
- * Pointer of shared context.
- *
- * @return
- * Zero on success, -1 otherwise.
+ *  - tries to allocate the UAR with non-NULL base address
+ *    OFED 5.0.x and Upstream rdma_core before v29 returned the NULL as
+ *    UAR base address if UAR was not the first object in the UAR page.
+ *    It caused the PMD failure and we should try to get another UAR
+ *    till we get the first one with non-NULL base address returned.
  */
 static int
-mlx5_setup_tis(struct mlx5_dev_ctx_shared *sh)
+mlx5_alloc_rxtx_uars(struct mlx5_dev_ctx_shared *sh,
+		     const struct mlx5_dev_config *config)
 {
-	struct mlx5_devx_lag_context lag_ctx = { 0 };
-	struct mlx5_devx_tis_attr tis_attr = { 0 };
-	int i;
+	uint32_t uar_mapping, retry;
+	int err = 0;
+	void *base_addr;
 
-	tis_attr.transport_domain = sh->td->id;
-	if (sh->bond.n_port) {
-		if (!mlx5_devx_cmd_query_lag(sh->cdev->ctx, &lag_ctx)) {
-			sh->lag.tx_remap_affinity[0] =
-				lag_ctx.tx_remap_affinity_1;
-			sh->lag.tx_remap_affinity[1] =
-				lag_ctx.tx_remap_affinity_2;
-			sh->lag.affinity_mode = lag_ctx.port_select_mode;
-		} else {
-			DRV_LOG(ERR, "Failed to query lag affinity.");
-			return -1;
-		}
-		if (sh->lag.affinity_mode == MLX5_LAG_MODE_TIS)
-			DRV_LOG(DEBUG, "LAG number of ports : %d, affinity_1 & 2 : pf%d & %d.\n",
-				sh->bond.n_port, lag_ctx.tx_remap_affinity_1,
-				lag_ctx.tx_remap_affinity_2);
-		else if (sh->lag.affinity_mode == MLX5_LAG_MODE_HASH)
-			DRV_LOG(INFO, "Device %s enabled HW hash based LAG.",
-					sh->ibdev_name);
-	}
-	for (i = 0; i <= sh->bond.n_port; i++) {
-		/*
-		 * lag_tx_port_affinity: 0 auto-selection, 1 PF1, 2 PF2 vice versa.
-		 * Each TIS binds to one PF by setting lag_tx_port_affinity (> 0).
-		 * Once LAG enabled, we create multiple TISs and bind each one to
-		 * different PFs, then TIS[i+1] gets affinity i+1 and goes to PF i+1.
-		 * TIS[0] is reserved for HW Hash mode.
-		 */
-		tis_attr.lag_tx_port_affinity = i;
-		sh->tis[i] = mlx5_devx_cmd_create_tis(sh->cdev->ctx, &tis_attr);
-		if (!sh->tis[i]) {
-			DRV_LOG(ERR, "Failed to create TIS %d/%d for [bonding] device"
-				" %s.", i, sh->bond.n_port,
-				sh->ibdev_name);
-			return -1;
-		}
-	}
-	return 0;
-}
-
-/**
- * Verify and store value for share device argument.
- *
- * @param[in] key
- *   Key argument to verify.
- * @param[in] val
- *   Value associated with key.
- * @param opaque
- *   User data.
- *
- * @return
- *   0 on success, a negative errno value otherwise and rte_errno is set.
- */
-static int
-mlx5_dev_args_check_handler(const char *key, const char *val, void *opaque)
-{
-	struct mlx5_sh_config *config = opaque;
-	signed long tmp;
-
-	errno = 0;
-	tmp = strtol(val, NULL, 0);
-	if (errno) {
-		rte_errno = errno;
-		DRV_LOG(WARNING, "%s: \"%s\" is not a valid integer", key, val);
-		return -rte_errno;
-	}
-	if (tmp < 0 && strcmp(MLX5_TX_PP, key) && strcmp(MLX5_TX_SKEW, key)) {
-		/* Negative values are acceptable for some keys only. */
-		rte_errno = EINVAL;
-		DRV_LOG(WARNING, "%s: invalid negative value \"%s\"", key, val);
-		return -rte_errno;
-	}
-	if (strcmp(MLX5_TX_PP, key) == 0) {
-		unsigned long mod = tmp >= 0 ? tmp : -tmp;
-
-		if (!mod) {
-			DRV_LOG(ERR, "Zero Tx packet pacing parameter.");
-			rte_errno = EINVAL;
-			return -rte_errno;
-		}
-		config->tx_pp = tmp;
-	} else if (strcmp(MLX5_TX_SKEW, key) == 0) {
-		config->tx_skew = tmp;
-	} else if (strcmp(MLX5_L3_VXLAN_EN, key) == 0) {
-		config->l3_vxlan_en = !!tmp;
-	} else if (strcmp(MLX5_VF_NL_EN, key) == 0) {
-		config->vf_nl_en = !!tmp;
-	} else if (strcmp(MLX5_DV_ESW_EN, key) == 0) {
-		config->dv_esw_en = !!tmp;
-	} else if (strcmp(MLX5_DV_FLOW_EN, key) == 0) {
-		if (tmp > 2) {
-			DRV_LOG(ERR, "Invalid %s parameter.", key);
-			rte_errno = EINVAL;
-			return -rte_errno;
-		}
-		config->dv_flow_en = tmp;
-	} else if (strcmp(MLX5_DV_XMETA_EN, key) == 0) {
-		if (tmp != MLX5_XMETA_MODE_LEGACY &&
-		    tmp != MLX5_XMETA_MODE_META16 &&
-		    tmp != MLX5_XMETA_MODE_META32 &&
-		    tmp != MLX5_XMETA_MODE_MISS_INFO &&
-		    tmp != MLX5_XMETA_MODE_META32_HWS) {
-			DRV_LOG(ERR, "Invalid extensive metadata parameter.");
-			rte_errno = EINVAL;
-			return -rte_errno;
-		}
-		if (tmp != MLX5_XMETA_MODE_MISS_INFO)
-			config->dv_xmeta_en = tmp;
-		else
-			config->dv_miss_info = 1;
-	} else if (strcmp(MLX5_LACP_BY_USER, key) == 0) {
-		config->lacp_by_user = !!tmp;
-	} else if (strcmp(MLX5_RECLAIM_MEM, key) == 0) {
-		if (tmp != MLX5_RCM_NONE &&
-		    tmp != MLX5_RCM_LIGHT &&
-		    tmp != MLX5_RCM_AGGR) {
-			DRV_LOG(ERR, "Unrecognize %s: \"%s\"", key, val);
-			rte_errno = EINVAL;
-			return -rte_errno;
-		}
-		config->reclaim_mode = tmp;
-	} else if (strcmp(MLX5_DECAP_EN, key) == 0) {
-		config->decap_en = !!tmp;
-	} else if (strcmp(MLX5_ALLOW_DUPLICATE_PATTERN, key) == 0) {
-		config->allow_duplicate_pattern = !!tmp;
-	} else if (strcmp(MLX5_FDB_DEFAULT_RULE_EN, key) == 0) {
-		config->fdb_def_rule = !!tmp;
-	} else if (strcmp(MLX5_HWS_CNT_SERVICE_CORE, key) == 0) {
-		config->cnt_svc.service_core = tmp;
-	} else if (strcmp(MLX5_HWS_CNT_CYCLE_TIME, key) == 0) {
-		config->cnt_svc.cycle_time = tmp;
-	} else if (strcmp(MLX5_REPR_MATCHING_EN, key) == 0) {
-		config->repr_matching = !!tmp;
-	}
-	return 0;
-}
-
-/**
- * Parse user device parameters and adjust them according to device
- * capabilities.
- *
- * @param sh
- *   Pointer to shared device context.
- * @param mkvlist
- *   Pointer to mlx5 kvargs control, can be NULL if there is no devargs.
- * @param config
- *   Pointer to shared device configuration structure.
- *
- * @return
- *   0 on success, a negative errno value otherwise and rte_errno is set.
- */
-static int
-mlx5_shared_dev_ctx_args_config(struct mlx5_dev_ctx_shared *sh,
-				struct mlx5_kvargs_ctrl *mkvlist,
-				struct mlx5_sh_config *config)
-{
-	const char **params = (const char *[]){
-		MLX5_TX_PP,
-		MLX5_TX_SKEW,
-		MLX5_L3_VXLAN_EN,
-		MLX5_VF_NL_EN,
-		MLX5_DV_ESW_EN,
-		MLX5_DV_FLOW_EN,
-		MLX5_DV_XMETA_EN,
-		MLX5_LACP_BY_USER,
-		MLX5_RECLAIM_MEM,
-		MLX5_DECAP_EN,
-		MLX5_ALLOW_DUPLICATE_PATTERN,
-		MLX5_FDB_DEFAULT_RULE_EN,
-		MLX5_HWS_CNT_SERVICE_CORE,
-		MLX5_HWS_CNT_CYCLE_TIME,
-		MLX5_REPR_MATCHING_EN,
-		NULL,
-	};
-	int ret = 0;
-
-	/* Default configuration. */
-	memset(config, 0, sizeof(*config));
-	config->vf_nl_en = 1;
-	config->dv_esw_en = 1;
-	config->dv_flow_en = 1;
-	config->decap_en = 1;
-	config->allow_duplicate_pattern = 1;
-	config->fdb_def_rule = 1;
-	config->cnt_svc.cycle_time = MLX5_CNT_SVC_CYCLE_TIME_DEFAULT;
-	config->cnt_svc.service_core = rte_get_main_lcore();
-	config->repr_matching = 1;
-	if (mkvlist != NULL) {
-		/* Process parameters. */
-		ret = mlx5_kvargs_process(mkvlist, params,
-					  mlx5_dev_args_check_handler, config);
-		if (ret) {
-			DRV_LOG(ERR, "Failed to process device arguments: %s",
-				strerror(rte_errno));
-			return -rte_errno;
-		}
-	}
-	/* Adjust parameters according to device capabilities. */
-	if (config->dv_flow_en && !sh->dev_cap.dv_flow_en) {
-		DRV_LOG(WARNING, "DV flow is not supported.");
-		config->dv_flow_en = 0;
-	}
-	if (config->dv_esw_en && !sh->dev_cap.dv_esw_en) {
-		DRV_LOG(DEBUG, "E-Switch DV flow is not supported.");
-		config->dv_esw_en = 0;
-	}
-	if (config->dv_esw_en && !config->dv_flow_en) {
-		DRV_LOG(DEBUG,
-			"E-Switch DV flow is supported only when DV flow is enabled.");
-		config->dv_esw_en = 0;
-	}
-	if (config->dv_miss_info && config->dv_esw_en)
-		config->dv_xmeta_en = MLX5_XMETA_MODE_META16;
-	if (!config->dv_esw_en &&
-	    config->dv_xmeta_en != MLX5_XMETA_MODE_LEGACY) {
-		DRV_LOG(WARNING,
-			"Metadata mode %u is not supported (no E-Switch).",
-			config->dv_xmeta_en);
-		config->dv_xmeta_en = MLX5_XMETA_MODE_LEGACY;
-	}
-	if (config->dv_flow_en != 2 && !config->repr_matching) {
-		DRV_LOG(DEBUG, "Disabling representor matching is valid only "
-			       "when HW Steering is enabled.");
-		config->repr_matching = 1;
-	}
-	if (config->tx_pp && !sh->dev_cap.txpp_en) {
-		DRV_LOG(ERR, "Packet pacing is not supported.");
-		rte_errno = ENODEV;
-		return -rte_errno;
-	}
-	if (!config->tx_pp && config->tx_skew &&
-	    !sh->cdev->config.hca_attr.wait_on_time) {
-		DRV_LOG(WARNING,
-			"\"tx_skew\" doesn't affect without \"tx_pp\".");
-	}
-	/* Check for LRO support. */
-	if (mlx5_devx_obj_ops_en(sh) && sh->cdev->config.hca_attr.lro_cap) {
-		/* TBD check tunnel lro caps. */
-		config->lro_allowed = 1;
-		DRV_LOG(DEBUG, "LRO is allowed.");
-		DRV_LOG(DEBUG,
-			"LRO minimal size of TCP segment required for coalescing is %d bytes.",
-			sh->cdev->config.hca_attr.lro_min_mss_size);
-	}
-	/*
-	 * If HW has bug working with tunnel packet decapsulation and scatter
-	 * FCS, and decapsulation is needed, clear the hw_fcs_strip bit.
-	 * Then RTE_ETH_RX_OFFLOAD_KEEP_CRC bit will not be set anymore.
-	 */
-	if (sh->dev_cap.scatter_fcs_w_decap_disable && sh->config.decap_en)
-		config->hw_fcs_strip = 0;
-	else
-		config->hw_fcs_strip = sh->dev_cap.hw_fcs_strip;
-	DRV_LOG(DEBUG, "FCS stripping configuration is %ssupported",
-		(config->hw_fcs_strip ? "" : "not "));
-	DRV_LOG(DEBUG, "\"tx_pp\" is %d.", config->tx_pp);
-	DRV_LOG(DEBUG, "\"tx_skew\" is %d.", config->tx_skew);
-	DRV_LOG(DEBUG, "\"reclaim_mode\" is %u.", config->reclaim_mode);
-	DRV_LOG(DEBUG, "\"dv_esw_en\" is %u.", config->dv_esw_en);
-	DRV_LOG(DEBUG, "\"dv_flow_en\" is %u.", config->dv_flow_en);
-	DRV_LOG(DEBUG, "\"dv_xmeta_en\" is %u.", config->dv_xmeta_en);
-	DRV_LOG(DEBUG, "\"dv_miss_info\" is %u.", config->dv_miss_info);
-	DRV_LOG(DEBUG, "\"l3_vxlan_en\" is %u.", config->l3_vxlan_en);
-	DRV_LOG(DEBUG, "\"vf_nl_en\" is %u.", config->vf_nl_en);
-	DRV_LOG(DEBUG, "\"lacp_by_user\" is %u.", config->lacp_by_user);
-	DRV_LOG(DEBUG, "\"decap_en\" is %u.", config->decap_en);
-	DRV_LOG(DEBUG, "\"allow_duplicate_pattern\" is %u.",
-		config->allow_duplicate_pattern);
-	DRV_LOG(DEBUG, "\"fdb_def_rule_en\" is %u.", config->fdb_def_rule);
-	DRV_LOG(DEBUG, "\"repr_matching_en\" is %u.", config->repr_matching);
-	return 0;
-}
-
-/**
- * Configure realtime timestamp format.
- *
- * @param sh
- *   Pointer to mlx5_dev_ctx_shared object.
- * @param hca_attr
- *   Pointer to DevX HCA capabilities structure.
- */
-void
-mlx5_rt_timestamp_config(struct mlx5_dev_ctx_shared *sh,
-			 struct mlx5_hca_attr *hca_attr)
-{
-	uint32_t dw_cnt = MLX5_ST_SZ_DW(register_mtutc);
-	uint32_t reg[dw_cnt];
-	int ret = ENOTSUP;
-
-	if (hca_attr->access_register_user)
-		ret = mlx5_devx_cmd_register_read(sh->cdev->ctx,
-						  MLX5_REGISTER_ID_MTUTC, 0,
-						  reg, dw_cnt);
-	if (!ret) {
-		uint32_t ts_mode;
-
-		/* MTUTC register is read successfully. */
-		ts_mode = MLX5_GET(register_mtutc, reg, time_stamp_mode);
-		if (ts_mode == MLX5_MTUTC_TIMESTAMP_MODE_REAL_TIME)
-			sh->dev_cap.rt_timestamp = 1;
-	} else {
-		/* Kernel does not support register reading. */
-		if (hca_attr->dev_freq_khz == (NS_PER_S / MS_PER_S))
-			sh->dev_cap.rt_timestamp = 1;
-	}
-}
-
-static void
-mlx5_init_hws_flow_tags_registers(struct mlx5_dev_ctx_shared *sh)
-{
-	struct mlx5_dev_registers *reg = &sh->registers;
-	uint32_t meta_mode = sh->config.dv_xmeta_en;
-	uint16_t reg_c_caps = (uint16_t)sh->cdev->config.hca_attr.set_reg_c;
-	uint16_t masks = reg_c_caps;
-	uint16_t unset = 0;
-	uint32_t i, j;
-
-	/*
-	 * The CAPA is global for common device but only used in net.
-	 * It is shared per eswitch domain.
-	 */
-	if (reg->aso_reg != REG_NON)
-		unset |= 1 << mlx5_regc_index(reg->aso_reg);
-	unset |= 1 << mlx5_regc_index(REG_C_6);
-	if (sh->config.dv_esw_en)
-		unset |= 1 << mlx5_regc_index(REG_C_0);
-	if (meta_mode == MLX5_XMETA_MODE_META32_HWS)
-		unset |= 1 << mlx5_regc_index(REG_C_1);
-	masks &= ~unset;
-	for (i = 0, j = 0; i < MLX5_FLOW_HW_TAGS_MAX; i++) {
-		if (!!((1 << i) & masks))
-			reg->hw_avl_tags[j++] = mlx5_regc_value(i);
-	}
-	/*
-	 * Set the registers for NAT64 usage internally. REG_C_6 is always used.
-	 * The other 2 registers will be fetched from right to left, at least 2
-	 * tag registers should be available.
-	 * If not enough registers are available or REG_C_6 is not supported by current FW,
-	 * NAT64 action will not be supported.
-	 */
-	if ((reg_c_caps & RTE_BIT32(mlx5_regc_index(REG_C_6))) &&
-	    j >= MLX5_FLOW_NAT64_REGS_MAX - 1) {
-		MLX5_ASSERT(j >= (MLX5_FLOW_NAT64_REGS_MAX - 1));
-		reg->nat64_regs[0] = REG_C_6;
-		reg->nat64_regs[1] = reg->hw_avl_tags[j - 2];
-		reg->nat64_regs[2] = reg->hw_avl_tags[j - 1];
-	} else {
-		if (j >= MLX5_FLOW_NAT64_REGS_MAX) {
-			reg->nat64_regs[0] = reg->hw_avl_tags[j - 3];
-			reg->nat64_regs[1] = reg->hw_avl_tags[j - 2];
-			reg->nat64_regs[2] = reg->hw_avl_tags[j - 1];
-		}
-	}
-}
-
-static void
-mlx5_init_aso_register(struct mlx5_dev_ctx_shared *sh)
-{
-#if defined(HAVE_MLX5_DR_CREATE_ACTION_ASO_EXT)
-	const struct mlx5_hca_attr *hca_attr = &sh->cdev->config.hca_attr;
-	const struct mlx5_hca_qos_attr *qos =  &hca_attr->qos;
-	uint8_t reg_c_mask = qos->flow_meter_reg_c_ids & 0xfc;
-
-	if (!(qos->sup && qos->flow_meter_old && sh->config.dv_flow_en))
-		return;
-	/*
-	 * Meter needs two REG_C's for color match and pre-sfx
-	 * flow match. Here get the REG_C for color match.
-	 * REG_C_0 and REG_C_1 is reserved for metadata feature.
-	 */
-	if (rte_popcount32(reg_c_mask) > 0) {
-		/*
-		 * The meter color register is used by the
-		 * flow-hit feature as well.
-		 * The flow-hit feature must use REG_C_3
-		 * Prefer REG_C_3 if it is available.
-		 */
-		if (reg_c_mask & (1 << mlx5_regc_index(REG_C_3)))
-			sh->registers.aso_reg = REG_C_3;
-		else
-			sh->registers.aso_reg =
-				mlx5_regc_value(ffs(reg_c_mask) - 1);
-	}
+	for (retry = 0; retry < MLX5_ALLOC_UAR_RETRY; ++retry) {
+#ifdef MLX5DV_UAR_ALLOC_TYPE_NC
+		/* Control the mapping type according to the settings. */
+		uar_mapping = (config->dbnc == MLX5_TXDB_NCACHED) ?
+			      MLX5DV_UAR_ALLOC_TYPE_NC :
+			      MLX5DV_UAR_ALLOC_TYPE_BF;
 #else
-	RTE_SET_USED(sh);
+		RTE_SET_USED(config);
+		/*
+		 * It seems we have no way to control the memory mapping type
+		 * for the UAR, the default "Write-Combining" type is supposed.
+		 * The UAR initialization on queue creation queries the
+		 * actual mapping type done by Verbs/kernel and setups the
+		 * PMD datapath accordingly.
+		 */
+		uar_mapping = 0;
 #endif
-}
-
-static void
-mlx5_init_shared_dev_registers(struct mlx5_dev_ctx_shared *sh)
-{
-	if (sh->cdev->config.devx)
-		mlx5_init_aso_register(sh);
-	if (sh->registers.aso_reg != REG_NON) {
-		DRV_LOG(DEBUG, "ASO register: REG_C%d",
-			mlx5_regc_index(sh->registers.aso_reg));
-	} else {
-		DRV_LOG(DEBUG, "ASO register: NONE");
-	}
-	if (sh->config.dv_flow_en == 2)
-		mlx5_init_hws_flow_tags_registers(sh);
-}
-
-static struct mlx5_physical_device *
-mlx5_get_physical_device(struct mlx5_common_device *cdev)
-{
-	struct mlx5_physical_device *phdev;
-	struct mlx5_hca_attr *attr = &cdev->config.hca_attr;
-
-	/* Search for physical device by system_image_guid. */
-	LIST_FOREACH(phdev, &phdev_list, next) {
-		if (phdev->guid == attr->system_image_guid) {
-			phdev->refcnt++;
-			return phdev;
+		sh->tx_uar = mlx5_glue->devx_alloc_uar(sh->ctx, uar_mapping);
+#ifdef MLX5DV_UAR_ALLOC_TYPE_NC
+		if (!sh->tx_uar &&
+		    uar_mapping == MLX5DV_UAR_ALLOC_TYPE_BF) {
+			if (config->dbnc == MLX5_TXDB_CACHED ||
+			    config->dbnc == MLX5_TXDB_HEURISTIC)
+				DRV_LOG(WARNING, "Devarg tx_db_nc setting "
+						 "is not supported by DevX");
+			/*
+			 * In some environments like virtual machine
+			 * the Write Combining mapped might be not supported
+			 * and UAR allocation fails. We try "Non-Cached"
+			 * mapping for the case. The tx_burst routines take
+			 * the UAR mapping type into account on UAR setup
+			 * on queue creation.
+			 */
+			DRV_LOG(WARNING, "Failed to allocate Tx DevX UAR (BF)");
+			uar_mapping = MLX5DV_UAR_ALLOC_TYPE_NC;
+			sh->tx_uar = mlx5_glue->devx_alloc_uar
+							(sh->ctx, uar_mapping);
+		} else if (!sh->tx_uar &&
+			   uar_mapping == MLX5DV_UAR_ALLOC_TYPE_NC) {
+			if (config->dbnc == MLX5_TXDB_NCACHED)
+				DRV_LOG(WARNING, "Devarg tx_db_nc settings "
+						 "is not supported by DevX");
+			/*
+			 * If Verbs/kernel does not support "Non-Cached"
+			 * try the "Write-Combining".
+			 */
+			DRV_LOG(WARNING, "Failed to allocate Tx DevX UAR (NC)");
+			uar_mapping = MLX5DV_UAR_ALLOC_TYPE_BF;
+			sh->tx_uar = mlx5_glue->devx_alloc_uar
+							(sh->ctx, uar_mapping);
 		}
-	}
-	phdev = mlx5_malloc(MLX5_MEM_ZERO | MLX5_MEM_RTE,
-			    sizeof(struct mlx5_physical_device),
-			    RTE_CACHE_LINE_SIZE, SOCKET_ID_ANY);
-	if (!phdev) {
-		DRV_LOG(ERR, "Physical device allocation failure.");
-		rte_errno = ENOMEM;
-		return NULL;
-	}
-	/*
-	 * The same CTX create the physical device objects should destroy them.
-	 * Since we can't be sure it will be done by same CTX, we prepare for
-	 * the physical device a special CTX used by objects creation.
-	 */
-	phdev->ctx = mlx5_os_get_physical_device_ctx(cdev);
-	if (!phdev->ctx) {
-		mlx5_free(phdev);
-		return NULL;
-	}
-	phdev->guid = attr->system_image_guid;
-	phdev->refcnt = 1;
-	LIST_INSERT_HEAD(&phdev_list, phdev, next);
-	DRV_LOG(DEBUG, "Physical device is created, guid=%" PRIu64 ".",
-		phdev->guid);
-	return phdev;
-}
-
-struct mlx5_physical_device *
-mlx5_get_locked_physical_device(struct mlx5_priv *priv)
-{
-	pthread_mutex_lock(&mlx5_dev_ctx_list_mutex);
-	return priv->sh->phdev;
-}
-
-void
-mlx5_unlock_physical_device(void)
-{
-	pthread_mutex_unlock(&mlx5_dev_ctx_list_mutex);
-}
-
-static void
-mlx5_physical_device_destroy(struct mlx5_physical_device *phdev)
-{
-#ifdef RTE_LIBRTE_MLX5_DEBUG
-	/* Check the object presence in the list. */
-	struct mlx5_physical_device *lphdev;
-
-	LIST_FOREACH(lphdev, &phdev_list, next)
-		if (lphdev == phdev)
-			break;
-	MLX5_ASSERT(lphdev);
-	if (lphdev != phdev) {
-		DRV_LOG(ERR, "Freeing non-existing physical device");
-		return;
-	}
 #endif
-	MLX5_ASSERT(phdev);
-	MLX5_ASSERT(phdev->refcnt);
-	if (--phdev->refcnt)
-		return;
-	/* Remove physical device from the global device list. */
-	LIST_REMOVE(phdev, next);
-	MLX5_ASSERT(phdev->ctx);
-	claim_zero(mlx5_glue->close_device(phdev->ctx));
-	mlx5_free(phdev);
+		if (!sh->tx_uar) {
+			DRV_LOG(ERR, "Failed to allocate Tx DevX UAR (BF/NC)");
+			err = ENOMEM;
+			goto exit;
+		}
+		base_addr = mlx5_os_get_devx_uar_base_addr(sh->tx_uar);
+		if (base_addr)
+			break;
+		/*
+		 * The UARs are allocated by rdma_core within the
+		 * IB device context, on context closure all UARs
+		 * will be freed, should be no memory/object leakage.
+		 */
+		DRV_LOG(WARNING, "Retrying to allocate Tx DevX UAR");
+		sh->tx_uar = NULL;
+	}
+	/* Check whether we finally succeeded with valid UAR allocation. */
+	if (!sh->tx_uar) {
+		DRV_LOG(ERR, "Failed to allocate Tx DevX UAR (NULL base)");
+		err = ENOMEM;
+		goto exit;
+	}
+	for (retry = 0; retry < MLX5_ALLOC_UAR_RETRY; ++retry) {
+		uar_mapping = 0;
+		sh->devx_rx_uar = mlx5_glue->devx_alloc_uar
+							(sh->ctx, uar_mapping);
+#ifdef MLX5DV_UAR_ALLOC_TYPE_NC
+		if (!sh->devx_rx_uar &&
+		    uar_mapping == MLX5DV_UAR_ALLOC_TYPE_BF) {
+			/*
+			 * Rx UAR is used to control interrupts only,
+			 * should be no datapath noticeable impact,
+			 * can try "Non-Cached" mapping safely.
+			 */
+			DRV_LOG(WARNING, "Failed to allocate Rx DevX UAR (BF)");
+			uar_mapping = MLX5DV_UAR_ALLOC_TYPE_NC;
+			sh->devx_rx_uar = mlx5_glue->devx_alloc_uar
+							(sh->ctx, uar_mapping);
+		}
+#endif
+		if (!sh->devx_rx_uar) {
+			DRV_LOG(ERR, "Failed to allocate Rx DevX UAR (BF/NC)");
+			err = ENOMEM;
+			goto exit;
+		}
+		base_addr = mlx5_os_get_devx_uar_base_addr(sh->devx_rx_uar);
+		if (base_addr)
+			break;
+		/*
+		 * The UARs are allocated by rdma_core within the
+		 * IB device context, on context closure all UARs
+		 * will be freed, should be no memory/object leakage.
+		 */
+		DRV_LOG(WARNING, "Retrying to allocate Rx DevX UAR");
+		sh->devx_rx_uar = NULL;
+	}
+	/* Check whether we finally succeeded with valid UAR allocation. */
+	if (!sh->devx_rx_uar) {
+		DRV_LOG(ERR, "Failed to allocate Rx DevX UAR (NULL base)");
+		err = ENOMEM;
+	}
+exit:
+	return err;
 }
 
 /**
@@ -1831,8 +866,8 @@ mlx5_physical_device_destroy(struct mlx5_physical_device *phdev)
  *
  * @param[in] spawn
  *   Pointer to the device attributes (name, port, etc).
- * @param mkvlist
- *   Pointer to mlx5 kvargs control, can be NULL if there is no devargs.
+ * @param[in] config
+ *   Pointer to device configuration structure.
  *
  * @return
  *   Pointer to mlx5_dev_ctx_shared object on success,
@@ -1840,19 +875,21 @@ mlx5_physical_device_destroy(struct mlx5_physical_device *phdev)
  */
 struct mlx5_dev_ctx_shared *
 mlx5_alloc_shared_dev_ctx(const struct mlx5_dev_spawn_data *spawn,
-			  struct mlx5_kvargs_ctrl *mkvlist)
+			   const struct mlx5_dev_config *config)
 {
 	struct mlx5_dev_ctx_shared *sh;
 	int err = 0;
 	uint32_t i;
+	struct mlx5_devx_tis_attr tis_attr = { 0 };
 
 	MLX5_ASSERT(spawn);
 	/* Secondary process should not create the shared context. */
 	MLX5_ASSERT(rte_eal_process_type() == RTE_PROC_PRIMARY);
 	pthread_mutex_lock(&mlx5_dev_ctx_list_mutex);
 	/* Search for IB context by device name. */
-	LIST_FOREACH(sh, &dev_ctx_list, next) {
-		if (!strcmp(sh->ibdev_name, spawn->phys_dev_name)) {
+	LIST_FOREACH(sh, &mlx5_dev_ctx_list, next) {
+		if (!strcmp(sh->ibdev_name,
+			mlx5_os_get_dev_device_name(spawn->phys_dev))) {
 			sh->refcnt++;
 			goto exit;
 		}
@@ -1861,177 +898,145 @@ mlx5_alloc_shared_dev_ctx(const struct mlx5_dev_spawn_data *spawn,
 	MLX5_ASSERT(spawn->max_port);
 	sh = mlx5_malloc(MLX5_MEM_ZERO | MLX5_MEM_RTE,
 			 sizeof(struct mlx5_dev_ctx_shared) +
-			 spawn->max_port * sizeof(struct mlx5_dev_shared_port),
+			 spawn->max_port *
+			 sizeof(struct mlx5_dev_shared_port),
 			 RTE_CACHE_LINE_SIZE, SOCKET_ID_ANY);
 	if (!sh) {
-		DRV_LOG(ERR, "Shared context allocation failure.");
-		rte_errno = ENOMEM;
+		DRV_LOG(ERR, "shared context allocation failure");
+		rte_errno  = ENOMEM;
 		goto exit;
 	}
-	pthread_mutex_init(&sh->txpp.mutex, NULL);
-	sh->numa_node = spawn->cdev->dev->numa_node;
-	sh->cdev = spawn->cdev;
-	sh->esw_mode = !!(spawn->info.master || spawn->info.representor);
-	if (spawn->bond_info)
-		sh->bond = *spawn->bond_info;
-	err = mlx5_os_capabilities_prepare(sh);
+	err = mlx5_os_open_device(spawn, config, sh);
+	if (!sh->ctx)
+		goto error;
+	err = mlx5_os_get_dev_attr(sh->ctx, &sh->device_attr);
 	if (err) {
-		DRV_LOG(ERR, "Fail to configure device capabilities.");
+		DRV_LOG(DEBUG, "mlx5_os_get_dev_attr() failed");
 		goto error;
 	}
-	err = mlx5_shared_dev_ctx_args_config(sh, mkvlist, &sh->config);
-	if (err) {
-		DRV_LOG(ERR, "Failed to process device configure: %s",
-			strerror(rte_errno));
-		goto error;
-	}
-	/* Used on Tx send scheduling (tx_pp=1 or wait-on-time). */
-	sh->txpp.skew = sh->config.tx_skew;
 	sh->refcnt = 1;
+	sh->bond_dev = UINT16_MAX;
 	sh->max_port = spawn->max_port;
-	strncpy(sh->ibdev_name, mlx5_os_get_ctx_device_name(sh->cdev->ctx),
+	strncpy(sh->ibdev_name, mlx5_os_get_ctx_device_name(sh->ctx),
 		sizeof(sh->ibdev_name) - 1);
-	strncpy(sh->ibdev_path, mlx5_os_get_ctx_device_path(sh->cdev->ctx),
+	strncpy(sh->ibdev_path, mlx5_os_get_ctx_device_path(sh->ctx),
 		sizeof(sh->ibdev_path) - 1);
-	sh->phdev = mlx5_get_physical_device(sh->cdev);
-	if (!sh->phdev)
-		goto error;
 	/*
-	 * Setting port_id to max unallowed value means there is no interrupt
-	 * subhandler installed for the given port index i.
+	 * Setting port_id to max unallowed value means
+	 * there is no interrupt subhandler installed for
+	 * the given port index i.
 	 */
 	for (i = 0; i < sh->max_port; i++) {
 		sh->port[i].ih_port_id = RTE_MAX_ETHPORTS;
 		sh->port[i].devx_ih_port_id = RTE_MAX_ETHPORTS;
-		sh->port[i].nl_ih_port_id = RTE_MAX_ETHPORTS;
 	}
-	if (sh->cdev->config.devx) {
-		sh->td = mlx5_devx_cmd_create_td(sh->cdev->ctx);
+	sh->pd = mlx5_glue->alloc_pd(sh->ctx);
+	if (sh->pd == NULL) {
+		DRV_LOG(ERR, "PD allocation failure");
+		err = ENOMEM;
+		goto error;
+	}
+	if (sh->devx) {
+		/* Query the EQN for this core. */
+		err = mlx5_glue->devx_query_eqn(sh->ctx, 0, &sh->eqn);
+		if (err) {
+			rte_errno = errno;
+			DRV_LOG(ERR, "Failed to query event queue number %d.",
+				rte_errno);
+			goto error;
+		}
+		err = mlx5_os_get_pdn(sh->pd, &sh->pdn);
+		if (err) {
+			DRV_LOG(ERR, "Fail to extract pdn from PD");
+			goto error;
+		}
+		sh->td = mlx5_devx_cmd_create_td(sh->ctx);
 		if (!sh->td) {
 			DRV_LOG(ERR, "TD allocation failure");
-			rte_errno = ENOMEM;
+			err = ENOMEM;
 			goto error;
 		}
-		if (mlx5_setup_tis(sh)) {
+		tis_attr.transport_domain = sh->td->id;
+		sh->tis = mlx5_devx_cmd_create_tis(sh->ctx, &tis_attr);
+		if (!sh->tis) {
 			DRV_LOG(ERR, "TIS allocation failure");
-			rte_errno = ENOMEM;
+			err = ENOMEM;
 			goto error;
 		}
-		err = mlx5_rxtx_uars_prepare(sh);
+		err = mlx5_alloc_rxtx_uars(sh, config);
 		if (err)
 			goto error;
+		MLX5_ASSERT(sh->tx_uar);
+		MLX5_ASSERT(mlx5_os_get_devx_uar_base_addr(sh->tx_uar));
+
+		MLX5_ASSERT(sh->devx_rx_uar);
+		MLX5_ASSERT(mlx5_os_get_devx_uar_base_addr(sh->devx_rx_uar));
+	}
 #ifndef RTE_ARCH_64
-	} else {
-		/* Initialize UAR access locks for 32bit implementations. */
-		rte_spinlock_init(&sh->uar_lock_cq);
-		for (i = 0; i < MLX5_UAR_PAGE_NUM_MAX; i++)
-			rte_spinlock_init(&sh->uar_lock[i]);
+	/* Initialize UAR access locks for 32bit implementations. */
+	rte_spinlock_init(&sh->uar_lock_cq);
+	for (i = 0; i < MLX5_UAR_PAGE_NUM_MAX; i++)
+		rte_spinlock_init(&sh->uar_lock[i]);
 #endif
-	}
-	mlx5_os_dev_shared_handler_install(sh);
-	if (LIST_EMPTY(&dev_ctx_list)) {
-		err = mlx5_flow_os_init_workspace_once();
-		if (err)
-			goto error;
-	}
-	err = mlx5_flow_counters_mng_init(sh);
+	/*
+	 * Once the device is added to the list of memory event
+	 * callback, its global MR cache table cannot be expanded
+	 * on the fly because of deadlock. If it overflows, lookup
+	 * should be done by searching MR list linearly, which is slow.
+	 *
+	 * At this point the device is not added to the memory
+	 * event list yet, context is just being created.
+	 */
+	err = mlx5_mr_btree_init(&sh->share_cache.cache,
+				 MLX5_MR_BTREE_CACHE_N * 2,
+				 spawn->pci_dev->device.numa_node);
 	if (err) {
-		DRV_LOG(ERR, "Fail to initialize counters manage.");
+		err = rte_errno;
+		goto error;
+	}
+	mlx5_os_set_reg_mr_cb(&sh->share_cache.reg_mr_cb,
+			      &sh->share_cache.dereg_mr_cb);
+	mlx5_os_dev_shared_handler_install(sh);
+	sh->cnt_id_tbl = mlx5_l3t_create(MLX5_L3T_TYPE_DWORD);
+	if (!sh->cnt_id_tbl) {
+		err = rte_errno;
 		goto error;
 	}
 	mlx5_flow_aging_init(sh);
-	mlx5_flow_ipool_create(sh);
+	mlx5_flow_counters_mng_init(sh);
+	mlx5_flow_ipool_create(sh, config);
+	/* Add device to memory callback list. */
+	rte_rwlock_write_lock(&mlx5_shared_data->mem_event_rwlock);
+	LIST_INSERT_HEAD(&mlx5_shared_data->mem_event_cb_list,
+			 sh, mem_event_cb);
+	rte_rwlock_write_unlock(&mlx5_shared_data->mem_event_rwlock);
 	/* Add context to the global device list. */
-	LIST_INSERT_HEAD(&dev_ctx_list, sh, next);
-	rte_spinlock_init(&sh->geneve_tlv_opt_sl);
-	mlx5_init_shared_dev_registers(sh);
-	/* Init counter pool list header and lock. */
-	LIST_INIT(&sh->hws_cpool_list);
-	rte_spinlock_init(&sh->cpool_lock);
+	LIST_INSERT_HEAD(&mlx5_dev_ctx_list, sh, next);
 exit:
 	pthread_mutex_unlock(&mlx5_dev_ctx_list_mutex);
 	return sh;
 error:
-	err = rte_errno;
 	pthread_mutex_destroy(&sh->txpp.mutex);
 	pthread_mutex_unlock(&mlx5_dev_ctx_list_mutex);
 	MLX5_ASSERT(sh);
-	mlx5_rxtx_uars_release(sh);
-	i = 0;
-	do {
-		if (sh->tis[i])
-			claim_zero(mlx5_devx_cmd_destroy(sh->tis[i]));
-	} while (++i <= (uint32_t)sh->bond.n_port);
+	if (sh->cnt_id_tbl)
+		mlx5_l3t_destroy(sh->cnt_id_tbl);
+	if (sh->tis)
+		claim_zero(mlx5_devx_cmd_destroy(sh->tis));
 	if (sh->td)
 		claim_zero(mlx5_devx_cmd_destroy(sh->td));
-	if (sh->phdev)
-		mlx5_physical_device_destroy(sh->phdev);
+	if (sh->devx_rx_uar)
+		mlx5_glue->devx_free_uar(sh->devx_rx_uar);
+	if (sh->tx_uar)
+		mlx5_glue->devx_free_uar(sh->tx_uar);
+	if (sh->pd)
+		claim_zero(mlx5_glue->dealloc_pd(sh->pd));
+	if (sh->ctx)
+		claim_zero(mlx5_glue->close_device(sh->ctx));
 	mlx5_free(sh);
+	MLX5_ASSERT(err > 0);
 	rte_errno = err;
 	return NULL;
-}
-
-/**
- * Create LWM event_channel and interrupt handle for shared device
- * context. All rxqs sharing the device context share the event_channel.
- * A callback is registered in interrupt thread to receive the LWM event.
- *
- * @param[in] priv
- *   Pointer to mlx5_priv instance.
- *
- * @return
- *   0 on success, negative with rte_errno set.
- */
-int
-mlx5_lwm_setup(struct mlx5_priv *priv)
-{
-	int fd_lwm;
-
-	pthread_mutex_init(&priv->sh->lwm_config_lock, NULL);
-	priv->sh->devx_channel_lwm = mlx5_os_devx_create_event_channel
-			(priv->sh->cdev->ctx,
-			 MLX5DV_DEVX_CREATE_EVENT_CHANNEL_FLAGS_OMIT_EV_DATA);
-	if (!priv->sh->devx_channel_lwm)
-		goto err;
-	fd_lwm = mlx5_os_get_devx_channel_fd(priv->sh->devx_channel_lwm);
-	priv->sh->intr_handle_lwm = mlx5_os_interrupt_handler_create
-		(RTE_INTR_INSTANCE_F_SHARED, true,
-		 fd_lwm, mlx5_dev_interrupt_handler_lwm, priv);
-	if (!priv->sh->intr_handle_lwm)
-		goto err;
-	return 0;
-err:
-	if (priv->sh->devx_channel_lwm) {
-		mlx5_os_devx_destroy_event_channel
-			(priv->sh->devx_channel_lwm);
-		priv->sh->devx_channel_lwm = NULL;
-	}
-	pthread_mutex_destroy(&priv->sh->lwm_config_lock);
-	return -rte_errno;
-}
-
-/**
- * Destroy LWM event_channel and interrupt handle for shared device
- * context before free this context. The interrupt handler is also
- * unregistered.
- *
- * @param[in] sh
- *   Pointer to shared device context.
- */
-void
-mlx5_lwm_unset(struct mlx5_dev_ctx_shared *sh)
-{
-	if (sh->intr_handle_lwm) {
-		mlx5_os_interrupt_handler_destroy(sh->intr_handle_lwm,
-			mlx5_dev_interrupt_handler_lwm, (void *)-1);
-		sh->intr_handle_lwm = NULL;
-	}
-	if (sh->devx_channel_lwm) {
-		mlx5_os_devx_destroy_event_channel
-			(sh->devx_channel_lwm);
-		sh->devx_channel_lwm = NULL;
-	}
-	pthread_mutex_destroy(&sh->lwm_config_lock);
 }
 
 /**
@@ -2044,15 +1049,12 @@ mlx5_lwm_unset(struct mlx5_dev_ctx_shared *sh)
 void
 mlx5_free_shared_dev_ctx(struct mlx5_dev_ctx_shared *sh)
 {
-	int ret;
-	int i = 0;
-
 	pthread_mutex_lock(&mlx5_dev_ctx_list_mutex);
 #ifdef RTE_LIBRTE_MLX5_DEBUG
 	/* Check the object presence in the list. */
 	struct mlx5_dev_ctx_shared *lctx;
 
-	LIST_FOREACH(lctx, &dev_ctx_list, next)
+	LIST_FOREACH(lctx, &mlx5_dev_ctx_list, next)
 		if (lctx == sh)
 			break;
 	MLX5_ASSERT(lctx);
@@ -2067,52 +1069,45 @@ mlx5_free_shared_dev_ctx(struct mlx5_dev_ctx_shared *sh)
 	MLX5_ASSERT(rte_eal_process_type() == RTE_PROC_PRIMARY);
 	if (--sh->refcnt)
 		goto exit;
-	/* Stop watching for mempool events and unregister all mempools. */
-	if (!sh->cdev->config.mr_mempool_reg_en) {
-		ret = rte_mempool_event_callback_unregister
-				(mlx5_dev_ctx_shared_rx_mempool_event_cb, sh);
-		if (ret == 0)
-			rte_mempool_walk
-			     (mlx5_dev_ctx_shared_rx_mempool_unregister_cb, sh);
-	}
+	/* Remove from memory callback device list. */
+	rte_rwlock_write_lock(&mlx5_shared_data->mem_event_rwlock);
+	LIST_REMOVE(sh, mem_event_cb);
+	rte_rwlock_write_unlock(&mlx5_shared_data->mem_event_rwlock);
+	/* Release created Memory Regions. */
+	mlx5_mr_release_cache(&sh->share_cache);
 	/* Remove context from the global device list. */
 	LIST_REMOVE(sh, next);
-	/* Release resources on the last device removal. */
-	if (LIST_EMPTY(&dev_ctx_list)) {
-		mlx5_os_net_cleanup();
-		mlx5_flow_os_release_workspace();
-	}
 	pthread_mutex_unlock(&mlx5_dev_ctx_list_mutex);
-	if (sh->flex_parsers_dv) {
-		mlx5_list_destroy(sh->flex_parsers_dv);
-		sh->flex_parsers_dv = NULL;
-	}
 	/*
 	 *  Ensure there is no async event handler installed.
 	 *  Only primary process handles async device events.
 	 **/
 	mlx5_flow_counters_mng_close(sh);
-	if (sh->ct_mng)
-		mlx5_flow_aso_ct_mng_close(sh);
 	if (sh->aso_age_mng) {
 		mlx5_flow_aso_age_mng_close(sh);
 		sh->aso_age_mng = NULL;
 	}
-	if (sh->mtrmng)
-		mlx5_aso_flow_mtrs_mng_close(sh);
 	mlx5_flow_ipool_destroy(sh);
 	mlx5_os_dev_shared_handler_uninstall(sh);
-	mlx5_rxtx_uars_release(sh);
-	do {
-		if (sh->tis[i])
-			claim_zero(mlx5_devx_cmd_destroy(sh->tis[i]));
-	} while (++i <= sh->bond.n_port);
+	if (sh->cnt_id_tbl) {
+		mlx5_l3t_destroy(sh->cnt_id_tbl);
+		sh->cnt_id_tbl = NULL;
+	}
+	if (sh->tx_uar) {
+		mlx5_glue->devx_free_uar(sh->tx_uar);
+		sh->tx_uar = NULL;
+	}
+	if (sh->pd)
+		claim_zero(mlx5_glue->dealloc_pd(sh->pd));
+	if (sh->tis)
+		claim_zero(mlx5_devx_cmd_destroy(sh->tis));
 	if (sh->td)
 		claim_zero(mlx5_devx_cmd_destroy(sh->td));
-	MLX5_ASSERT(sh->geneve_tlv_option_resource == NULL);
+	if (sh->devx_rx_uar)
+		mlx5_glue->devx_free_uar(sh->devx_rx_uar);
+	if (sh->ctx)
+		claim_zero(mlx5_glue->close_device(sh->ctx));
 	pthread_mutex_destroy(&sh->txpp.mutex);
-	mlx5_lwm_unset(sh);
-	mlx5_physical_device_destroy(sh->phdev);
 	mlx5_free(sh);
 	return;
 exit:
@@ -2129,46 +1124,11 @@ void
 mlx5_free_table_hash_list(struct mlx5_priv *priv)
 {
 	struct mlx5_dev_ctx_shared *sh = priv->sh;
-	struct mlx5_hlist **tbls = (priv->sh->config.dv_flow_en == 2) ?
-				   &sh->groups : &sh->flow_tbls;
-	if (*tbls == NULL)
+
+	if (!sh->flow_tbls)
 		return;
-	mlx5_hlist_destroy(*tbls);
-	*tbls = NULL;
+	mlx5_hlist_destroy(sh->flow_tbls);
 }
-
-#ifdef HAVE_MLX5_HWS_SUPPORT
-/**
- * Allocate HW steering group hash list.
- *
- * @param[in] priv
- *   Pointer to the private device data structure.
- */
-static int
-mlx5_alloc_hw_group_hash_list(struct mlx5_priv *priv)
-{
-	int err = 0;
-	struct mlx5_dev_ctx_shared *sh = priv->sh;
-	char s[MLX5_NAME_SIZE];
-
-	MLX5_ASSERT(sh);
-	snprintf(s, sizeof(s), "%s_flow_groups", priv->sh->ibdev_name);
-	sh->groups = mlx5_hlist_create
-			(s, MLX5_FLOW_TABLE_HLIST_ARRAY_SIZE,
-			 false, true, sh,
-			 flow_hw_grp_create_cb,
-			 flow_hw_grp_match_cb,
-			 flow_hw_grp_remove_cb,
-			 flow_hw_grp_clone_cb,
-			 flow_hw_grp_clone_free_cb);
-	if (!sh->groups) {
-		DRV_LOG(ERR, "flow groups with hash creation failed.");
-		err = ENOMEM;
-	}
-	return err;
-}
-#endif
-
 
 /**
  * Initialize flow table hash list and create the root tables entry
@@ -2184,30 +1144,22 @@ int
 mlx5_alloc_table_hash_list(struct mlx5_priv *priv __rte_unused)
 {
 	int err = 0;
-
 	/* Tables are only used in DV and DR modes. */
-#if defined(HAVE_IBV_FLOW_DV_SUPPORT) || !defined(HAVE_INFINIBAND_VERBS_H)
+#ifdef HAVE_IBV_FLOW_DV_SUPPORT
 	struct mlx5_dev_ctx_shared *sh = priv->sh;
-	char s[MLX5_NAME_SIZE];
+	char s[MLX5_HLIST_NAMESIZE];
 
-#ifdef HAVE_MLX5_HWS_SUPPORT
-	if (priv->sh->config.dv_flow_en == 2)
-		return mlx5_alloc_hw_group_hash_list(priv);
-#endif
 	MLX5_ASSERT(sh);
 	snprintf(s, sizeof(s), "%s_flow_table", priv->sh->ibdev_name);
 	sh->flow_tbls = mlx5_hlist_create(s, MLX5_FLOW_TABLE_HLIST_ARRAY_SIZE,
-					  false, true, sh,
-					  flow_dv_tbl_create_cb,
-					  flow_dv_tbl_match_cb,
-					  flow_dv_tbl_remove_cb,
-					  flow_dv_tbl_clone_cb,
-					  flow_dv_tbl_clone_free_cb);
+					  0, 0, flow_dv_tbl_create_cb, NULL,
+					  flow_dv_tbl_remove_cb);
 	if (!sh->flow_tbls) {
 		DRV_LOG(ERR, "flow tables with hash creation failed.");
 		err = ENOMEM;
 		return err;
 	}
+	sh->flow_tbls->ctx = sh;
 #ifndef HAVE_MLX5DV_DR
 	struct rte_flow_error error;
 	struct rte_eth_dev *dev = &rte_eth_devices[priv->dev_data->port_id];
@@ -2217,12 +1169,9 @@ mlx5_alloc_table_hash_list(struct mlx5_priv *priv __rte_unused)
 	 * because DV expect to see them even if they cannot be created by
 	 * RDMA-CORE.
 	 */
-	if (!flow_dv_tbl_resource_get(dev, 0, 0, 0, 0,
-		NULL, 0, 1, 0, &error) ||
-	    !flow_dv_tbl_resource_get(dev, 0, 1, 0, 0,
-		NULL, 0, 1, 0, &error) ||
-	    !flow_dv_tbl_resource_get(dev, 0, 0, 1, 0,
-		NULL, 0, 1, 0, &error)) {
+	if (!flow_dv_tbl_resource_get(dev, 0, 0, 0, 0, NULL, 0, 1, &error) ||
+	    !flow_dv_tbl_resource_get(dev, 0, 1, 0, 0, NULL, 0, 1, &error) ||
+	    !flow_dv_tbl_resource_get(dev, 0, 0, 1, 0, NULL, 0, 1, &error)) {
 		err = ENOMEM;
 		goto error;
 	}
@@ -2269,10 +1218,10 @@ mlx5_udp_tunnel_port_add(struct rte_eth_dev *dev __rte_unused,
 			 struct rte_eth_udp_tunnel *udp_tunnel)
 {
 	MLX5_ASSERT(udp_tunnel != NULL);
-	if (udp_tunnel->prot_type == RTE_ETH_TUNNEL_TYPE_VXLAN &&
+	if (udp_tunnel->prot_type == RTE_TUNNEL_TYPE_VXLAN &&
 	    udp_tunnel->udp_port == 4789)
 		return 0;
-	if (udp_tunnel->prot_type == RTE_ETH_TUNNEL_TYPE_VXLAN_GPE &&
+	if (udp_tunnel->prot_type == RTE_TUNNEL_TYPE_VXLAN_GPE &&
 	    udp_tunnel->udp_port == 4790)
 		return 0;
 	return -ENOTSUP;
@@ -2291,30 +1240,23 @@ int
 mlx5_proc_priv_init(struct rte_eth_dev *dev)
 {
 	struct mlx5_priv *priv = dev->data->dev_private;
-	struct mlx5_dev_ctx_shared *sh = priv->sh;
 	struct mlx5_proc_priv *ppriv;
 	size_t ppriv_size;
 
-	mlx5_proc_priv_uninit(dev);
 	/*
 	 * UAR register table follows the process private structure. BlueFlame
 	 * registers for Tx queues are stored in the table.
 	 */
-	ppriv_size = sizeof(struct mlx5_proc_priv) +
-		     priv->txqs_n * sizeof(struct mlx5_uar_data);
-	ppriv = mlx5_malloc(MLX5_MEM_RTE | MLX5_MEM_ZERO, ppriv_size,
-			    RTE_CACHE_LINE_SIZE, dev->device->numa_node);
+	ppriv_size =
+		sizeof(struct mlx5_proc_priv) + priv->txqs_n * sizeof(void *);
+	ppriv = mlx5_malloc(MLX5_MEM_RTE, ppriv_size, RTE_CACHE_LINE_SIZE,
+			    dev->device->numa_node);
 	if (!ppriv) {
 		rte_errno = ENOMEM;
 		return -rte_errno;
 	}
-	ppriv->uar_table_sz = priv->txqs_n;
+	ppriv->uar_table_sz = ppriv_size;
 	dev->process_private = ppriv;
-	if (rte_eal_process_type() == RTE_PROC_PRIMARY)
-		priv->sh->pppriv = ppriv;
-	/* Check and try to map HCA PCI BAR to allow reading real time. */
-	if (sh->dev_cap.rt_timestamp && mlx5_dev_is_pci(dev->device))
-		mlx5_txpp_map_hca_bar(dev);
 	return 0;
 }
 
@@ -2324,29 +1266,13 @@ mlx5_proc_priv_init(struct rte_eth_dev *dev)
  * @param dev
  *   Pointer to Ethernet device structure.
  */
-void
+static void
 mlx5_proc_priv_uninit(struct rte_eth_dev *dev)
 {
-	struct mlx5_proc_priv *ppriv = dev->process_private;
-
-	if (!ppriv)
+	if (!dev->process_private)
 		return;
-	if (ppriv->hca_bar)
-		mlx5_txpp_unmap_hca_bar(dev);
 	mlx5_free(dev->process_private);
 	dev->process_private = NULL;
-}
-
-static void
-mlx5_flow_pools_destroy(struct mlx5_priv *priv)
-{
-	int i;
-
-	for (i = 0; i < MLX5_FLOW_TYPE_MAXI; i++) {
-		if (!priv->flows[i])
-			continue;
-		mlx5_ipool_destroy(priv->flows[i]);
-	}
 }
 
 /**
@@ -2361,13 +1287,10 @@ int
 mlx5_dev_close(struct rte_eth_dev *dev)
 {
 	struct mlx5_priv *priv = dev->data->dev_private;
-	struct mlx5_dev_ctx_shared *sh;
 	unsigned int i;
 	int ret;
 
 	if (rte_eal_process_type() == RTE_PROC_SECONDARY) {
-		if (!priv)
-			DRV_LOG(WARNING, "primary process is already closed");
 		/* Check if process_private released. */
 		if (!dev->process_private)
 			return 0;
@@ -2376,17 +1299,12 @@ mlx5_dev_close(struct rte_eth_dev *dev)
 		rte_eth_dev_release_port(dev);
 		return 0;
 	}
-	sh = priv->sh;
-	if (!sh)
+	if (!priv->sh)
 		return 0;
-	if (priv->shared_refcnt) {
-		DRV_LOG(ERR, "port %u is shared host in use (%u)",
-			dev->data->port_id, priv->shared_refcnt);
-		rte_errno = EBUSY;
-		return -EBUSY;
-	}
 	DRV_LOG(DEBUG, "port %u closing device \"%s\"",
-		dev->data->port_id, sh->ibdev_name);
+		dev->data->port_id,
+		((priv->sh->ctx != NULL) ?
+		mlx5_os_get_ctx_device_name(priv->sh->ctx) : ""));
 	/*
 	 * If default mreg copy action is removed at the stop stage,
 	 * the search will return none and nothing will be done anymore.
@@ -2397,51 +1315,28 @@ mlx5_dev_close(struct rte_eth_dev *dev)
 	 * If all the flows are already flushed in the device stop stage,
 	 * then this will return directly without any action.
 	 */
-	mlx5_flow_list_flush(dev, MLX5_FLOW_TYPE_GEN, true);
-	mlx5_action_handle_flush(dev);
+	mlx5_flow_list_flush(dev, &priv->flows, true);
+	mlx5_shared_action_flush(dev);
 	mlx5_flow_meter_flush(dev, NULL);
 	/* Prevent crashes when queues are still in use. */
-	dev->rx_pkt_burst = rte_eth_pkt_burst_dummy;
-	dev->tx_pkt_burst = rte_eth_pkt_burst_dummy;
+	dev->rx_pkt_burst = removed_rx_burst;
+	dev->tx_pkt_burst = removed_tx_burst;
 	rte_wmb();
 	/* Disable datapath on secondary process. */
 	mlx5_mp_os_req_stop_rxtx(dev);
 	/* Free the eCPRI flex parser resource. */
 	mlx5_flex_parser_ecpri_release(dev);
-	mlx5_flex_item_port_cleanup(dev);
-	if (priv->representor) {
-		/* Each representor has a dedicated interrupts handler */
-		rte_intr_instance_free(dev->intr_handle);
-		dev->intr_handle = NULL;
-	}
-	mlx5_indirect_list_handles_release(dev);
-#ifdef HAVE_MLX5_HWS_SUPPORT
-	flow_hw_destroy_vport_action(dev);
-	/* dr context will be closed after mlx5_os_free_shared_dr. */
-	flow_hw_resource_release(dev);
-	flow_hw_clear_port_info(dev);
-	if (priv->tlv_options != NULL) {
-		/* Free the GENEVE TLV parser resource. */
-		claim_zero(mlx5_geneve_tlv_options_destroy(priv->tlv_options, sh->phdev));
-		priv->tlv_options = NULL;
-	}
-	if (priv->ptype_rss_groups) {
-		mlx5_ipool_destroy(priv->ptype_rss_groups);
-		priv->ptype_rss_groups = NULL;
-	}
-#endif
-	if (priv->rxq_privs != NULL) {
+	if (priv->rxqs != NULL) {
 		/* XXX race condition if mlx5_rx_burst() is still running. */
-		rte_delay_us_sleep(1000);
+		usleep(1000);
 		for (i = 0; (i != priv->rxqs_n); ++i)
 			mlx5_rxq_release(dev, i);
 		priv->rxqs_n = 0;
-		mlx5_free(priv->rxq_privs);
-		priv->rxq_privs = NULL;
+		priv->rxqs = NULL;
 	}
-	if (priv->txqs != NULL && dev->data->tx_queues != NULL) {
+	if (priv->txqs != NULL) {
 		/* XXX race condition if mlx5_tx_burst() is still running. */
-		rte_delay_us_sleep(1000);
+		usleep(1000);
 		for (i = 0; (i != priv->txqs_n); ++i)
 			mlx5_txq_release(dev, i);
 		priv->txqs_n = 0;
@@ -2450,27 +1345,15 @@ mlx5_dev_close(struct rte_eth_dev *dev)
 	mlx5_proc_priv_uninit(dev);
 	if (priv->drop_queue.hrxq)
 		mlx5_drop_action_destroy(dev);
-	if (priv->q_counters) {
-		mlx5_devx_cmd_destroy(priv->q_counters);
-		priv->q_counters = NULL;
-	}
-	if (priv->q_counters_hairpin) {
-		mlx5_devx_cmd_destroy(priv->q_counters_hairpin);
-		priv->q_counters_hairpin = NULL;
-	}
+	if (priv->mreg_cp_tbl)
+		mlx5_hlist_destroy(priv->mreg_cp_tbl);
 	mlx5_mprq_free_mp(dev);
 	mlx5_os_free_shared_dr(priv);
-#ifdef HAVE_MLX5_HWS_SUPPORT
-	if (priv->dr_ctx) {
-		claim_zero(mlx5dr_context_close(priv->dr_ctx));
-		priv->dr_ctx = NULL;
-	}
-#endif
 	if (priv->rss_conf.rss_key != NULL)
 		mlx5_free(priv->rss_conf.rss_key);
 	if (priv->reta_idx != NULL)
 		mlx5_free(priv->reta_idx);
-	if (sh->dev_cap.vf)
+	if (priv->config.vf)
 		mlx5_os_mac_addr_flush(dev);
 	if (priv->nl_socket_route >= 0)
 		close(priv->nl_socket_route);
@@ -2490,10 +1373,6 @@ mlx5_dev_close(struct rte_eth_dev *dev)
 	if (ret)
 		DRV_LOG(WARNING, "port %u some Rx queue objects still remain",
 			dev->data->port_id);
-	ret = mlx5_ext_rxq_verify(dev);
-	if (ret)
-		DRV_LOG(WARNING, "Port %u some external RxQ still remain.",
-			dev->data->port_id);
 	ret = mlx5_rxq_verify(dev);
 	if (ret)
 		DRV_LOG(WARNING, "port %u some Rx queues still remain",
@@ -2501,10 +1380,6 @@ mlx5_dev_close(struct rte_eth_dev *dev)
 	ret = mlx5_txq_obj_verify(dev);
 	if (ret)
 		DRV_LOG(WARNING, "port %u some Verbs Tx queue still remain",
-			dev->data->port_id);
-	ret = mlx5_ext_txq_verify(dev);
-	if (ret)
-		DRV_LOG(WARNING, "Port %u some external TxQ still remain.",
 			dev->data->port_id);
 	ret = mlx5_txq_verify(dev);
 	if (ret)
@@ -2514,28 +1389,19 @@ mlx5_dev_close(struct rte_eth_dev *dev)
 	if (ret)
 		DRV_LOG(WARNING, "port %u some flows still remain",
 			dev->data->port_id);
-	if (priv->hrxqs)
-		mlx5_list_destroy(priv->hrxqs);
-	mlx5_free(priv->ext_rxqs);
-	mlx5_free(priv->ext_txqs);
-	sh->port[priv->dev_port - 1].nl_ih_port_id = RTE_MAX_ETHPORTS;
-	/*
-	 * The interrupt handler port id must be reset before priv is reset
-	 * since 'mlx5_dev_interrupt_nl_cb' uses priv.
-	 */
-	rte_io_wmb();
+	mlx5_cache_list_destroy(&priv->hrxqs);
 	/*
 	 * Free the shared context in last turn, because the cleanup
 	 * routines above may use some shared fields, like
-	 * mlx5_os_mac_addr_flush() uses ibdev_path for retrieving
+	 * mlx5_os_mac_addr_flush() uses ibdev_path for retrieveing
 	 * ifindex if Netlink fails.
 	 */
-	mlx5_free_shared_dev_ctx(sh);
+	mlx5_free_shared_dev_ctx(priv->sh);
 	if (priv->domain_id != RTE_ETH_DEV_SWITCH_DOMAIN_ID_INVALID) {
 		unsigned int c = 0;
 		uint16_t port_id;
 
-		MLX5_ETH_FOREACH_DEV(port_id, dev->device) {
+		MLX5_ETH_FOREACH_DEV(port_id, priv->pci_dev) {
 			struct mlx5_priv *opriv =
 				rte_eth_devices[port_id].data->dev_private;
 
@@ -2549,7 +1415,6 @@ mlx5_dev_close(struct rte_eth_dev *dev)
 		if (!c)
 			claim_zero(rte_eth_switch_domain_free(priv->domain_id));
 	}
-	mlx5_flow_pools_destroy(priv);
 	memset(priv, 0, sizeof(*priv));
 	priv->domain_id = RTE_ETH_DEV_SWITCH_DOMAIN_ID_INVALID;
 	/*
@@ -2560,173 +1425,6 @@ mlx5_dev_close(struct rte_eth_dev *dev)
 	dev->data->mac_addrs = NULL;
 	return 0;
 }
-
-const struct eth_dev_ops mlx5_dev_ops = {
-	.dev_configure = mlx5_dev_configure,
-	.dev_start = mlx5_dev_start,
-	.dev_stop = mlx5_dev_stop,
-	.dev_set_link_down = mlx5_set_link_down,
-	.dev_set_link_up = mlx5_set_link_up,
-	.dev_close = mlx5_dev_close,
-	.promiscuous_enable = mlx5_promiscuous_enable,
-	.promiscuous_disable = mlx5_promiscuous_disable,
-	.allmulticast_enable = mlx5_allmulticast_enable,
-	.allmulticast_disable = mlx5_allmulticast_disable,
-	.link_update = mlx5_link_update,
-	.stats_get = mlx5_stats_get,
-	.stats_reset = mlx5_stats_reset,
-	.xstats_get = mlx5_xstats_get,
-	.xstats_reset = mlx5_xstats_reset,
-	.xstats_get_names = mlx5_xstats_get_names,
-	.fw_version_get = mlx5_fw_version_get,
-	.dev_infos_get = mlx5_dev_infos_get,
-	.representor_info_get = mlx5_representor_info_get,
-	.read_clock = mlx5_txpp_read_clock,
-	.dev_supported_ptypes_get = mlx5_dev_supported_ptypes_get,
-	.vlan_filter_set = mlx5_vlan_filter_set,
-	.rx_queue_setup = mlx5_rx_queue_setup,
-	.rx_queue_avail_thresh_set = mlx5_rx_queue_lwm_set,
-	.rx_queue_avail_thresh_query = mlx5_rx_queue_lwm_query,
-	.rx_hairpin_queue_setup = mlx5_rx_hairpin_queue_setup,
-	.tx_queue_setup = mlx5_tx_queue_setup,
-	.tx_hairpin_queue_setup = mlx5_tx_hairpin_queue_setup,
-	.rx_queue_release = mlx5_rx_queue_release,
-	.tx_queue_release = mlx5_tx_queue_release,
-	.rx_queue_start = mlx5_rx_queue_start,
-	.rx_queue_stop = mlx5_rx_queue_stop,
-	.tx_queue_start = mlx5_tx_queue_start,
-	.tx_queue_stop = mlx5_tx_queue_stop,
-	.flow_ctrl_get = mlx5_dev_get_flow_ctrl,
-	.flow_ctrl_set = mlx5_dev_set_flow_ctrl,
-	.mac_addr_remove = mlx5_mac_addr_remove,
-	.mac_addr_add = mlx5_mac_addr_add,
-	.mac_addr_set = mlx5_mac_addr_set,
-	.set_mc_addr_list = mlx5_set_mc_addr_list,
-	.mtu_set = mlx5_dev_set_mtu,
-	.vlan_strip_queue_set = mlx5_vlan_strip_queue_set,
-	.vlan_offload_set = mlx5_vlan_offload_set,
-	.reta_update = mlx5_dev_rss_reta_update,
-	.reta_query = mlx5_dev_rss_reta_query,
-	.rss_hash_update = mlx5_rss_hash_update,
-	.rss_hash_conf_get = mlx5_rss_hash_conf_get,
-	.flow_ops_get = mlx5_flow_ops_get,
-	.rxq_info_get = mlx5_rxq_info_get,
-	.txq_info_get = mlx5_txq_info_get,
-	.rx_burst_mode_get = mlx5_rx_burst_mode_get,
-	.tx_burst_mode_get = mlx5_tx_burst_mode_get,
-	.rx_queue_intr_enable = mlx5_rx_intr_enable,
-	.rx_queue_intr_disable = mlx5_rx_intr_disable,
-	.is_removed = mlx5_is_removed,
-	.udp_tunnel_port_add  = mlx5_udp_tunnel_port_add,
-	.get_module_info = mlx5_get_module_info,
-	.get_module_eeprom = mlx5_get_module_eeprom,
-	.hairpin_cap_get = mlx5_hairpin_cap_get,
-	.mtr_ops_get = mlx5_flow_meter_ops_get,
-	.hairpin_bind = mlx5_hairpin_bind,
-	.hairpin_unbind = mlx5_hairpin_unbind,
-	.hairpin_get_peer_ports = mlx5_hairpin_get_peer_ports,
-	.hairpin_queue_peer_update = mlx5_hairpin_queue_peer_update,
-	.hairpin_queue_peer_bind = mlx5_hairpin_queue_peer_bind,
-	.hairpin_queue_peer_unbind = mlx5_hairpin_queue_peer_unbind,
-	.get_monitor_addr = mlx5_get_monitor_addr,
-	.count_aggr_ports = mlx5_count_aggr_ports,
-	.map_aggr_tx_affinity = mlx5_map_aggr_tx_affinity,
-	.rx_metadata_negotiate = mlx5_flow_rx_metadata_negotiate,
-	.get_restore_flags = mlx5_get_restore_flags,
-};
-
-/* Available operations from secondary process. */
-const struct eth_dev_ops mlx5_dev_sec_ops = {
-	.stats_get = mlx5_stats_get,
-	.stats_reset = mlx5_stats_reset,
-	.xstats_get = mlx5_xstats_get,
-	.xstats_reset = mlx5_xstats_reset,
-	.xstats_get_names = mlx5_xstats_get_names,
-	.fw_version_get = mlx5_fw_version_get,
-	.dev_infos_get = mlx5_dev_infos_get,
-	.representor_info_get = mlx5_representor_info_get,
-	.read_clock = mlx5_txpp_read_clock,
-	.rx_queue_start = mlx5_rx_queue_start,
-	.rx_queue_stop = mlx5_rx_queue_stop,
-	.tx_queue_start = mlx5_tx_queue_start,
-	.tx_queue_stop = mlx5_tx_queue_stop,
-	.rxq_info_get = mlx5_rxq_info_get,
-	.txq_info_get = mlx5_txq_info_get,
-	.rx_burst_mode_get = mlx5_rx_burst_mode_get,
-	.tx_burst_mode_get = mlx5_tx_burst_mode_get,
-	.get_module_info = mlx5_get_module_info,
-	.get_module_eeprom = mlx5_get_module_eeprom,
-	.count_aggr_ports = mlx5_count_aggr_ports,
-	.map_aggr_tx_affinity = mlx5_map_aggr_tx_affinity,
-	.rx_metadata_negotiate = mlx5_flow_rx_metadata_negotiate,
-};
-
-/* Available operations in flow isolated mode. */
-const struct eth_dev_ops mlx5_dev_ops_isolate = {
-	.dev_configure = mlx5_dev_configure,
-	.dev_start = mlx5_dev_start,
-	.dev_stop = mlx5_dev_stop,
-	.dev_set_link_down = mlx5_set_link_down,
-	.dev_set_link_up = mlx5_set_link_up,
-	.dev_close = mlx5_dev_close,
-	.promiscuous_enable = mlx5_promiscuous_enable,
-	.promiscuous_disable = mlx5_promiscuous_disable,
-	.allmulticast_enable = mlx5_allmulticast_enable,
-	.allmulticast_disable = mlx5_allmulticast_disable,
-	.link_update = mlx5_link_update,
-	.stats_get = mlx5_stats_get,
-	.stats_reset = mlx5_stats_reset,
-	.xstats_get = mlx5_xstats_get,
-	.xstats_reset = mlx5_xstats_reset,
-	.xstats_get_names = mlx5_xstats_get_names,
-	.fw_version_get = mlx5_fw_version_get,
-	.dev_infos_get = mlx5_dev_infos_get,
-	.representor_info_get = mlx5_representor_info_get,
-	.read_clock = mlx5_txpp_read_clock,
-	.dev_supported_ptypes_get = mlx5_dev_supported_ptypes_get,
-	.vlan_filter_set = mlx5_vlan_filter_set,
-	.rx_queue_setup = mlx5_rx_queue_setup,
-	.rx_hairpin_queue_setup = mlx5_rx_hairpin_queue_setup,
-	.tx_queue_setup = mlx5_tx_queue_setup,
-	.tx_hairpin_queue_setup = mlx5_tx_hairpin_queue_setup,
-	.rx_queue_release = mlx5_rx_queue_release,
-	.tx_queue_release = mlx5_tx_queue_release,
-	.rx_queue_start = mlx5_rx_queue_start,
-	.rx_queue_stop = mlx5_rx_queue_stop,
-	.tx_queue_start = mlx5_tx_queue_start,
-	.tx_queue_stop = mlx5_tx_queue_stop,
-	.flow_ctrl_get = mlx5_dev_get_flow_ctrl,
-	.flow_ctrl_set = mlx5_dev_set_flow_ctrl,
-	.mac_addr_remove = mlx5_mac_addr_remove,
-	.mac_addr_add = mlx5_mac_addr_add,
-	.mac_addr_set = mlx5_mac_addr_set,
-	.set_mc_addr_list = mlx5_set_mc_addr_list,
-	.mtu_set = mlx5_dev_set_mtu,
-	.vlan_strip_queue_set = mlx5_vlan_strip_queue_set,
-	.vlan_offload_set = mlx5_vlan_offload_set,
-	.flow_ops_get = mlx5_flow_ops_get,
-	.rxq_info_get = mlx5_rxq_info_get,
-	.txq_info_get = mlx5_txq_info_get,
-	.rx_burst_mode_get = mlx5_rx_burst_mode_get,
-	.tx_burst_mode_get = mlx5_tx_burst_mode_get,
-	.rx_queue_intr_enable = mlx5_rx_intr_enable,
-	.rx_queue_intr_disable = mlx5_rx_intr_disable,
-	.is_removed = mlx5_is_removed,
-	.get_module_info = mlx5_get_module_info,
-	.get_module_eeprom = mlx5_get_module_eeprom,
-	.hairpin_cap_get = mlx5_hairpin_cap_get,
-	.mtr_ops_get = mlx5_flow_meter_ops_get,
-	.hairpin_bind = mlx5_hairpin_bind,
-	.hairpin_unbind = mlx5_hairpin_unbind,
-	.hairpin_get_peer_ports = mlx5_hairpin_get_peer_ports,
-	.hairpin_queue_peer_update = mlx5_hairpin_queue_peer_update,
-	.hairpin_queue_peer_bind = mlx5_hairpin_queue_peer_bind,
-	.hairpin_queue_peer_unbind = mlx5_hairpin_queue_peer_unbind,
-	.get_monitor_addr = mlx5_get_monitor_addr,
-	.count_aggr_ports = mlx5_count_aggr_ports,
-	.map_aggr_tx_affinity = mlx5_map_aggr_tx_affinity,
-	.get_restore_flags = mlx5_get_restore_flags,
-};
 
 /**
  * Verify and store value for device argument.
@@ -2742,9 +1440,10 @@ const struct eth_dev_ops mlx5_dev_ops_isolate = {
  *   0 on success, a negative errno value otherwise and rte_errno is set.
  */
 static int
-mlx5_port_args_check_handler(const char *key, const char *val, void *opaque)
+mlx5_args_check(const char *key, const char *val, void *opaque)
 {
-	struct mlx5_port_config *config = opaque;
+	struct mlx5_dev_config *config = opaque;
+	unsigned long mod;
 	signed long tmp;
 
 	/* No-op, port representors are processed in mlx5_dev_spawn(). */
@@ -2757,31 +1456,32 @@ mlx5_port_args_check_handler(const char *key, const char *val, void *opaque)
 		DRV_LOG(WARNING, "%s: \"%s\" is not a valid integer", key, val);
 		return -rte_errno;
 	}
-	if (tmp < 0) {
+	if (tmp < 0 && strcmp(MLX5_TX_PP, key) && strcmp(MLX5_TX_SKEW, key)) {
 		/* Negative values are acceptable for some keys only. */
 		rte_errno = EINVAL;
 		DRV_LOG(WARNING, "%s: invalid negative value \"%s\"", key, val);
 		return -rte_errno;
 	}
+	mod = tmp >= 0 ? tmp : -tmp;
 	if (strcmp(MLX5_RXQ_CQE_COMP_EN, key) == 0) {
-		if ((tmp & ~MLX5_RXQ_ENH_CQE_COMP_MASK) >
-		    MLX5_CQE_RESP_FORMAT_L34H_STRIDX) {
+		if (tmp > MLX5_CQE_RESP_FORMAT_L34H_STRIDX) {
 			DRV_LOG(ERR, "invalid CQE compression "
 				     "format parameter");
 			rte_errno = EINVAL;
 			return -rte_errno;
 		}
 		config->cqe_comp = !!tmp;
-		config->cqe_comp_fmt = tmp & ~MLX5_RXQ_ENH_CQE_COMP_MASK;
-		config->enh_cqe_comp = !!(tmp & MLX5_RXQ_ENH_CQE_COMP_MASK);
+		config->cqe_comp_fmt = tmp;
+	} else if (strcmp(MLX5_RXQ_CQE_PAD_EN, key) == 0) {
+		config->cqe_pad = !!tmp;
 	} else if (strcmp(MLX5_RXQ_PKT_PAD_EN, key) == 0) {
 		config->hw_padding = !!tmp;
 	} else if (strcmp(MLX5_RX_MPRQ_EN, key) == 0) {
 		config->mprq.enabled = !!tmp;
 	} else if (strcmp(MLX5_RX_MPRQ_LOG_STRIDE_NUM, key) == 0) {
-		config->mprq.log_stride_num = tmp;
+		config->mprq.stride_num_n = tmp;
 	} else if (strcmp(MLX5_RX_MPRQ_LOG_STRIDE_SIZE, key) == 0) {
-		config->mprq.log_stride_size = tmp;
+		config->mprq.stride_size_n = tmp;
 	} else if (strcmp(MLX5_RX_MPRQ_MAX_MEMCPY_LEN, key) == 0) {
 		config->mprq.max_memcpy_len = tmp;
 	} else if (strcmp(MLX5_RXQS_MIN_MPRQ, key) == 0) {
@@ -2802,6 +1502,16 @@ mlx5_port_args_check_handler(const char *key, const char *val, void *opaque)
 		DRV_LOG(WARNING, "%s: deprecated parameter, ignored", key);
 	} else if (strcmp(MLX5_TXQ_MPW_EN, key) == 0) {
 		config->mps = !!tmp;
+	} else if (strcmp(MLX5_TX_DB_NC, key) == 0) {
+		if (tmp != MLX5_TXDB_CACHED &&
+		    tmp != MLX5_TXDB_NCACHED &&
+		    tmp != MLX5_TXDB_HEURISTIC) {
+			DRV_LOG(ERR, "invalid Tx doorbell "
+				     "mapping parameter");
+			rte_errno = EINVAL;
+			return -rte_errno;
+		}
+		config->dbnc = tmp;
 	} else if (strcmp(MLX5_TXQ_MPW_HDR_DSEG_EN, key) == 0) {
 		DRV_LOG(WARNING, "%s: deprecated parameter, ignored", key);
 	} else if (strcmp(MLX5_TXQ_MAX_INLINE_LEN, key) == 0) {
@@ -2810,239 +1520,89 @@ mlx5_port_args_check_handler(const char *key, const char *val, void *opaque)
 		config->txq_inline_mpw = tmp;
 	} else if (strcmp(MLX5_TX_VEC_EN, key) == 0) {
 		DRV_LOG(WARNING, "%s: deprecated parameter, ignored", key);
+	} else if (strcmp(MLX5_TX_PP, key) == 0) {
+		if (!mod) {
+			DRV_LOG(ERR, "Zero Tx packet pacing parameter");
+			rte_errno = EINVAL;
+			return -rte_errno;
+		}
+		config->tx_pp = tmp;
+	} else if (strcmp(MLX5_TX_SKEW, key) == 0) {
+		config->tx_skew = tmp;
 	} else if (strcmp(MLX5_RX_VEC_EN, key) == 0) {
 		config->rx_vec_en = !!tmp;
+	} else if (strcmp(MLX5_L3_VXLAN_EN, key) == 0) {
+		config->l3_vxlan_en = !!tmp;
+	} else if (strcmp(MLX5_VF_NL_EN, key) == 0) {
+		config->vf_nl_en = !!tmp;
+	} else if (strcmp(MLX5_DV_ESW_EN, key) == 0) {
+		config->dv_esw_en = !!tmp;
+	} else if (strcmp(MLX5_DV_FLOW_EN, key) == 0) {
+		config->dv_flow_en = !!tmp;
+	} else if (strcmp(MLX5_DV_XMETA_EN, key) == 0) {
+		if (tmp != MLX5_XMETA_MODE_LEGACY &&
+		    tmp != MLX5_XMETA_MODE_META16 &&
+		    tmp != MLX5_XMETA_MODE_META32 &&
+		    tmp != MLX5_XMETA_MODE_MISS_INFO) {
+			DRV_LOG(ERR, "invalid extensive "
+				     "metadata parameter");
+			rte_errno = EINVAL;
+			return -rte_errno;
+		}
+		if (tmp != MLX5_XMETA_MODE_MISS_INFO)
+			config->dv_xmeta_en = tmp;
+		else
+			config->dv_miss_info = 1;
+	} else if (strcmp(MLX5_LACP_BY_USER, key) == 0) {
+		config->lacp_by_user = !!tmp;
+	} else if (strcmp(MLX5_MR_EXT_MEMSEG_EN, key) == 0) {
+		config->mr_ext_memseg_en = !!tmp;
 	} else if (strcmp(MLX5_MAX_DUMP_FILES_NUM, key) == 0) {
 		config->max_dump_files_num = tmp;
 	} else if (strcmp(MLX5_LRO_TIMEOUT_USEC, key) == 0) {
-		config->lro_timeout = tmp;
+		config->lro.timeout = tmp;
+	} else if (strcmp(MLX5_CLASS_ARG_NAME, key) == 0) {
+		DRV_LOG(DEBUG, "class argument is %s.", val);
 	} else if (strcmp(MLX5_HP_BUF_SIZE, key) == 0) {
 		config->log_hp_size = tmp;
-	} else if (strcmp(MLX5_DELAY_DROP, key) == 0) {
-		config->std_delay_drop = !!(tmp & MLX5_DELAY_DROP_STANDARD);
-		config->hp_delay_drop = !!(tmp & MLX5_DELAY_DROP_HAIRPIN);
-	}
-	return 0;
-}
-
-/**
- * Parse user port parameters and adjust them according to device capabilities.
- *
- * @param priv
- *   Pointer to shared device context.
- * @param mkvlist
- *   Pointer to mlx5 kvargs control, can be NULL if there is no devargs.
- * @param config
- *   Pointer to port configuration structure.
- *
- * @return
- *   0 on success, a negative errno value otherwise and rte_errno is set.
- */
-int
-mlx5_port_args_config(struct mlx5_priv *priv, struct mlx5_kvargs_ctrl *mkvlist,
-		      struct mlx5_port_config *config)
-{
-	struct mlx5_hca_attr *hca_attr = &priv->sh->cdev->config.hca_attr;
-	struct mlx5_dev_cap *dev_cap = &priv->sh->dev_cap;
-	bool devx = priv->sh->cdev->config.devx;
-	const char **params = (const char *[]){
-		MLX5_RXQ_CQE_COMP_EN,
-		MLX5_RXQ_PKT_PAD_EN,
-		MLX5_RX_MPRQ_EN,
-		MLX5_RX_MPRQ_LOG_STRIDE_NUM,
-		MLX5_RX_MPRQ_LOG_STRIDE_SIZE,
-		MLX5_RX_MPRQ_MAX_MEMCPY_LEN,
-		MLX5_RXQS_MIN_MPRQ,
-		MLX5_TXQ_INLINE,
-		MLX5_TXQ_INLINE_MIN,
-		MLX5_TXQ_INLINE_MAX,
-		MLX5_TXQ_INLINE_MPW,
-		MLX5_TXQS_MIN_INLINE,
-		MLX5_TXQS_MAX_VEC,
-		MLX5_TXQ_MPW_EN,
-		MLX5_TXQ_MPW_HDR_DSEG_EN,
-		MLX5_TXQ_MAX_INLINE_LEN,
-		MLX5_TX_VEC_EN,
-		MLX5_RX_VEC_EN,
-		MLX5_REPRESENTOR,
-		MLX5_MAX_DUMP_FILES_NUM,
-		MLX5_LRO_TIMEOUT_USEC,
-		MLX5_HP_BUF_SIZE,
-		MLX5_DELAY_DROP,
-		NULL,
-	};
-	int ret = 0;
-
-	/* Default configuration. */
-	memset(config, 0, sizeof(*config));
-	config->mps = MLX5_ARG_UNSET;
-	config->cqe_comp = 1;
-	config->rx_vec_en = 1;
-	config->txq_inline_max = MLX5_ARG_UNSET;
-	config->txq_inline_min = MLX5_ARG_UNSET;
-	config->txq_inline_mpw = MLX5_ARG_UNSET;
-	config->txqs_inline = MLX5_ARG_UNSET;
-	config->mprq.max_memcpy_len = MLX5_MPRQ_MEMCPY_DEFAULT_LEN;
-	config->mprq.min_rxqs_num = MLX5_MPRQ_MIN_RXQS;
-	config->mprq.log_stride_num = MLX5_MPRQ_DEFAULT_LOG_STRIDE_NUM;
-	config->mprq.log_stride_size = MLX5_ARG_UNSET;
-	config->log_hp_size = MLX5_ARG_UNSET;
-	config->std_delay_drop = 0;
-	config->hp_delay_drop = 0;
-	if (mkvlist != NULL) {
-		/* Process parameters. */
-		ret = mlx5_kvargs_process(mkvlist, params,
-					  mlx5_port_args_check_handler, config);
-		if (ret) {
-			DRV_LOG(ERR, "Failed to process port arguments: %s",
-				strerror(rte_errno));
+	} else if (strcmp(MLX5_RECLAIM_MEM, key) == 0) {
+		if (tmp != MLX5_RCM_NONE &&
+		    tmp != MLX5_RCM_LIGHT &&
+		    tmp != MLX5_RCM_AGGR) {
+			DRV_LOG(ERR, "Unrecognize %s: \"%s\"", key, val);
+			rte_errno = EINVAL;
 			return -rte_errno;
 		}
+		config->reclaim_mode = tmp;
+	} else if (strcmp(MLX5_SYS_MEM_EN, key) == 0) {
+		config->sys_mem_en = !!tmp;
+	} else if (strcmp(MLX5_DECAP_EN, key) == 0) {
+		config->decap_en = !!tmp;
+	} else {
+		DRV_LOG(WARNING, "%s: unknown parameter", key);
+		rte_errno = EINVAL;
+		return -rte_errno;
 	}
-	/* Adjust parameters according to device capabilities. */
-	if (config->hw_padding && !dev_cap->hw_padding) {
-		DRV_LOG(DEBUG, "Rx end alignment padding isn't supported.");
-		config->hw_padding = 0;
-	} else if (config->hw_padding) {
-		DRV_LOG(DEBUG, "Rx end alignment padding is enabled.");
-	}
-	/*
-	 * MPW is disabled by default, while the Enhanced MPW is enabled
-	 * by default.
-	 */
-	if (config->mps == MLX5_ARG_UNSET)
-		config->mps = (dev_cap->mps == MLX5_MPW_ENHANCED) ?
-			      MLX5_MPW_ENHANCED : MLX5_MPW_DISABLED;
-	else
-		config->mps = config->mps ? dev_cap->mps : MLX5_MPW_DISABLED;
-	DRV_LOG(INFO, "%sMPS is %s",
-		config->mps == MLX5_MPW_ENHANCED ? "enhanced " :
-		config->mps == MLX5_MPW ? "legacy " : "",
-		config->mps != MLX5_MPW_DISABLED ? "enabled" : "disabled");
-	if (priv->sh->config.lro_allowed) {
-		/*
-		 * If LRO timeout is not configured by application,
-		 * use the minimal supported value.
-		 */
-		if (!config->lro_timeout)
-			config->lro_timeout =
-				       hca_attr->lro_timer_supported_periods[0];
-		DRV_LOG(DEBUG, "LRO session timeout set to %d usec.",
-			config->lro_timeout);
-	}
-	if (config->cqe_comp && !dev_cap->cqe_comp) {
-		DRV_LOG(WARNING, "Rx CQE 128B compression is not supported.");
-		config->cqe_comp = 0;
-	}
-	if (config->cqe_comp_fmt == MLX5_CQE_RESP_FORMAT_FTAG_STRIDX &&
-	    (!devx || !hca_attr->mini_cqe_resp_flow_tag)) {
-		DRV_LOG(WARNING,
-			"Flow Tag CQE compression format isn't supported.");
-		config->cqe_comp = 0;
-	}
-	if (config->cqe_comp_fmt == MLX5_CQE_RESP_FORMAT_L34H_STRIDX &&
-	    (!devx || !hca_attr->mini_cqe_resp_l3_l4_tag)) {
-		DRV_LOG(WARNING,
-			"L3/L4 Header CQE compression format isn't supported.");
-		config->cqe_comp = 0;
-	}
-	if (config->enh_cqe_comp && !hca_attr->enhanced_cqe_compression) {
-		DRV_LOG(WARNING,
-			"Enhanced CQE compression isn't supported.");
-		config->enh_cqe_comp = 0;
-	}
-	DRV_LOG(DEBUG, "%sRx CQE compression is %ssupported.",
-		config->enh_cqe_comp ? "Enhanced " : "",
-		config->cqe_comp ? "" : "not ");
-	if ((config->std_delay_drop || config->hp_delay_drop) &&
-	    !dev_cap->rq_delay_drop_en) {
-		config->std_delay_drop = 0;
-		config->hp_delay_drop = 0;
-		DRV_LOG(WARNING, "dev_port-%u: Rxq delay drop isn't supported.",
-			priv->dev_port);
-	}
-	if (config->mprq.enabled && !priv->sh->dev_cap.mprq.enabled) {
-		DRV_LOG(WARNING, "Multi-Packet RQ isn't supported.");
-		config->mprq.enabled = 0;
-	}
-	if (config->max_dump_files_num == 0)
-		config->max_dump_files_num = 128;
-	/* Detect minimal data bytes to inline. */
-	mlx5_set_min_inline(priv);
-	DRV_LOG(DEBUG, "VLAN insertion in WQE is %ssupported.",
-		config->hw_vlan_insert ? "" : "not ");
-	DRV_LOG(DEBUG, "\"rxq_pkt_pad_en\" is %u.", config->hw_padding);
-	DRV_LOG(DEBUG, "\"rxq_cqe_comp_en\" is %u.", config->cqe_comp);
-	DRV_LOG(DEBUG, "\"cqe_comp_fmt\" is %u.", config->cqe_comp_fmt);
-	DRV_LOG(DEBUG, "\"enh_cqe_comp\" is %u.", config->enh_cqe_comp);
-	DRV_LOG(DEBUG, "\"rx_vec_en\" is %u.", config->rx_vec_en);
-	DRV_LOG(DEBUG, "Standard \"delay_drop\" is %u.",
-		config->std_delay_drop);
-	DRV_LOG(DEBUG, "Hairpin \"delay_drop\" is %u.", config->hp_delay_drop);
-	DRV_LOG(DEBUG, "\"max_dump_files_num\" is %u.",
-		config->max_dump_files_num);
-	DRV_LOG(DEBUG, "\"log_hp_size\" is %u.", config->log_hp_size);
-	DRV_LOG(DEBUG, "\"mprq_en\" is %u.", config->mprq.enabled);
-	DRV_LOG(DEBUG, "\"mprq_log_stride_num\" is %u.",
-		config->mprq.log_stride_num);
-	DRV_LOG(DEBUG, "\"mprq_log_stride_size\" is %u.",
-		config->mprq.log_stride_size);
-	DRV_LOG(DEBUG, "\"mprq_max_memcpy_len\" is %u.",
-		config->mprq.max_memcpy_len);
-	DRV_LOG(DEBUG, "\"rxqs_min_mprq\" is %u.", config->mprq.min_rxqs_num);
-	DRV_LOG(DEBUG, "\"lro_timeout_usec\" is %u.", config->lro_timeout);
-	DRV_LOG(DEBUG, "\"txq_mpw_en\" is %d.", config->mps);
-	DRV_LOG(DEBUG, "\"txqs_min_inline\" is %d.", config->txqs_inline);
-	DRV_LOG(DEBUG, "\"txq_inline_min\" is %d.", config->txq_inline_min);
-	DRV_LOG(DEBUG, "\"txq_inline_max\" is %d.", config->txq_inline_max);
-	DRV_LOG(DEBUG, "\"txq_inline_mpw\" is %d.", config->txq_inline_mpw);
 	return 0;
 }
 
 /**
- * Print the key for device argument.
+ * Parse device parameters.
  *
- * It is "dummy" handler whose whole purpose is to enable using
- * mlx5_kvargs_process() function which set devargs as used.
- *
- * @param key
- *   Key argument.
- * @param val
- *   Value associated with key, unused.
- * @param opaque
- *   Unused, can be NULL.
+ * @param config
+ *   Pointer to device configuration structure.
+ * @param devargs
+ *   Device arguments structure.
  *
  * @return
- *   0 on success, function cannot fail.
+ *   0 on success, a negative errno value otherwise and rte_errno is set.
  */
-static int
-mlx5_dummy_handler(const char *key, const char *val, void *opaque)
-{
-	DRV_LOG(DEBUG, "\tKey: \"%s\" is set as used.", key);
-	RTE_SET_USED(opaque);
-	RTE_SET_USED(val);
-	return 0;
-}
-
-/**
- * Set requested devargs as used when device is already spawned.
- *
- * It is necessary since it is valid to ask probe again for existing device,
- * if its devargs don't assign as used, mlx5_kvargs_validate() will fail.
- *
- * @param name
- *   Name of the existing device.
- * @param port_id
- *   Port identifier of the device.
- * @param mkvlist
- *   Pointer to mlx5 kvargs control to sign as used.
- */
-void
-mlx5_port_args_set_used(const char *name, uint16_t port_id,
-			struct mlx5_kvargs_ctrl *mkvlist)
+int
+mlx5_args(struct mlx5_dev_config *config, struct rte_devargs *devargs)
 {
 	const char **params = (const char *[]){
 		MLX5_RXQ_CQE_COMP_EN,
+		MLX5_RXQ_CQE_PAD_EN,
 		MLX5_RXQ_PKT_PAD_EN,
 		MLX5_RX_MPRQ_EN,
 		MLX5_RX_MPRQ_LOG_STRIDE_NUM,
@@ -3058,155 +1618,54 @@ mlx5_port_args_set_used(const char *name, uint16_t port_id,
 		MLX5_TXQ_MPW_EN,
 		MLX5_TXQ_MPW_HDR_DSEG_EN,
 		MLX5_TXQ_MAX_INLINE_LEN,
+		MLX5_TX_DB_NC,
+		MLX5_TX_PP,
+		MLX5_TX_SKEW,
 		MLX5_TX_VEC_EN,
 		MLX5_RX_VEC_EN,
+		MLX5_L3_VXLAN_EN,
+		MLX5_VF_NL_EN,
+		MLX5_DV_ESW_EN,
+		MLX5_DV_FLOW_EN,
+		MLX5_DV_XMETA_EN,
+		MLX5_LACP_BY_USER,
+		MLX5_MR_EXT_MEMSEG_EN,
 		MLX5_REPRESENTOR,
 		MLX5_MAX_DUMP_FILES_NUM,
 		MLX5_LRO_TIMEOUT_USEC,
+		MLX5_CLASS_ARG_NAME,
 		MLX5_HP_BUF_SIZE,
-		MLX5_DELAY_DROP,
+		MLX5_RECLAIM_MEM,
+		MLX5_SYS_MEM_EN,
+		MLX5_DECAP_EN,
 		NULL,
 	};
+	struct rte_kvargs *kvlist;
+	int ret = 0;
+	int i;
 
-	/* Secondary process should not handle devargs. */
-	if (rte_eal_process_type() != RTE_PROC_PRIMARY)
-		return;
-	MLX5_ASSERT(mkvlist != NULL);
-	DRV_LOG(DEBUG, "Ethernet device \"%s\" for port %u "
-		"already exists, set devargs as used:", name, port_id);
-	/* This function cannot fail with this handler. */
-	mlx5_kvargs_process(mkvlist, params, mlx5_dummy_handler, NULL);
-}
-
-/**
- * Check sibling device configurations when probing again.
- *
- * Sibling devices sharing infiniband device context should have compatible
- * configurations. This regards representors and bonding device.
- *
- * @param cdev
- *   Pointer to mlx5 device structure.
- * @param mkvlist
- *   Pointer to mlx5 kvargs control, can be NULL if there is no devargs.
- *
- * @return
- *   0 on success, a negative errno value otherwise and rte_errno is set.
- */
-int
-mlx5_probe_again_args_validate(struct mlx5_common_device *cdev,
-			       struct mlx5_kvargs_ctrl *mkvlist)
-{
-	struct mlx5_dev_ctx_shared *sh = NULL;
-	struct mlx5_sh_config *config;
-	int ret;
-
-	/* Secondary process should not handle devargs. */
-	if (rte_eal_process_type() != RTE_PROC_PRIMARY)
+	if (devargs == NULL)
 		return 0;
-	pthread_mutex_lock(&mlx5_dev_ctx_list_mutex);
-	/* Search for IB context by common device pointer. */
-	LIST_FOREACH(sh, &dev_ctx_list, next)
-		if (sh->cdev == cdev)
-			break;
-	pthread_mutex_unlock(&mlx5_dev_ctx_list_mutex);
-	/* There is sh for this device -> it isn't probe again. */
-	if (sh == NULL)
-		return 0;
-	config = mlx5_malloc(MLX5_MEM_ZERO | MLX5_MEM_RTE,
-			     sizeof(struct mlx5_sh_config),
-			     RTE_CACHE_LINE_SIZE, SOCKET_ID_ANY);
-	if (config == NULL) {
-		rte_errno = -ENOMEM;
+	/* Following UGLY cast is done to pass checkpatch. */
+	kvlist = rte_kvargs_parse(devargs->args, params);
+	if (kvlist == NULL) {
+		rte_errno = EINVAL;
 		return -rte_errno;
 	}
-	/*
-	 * Creates a temporary IB context configure structure according to new
-	 * devargs attached in probing again.
-	 */
-	ret = mlx5_shared_dev_ctx_args_config(sh, mkvlist, config);
-	if (ret) {
-		DRV_LOG(ERR, "Failed to process device configure: %s",
-			strerror(rte_errno));
-		mlx5_free(config);
-		return ret;
+	/* Process parameters. */
+	for (i = 0; (params[i] != NULL); ++i) {
+		if (rte_kvargs_count(kvlist, params[i])) {
+			ret = rte_kvargs_process(kvlist, params[i],
+						 mlx5_args_check, config);
+			if (ret) {
+				rte_errno = EINVAL;
+				rte_kvargs_free(kvlist);
+				return -rte_errno;
+			}
+		}
 	}
-	/*
-	 * Checks the match between the temporary structure and the existing
-	 * IB context structure.
-	 */
-	if (sh->config.dv_flow_en ^ config->dv_flow_en) {
-		DRV_LOG(ERR, "\"dv_flow_en\" "
-			"configuration mismatch for shared %s context.",
-			sh->ibdev_name);
-		goto error;
-	}
-	if ((sh->config.dv_xmeta_en ^ config->dv_xmeta_en) ||
-	    (sh->config.dv_miss_info ^ config->dv_miss_info)) {
-		DRV_LOG(ERR, "\"dv_xmeta_en\" "
-			"configuration mismatch for shared %s context.",
-			sh->ibdev_name);
-		goto error;
-	}
-	if (sh->config.dv_esw_en ^ config->dv_esw_en) {
-		DRV_LOG(ERR, "\"dv_esw_en\" "
-			"configuration mismatch for shared %s context.",
-			sh->ibdev_name);
-		goto error;
-	}
-	if (sh->config.reclaim_mode ^ config->reclaim_mode) {
-		DRV_LOG(ERR, "\"reclaim_mode\" "
-			"configuration mismatch for shared %s context.",
-			sh->ibdev_name);
-		goto error;
-	}
-	if (sh->config.allow_duplicate_pattern ^
-	    config->allow_duplicate_pattern) {
-		DRV_LOG(ERR, "\"allow_duplicate_pattern\" "
-			"configuration mismatch for shared %s context.",
-			sh->ibdev_name);
-		goto error;
-	}
-	if (sh->config.fdb_def_rule ^ config->fdb_def_rule) {
-		DRV_LOG(ERR, "\"fdb_def_rule_en\" configuration mismatch for shared %s context.",
-			sh->ibdev_name);
-		goto error;
-	}
-	if (sh->config.l3_vxlan_en ^ config->l3_vxlan_en) {
-		DRV_LOG(ERR, "\"l3_vxlan_en\" "
-			"configuration mismatch for shared %s context.",
-			sh->ibdev_name);
-		goto error;
-	}
-	if (sh->config.decap_en ^ config->decap_en) {
-		DRV_LOG(ERR, "\"decap_en\" "
-			"configuration mismatch for shared %s context.",
-			sh->ibdev_name);
-		goto error;
-	}
-	if (sh->config.lacp_by_user ^ config->lacp_by_user) {
-		DRV_LOG(ERR, "\"lacp_by_user\" "
-			"configuration mismatch for shared %s context.",
-			sh->ibdev_name);
-		goto error;
-	}
-	if (sh->config.tx_pp ^ config->tx_pp) {
-		DRV_LOG(ERR, "\"tx_pp\" "
-			"configuration mismatch for shared %s context.",
-			sh->ibdev_name);
-		goto error;
-	}
-	if (sh->config.tx_skew ^ config->tx_skew) {
-		DRV_LOG(ERR, "\"tx_skew\" "
-			"configuration mismatch for shared %s context.",
-			sh->ibdev_name);
-		goto error;
-	}
-	mlx5_free(config);
+	rte_kvargs_free(kvlist);
 	return 0;
-error:
-	mlx5_free(config);
-	rte_errno = EINVAL;
-	return -rte_errno;
 }
 
 /**
@@ -3220,37 +1679,35 @@ error:
  * - otherwise L2 mode (18 bytes) is assumed for ConnectX-4/4 Lx
  *   and none (0 bytes) for other NICs
  *
- * @param priv
- *   Pointer to the private device data structure.
+ * @param spawn
+ *   Verbs device parameters (name, port, switch_info) to spawn.
+ * @param config
+ *   Device configuration parameters.
  */
 void
-mlx5_set_min_inline(struct mlx5_priv *priv)
+mlx5_set_min_inline(struct mlx5_dev_spawn_data *spawn,
+		    struct mlx5_dev_config *config)
 {
-	struct mlx5_hca_attr *hca_attr = &priv->sh->cdev->config.hca_attr;
-	struct mlx5_port_config *config = &priv->config;
-
 	if (config->txq_inline_min != MLX5_ARG_UNSET) {
 		/* Application defines size of inlined data explicitly. */
-		if (priv->pci_dev != NULL) {
-			switch (priv->pci_dev->id.device_id) {
-			case PCI_DEVICE_ID_MELLANOX_CONNECTX4:
-			case PCI_DEVICE_ID_MELLANOX_CONNECTX4VF:
-				if (config->txq_inline_min <
-					       (int)MLX5_INLINE_HSIZE_L2) {
-					DRV_LOG(DEBUG,
-						"txq_inline_mix aligned to minimal ConnectX-4 required value %d",
-						(int)MLX5_INLINE_HSIZE_L2);
-					config->txq_inline_min =
-							MLX5_INLINE_HSIZE_L2;
-				}
-				break;
+		switch (spawn->pci_dev->id.device_id) {
+		case PCI_DEVICE_ID_MELLANOX_CONNECTX4:
+		case PCI_DEVICE_ID_MELLANOX_CONNECTX4VF:
+			if (config->txq_inline_min <
+				       (int)MLX5_INLINE_HSIZE_L2) {
+				DRV_LOG(DEBUG,
+					"txq_inline_mix aligned to minimal"
+					" ConnectX-4 required value %d",
+					(int)MLX5_INLINE_HSIZE_L2);
+				config->txq_inline_min = MLX5_INLINE_HSIZE_L2;
 			}
+			break;
 		}
 		goto exit;
 	}
-	if (hca_attr->eth_net_offloads) {
+	if (config->hca_attr.eth_net_offloads) {
 		/* We have DevX enabled, inline mode queried successfully. */
-		switch (hca_attr->wqe_inline_mode) {
+		switch (config->hca_attr.wqe_inline_mode) {
 		case MLX5_CAP_INLINE_MODE_L2:
 			/* outer L2 header must be inlined. */
 			config->txq_inline_min = MLX5_INLINE_HSIZE_L2;
@@ -3259,14 +1716,14 @@ mlx5_set_min_inline(struct mlx5_priv *priv)
 			/* No inline data are required by NIC. */
 			config->txq_inline_min = MLX5_INLINE_HSIZE_NONE;
 			config->hw_vlan_insert =
-				hca_attr->wqe_vlan_insert;
+				config->hca_attr.wqe_vlan_insert;
 			DRV_LOG(DEBUG, "Tx VLAN insertion is supported");
 			goto exit;
 		case MLX5_CAP_INLINE_MODE_VPORT_CONTEXT:
 			/* inline mode is defined by NIC vport context. */
-			if (!hca_attr->eth_virt)
+			if (!config->hca_attr.eth_virt)
 				break;
-			switch (hca_attr->vport_inline_mode) {
+			switch (config->hca_attr.vport_inline_mode) {
 			case MLX5_INLINE_MODE_NONE:
 				config->txq_inline_min =
 					MLX5_INLINE_HSIZE_NONE;
@@ -3298,16 +1755,12 @@ mlx5_set_min_inline(struct mlx5_priv *priv)
 			}
 		}
 	}
-	if (priv->pci_dev == NULL) {
-		config->txq_inline_min = MLX5_INLINE_HSIZE_NONE;
-		goto exit;
-	}
 	/*
 	 * We get here if we are unable to deduce
 	 * inline data size with DevX. Try PCI ID
 	 * to determine old NICs.
 	 */
-	switch (priv->pci_dev->id.device_id) {
+	switch (spawn->pci_dev->id.device_id) {
 	case PCI_DEVICE_ID_MELLANOX_CONNECTX4:
 	case PCI_DEVICE_ID_MELLANOX_CONNECTX4VF:
 	case PCI_DEVICE_ID_MELLANOX_CONNECTX4LX:
@@ -3349,7 +1802,7 @@ mlx5_set_metadata_mask(struct rte_eth_dev *dev)
 	uint32_t meta, mark, reg_c0;
 
 	reg_c0 = ~priv->vport_meta_mask;
-	switch (sh->config.dv_xmeta_en) {
+	switch (priv->config.dv_xmeta_en) {
 	case MLX5_XMETA_MODE_LEGACY:
 		meta = UINT32_MAX;
 		mark = MLX5_FLOW_MARK_MASK;
@@ -3362,10 +1815,6 @@ mlx5_set_metadata_mask(struct rte_eth_dev *dev)
 		meta = UINT32_MAX;
 		mark = (reg_c0 >> rte_bsf32(reg_c0)) & MLX5_FLOW_MARK_MASK;
 		break;
-	case MLX5_XMETA_MODE_META32_HWS:
-		meta = UINT32_MAX;
-		mark = (reg_c0 >> rte_bsf32(reg_c0)) & MLX5_FLOW_MARK_MASK;
-		break;
 	default:
 		meta = 0;
 		mark = 0;
@@ -3373,21 +1822,21 @@ mlx5_set_metadata_mask(struct rte_eth_dev *dev)
 		break;
 	}
 	if (sh->dv_mark_mask && sh->dv_mark_mask != mark)
-		DRV_LOG(WARNING, "metadata MARK mask mismatch %08X:%08X",
+		DRV_LOG(WARNING, "metadata MARK mask mismatche %08X:%08X",
 				 sh->dv_mark_mask, mark);
 	else
 		sh->dv_mark_mask = mark;
 	if (sh->dv_meta_mask && sh->dv_meta_mask != meta)
-		DRV_LOG(WARNING, "metadata META mask mismatch %08X:%08X",
+		DRV_LOG(WARNING, "metadata META mask mismatche %08X:%08X",
 				 sh->dv_meta_mask, meta);
 	else
 		sh->dv_meta_mask = meta;
 	if (sh->dv_regc0_mask && sh->dv_regc0_mask != reg_c0)
-		DRV_LOG(WARNING, "metadata reg_c0 mask mismatch %08X:%08X",
+		DRV_LOG(WARNING, "metadata reg_c0 mask mismatche %08X:%08X",
 				 sh->dv_meta_mask, reg_c0);
 	else
 		sh->dv_regc0_mask = reg_c0;
-	DRV_LOG(DEBUG, "metadata mode %u", sh->config.dv_xmeta_en);
+	DRV_LOG(DEBUG, "metadata mode %u", priv->config.dv_xmeta_en);
 	DRV_LOG(DEBUG, "metadata MARK mask %08X", sh->dv_mark_mask);
 	DRV_LOG(DEBUG, "metadata META mask %08X", sh->dv_meta_mask);
 	DRV_LOG(DEBUG, "metadata reg_c0 mask %08X", sh->dv_regc0_mask);
@@ -3414,35 +1863,85 @@ rte_pmd_mlx5_get_dyn_flag_names(char *names[], unsigned int n)
 }
 
 /**
+ * Comparison callback to sort device data.
+ *
+ * This is meant to be used with qsort().
+ *
+ * @param a[in]
+ *   Pointer to pointer to first data object.
+ * @param b[in]
+ *   Pointer to pointer to second data object.
+ *
+ * @return
+ *   0 if both objects are equal, less than 0 if the first argument is less
+ *   than the second, greater than 0 otherwise.
+ */
+int
+mlx5_dev_check_sibling_config(struct mlx5_priv *priv,
+			      struct mlx5_dev_config *config)
+{
+	struct mlx5_dev_ctx_shared *sh = priv->sh;
+	struct mlx5_dev_config *sh_conf = NULL;
+	uint16_t port_id;
+
+	MLX5_ASSERT(sh);
+	/* Nothing to compare for the single/first device. */
+	if (sh->refcnt == 1)
+		return 0;
+	/* Find the device with shared context. */
+	MLX5_ETH_FOREACH_DEV(port_id, priv->pci_dev) {
+		struct mlx5_priv *opriv =
+			rte_eth_devices[port_id].data->dev_private;
+
+		if (opriv && opriv != priv && opriv->sh == sh) {
+			sh_conf = &opriv->config;
+			break;
+		}
+	}
+	if (!sh_conf)
+		return 0;
+	if (sh_conf->dv_flow_en ^ config->dv_flow_en) {
+		DRV_LOG(ERR, "\"dv_flow_en\" configuration mismatch"
+			     " for shared %s context", sh->ibdev_name);
+		rte_errno = EINVAL;
+		return rte_errno;
+	}
+	if (sh_conf->dv_xmeta_en ^ config->dv_xmeta_en) {
+		DRV_LOG(ERR, "\"dv_xmeta_en\" configuration mismatch"
+			     " for shared %s context", sh->ibdev_name);
+		rte_errno = EINVAL;
+		return rte_errno;
+	}
+	return 0;
+}
+
+/**
  * Look for the ethernet device belonging to mlx5 driver.
  *
  * @param[in] port_id
  *   port_id to start looking for device.
- * @param[in] odev
- *   Pointer to the hint device. When device is being probed
+ * @param[in] pci_dev
+ *   Pointer to the hint PCI device. When device is being probed
  *   the its siblings (master and preceding representors might
  *   not have assigned driver yet (because the mlx5_os_pci_probe()
- *   is not completed yet, for this case match on hint
+ *   is not completed yet, for this case match on hint PCI
  *   device may be used to detect sibling device.
  *
  * @return
  *   port_id of found device, RTE_MAX_ETHPORT if not found.
  */
 uint16_t
-mlx5_eth_find_next(uint16_t port_id, struct rte_device *odev)
+mlx5_eth_find_next(uint16_t port_id, struct rte_pci_device *pci_dev)
 {
 	while (port_id < RTE_MAX_ETHPORTS) {
 		struct rte_eth_dev *dev = &rte_eth_devices[port_id];
 
 		if (dev->state != RTE_ETH_DEV_UNUSED &&
 		    dev->device &&
-		    (dev->device == odev ||
+		    (dev->device == &pci_dev->device ||
 		     (dev->device->driver &&
 		     dev->device->driver->name &&
-		     ((strcmp(dev->device->driver->name,
-			      MLX5_PCI_DRIVER_NAME) == 0) ||
-		      (strcmp(dev->device->driver->name,
-			      MLX5_AUXILIARY_DRIVER_NAME) == 0)))))
+		     !strcmp(dev->device->driver->name, MLX5_DRIVER_NAME))))
 			break;
 		port_id++;
 	}
@@ -3452,23 +1951,23 @@ mlx5_eth_find_next(uint16_t port_id, struct rte_device *odev)
 }
 
 /**
- * Callback to remove a device.
+ * DPDK callback to remove a PCI device.
  *
- * This function removes all Ethernet devices belong to a given device.
+ * This function removes all Ethernet devices belong to a given PCI device.
  *
- * @param[in] cdev
- *   Pointer to the generic device.
+ * @param[in] pci_dev
+ *   Pointer to the PCI device.
  *
  * @return
  *   0 on success, the function cannot fail.
  */
-int
-mlx5_net_remove(struct mlx5_common_device *cdev)
+static int
+mlx5_pci_remove(struct rte_pci_device *pci_dev)
 {
 	uint16_t port_id;
 	int ret = 0;
 
-	RTE_ETH_FOREACH_DEV_OF(port_id, cdev->dev) {
+	RTE_ETH_FOREACH_DEV_OF(port_id, &pci_dev->device) {
 		/*
 		 * mlx5_dev_close() is not registered to secondary process,
 		 * call the close function explicitly for secondary process.
@@ -3516,11 +2015,11 @@ static const struct rte_pci_id mlx5_pci_id_map[] = {
 	},
 	{
 		RTE_PCI_DEVICE(PCI_VENDOR_ID_MELLANOX,
-			       PCI_DEVICE_ID_MELLANOX_BLUEFIELD)
+			       PCI_DEVICE_ID_MELLANOX_CONNECTX5BF)
 	},
 	{
 		RTE_PCI_DEVICE(PCI_VENDOR_ID_MELLANOX,
-			       PCI_DEVICE_ID_MELLANOX_BLUEFIELDVF)
+			       PCI_DEVICE_ID_MELLANOX_CONNECTX5BFVF)
 	},
 	{
 		RTE_PCI_DEVICE(PCI_VENDOR_ID_MELLANOX,
@@ -3540,7 +2039,7 @@ static const struct rte_pci_id mlx5_pci_id_map[] = {
 	},
 	{
 		RTE_PCI_DEVICE(PCI_VENDOR_ID_MELLANOX,
-				PCI_DEVICE_ID_MELLANOX_BLUEFIELD2)
+				PCI_DEVICE_ID_MELLANOX_CONNECTX6DXBF)
 	},
 	{
 		RTE_PCI_DEVICE(PCI_VENDOR_ID_MELLANOX,
@@ -3552,42 +2051,45 @@ static const struct rte_pci_id mlx5_pci_id_map[] = {
 	},
 	{
 		RTE_PCI_DEVICE(PCI_VENDOR_ID_MELLANOX,
-				PCI_DEVICE_ID_MELLANOX_BLUEFIELD3)
+				PCI_DEVICE_ID_MELLANOX_CONNECTX7BF)
 	},
 	{
 		.vendor_id = 0
 	}
 };
 
-static struct mlx5_class_driver mlx5_net_driver = {
-	.drv_class = MLX5_CLASS_ETH,
-	.name = RTE_STR(MLX5_ETH_DRIVER_NAME),
-	.id_table = mlx5_pci_id_map,
-	.probe = mlx5_os_net_probe,
-	.remove = mlx5_net_remove,
-	.probe_again = 1,
-	.intr_lsc = 1,
-	.intr_rmv = 1,
+static struct mlx5_pci_driver mlx5_driver = {
+	.driver_class = MLX5_CLASS_NET,
+	.pci_driver = {
+		.driver = {
+			.name = MLX5_DRIVER_NAME,
+		},
+		.id_table = mlx5_pci_id_map,
+		.probe = mlx5_os_pci_probe,
+		.remove = mlx5_pci_remove,
+		.dma_map = mlx5_dma_map,
+		.dma_unmap = mlx5_dma_unmap,
+		.drv_flags = PCI_DRV_FLAGS,
+	},
 };
 
 /* Initialize driver log type. */
-RTE_LOG_REGISTER_DEFAULT(mlx5_logtype, NOTICE)
+RTE_LOG_REGISTER(mlx5_logtype, pmd.net.mlx5, NOTICE)
 
 /**
  * Driver initialization routine.
  */
 RTE_INIT(rte_mlx5_pmd_init)
 {
-	pthread_mutex_init(&mlx5_dev_ctx_list_mutex, NULL);
 	mlx5_common_init();
 	/* Build the static tables for Verbs conversion. */
 	mlx5_set_ptype_table();
 	mlx5_set_cksum_table();
 	mlx5_set_swp_types_table();
 	if (mlx5_glue)
-		mlx5_class_driver_register(&mlx5_net_driver);
+		mlx5_pci_driver_register(&mlx5_driver);
 }
 
-RTE_PMD_EXPORT_NAME(MLX5_ETH_DRIVER_NAME, __COUNTER__);
-RTE_PMD_REGISTER_PCI_TABLE(MLX5_ETH_DRIVER_NAME, mlx5_pci_id_map);
-RTE_PMD_REGISTER_KMOD_DEP(MLX5_ETH_DRIVER_NAME, "* ib_uverbs & mlx5_core & mlx5_ib");
+RTE_PMD_EXPORT_NAME(net_mlx5, __COUNTER__);
+RTE_PMD_REGISTER_PCI_TABLE(net_mlx5, mlx5_pci_id_map);
+RTE_PMD_REGISTER_KMOD_DEP(net_mlx5, "* ib_uverbs & mlx5_core & mlx5_ib");

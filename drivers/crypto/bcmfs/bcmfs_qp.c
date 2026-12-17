@@ -8,7 +8,7 @@
 #include <rte_atomic.h>
 #include <rte_bitmap.h>
 #include <rte_common.h>
-#include <dev_driver.h>
+#include <rte_dev.h>
 #include <rte_malloc.h>
 #include <rte_memzone.h>
 #include <rte_prefetch.h>
@@ -142,7 +142,7 @@ bcmfs_queue_create(struct bcmfs_queue *queue,
 
 	if (bcmfs_qp_check_queue_alignment(qp_mz->iova, align)) {
 		BCMFS_LOG(ERR, "Invalid alignment on queue create "
-					" 0x%" PRIx64,
+					" 0x%" PRIx64 "\n",
 					queue->base_phys_addr);
 		ret = -EFAULT;
 		goto queue_create_err;
@@ -212,7 +212,7 @@ bcmfs_qp_setup(struct bcmfs_qp **qp_addr,
 		nb_descriptors = FS_RM_MAX_REQS;
 
 	if (qp_conf->iobase == NULL) {
-		BCMFS_LOG(ERR, "IO config space null");
+		BCMFS_LOG(ERR, "IO onfig space null");
 		return -EINVAL;
 	}
 

@@ -1,5 +1,5 @@
 /* SPDX-License-Identifier: BSD-3-Clause
- * Copyright 2018-2021 NXP
+ * Copyright 2018-2019 NXP
  */
 
 #include "pfe_logs.h"
@@ -7,7 +7,6 @@
 #include <sys/ioctl.h>
 #include <sys/epoll.h>
 #include <sys/eventfd.h>
-#include <arpa/inet.h>
 
 static int
 pfe_hif_alloc_descr(struct pfe_hif *hif)
@@ -114,9 +113,9 @@ pfe_hif_init_buffers(struct pfe_hif *hif)
 		 * results, eth id, queue id from PFE block along with data.
 		 * so we have to provide additional memory for each packet to
 		 * HIF rx rings so that PFE block can write its headers.
-		 * so, we are giving the data pointer to HIF rings whose
+		 * so, we are giving the data pointor to HIF rings whose
 		 * calculation is as below:
-		 * mbuf->data_pointer - Required_header_size
+		 * mbuf->data_pointor - Required_header_size
 		 *
 		 * We are utilizing the HEADROOM area to receive the PFE
 		 * block headers. On packet reception, HIF driver will use
@@ -309,7 +308,7 @@ client_put_rxpacket(struct hif_rx_queue *queue,
 	if (readl(&desc->ctrl) & CL_DESC_OWN) {
 		mbuf = rte_cpu_to_le_64(rte_pktmbuf_alloc(pool));
 		if (unlikely(!mbuf)) {
-			PFE_PMD_WARN("Buffer allocation failure");
+			PFE_PMD_WARN("Buffer allocation failure\n");
 			return NULL;
 		}
 
@@ -766,13 +765,13 @@ pfe_hif_rx_idle(struct pfe_hif *hif)
 		if (rx_status & BDP_CSR_RX_DMA_ACTV)
 			send_dummy_pkt_to_hif();
 
-		rte_delay_ms(1);
+		sleep(1);
 	} while (--hif_stop_loop);
 
 	if (readl(HIF_RX_STATUS) & BDP_CSR_RX_DMA_ACTV)
-		PFE_PMD_ERR("Failed");
+		PFE_PMD_ERR("Failed\n");
 	else
-		PFE_PMD_INFO("Done");
+		PFE_PMD_INFO("Done\n");
 }
 #endif
 
@@ -806,7 +805,7 @@ pfe_hif_init(struct pfe *pfe)
 
 		pfe_cdev_fd = open(PFE_CDEV_PATH, O_RDWR);
 		if (pfe_cdev_fd < 0) {
-			PFE_PMD_WARN("Unable to open PFE device file (%s).",
+			PFE_PMD_WARN("Unable to open PFE device file (%s).\n",
 				     PFE_CDEV_PATH);
 			pfe->cdev_fd = PFE_CDEV_INVALID_FD;
 			return -1;
@@ -817,7 +816,7 @@ pfe_hif_init(struct pfe *pfe)
 		/* hif interrupt enable */
 		err = ioctl(pfe->cdev_fd, PFE_CDEV_HIF_INTR_EN, &event_fd);
 		if (err) {
-			PFE_PMD_ERR("ioctl failed for intr enable err: %d",
+			PFE_PMD_ERR("\nioctl failed for intr enable err: %d\n",
 					errno);
 			goto err0;
 		}
@@ -826,7 +825,7 @@ pfe_hif_init(struct pfe *pfe)
 		epoll_ev.data.fd = event_fd;
 		err = epoll_ctl(epoll_fd, EPOLL_CTL_ADD, event_fd, &epoll_ev);
 		if (err < 0) {
-			PFE_PMD_ERR("epoll_ctl failed with err = %d", errno);
+			PFE_PMD_ERR("epoll_ctl failed with err = %d\n", errno);
 			goto err0;
 		}
 		pfe->hif.epoll_fd = epoll_fd;

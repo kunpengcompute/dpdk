@@ -1,4 +1,4 @@
-DPDK_25 {
+DPDK_21 {
 	global:
 
 	rte_eth_vhost_get_queue_event;

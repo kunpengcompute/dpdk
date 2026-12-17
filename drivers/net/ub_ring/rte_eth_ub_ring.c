@@ -19,16 +19,16 @@
 #include <rte_kvargs.h>
 #include <rte_cycles.h>
 #include <rte_ethdev.h>
-#include <bus_vdev_driver.h>
-#include <ethdev_driver.h>
+#include <rte_bus_vdev.h>
+#include <rte_ethdev_driver.h>
 
 #include <rte_ub_ring.h>
 #include <rte_eth_ub_ring.h>
 
-RTE_LOG_REGISTER_DEFAULT(ub_ring_eth_logtype, INFO);
+RTE_LOG_REGISTER(ub_ring_eth_logtype, pmd.net.ub_ring, INFO);
 #define RTE_LOGTYPE_UB_RING_ETH ub_ring_eth_logtype
-#define UB_RING_ETH_LOG(level, ...) \
-	RTE_LOG_LINE_PREFIX(level, UB_RING_ETH, "%s(): ", __func__, __VA_ARGS__)
+#define UB_RING_ETH_LOG(level, fmt, ...) \
+	RTE_LOG(level, UB_RING_ETH, "%s(): " fmt "\n", __func__, ##__VA_ARGS__)
 
 /* flow-trace helpers: at most one line per second.
  * Only compiled in when -DUB_RING_FLOW_TRACE is set (debug builds —
@@ -123,8 +123,7 @@ struct ub_ring_eth_internals {
 	bool local_node[UB_RING_MAX_NODES];
 	struct rte_ether_addr address;
 	/* PMD wire-format toggle (TX path): when false (default) the
-	 * payload is packed right after the mbuf header — the headroom gap
-	 * (data_off) is NOT copied into the shared buffer, shrinking the
+	 * headroom gap (data_off) is NOT copied into shared memory, shrinking the
 	 * remote write by data_off bytes per packet. When true, the legacy
 	 * layout (header + headroom gap + payload) is kept. The copied
 	 * header always describes its own layout, so the RX side needs no
@@ -137,23 +136,24 @@ struct ub_ring_eth_internals {
 static inline void
 enc_copy64(void *dst, const void *src, uint32_t nb)
 {
-    uint64_t *d = dst;
-    const uint64_t *s = src;
-    uint32_t n = nb >> 3;
-
-    // 每次 64 字节：8 个 uint64_t
-    while (n >= 8) {
-	asm volatile(
-		"ldp q0, q1, [%0], #32\n"
-		"ldp q2, q3, [%0], #32\n"
-		"stp q0, q1, [%1], #32\n"
-		"stp q2, q3, [%1], #32\n"
-		: "+r"(s), "+r"(d)
-		:
-		: "q0", "q1", "q2", "q3", "memory"
-	);
-        n -= 8;
-    }
+#if defined(__aarch64__)
+	while (nb >= 64) {
+		asm volatile(
+			"ldp q0, q1, [%0], #32\n"
+			"ldp q2, q3, [%0], #32\n"
+			"stp q0, q1, [%1], #32\n"
+			"stp q2, q3, [%1], #32\n"
+			: "+&r"(src), "+&r"(dst)
+			:
+			: "v0", "v1", "v2", "v3", "memory"
+		);
+		nb -= 64;
+	}
+	if (nb)
+		rte_memcpy(dst, src, nb);
+#else
+	rte_memcpy(dst, src, nb);
+#endif
 }
 
 
@@ -208,7 +208,8 @@ static void *enc(struct rte_mbuf *m, uint32_t pi_pref,
 	uint32_t pi = pi_pref;
 	void *buf;
 
-	if (avail < need)
+	if (avail < need || m->nb_segs > UB_RING_ETH_MAX_SEGS ||
+	    (uint32_t)m->data_off + m->data_len > m->buf_len)
 		return NULL;
 	buf = rte_ub_ring_alloc_buf_ex(h, rq->queue_id, &pi);
 	if (!buf) {
@@ -260,7 +261,7 @@ static void *enc(struct rte_mbuf *m, uint32_t pi_pref,
 	((struct rte_mbuf *)buf)->refcnt = 1;
 #else
 	if (use_headroom) {
-		enc_copy64(buf, m, need);
+		enc_copy64(buf, m, RTE_MIN(need, hdr + save_buf_len));
 	} else {
 		/* no-headroom wire format: header+priv and payload are copied
 		 * as two 64B-aligned segments, skipping the data_off headroom
@@ -268,12 +269,13 @@ static void *enc(struct rte_mbuf *m, uint32_t pi_pref,
 		 * while the wire layout stays identical. The copied header's
 		 * data_off is preserved, so dec() locates the payload exactly
 		 * as before and needs no knowledge of this mode. The writer
-		 * guarantees hdr and the aligned payload length are 64B
-		 * multiples, which is what enc_copy64() requires. */
+		 * caps the padded write at both buffer boundaries. */
 		enc_copy64(buf, m, hdr);
+		uint32_t space = RTE_MIN(avail - hdr, (uint32_t)save_buf_len);
 		enc_copy64((char *)buf + hdr + m->data_off,
 			   (char *)m + hdr + m->data_off,
-			   RTE_ALIGN_CEIL(m->data_len, 64));
+			   RTE_MIN(RTE_ALIGN_CEIL((uint32_t)m->data_len, 64),
+				   space - m->data_off));
 	}
 #endif
 
@@ -328,12 +330,12 @@ dec_restore_one(struct rte_mbuf *m, struct rte_mempool *dp)
  * remote header copy into one fixed header read plus one payload read.
  * The wire `next` value stays in lm->next for the one-pass chain walker;
  * the caller overwrites it when linking the output chain. */
-static void
+static bool
 dec_copy_one(struct rte_mbuf *wm, struct rte_mbuf *lm,
 	     struct rte_mempool *rx_mp, uint32_t room)
 {
 	void *l_buf_addr = lm->buf_addr;
-	rte_iova_t l_iova = rte_mbuf_iova_get(lm);
+	rte_iova_t l_iova = lm->buf_iova;
 	uint16_t l_priv = lm->priv_size;
 	char *l_dst = (char *)l_buf_addr + RTE_PKTMBUF_HEADROOM;
 	uint32_t priv, copy_priv, hdr;
@@ -342,6 +344,20 @@ dec_copy_one(struct rte_mbuf *wm, struct rte_mbuf *lm,
 
 	/* 1. fixed struct header first: all geometry below is local */
 	enc_copy64(lm, wm, (uint32_t)sizeof(struct rte_mbuf));
+	/* A sender may have prepended data into its headroom. If a normal
+	 * local mbuf cannot hold that payload, use the mapped segment. */
+	if (unlikely((uint32_t)lm->data_len + RTE_PKTMBUF_HEADROOM > room)) {
+		lm->buf_addr = l_buf_addr;
+		lm->buf_iova = l_iova;
+		lm->priv_size = l_priv;
+		lm->buf_len = room;
+		lm->pool = rx_mp;
+		lm->ol_flags = 0;
+		rte_mbuf_refcnt_set(lm, 1);
+		rte_pktmbuf_reset(lm);
+		rte_pktmbuf_free(lm);
+		return false;
+	}
 	priv = lm->priv_size;
 	hdr = (uint32_t)sizeof(struct rte_mbuf) + priv;
 
@@ -351,21 +367,25 @@ dec_copy_one(struct rte_mbuf *wm, struct rte_mbuf *lm,
 	if (copy_priv)
 		enc_copy64((char *)lm + sizeof(struct rte_mbuf),
 			   (const char *)wm + sizeof(struct rte_mbuf),
-			   RTE_ALIGN_CEIL(copy_priv, 64));
+			   copy_priv);
 
-	/* 3. payload, 64B-aligned on both sides */
-	enc_copy64(l_dst, (const char *)wm + hdr + lm->data_off,
-		   RTE_ALIGN_CEIL(lm->data_len, 64));
+	/* Round up only if both the transmitted layout and RX room allow it. */
+	uint32_t len = RTE_ALIGN_CEIL((uint32_t)lm->data_len, 64);
+	if (unlikely((hdr + lm->data_off) % 64 ||
+		     len + RTE_PKTMBUF_HEADROOM > room))
+		len = lm->data_len;
+	enc_copy64(l_dst, (const char *)wm + hdr + lm->data_off, len);
 
 	/* 4. patch the local-only fields the struct copy clobbered.
 	 * lm->next is intentionally left as the wire packed value. */
 	lm->buf_addr = l_buf_addr;
-	rte_mbuf_iova_set(lm, l_iova);
+	lm->buf_iova = l_iova;
 	lm->priv_size = l_priv;
 	lm->data_off = RTE_PKTMBUF_HEADROOM;
 	lm->buf_len = room;
 	lm->pool = rx_mp;
 	lm->refcnt = 1;
+	return true;
 }
 
 /* Decode the wire chain into mbufs the app can read. One pass: for a
@@ -395,8 +415,7 @@ dec(struct ub_ring_eth_queue *rq, void *elem)
 		if (rq->rx_mp && !in->local_node[ni]) {
 			struct rte_mbuf *lm = rte_pktmbuf_alloc(rq->rx_mp);
 
-			if (lm) {
-				dec_copy_one(wm, lm, rq->rx_mp, room);
+			if (lm && dec_copy_one(wm, lm, rq->rx_mp, room)) {
 				/* dec_copy_one leaves the wire next in
 				 * lm->next; read it before linking. */
 				next_wire = (uint64_t)(uintptr_t)lm->next;
@@ -410,7 +429,7 @@ dec(struct ub_ring_eth_queue *rq, void *elem)
 				 * contract. */
 				rte_mempool_put(dp, wm);
 			} else {
-				UB_RING_ETH_FLOW_WARN("dec: rx mempool empty, "
+				UB_RING_ETH_FLOW_WARN("dec: local copy unavailable, "
 						     "zero-copy fallback");
 				next_wire = (uint64_t)(uintptr_t)wm->next;
 				dec_restore_one(wm, dp);
@@ -569,6 +588,16 @@ static struct rte_mempool *mkp(struct rte_ub_ring_handle *h)
 			rte_errno, rte_strerror(rte_errno));
 		return NULL;
 	}
+	/* create_empty() in 20.11 leaves the ops index at zero. With all
+	 * PMDs loaded, the first registered backend can be a hardware pool.
+	 * Workers return pointers concurrently and only drn() dequeues. */
+	int ret = rte_mempool_set_ops_byname(mp, "ring_mp_sc", NULL);
+	if (ret < 0) {
+		UB_RING_ETH_LOG(ERR, "mkp: ring_mp_sc unavailable: %s",
+				rte_strerror(-ret));
+		rte_mempool_free(mp);
+		return NULL;
+	}
 	void *pa = rte_mem_map(NULL, MKP_ANON_SIZE, RTE_PROT_READ | RTE_PROT_WRITE,
 		RTE_MAP_SHARED | RTE_MAP_ANONYMOUS, -1, 0);
 	if (!pa) {
@@ -681,10 +710,10 @@ static uint16_t eth_tx(void *q, struct rte_mbuf **m, uint16_t nb) {
 	return s; }
 
 static int eth_cfg(struct rte_eth_dev*d __rte_unused){return 0;}
-static int eth_start(struct rte_eth_dev*d){d->data->dev_link.link_status=RTE_ETH_LINK_UP;return 0;}
-static int eth_stop(struct rte_eth_dev*d){d->data->dev_started=0;d->data->dev_link.link_status=RTE_ETH_LINK_DOWN;return 0;}
+static int eth_start(struct rte_eth_dev*d){d->data->dev_link.link_status=ETH_LINK_UP;return 0;}
+static int eth_stop(struct rte_eth_dev*d){d->data->dev_started=0;d->data->dev_link.link_status=ETH_LINK_DOWN;return 0;}
 static int eth_close(struct rte_eth_dev*d){struct ub_ring_eth_internals*in=d->data->dev_private;eth_stop(d);if(in->dummy_pool){drn(in);rte_mempool_free(in->dummy_pool);}d->data->mac_addrs=NULL;rte_free(in);d->data->dev_private=NULL;return 0;}
-static int eth_info(struct rte_eth_dev*d,struct rte_eth_dev_info*i){struct ub_ring_eth_internals*in=d->data->dev_private;uint32_t t=rte_ub_ring_get_total_queues(in->ub_ring_h);i->max_mac_addrs=1;i->max_rx_pktlen=(uint32_t)-1;i->max_rx_queues=in->is_provider?(uint16_t)t:0;i->max_tx_queues=in->is_provider?0:(uint16_t)t;i->min_rx_bufsize=0;i->rx_offload_capa=RTE_ETH_RX_OFFLOAD_SCATTER;i->tx_offload_capa=RTE_ETH_TX_OFFLOAD_MULTI_SEGS;return 0;}
+static int eth_info(struct rte_eth_dev*d,struct rte_eth_dev_info*i){struct ub_ring_eth_internals*in=d->data->dev_private;uint32_t t=rte_ub_ring_get_total_queues(in->ub_ring_h);i->max_mac_addrs=1;i->max_rx_pktlen=(uint32_t)-1;i->max_rx_queues=in->is_provider?(uint16_t)t:0;i->max_tx_queues=in->is_provider?0:(uint16_t)t;i->min_rx_bufsize=0;i->rx_offload_capa=DEV_RX_OFFLOAD_SCATTER;i->tx_offload_capa=DEV_TX_OFFLOAD_MULTI_SEGS;return 0;}
 static int eth_rxq(struct rte_eth_dev *d, uint16_t q, uint16_t nb __rte_unused,
 		unsigned int s __rte_unused, const struct rte_eth_rxconf *c __rte_unused,
 		struct rte_mempool *p)
@@ -711,11 +740,8 @@ static int eth_rxq(struct rte_eth_dev *d, uint16_t q, uint16_t nb __rte_unused,
 		 * so the test is the same one the app used to size its
 		 * mempool:
 		 *   provider mbuf_size <= local hdr + local data room
-		 * With standard pools the values match exactly. The wire
-		 * payload is bounded by the sender's data room, and
-		 * data_off >= RTE_PKTMBUF_HEADROOM for pool mbufs, so the
-		 * copy into a local mbuf always fits — dec() keeps no
-		 * per-packet capacity check. */
+		 * The decoder also checks the actual payload length for
+		 * packets that have consumed some of their headroom. */
 		uint32_t wesz = rte_ub_ring_get_data_elt_stride(in->ub_ring_h,
 				rq->provider_index);
 		uint32_t msz = rte_ub_ring_get_data_elt_size(in->ub_ring_h,
@@ -773,10 +799,18 @@ static int eth_sreset(struct rte_eth_dev*d){(void)d;return 0;}
 static int eth_ok(struct rte_eth_dev*d __rte_unused){return 0;}
 static int eth_ma(struct rte_eth_dev*d __rte_unused,struct rte_ether_addr*a __rte_unused,uint32_t i __rte_unused,uint32_t p __rte_unused){return 0;}
 static void eth_mr(struct rte_eth_dev*d __rte_unused,uint32_t i __rte_unused){}
-static int eth_ld(struct rte_eth_dev*d){d->data->dev_link.link_status=RTE_ETH_LINK_DOWN;return 0;}
-static int eth_lu(struct rte_eth_dev*d){d->data->dev_link.link_status=RTE_ETH_LINK_UP;return 0;}
+static int eth_ld(struct rte_eth_dev*d){d->data->dev_link.link_status=ETH_LINK_DOWN;return 0;}
+static int eth_lu(struct rte_eth_dev*d){d->data->dev_link.link_status=ETH_LINK_UP;return 0;}
+
+/* DPDK 20.11 calls these on reconfiguration, including for a disabled
+ * direction. Queue storage is embedded in dev_private and freed at close. */
+static void
+eth_queue_release(void *q __rte_unused)
+{
+}
 
 static const struct eth_dev_ops eth_ops={
+	.rx_queue_release=eth_queue_release,.tx_queue_release=eth_queue_release,
 	.dev_configure=eth_cfg,.dev_start=eth_start,.dev_stop=eth_stop,.dev_close=eth_close,
 	.dev_infos_get=eth_info,.rx_queue_setup=eth_rxq,.tx_queue_setup=eth_txq,
 	.link_update=eth_link,.stats_get=eth_stats,.stats_reset=eth_sreset,
@@ -816,9 +850,7 @@ vdev_probe(struct rte_vdev_device *vdev)
 	 * table. */
 	for (uint32_t i = 0; i < rte_ub_ring_get_nb_nodes(h); i++)
 		in->local_node[i] = rte_ub_ring_node_is_local(h, i) > 0;
-	in->use_headroom = false; /* default wire format: payload packed
-				    * without the headroom gap; toggle via
-				    * rte_eth_ub_ring_set_headroom() */
+	in->use_headroom = false; /* Skip writing the headroom gap. */
 	if (in->is_provider && !in->dummy_pool) {
 		UB_RING_ETH_LOG(ERR, "vdev_probe: provider dummy pool creation "
 			"failed (see mkp log above) — aborting probe; the data "
@@ -830,7 +862,7 @@ vdev_probe(struct rte_vdev_device *vdev)
 
 	void **rxq = rte_calloc_socket(NULL, nq, sizeof(void *), 0, rte_socket_id());
 	void **txq = rte_calloc_socket(NULL, nq, sizeof(void *), 0, rte_socket_id());
-	if (!rxq || !txq) { rte_free(rxq); rte_free(txq); rte_free(in); return -ENOMEM; }
+	if (!rxq || !txq) { rte_free(rxq); rte_free(txq); rte_mempool_free(in->dummy_pool); rte_free(in); return -ENOMEM; }
 	for (uint32_t i = 0; i < nq; i++) {
 		uint32_t pi = rte_ub_ring_queue_to_provider(h, i);
 
@@ -846,7 +878,7 @@ vdev_probe(struct rte_vdev_device *vdev)
 		in->tx_queues[i].internals = in;
 	}
 	struct rte_eth_dev *ed = rte_eth_dev_allocate(dn);
-	if (!ed) { rte_free(rxq); rte_free(txq); rte_free(in); return -ENODEV; }
+	if (!ed) { rte_free(rxq); rte_free(txq); rte_mempool_free(in->dummy_pool); rte_free(in); return -ENODEV; }
 	ed->data->rx_queues = rxq; ed->data->tx_queues = txq;
 	ed->data->nb_rx_queues = (uint16_t)nq; ed->data->nb_tx_queues = (uint16_t)nq;
 	ed->data->dev_private = in; ed->data->numa_node = rte_socket_id();
@@ -859,8 +891,8 @@ vdev_probe(struct rte_vdev_device *vdev)
 	in->address = (struct rte_ether_addr){ .addr_bytes = {0x02} };
 	ed->data->mac_addrs = &in->address;
 	ed->data->dev_link = (struct rte_eth_link){
-		.link_speed = RTE_ETH_SPEED_NUM_10G, .link_duplex = RTE_ETH_LINK_FULL_DUPLEX,
-		.link_status = RTE_ETH_LINK_DOWN, .link_autoneg = RTE_ETH_LINK_FIXED,
+		.link_speed = ETH_SPEED_NUM_10G, .link_duplex = ETH_LINK_FULL_DUPLEX,
+		.link_status = ETH_LINK_DOWN, .link_autoneg = ETH_LINK_FIXED,
 	};
 	ed->device = &vdev->device;
 	ed->dev_ops = &eth_ops;

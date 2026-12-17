@@ -8,50 +8,10 @@
 #include "axgbe_phy.h"
 #include "axgbe_rxtx.h"
 
-static uint32_t bitrev32(uint32_t x)
-{
-	x = (x >> 16) | (x << 16);
-	x = (((x & 0xff00ff00) >> 8) | ((x & 0x00ff00ff) << 8));
-	x = (((x & 0xf0f0f0f0) >> 4) | ((x & 0x0f0f0f0f) << 4));
-	x = (((x & 0xcccccccc) >> 2) | ((x & 0x33333333) << 2));
-	x = (((x & 0xaaaaaaaa) >> 1) | ((x & 0x55555555) << 1));
-	return x;
-}
-
-/*MSB set bit from 32 to 1*/
-static int get_lastbit_set(int x)
-{
-	int r = 32;
-
-	if (!x)
-		return 0;
-	if (!(x & 0xffff0000)) {
-		x <<= 16;
-		r -= 16;
-	}
-	if (!(x & 0xff000000)) {
-		x <<= 8;
-		r -= 8;
-	}
-	if (!(x & 0xf0000000)) {
-		x <<= 4;
-		r -= 4;
-	}
-	if (!(x & 0xc0000000)) {
-		x <<= 2;
-		r -= 2;
-	}
-	if (!(x & 0x80000000)) {
-		x <<= 1;
-		r -= 1;
-	}
-	return r;
-}
-
 static inline unsigned int axgbe_get_max_frame(struct axgbe_port *pdata)
 {
 	return pdata->eth_dev->data->mtu + RTE_ETHER_HDR_LEN +
-		RTE_ETHER_CRC_LEN + RTE_VLAN_HLEN;
+		RTE_ETHER_CRC_LEN + VLAN_HLEN;
 }
 
 /* query busy bit */
@@ -63,35 +23,15 @@ static int mdio_complete(struct axgbe_port *pdata)
 	return 0;
 }
 
-static unsigned int axgbe_create_mdio_sca_c22(int port, int reg)
+static int axgbe_write_ext_mii_regs(struct axgbe_port *pdata, int addr,
+				    int reg, u16 val)
 {
-	unsigned int mdio_sca;
-
-	mdio_sca = 0;
-	AXGMAC_SET_BITS(mdio_sca, MAC_MDIOSCAR, RA, reg);
-	AXGMAC_SET_BITS(mdio_sca, MAC_MDIOSCAR, PA, port);
-
-	return mdio_sca;
-}
-
-static unsigned int axgbe_create_mdio_sca_c45(int port, unsigned int da, int reg)
-{
-	unsigned int mdio_sca;
-
-	mdio_sca = 0;
-	AXGMAC_SET_BITS(mdio_sca, MAC_MDIOSCAR, RA, reg);
-	AXGMAC_SET_BITS(mdio_sca, MAC_MDIOSCAR, PA, port);
-	AXGMAC_SET_BITS(mdio_sca, MAC_MDIOSCAR, DA, da);
-
-	return mdio_sca;
-}
-
-static int axgbe_write_ext_mii_regs(struct axgbe_port *pdata,
-						unsigned int mdio_sca, u16 val)
-{
-	unsigned int mdio_sccd;
+	unsigned int mdio_sca, mdio_sccd;
 	uint64_t timeout;
 
+	mdio_sca = 0;
+	AXGMAC_SET_BITS(mdio_sca, MAC_MDIOSCAR, REG, reg);
+	AXGMAC_SET_BITS(mdio_sca, MAC_MDIOSCAR, DA, addr);
 	AXGMAC_IOWRITE(pdata, MAC_MDIOSCAR, mdio_sca);
 
 	mdio_sccd = 0;
@@ -107,38 +47,19 @@ static int axgbe_write_ext_mii_regs(struct axgbe_port *pdata,
 			return 0;
 	}
 
-	PMD_DRV_LOG_LINE(ERR, "Mdio write operation timed out");
+	PMD_DRV_LOG(ERR, "Mdio write operation timed out\n");
 	return -ETIMEDOUT;
 }
 
-
-static int axgbe_write_ext_mii_regs_c22(struct axgbe_port *pdata,
-							int addr, int reg, u16 val)
+static int axgbe_read_ext_mii_regs(struct axgbe_port *pdata, int addr,
+				   int reg)
 {
-	unsigned int mdio_sca;
-
-	mdio_sca = axgbe_create_mdio_sca_c22(addr, reg);
-
-	return axgbe_write_ext_mii_regs(pdata, mdio_sca, val);
-}
-
-static int axgbe_write_ext_mii_regs_c45(struct axgbe_port *pdata,
-					int addr, int devad, int reg, u16 val)
-{
-	unsigned int mdio_sca;
-
-	mdio_sca = axgbe_create_mdio_sca_c45(addr, devad, reg);
-
-	return axgbe_write_ext_mii_regs(pdata, mdio_sca, val);
-}
-
-
-static int axgbe_read_ext_mii_regs(struct axgbe_port *pdata,
-							unsigned int mdio_sca)
-{
-	unsigned int mdio_sccd;
+	unsigned int mdio_sca, mdio_sccd;
 	uint64_t timeout;
 
+	mdio_sca = 0;
+	AXGMAC_SET_BITS(mdio_sca, MAC_MDIOSCAR, REG, reg);
+	AXGMAC_SET_BITS(mdio_sca, MAC_MDIOSCAR, DA, addr);
 	AXGMAC_IOWRITE(pdata, MAC_MDIOSCAR, mdio_sca);
 
 	mdio_sccd = 0;
@@ -154,30 +75,11 @@ static int axgbe_read_ext_mii_regs(struct axgbe_port *pdata,
 			goto success;
 	}
 
-	PMD_DRV_LOG_LINE(ERR, "Mdio read operation timed out");
+	PMD_DRV_LOG(ERR, "Mdio read operation timed out\n");
 	return -ETIMEDOUT;
 
 success:
 	return AXGMAC_IOREAD_BITS(pdata, MAC_MDIOSCCDR, DATA);
-}
-
-static int axgbe_read_ext_mii_regs_c22(struct axgbe_port *pdata, int addr, int reg)
-{
-	unsigned int mdio_sca;
-
-	mdio_sca = axgbe_create_mdio_sca_c22(addr, reg);
-
-	return axgbe_read_ext_mii_regs(pdata, mdio_sca);
-}
-
-static int axgbe_read_ext_mii_regs_c45(struct axgbe_port *pdata, int addr,
-								int devad, int reg)
-{
-	unsigned int mdio_sca;
-
-	mdio_sca = axgbe_create_mdio_sca_c45(addr, devad, reg);
-
-	return axgbe_read_ext_mii_regs(pdata, mdio_sca);
 }
 
 static int axgbe_set_ext_mii_mode(struct axgbe_port *pdata, unsigned int port,
@@ -207,8 +109,8 @@ static int axgbe_read_mmd_regs_v2(struct axgbe_port *pdata,
 	unsigned int mmd_address, index, offset;
 	int mmd_data;
 
-	if (mmd_reg & AXGBE_ADDR_C45)
-		mmd_address = mmd_reg & ~AXGBE_ADDR_C45;
+	if (mmd_reg & MII_ADDR_C45)
+		mmd_address = mmd_reg & ~MII_ADDR_C45;
 	else
 		mmd_address = (pdata->mdio_mmd << 16) | (mmd_reg & 0xffff);
 
@@ -241,8 +143,8 @@ static void axgbe_write_mmd_regs_v2(struct axgbe_port *pdata,
 {
 	unsigned int mmd_address, index, offset;
 
-	if (mmd_reg & AXGBE_ADDR_C45)
-		mmd_address = mmd_reg & ~AXGBE_ADDR_C45;
+	if (mmd_reg & MII_ADDR_C45)
+		mmd_address = mmd_reg & ~MII_ADDR_C45;
 	else
 		mmd_address = (pdata->mdio_mmd << 16) | (mmd_reg & 0xffff);
 
@@ -272,7 +174,7 @@ static int axgbe_read_mmd_regs(struct axgbe_port *pdata, int prtad,
 {
 	switch (pdata->vdata->xpcs_access) {
 	case AXGBE_XPCS_ACCESS_V1:
-		PMD_DRV_LOG_LINE(ERR, "PHY_Version 1 is not supported");
+		PMD_DRV_LOG(ERR, "PHY_Version 1 is not supported\n");
 		return -1;
 	case AXGBE_XPCS_ACCESS_V2:
 	default:
@@ -285,7 +187,7 @@ static void axgbe_write_mmd_regs(struct axgbe_port *pdata, int prtad,
 {
 	switch (pdata->vdata->xpcs_access) {
 	case AXGBE_XPCS_ACCESS_V1:
-		PMD_DRV_LOG_LINE(ERR, "PHY_Version 1 is not supported");
+		PMD_DRV_LOG(ERR, "PHY_Version 1 is not supported\n");
 		return;
 	case AXGBE_XPCS_ACCESS_V2:
 	default:
@@ -298,12 +200,6 @@ static int axgbe_set_speed(struct axgbe_port *pdata, int speed)
 	unsigned int ss;
 
 	switch (speed) {
-	case SPEED_10:
-		ss = 0x07;
-		break;
-	case SPEED_100:
-		ss = 0x04;
-		break;
 	case SPEED_1000:
 		ss = 0x03;
 		break;
@@ -323,28 +219,20 @@ static int axgbe_set_speed(struct axgbe_port *pdata, int speed)
 	return 0;
 }
 
-static unsigned int axgbe_get_fc_queue_count(struct axgbe_port *pdata)
-{
-	unsigned int max_q_count = AXGMAC_MAX_FLOW_CONTROL_QUEUES;
-
-	/* From MAC ver 30H the TFCR is per priority, instead of per queue */
-	if (AXGMAC_GET_BITS(pdata->hw_feat.version, MAC_VR, SNPSVER) >= 0x30)
-		return max_q_count;
-	else
-		return (RTE_MIN(pdata->tx_q_count, max_q_count));
-}
-
 static int axgbe_disable_tx_flow_control(struct axgbe_port *pdata)
 {
+	unsigned int max_q_count, q_count;
 	unsigned int reg, reg_val;
-	unsigned int i, q_count;
+	unsigned int i;
 
 	/* Clear MTL flow control */
 	for (i = 0; i < pdata->rx_q_count; i++)
 		AXGMAC_MTL_IOWRITE_BITS(pdata, i, MTL_Q_RQOMR, EHFC, 0);
 
 	/* Clear MAC flow control */
-	q_count = axgbe_get_fc_queue_count(pdata);
+	max_q_count = AXGMAC_MAX_FLOW_CONTROL_QUEUES;
+	q_count = RTE_MIN(pdata->tx_q_count,
+			max_q_count);
 	reg = MAC_Q0TFCR;
 	for (i = 0; i < q_count; i++) {
 		reg_val = AXGMAC_IOREAD(pdata, reg);
@@ -359,8 +247,9 @@ static int axgbe_disable_tx_flow_control(struct axgbe_port *pdata)
 
 static int axgbe_enable_tx_flow_control(struct axgbe_port *pdata)
 {
+	unsigned int max_q_count, q_count;
 	unsigned int reg, reg_val;
-	unsigned int i, q_count;
+	unsigned int i;
 
 	/* Set MTL flow control */
 	for (i = 0; i < pdata->rx_q_count; i++) {
@@ -372,12 +261,14 @@ static int axgbe_enable_tx_flow_control(struct axgbe_port *pdata)
 
 		AXGMAC_MTL_IOWRITE_BITS(pdata, i, MTL_Q_RQOMR, EHFC, ehfc);
 
-		PMD_DRV_LOG_LINE(DEBUG, "flow control %s for RXq%u",
+		PMD_DRV_LOG(DEBUG, "flow control %s for RXq%u\n",
 			    ehfc ? "enabled" : "disabled", i);
 	}
 
 	/* Set MAC flow control */
-	q_count = axgbe_get_fc_queue_count(pdata);
+	max_q_count = AXGMAC_MAX_FLOW_CONTROL_QUEUES;
+	q_count = RTE_MIN(pdata->tx_q_count,
+			max_q_count);
 	reg = MAC_Q0TFCR;
 	for (i = 0; i < q_count; i++) {
 		reg_val = AXGMAC_IOREAD(pdata, reg);
@@ -516,120 +407,6 @@ static void axgbe_config_flow_control_threshold(struct axgbe_port *pdata)
 	}
 }
 
-static int axgbe_enable_rx_vlan_stripping(struct axgbe_port *pdata)
-{
-	/* Put the VLAN tag in the Rx descriptor */
-	AXGMAC_IOWRITE_BITS(pdata, MAC_VLANTR, EVLRXS, 1);
-
-	/* Don't check the VLAN type */
-	AXGMAC_IOWRITE_BITS(pdata, MAC_VLANTR, DOVLTC, 1);
-
-	/* Check only C-TAG (0x8100) packets */
-	AXGMAC_IOWRITE_BITS(pdata, MAC_VLANTR, ERSVLM, 0);
-
-	/* Don't consider an S-TAG (0x88A8) packet as a VLAN packet */
-	AXGMAC_IOWRITE_BITS(pdata, MAC_VLANTR, ESVL, 0);
-
-	/* Enable VLAN tag stripping */
-	AXGMAC_IOWRITE_BITS(pdata, MAC_VLANTR, EVLS, 0x3);
-	return 0;
-}
-
-static int axgbe_disable_rx_vlan_stripping(struct axgbe_port *pdata)
-{
-	AXGMAC_IOWRITE_BITS(pdata, MAC_VLANTR, EVLS, 0);
-	return 0;
-}
-
-static int axgbe_enable_rx_vlan_filtering(struct axgbe_port *pdata)
-{
-	/* Enable VLAN filtering */
-	AXGMAC_IOWRITE_BITS(pdata, MAC_PFR, VTFE, 1);
-
-	/* Enable VLAN Hash Table filtering */
-	AXGMAC_IOWRITE_BITS(pdata, MAC_VLANTR, VTHM, 1);
-
-	/* Disable VLAN tag inverse matching */
-	AXGMAC_IOWRITE_BITS(pdata, MAC_VLANTR, VTIM, 0);
-
-	/* Only filter on the lower 12-bits of the VLAN tag */
-	AXGMAC_IOWRITE_BITS(pdata, MAC_VLANTR, ETV, 1);
-
-	/* In order for the VLAN Hash Table filtering to be effective,
-	 * the VLAN tag identifier in the VLAN Tag Register must not
-	 * be zero.  Set the VLAN tag identifier to "1" to enable the
-	 * VLAN Hash Table filtering.  This implies that a VLAN tag of
-	 * 1 will always pass filtering.
-	 */
-	AXGMAC_IOWRITE_BITS(pdata, MAC_VLANTR, VL, 1);
-	return 0;
-}
-
-static int axgbe_disable_rx_vlan_filtering(struct axgbe_port *pdata)
-{
-	/* Disable VLAN filtering */
-	AXGMAC_IOWRITE_BITS(pdata, MAC_PFR, VTFE, 0);
-	return 0;
-}
-
-static u32 axgbe_vid_crc32_le(__le16 vid_le)
-{
-	u32 poly = 0xedb88320;  /* CRCPOLY_LE */
-	u32 crc = ~0;
-	u32 temp = 0;
-	unsigned char *data = (unsigned char *)&vid_le;
-	unsigned char data_byte = 0;
-	int i, bits;
-
-	bits = get_lastbit_set(VLAN_VID_MASK);
-	for (i = 0; i < bits; i++) {
-		if ((i % 8) == 0)
-			data_byte = data[i / 8];
-
-		temp = ((crc & 1) ^ data_byte) & 1;
-		crc >>= 1;
-		data_byte >>= 1;
-
-		if (temp)
-			crc ^= poly;
-	}
-	return crc;
-}
-
-static int axgbe_update_vlan_hash_table(struct axgbe_port *pdata)
-{
-	u32 crc = 0;
-	u16 vid;
-	__le16 vid_le = 0;
-	u16 vlan_hash_table = 0;
-	unsigned int reg = 0;
-	unsigned long vid_idx, vid_valid;
-
-	/* Generate the VLAN Hash Table value */
-	for (vid = 0; vid < VLAN_N_VID; vid++) {
-		vid_idx = VLAN_TABLE_IDX(vid);
-		vid_valid = pdata->active_vlans[vid_idx];
-		vid_valid = (unsigned long)vid_valid >> (vid - (64 * vid_idx));
-		if (vid_valid & 1)
-			PMD_DRV_LOG_LINE(DEBUG,
-				    "vid:%d pdata->active_vlans[%ld]=0x%lx",
-				    vid, vid_idx, pdata->active_vlans[vid_idx]);
-		else
-			continue;
-
-		vid_le = rte_cpu_to_le_16(vid);
-		crc = bitrev32(~axgbe_vid_crc32_le(vid_le)) >> 28;
-		vlan_hash_table |= (1 << crc);
-		PMD_DRV_LOG_LINE(DEBUG, "crc = %d vlan_hash_table = 0x%x",
-			    crc, vlan_hash_table);
-	}
-	/* Set the VLAN Hash Table filtering register */
-	AXGMAC_IOWRITE_BITS(pdata, MAC_VLANHTR, VLHT, vlan_hash_table);
-	reg = AXGMAC_IOREAD(pdata, MAC_VLANHTR);
-	PMD_DRV_LOG_LINE(DEBUG, "vlan_hash_table reg val = 0x%x", reg);
-	return 0;
-}
-
 static int __axgbe_exit(struct axgbe_port *pdata)
 {
 	unsigned int count = 2000;
@@ -706,21 +483,23 @@ static void axgbe_config_dma_cache(struct axgbe_port *pdata)
 	unsigned int arcache, awcache, arwcache;
 
 	arcache = 0;
-	AXGMAC_SET_BITS(arcache, DMA_AXIARCR, DRC, 0xf);
-	AXGMAC_SET_BITS(arcache, DMA_AXIARCR, TEC, 0xf);
-	AXGMAC_SET_BITS(arcache, DMA_AXIARCR, THC, 0xf);
+	AXGMAC_SET_BITS(arcache, DMA_AXIARCR, DRC, 0x3);
 	AXGMAC_IOWRITE(pdata, DMA_AXIARCR, arcache);
 
 	awcache = 0;
-	AXGMAC_SET_BITS(awcache, DMA_AXIAWCR, DWC, 0xf);
-	AXGMAC_SET_BITS(awcache, DMA_AXIAWCR, RPC, 0xf);
-	AXGMAC_SET_BITS(awcache, DMA_AXIAWCR, RHC, 0xf);
-	AXGMAC_SET_BITS(awcache, DMA_AXIAWCR, RDC, 0xf);
+	AXGMAC_SET_BITS(awcache, DMA_AXIAWCR, DWC, 0x3);
+	AXGMAC_SET_BITS(awcache, DMA_AXIAWCR, RPC, 0x3);
+	AXGMAC_SET_BITS(awcache, DMA_AXIAWCR, RPD, 0x1);
+	AXGMAC_SET_BITS(awcache, DMA_AXIAWCR, RHC, 0x3);
+	AXGMAC_SET_BITS(awcache, DMA_AXIAWCR, RHD, 0x1);
+	AXGMAC_SET_BITS(awcache, DMA_AXIAWCR, RDC, 0x3);
+	AXGMAC_SET_BITS(awcache, DMA_AXIAWCR, RDD, 0x1);
 	AXGMAC_IOWRITE(pdata, DMA_AXIAWCR, awcache);
 
 	arwcache = 0;
-	AXGMAC_SET_BITS(arwcache, DMA_AXIAWRCR, TDWC, 0xf);
-	AXGMAC_SET_BITS(arwcache, DMA_AXIAWRCR, RDRC, 0xf);
+	AXGMAC_SET_BITS(arwcache, DMA_AXIAWRCR, TDWD, 0x1);
+	AXGMAC_SET_BITS(arwcache, DMA_AXIAWRCR, TDWC, 0x3);
+	AXGMAC_SET_BITS(arwcache, DMA_AXIAWRCR, RDRC, 0x3);
 	AXGMAC_IOWRITE(pdata, DMA_AXIAWRCR, arwcache);
 }
 
@@ -907,11 +686,11 @@ static void axgbe_rss_options(struct axgbe_port *pdata)
 	pdata->rss_hf = rss_conf->rss_hf;
 	rss_hf = rss_conf->rss_hf;
 
-	if (rss_hf & (RTE_ETH_RSS_IPV4 | RTE_ETH_RSS_IPV6))
+	if (rss_hf & (ETH_RSS_IPV4 | ETH_RSS_IPV6))
 		AXGMAC_SET_BITS(pdata->rss_options, MAC_RSSCR, IP2TE, 1);
-	if (rss_hf & (RTE_ETH_RSS_NONFRAG_IPV4_TCP | RTE_ETH_RSS_NONFRAG_IPV6_TCP))
+	if (rss_hf & (ETH_RSS_NONFRAG_IPV4_TCP | ETH_RSS_NONFRAG_IPV6_TCP))
 		AXGMAC_SET_BITS(pdata->rss_options, MAC_RSSCR, TCP4TE, 1);
-	if (rss_hf & (RTE_ETH_RSS_NONFRAG_IPV4_UDP | RTE_ETH_RSS_NONFRAG_IPV6_UDP))
+	if (rss_hf & (ETH_RSS_NONFRAG_IPV4_UDP | ETH_RSS_NONFRAG_IPV6_UDP))
 		AXGMAC_SET_BITS(pdata->rss_options, MAC_RSSCR, UDP4TE, 1);
 }
 
@@ -930,7 +709,7 @@ static int axgbe_config_rss(struct axgbe_port *pdata)
 					i % pdata->eth_dev->data->nb_rx_queues);
 		axgbe_rss_options(pdata);
 		if (axgbe_enable_rss(pdata)) {
-			PMD_DRV_LOG_LINE(ERR, "Error in enabling RSS support");
+			PMD_DRV_LOG(ERR, "Error in enabling RSS support\n");
 			return -1;
 		}
 	} else {
@@ -1015,9 +794,9 @@ static int wrapper_rx_desc_init(struct axgbe_port *pdata)
 		for (j = 0; j < rxq->nb_desc; j++) {
 			mbuf = rte_mbuf_raw_alloc(rxq->mb_pool);
 			if (mbuf == NULL) {
-				PMD_DRV_LOG_LINE(ERR, "RX mbuf alloc failed queue_id = %u, idx = %d",
+				PMD_DRV_LOG(ERR, "RX mbuf alloc failed queue_id = %u, idx = %d\n",
 					    (unsigned int)rxq->queue_id, j);
-				axgbe_dev_rx_queue_release(pdata->eth_dev, i);
+				axgbe_dev_rx_queue_release(rxq);
 				return -ENOMEM;
 			}
 			rxq->sw_ring[j] = mbuf;
@@ -1113,7 +892,7 @@ static int axgbe_config_rx_threshold(struct axgbe_port *pdata,
 	return 0;
 }
 
-/* Distributing FIFO size */
+/*Distrubting fifo size  */
 static void axgbe_config_rx_fifo_size(struct axgbe_port *pdata)
 {
 	unsigned int fifo_size;
@@ -1141,7 +920,7 @@ static void axgbe_config_rx_fifo_size(struct axgbe_port *pdata)
 	axgbe_calculate_flow_control_threshold(pdata);
 	axgbe_config_flow_control_threshold(pdata);
 
-	PMD_DRV_LOG_LINE(DEBUG, "%d Rx hardware queues, %d byte fifo per queue",
+	PMD_DRV_LOG(DEBUG, "%d Rx hardware queues, %d byte fifo per queue\n",
 		    pdata->rx_q_count, q_fifo_size);
 }
 
@@ -1167,7 +946,7 @@ static void axgbe_config_tx_fifo_size(struct axgbe_port *pdata)
 	for (i = 0; i < pdata->tx_q_count; i++)
 		AXGMAC_MTL_IOWRITE_BITS(pdata, i, MTL_Q_TQOMR, TQS, p_fifo);
 
-	PMD_DRV_LOG_LINE(DEBUG, "%d Tx hardware queues, %d byte fifo per queue",
+	PMD_DRV_LOG(DEBUG, "%d Tx hardware queues, %d byte fifo per queue\n",
 		    pdata->tx_q_count, q_fifo_size);
 }
 
@@ -1184,12 +963,12 @@ static void axgbe_config_queue_mapping(struct axgbe_port *pdata)
 
 	for (i = 0, queue = 0; i < pdata->hw_feat.tc_cnt; i++) {
 		for (j = 0; j < qptc; j++) {
-			PMD_DRV_LOG_LINE(DEBUG, "TXq%u mapped to TC%u", queue, i);
+			PMD_DRV_LOG(DEBUG, "TXq%u mapped to TC%u\n", queue, i);
 			AXGMAC_MTL_IOWRITE_BITS(pdata, queue, MTL_Q_TQOMR,
 						Q2TCMAP, i);
 		}
 		if (i < qptc_extra) {
-			PMD_DRV_LOG_LINE(DEBUG, "TXq%u mapped to TC%u", queue, i);
+			PMD_DRV_LOG(DEBUG, "TXq%u mapped to TC%u\n", queue, i);
 			AXGMAC_MTL_IOWRITE_BITS(pdata, queue, MTL_Q_TQOMR,
 						Q2TCMAP, i);
 		}
@@ -1230,6 +1009,16 @@ static void axgbe_enable_mtl_interrupts(struct axgbe_port *pdata)
 	}
 }
 
+static uint32_t bitrev32(uint32_t x)
+{
+	x = (x >> 16) | (x << 16);
+	x = (((x & 0xff00ff00) >> 8) | ((x & 0x00ff00ff) << 8));
+	x = (((x & 0xf0f0f0f0) >> 4) | ((x & 0x0f0f0f0f) << 4));
+	x = (((x & 0xcccccccc) >> 2) | ((x & 0x33333333) << 2));
+	x = (((x & 0xaaaaaaaa) >> 1) | ((x & 0x55555555) << 1));
+	return x;
+}
+
 static uint32_t crc32_le(uint32_t crc, uint8_t *p, uint32_t len)
 {
 	int i;
@@ -1257,7 +1046,7 @@ void axgbe_set_mac_hash_table(struct axgbe_port *pdata, u8 *addr, bool add)
 		pdata->uc_hash_table[htable_index] &= ~htable_bitmask;
 		pdata->uc_hash_mac_addr--;
 	}
-	PMD_DRV_LOG_LINE(DEBUG, "%s MAC hash table Bit %d at Index %#x",
+	PMD_DRV_LOG(DEBUG, "%s MAC hash table Bit %d at Index %#x\n",
 		    add ? "set" : "clear", (crc & 0x1f), htable_index);
 
 	AXGMAC_IOWRITE(pdata, MAC_HTR(htable_index),
@@ -1286,7 +1075,7 @@ void axgbe_set_mac_addn_addr(struct axgbe_port *pdata, u8 *addr, uint32_t index)
 		AXGMAC_SET_BITS(mac_addr_hi, MAC_MACA1HR, AE, 1);
 	}
 
-	PMD_DRV_LOG_LINE(DEBUG, "%s mac address at %#x",
+	PMD_DRV_LOG(DEBUG, "%s mac address at %#x\n",
 		    addr ? "set" : "clear", index);
 
 	AXGMAC_IOWRITE(pdata, MAC_MACAHR(index), mac_addr_hi);
@@ -1424,19 +1213,9 @@ void axgbe_init_function_ptrs_dev(struct axgbe_hw_if *hw_if)
 	hw_if->set_speed = axgbe_set_speed;
 
 	hw_if->set_ext_mii_mode = axgbe_set_ext_mii_mode;
-	hw_if->read_ext_mii_regs_c22 = axgbe_read_ext_mii_regs_c22;
-	hw_if->write_ext_mii_regs_c22 = axgbe_write_ext_mii_regs_c22;
-	hw_if->read_ext_mii_regs_c45 = axgbe_read_ext_mii_regs_c45;
-	hw_if->write_ext_mii_regs_c45 = axgbe_write_ext_mii_regs_c45;
-
+	hw_if->read_ext_mii_regs = axgbe_read_ext_mii_regs;
+	hw_if->write_ext_mii_regs = axgbe_write_ext_mii_regs;
 	/* For FLOW ctrl */
 	hw_if->config_tx_flow_control = axgbe_config_tx_flow_control;
 	hw_if->config_rx_flow_control = axgbe_config_rx_flow_control;
-
-	/*vlan*/
-	hw_if->enable_rx_vlan_stripping = axgbe_enable_rx_vlan_stripping;
-	hw_if->disable_rx_vlan_stripping = axgbe_disable_rx_vlan_stripping;
-	hw_if->enable_rx_vlan_filtering = axgbe_enable_rx_vlan_filtering;
-	hw_if->disable_rx_vlan_filtering = axgbe_disable_rx_vlan_filtering;
-	hw_if->update_vlan_hash_table = axgbe_update_vlan_hash_table;
 }

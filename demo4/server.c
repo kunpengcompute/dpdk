@@ -271,7 +271,8 @@ int main(int argc, char **argv)
 	const char *region[1], *prefix[1];
 	app_opt_strs(&argc, argv, "--region", region, 1, "region1");
 	app_opt_strs(&argc, argv, "--prefix", prefix, 1, "ubring");
-	rte_eal_init(argc, argv);
+	if (rte_eal_init(argc, argv) < 0)
+		return 1;
 	install_signal_handlers();
 
 	unsigned int ml = rte_get_main_lcore();

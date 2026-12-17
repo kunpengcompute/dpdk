@@ -10,7 +10,6 @@
 #define	__PROCESS_H
 
 #include <compat.h>
-#include <rte_compat.h>
 #include <rte_ethdev.h>
 
 /* The process device underlies process-wide user/kernel interactions, such as
@@ -50,7 +49,7 @@ struct dpaa_portal_map {
 struct dpaa_ioctl_portal_map {
 	/* Input parameter, is a qman or bman portal required. */
 	enum dpaa_portal_type type;
-	/* Specifies a specific portal index to map or 0xffffffff
+	/* Specifes a specific portal index to map or 0xffffffff
 	 * for don't care.
 	 */
 	uint32_t index;
@@ -91,20 +90,20 @@ int dpaa_intr_disable(char *if_name);
 struct usdpaa_ioctl_link_status_args_old {
 	/* network device node name */
 	char    if_name[IF_NAME_MAX_LEN];
-	/* link status(RTE_ETH_LINK_UP/DOWN) */
+	/* link status(ETH_LINK_UP/DOWN) */
 	int     link_status;
 };
 
 struct usdpaa_ioctl_link_status_args {
 	/* network device node name */
 	char    if_name[IF_NAME_MAX_LEN];
-	/* link status(RTE_ETH_LINK_UP/DOWN) */
+	/* link status(ETH_LINK_UP/DOWN) */
 	int     link_status;
-	/* link speed (RTE_ETH_SPEED_NUM_)*/
+	/* link speed (ETH_SPEED_NUM_)*/
 	int     link_speed;
-	/* link duplex (RTE_ETH_LINK_[HALF/FULL]_DUPLEX)*/
+	/* link duplex (ETH_LINK_[HALF/FULL]_DUPLEX)*/
 	int     link_duplex;
-	/* link autoneg (RTE_ETH_LINK_AUTONEG/FIXED)*/
+	/* link autoneg (ETH_LINK_AUTONEG/FIXED)*/
 	int     link_autoneg;
 
 };
@@ -112,16 +111,16 @@ struct usdpaa_ioctl_link_status_args {
 struct usdpaa_ioctl_update_link_status_args {
 	/* network device node name */
 	char    if_name[IF_NAME_MAX_LEN];
-	/* link status(RTE_ETH_LINK_UP/DOWN) */
+	/* link status(ETH_LINK_UP/DOWN) */
 	int     link_status;
 };
 
 struct usdpaa_ioctl_update_link_speed {
 	/* network device node name*/
 	char    if_name[IF_NAME_MAX_LEN];
-	/* link speed (RTE_ETH_SPEED_NUM_)*/
+	/* link speed (ETH_SPEED_NUM_)*/
 	int     link_speed;
-	/* link duplex (RTE_ETH_LINK_[HALF/FULL]_DUPLEX)*/
+	/* link duplex (ETH_LINK_[HALF/FULL]_DUPLEX)*/
 	int     link_duplex;
 };
 

@@ -1,5 +1,5 @@
-/* SPDX-License-Identifier: BSD-3-Clause
- * Copyright 2018-2022 Advanced Micro Devices, Inc.
+/* SPDX-License-Identifier: (BSD-3-Clause OR GPL-2.0)
+ * Copyright(c) 2018-2019 Pensando Systems, Inc. All rights reserved.
  */
 
 #include <errno.h>
@@ -7,7 +7,6 @@
 
 #include <rte_malloc.h>
 
-#include "ionic.h"
 #include "ionic_lif.h"
 #include "ionic_rx_filter.h"
 
@@ -17,6 +16,20 @@ ionic_rx_filter_free(struct ionic_rx_filter *f)
 	LIST_REMOVE(f, by_id);
 	LIST_REMOVE(f, by_hash);
 	rte_free(f);
+}
+
+int
+ionic_rx_filter_del(struct ionic_lif *lif, struct ionic_rx_filter *f)
+{
+	struct ionic_admin_ctx ctx = {
+		.pending_work = true,
+		.cmd.rx_filter_del = {
+			.opcode = IONIC_CMD_RX_FILTER_DEL,
+			.filter_id = f->filter_id,
+		},
+	};
+
+	return ionic_adminq_post(lif, &ctx);
 }
 
 int
@@ -55,28 +68,30 @@ ionic_rx_filter_save(struct ionic_lif *lif, uint32_t flow_id,
 	struct ionic_rx_filter *f;
 	uint32_t key;
 
-	f = rte_zmalloc("ionic", sizeof(*f), RTE_CACHE_LINE_SIZE);
+	f = rte_zmalloc("ionic", sizeof(*f), 0);
+
 	if (!f)
 		return -ENOMEM;
 
 	f->flow_id = flow_id;
-	f->filter_id = rte_le_to_cpu_32(ctx->comp.rx_filter_add.filter_id);
+	f->filter_id = ctx->comp.rx_filter_add.filter_id;
 	f->rxq_index = rxq_index;
 	memcpy(&f->cmd, &ctx->cmd, sizeof(f->cmd));
-	f->match = rte_le_to_cpu_16(f->cmd.match);
 
-	switch (f->match) {
+	switch (f->cmd.match) {
 	case IONIC_RX_FILTER_MATCH_VLAN:
-		key = rte_le_to_cpu_16(f->cmd.vlan.vlan);
+		key = f->cmd.vlan.vlan & IONIC_RX_FILTER_HLISTS_MASK;
 		break;
 	case IONIC_RX_FILTER_MATCH_MAC:
 		memcpy(&key, f->cmd.mac.addr, sizeof(key));
+		key &= IONIC_RX_FILTER_HLISTS_MASK;
+		break;
+	case IONIC_RX_FILTER_MATCH_MAC_VLAN:
+		key = f->cmd.mac_vlan.vlan & IONIC_RX_FILTER_HLISTS_MASK;
 		break;
 	default:
 		return -EINVAL;
 	}
-
-	key &= IONIC_RX_FILTER_HLISTS_MASK;
 
 	rte_spinlock_lock(&lif->rx_filters.lock);
 
@@ -96,12 +111,11 @@ ionic_rx_filter_by_vlan(struct ionic_lif *lif, uint16_t vid)
 {
 	uint32_t key = vid & IONIC_RX_FILTER_HLISTS_MASK;
 	struct ionic_rx_filter *f;
-	__le16 vid_le = rte_cpu_to_le_16(vid);
 
 	LIST_FOREACH(f, &lif->rx_filters.by_hash[key], by_hash) {
-		if (f->match != IONIC_RX_FILTER_MATCH_VLAN)
+		if (f->cmd.match != IONIC_RX_FILTER_MATCH_VLAN)
 			continue;
-		if (f->cmd.vlan.vlan == vid_le)
+		if (f->cmd.vlan.vlan == vid)
 			return f;
 	}
 
@@ -116,7 +130,7 @@ ionic_rx_filter_by_addr(struct ionic_lif *lif, const uint8_t *addr)
 	struct ionic_rx_filter *f;
 
 	LIST_FOREACH(f, &lif->rx_filters.by_hash[key], by_hash) {
-		if (f->match != IONIC_RX_FILTER_MATCH_MAC)
+		if (f->cmd.match != IONIC_RX_FILTER_MATCH_MAC)
 			continue;
 		if (memcmp(addr, f->cmd.mac.addr, RTE_ETHER_ADDR_LEN) == 0)
 			return f;

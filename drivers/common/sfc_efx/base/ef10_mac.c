@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: BSD-3-Clause
  *
- * Copyright(c) 2019-2021 Xilinx, Inc.
+ * Copyright(c) 2019-2020 Xilinx, Inc.
  * Copyright(c) 2012-2019 Solarflare Communications Inc.
  */
 
@@ -273,7 +273,6 @@ ef10_mac_reconfigure(
 	efx_mcdi_req_t req;
 	EFX_MCDI_DECLARE_BUF(payload, MC_CMD_SET_MAC_IN_LEN,
 		MC_CMD_SET_MAC_OUT_LEN);
-	uint32_t fcntl;
 	efx_rc_t rc;
 
 	req.emr_cmd = MC_CMD_SET_MAC;
@@ -300,34 +299,17 @@ ef10_mac_reconfigure(
 				    SET_MAC_IN_REJECT_UNCST, 0,
 				    SET_MAC_IN_REJECT_BRDCST, 0);
 
-	if (epp->ep_fcntl_autoneg != B_FALSE) {
-		fcntl = MC_CMD_FCNTL_AUTO;
-	} else {
-		switch (epp->ep_fcntl) {
-		case 0:
-			fcntl = MC_CMD_FCNTL_OFF;
-			break;
-		case EFX_FCNTL_RESPOND:
-			fcntl = MC_CMD_FCNTL_RESPOND;
-			break;
-		case EFX_FCNTL_GENERATE:
-			fcntl = MC_CMD_FCNTL_GENERATE;
-			break;
-		case EFX_FCNTL_RESPOND | EFX_FCNTL_GENERATE:
-			fcntl = MC_CMD_FCNTL_BIDIR;
-			break;
-		default:
-			rc = EINVAL;
-			goto fail1;
-		}
-	}
+	/*
+	 * Flow control, whether it is auto-negotiated or not,
+	 * is set via the PHY advertised capabilities.  When set to
+	 * automatic the MAC will use the PHY settings to determine
+	 * the flow control settings.
+	 */
+	MCDI_IN_SET_DWORD(req, SET_MAC_IN_FCNTL, MC_CMD_FCNTL_AUTO);
 
-	MCDI_IN_SET_DWORD(req, SET_MAC_IN_FCNTL, fcntl);
-
-	/* Include the Ethernet frame checksum in RX packets if it's required */
+	/* Do not include the Ethernet frame checksum in RX packets */
 	MCDI_IN_POPULATE_DWORD_1(req, SET_MAC_IN_FLAGS,
-				    SET_MAC_IN_FLAG_INCLUDE_FCS,
-				    epp->ep_include_fcs ? 1 : 0);
+				    SET_MAC_IN_FLAG_INCLUDE_FCS, 0);
 
 	efx_mcdi_execute_quiet(enp, &req);
 
@@ -338,7 +320,7 @@ ef10_mac_reconfigure(
 		 */
 		if (req.emr_rc != EACCES) {
 			rc = req.emr_rc;
-			goto fail2;
+			goto fail1;
 		}
 	}
 
@@ -355,8 +337,6 @@ ef10_mac_reconfigure(
 
 	return (0);
 
-fail2:
-	EFSYS_PROBE(fail2);
 fail1:
 	EFSYS_PROBE1(fail1, efx_rc_t, rc);
 

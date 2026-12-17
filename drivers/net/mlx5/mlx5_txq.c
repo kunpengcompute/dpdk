@@ -12,8 +12,7 @@
 
 #include <rte_mbuf.h>
 #include <rte_malloc.h>
-#include <ethdev_driver.h>
-#include <bus_pci_driver.h>
+#include <rte_ethdev_driver.h>
 #include <rte_common.h>
 #include <rte_eal_paging.h>
 
@@ -24,12 +23,8 @@
 #include "mlx5_defs.h"
 #include "mlx5_utils.h"
 #include "mlx5.h"
-#include "mlx5_tx.h"
 #include "mlx5_rxtx.h"
 #include "mlx5_autoconf.h"
-#include "mlx5_devx.h"
-#include "rte_pmd_mlx5.h"
-#include "mlx5_flow.h"
 
 /**
  * Allocate TX queue elements.
@@ -65,7 +60,7 @@ txq_free_elts(struct mlx5_txq_ctrl *txq_ctrl)
 	const uint16_t elts_m = elts_n - 1;
 	uint16_t elts_head = txq_ctrl->txq.elts_head;
 	uint16_t elts_tail = txq_ctrl->txq.elts_tail;
-	struct rte_mbuf *(*elts)[] = &txq_ctrl->txq.elts;
+	struct rte_mbuf *(*elts)[elts_n] = &txq_ctrl->txq.elts;
 
 	DRV_LOG(DEBUG, "port %u Tx queue %u freeing WRs",
 		PORT_ID(txq_ctrl->priv), txq_ctrl->txq.idx);
@@ -101,44 +96,33 @@ uint64_t
 mlx5_get_tx_port_offloads(struct rte_eth_dev *dev)
 {
 	struct mlx5_priv *priv = dev->data->dev_private;
-	uint64_t offloads = (RTE_ETH_TX_OFFLOAD_MULTI_SEGS |
-			     RTE_ETH_TX_OFFLOAD_VLAN_INSERT);
-	struct mlx5_port_config *config = &priv->config;
-	struct mlx5_dev_cap *dev_cap = &priv->sh->dev_cap;
+	uint64_t offloads = (DEV_TX_OFFLOAD_MULTI_SEGS |
+			     DEV_TX_OFFLOAD_VLAN_INSERT);
+	struct mlx5_dev_config *config = &priv->config;
 
-	if (dev_cap->hw_csum)
-		offloads |= (RTE_ETH_TX_OFFLOAD_IPV4_CKSUM |
-			     RTE_ETH_TX_OFFLOAD_UDP_CKSUM |
-			     RTE_ETH_TX_OFFLOAD_TCP_CKSUM);
-	if (dev_cap->tso)
-		offloads |= RTE_ETH_TX_OFFLOAD_TCP_TSO;
-	if (priv->sh->config.tx_pp ||
-	    priv->sh->cdev->config.hca_attr.wait_on_time)
-		offloads |= RTE_ETH_TX_OFFLOAD_SEND_ON_TIMESTAMP;
-	if (dev_cap->swp) {
-		if (dev_cap->swp & MLX5_SW_PARSING_CSUM_CAP)
-			offloads |= RTE_ETH_TX_OFFLOAD_OUTER_IPV4_CKSUM;
-		if (dev_cap->swp & MLX5_SW_PARSING_TSO_CAP)
-			offloads |= (RTE_ETH_TX_OFFLOAD_IP_TNL_TSO |
-				     RTE_ETH_TX_OFFLOAD_UDP_TNL_TSO);
+	if (config->hw_csum)
+		offloads |= (DEV_TX_OFFLOAD_IPV4_CKSUM |
+			     DEV_TX_OFFLOAD_UDP_CKSUM |
+			     DEV_TX_OFFLOAD_TCP_CKSUM);
+	if (config->tso)
+		offloads |= DEV_TX_OFFLOAD_TCP_TSO;
+	if (config->tx_pp)
+		offloads |= DEV_TX_OFFLOAD_SEND_ON_TIMESTAMP;
+	if (config->swp) {
+		if (config->hw_csum)
+			offloads |= DEV_TX_OFFLOAD_OUTER_IPV4_CKSUM;
+		if (config->tso)
+			offloads |= (DEV_TX_OFFLOAD_IP_TNL_TSO |
+				     DEV_TX_OFFLOAD_UDP_TNL_TSO);
 	}
-	if (dev_cap->tunnel_en) {
-		if (dev_cap->hw_csum)
-			offloads |= RTE_ETH_TX_OFFLOAD_OUTER_IPV4_CKSUM;
-		if (dev_cap->tso) {
-			if (dev_cap->tunnel_en &
-				MLX5_TUNNELED_OFFLOADS_VXLAN_CAP)
-				offloads |= RTE_ETH_TX_OFFLOAD_VXLAN_TNL_TSO;
-			if (dev_cap->tunnel_en &
-				MLX5_TUNNELED_OFFLOADS_GRE_CAP)
-				offloads |= RTE_ETH_TX_OFFLOAD_GRE_TNL_TSO;
-			if (dev_cap->tunnel_en &
-				MLX5_TUNNELED_OFFLOADS_GENEVE_CAP)
-				offloads |= RTE_ETH_TX_OFFLOAD_GENEVE_TNL_TSO;
-		}
+	if (config->tunnel_en) {
+		if (config->hw_csum)
+			offloads |= DEV_TX_OFFLOAD_OUTER_IPV4_CKSUM;
+		if (config->tso)
+			offloads |= (DEV_TX_OFFLOAD_VXLAN_TNL_TSO |
+				     DEV_TX_OFFLOAD_GRE_TNL_TSO |
+				     DEV_TX_OFFLOAD_GENEVE_TNL_TSO);
 	}
-	if (!config->mprq.enabled)
-		offloads |= RTE_ETH_TX_OFFLOAD_MBUF_FAST_FREE;
 	return offloads;
 }
 
@@ -333,14 +317,6 @@ mlx5_tx_queue_pre_setup(struct rte_eth_dev *dev, uint16_t idx, uint16_t *desc)
 {
 	struct mlx5_priv *priv = dev->data->dev_private;
 
-	if (*desc > mlx5_dev_get_max_wq_size(priv->sh)) {
-		DRV_LOG(ERR,
-			"port %u number of descriptors requested for Tx queue"
-			" %u is more than supported",
-			dev->data->port_id, idx);
-		rte_errno = EINVAL;
-		return -EINVAL;
-	}
 	if (*desc <= MLX5_TX_COMP_THRESH) {
 		DRV_LOG(WARNING,
 			"port %u number of descriptors requested for Tx queue"
@@ -490,21 +466,86 @@ mlx5_tx_hairpin_queue_setup(struct rte_eth_dev *dev, uint16_t idx,
 /**
  * DPDK callback to release a TX queue.
  *
- * @param dev
- *   Pointer to Ethernet device structure.
- * @param qid
- *   Transmit queue index.
+ * @param dpdk_txq
+ *   Generic TX queue pointer.
  */
 void
-mlx5_tx_queue_release(struct rte_eth_dev *dev, uint16_t qid)
+mlx5_tx_queue_release(void *dpdk_txq)
 {
-	struct mlx5_txq_data *txq = dev->data->tx_queues[qid];
+	struct mlx5_txq_data *txq = (struct mlx5_txq_data *)dpdk_txq;
+	struct mlx5_txq_ctrl *txq_ctrl;
+	struct mlx5_priv *priv;
+	unsigned int i;
 
 	if (txq == NULL)
 		return;
-	DRV_LOG(DEBUG, "port %u removing Tx queue %u from list",
-		dev->data->port_id, qid);
-	mlx5_txq_release(dev, qid);
+	txq_ctrl = container_of(txq, struct mlx5_txq_ctrl, txq);
+	priv = txq_ctrl->priv;
+	for (i = 0; (i != priv->txqs_n); ++i)
+		if ((*priv->txqs)[i] == txq) {
+			DRV_LOG(DEBUG, "port %u removing Tx queue %u from list",
+				PORT_ID(priv), txq->idx);
+			mlx5_txq_release(ETH_DEV(priv), i);
+			break;
+		}
+}
+
+/**
+ * Configure the doorbell register non-cached attribute.
+ *
+ * @param txq_ctrl
+ *   Pointer to Tx queue control structure.
+ * @param page_size
+ *   Systme page size
+ */
+static void
+txq_uar_ncattr_init(struct mlx5_txq_ctrl *txq_ctrl, size_t page_size)
+{
+	struct mlx5_priv *priv = txq_ctrl->priv;
+	off_t cmd;
+
+	txq_ctrl->txq.db_heu = priv->config.dbnc == MLX5_TXDB_HEURISTIC;
+	txq_ctrl->txq.db_nc = 0;
+	/* Check the doorbell register mapping type. */
+	cmd = txq_ctrl->uar_mmap_offset / page_size;
+	cmd >>= MLX5_UAR_MMAP_CMD_SHIFT;
+	cmd &= MLX5_UAR_MMAP_CMD_MASK;
+	if (cmd == MLX5_MMAP_GET_NC_PAGES_CMD)
+		txq_ctrl->txq.db_nc = 1;
+}
+
+/**
+ * Initialize Tx UAR registers for primary process.
+ *
+ * @param txq_ctrl
+ *   Pointer to Tx queue control structure.
+ */
+void
+txq_uar_init(struct mlx5_txq_ctrl *txq_ctrl)
+{
+	struct mlx5_priv *priv = txq_ctrl->priv;
+	struct mlx5_proc_priv *ppriv = MLX5_PROC_PRIV(PORT_ID(priv));
+#ifndef RTE_ARCH_64
+	unsigned int lock_idx;
+#endif
+	const size_t page_size = rte_mem_page_size();
+	if (page_size == (size_t)-1) {
+		DRV_LOG(ERR, "Failed to get mem page size");
+		rte_errno = ENOMEM;
+	}
+
+	if (txq_ctrl->type != MLX5_TXQ_TYPE_STANDARD)
+		return;
+	MLX5_ASSERT(rte_eal_process_type() == RTE_PROC_PRIMARY);
+	MLX5_ASSERT(ppriv);
+	ppriv->uar_table[txq_ctrl->txq.idx] = txq_ctrl->bf_reg;
+	txq_uar_ncattr_init(txq_ctrl, page_size);
+#ifndef RTE_ARCH_64
+	/* Assign an UAR lock according to UAR page number */
+	lock_idx = (txq_ctrl->uar_mmap_offset / page_size) &
+		   MLX5_UAR_PAGE_NUM_MASK;
+	txq_ctrl->txq.uar_lock = &priv->sh->uar_lock[lock_idx];
+#endif
 }
 
 /**
@@ -526,7 +567,6 @@ txq_uar_init_secondary(struct mlx5_txq_ctrl *txq_ctrl, int fd)
 {
 	struct mlx5_priv *priv = txq_ctrl->priv;
 	struct mlx5_proc_priv *ppriv = MLX5_PROC_PRIV(PORT_ID(priv));
-	struct mlx5_proc_priv *primary_ppriv = priv->sh->pppriv;
 	struct mlx5_txq_data *txq = &txq_ctrl->txq;
 	void *addr;
 	uintptr_t uar_va;
@@ -538,29 +578,27 @@ txq_uar_init_secondary(struct mlx5_txq_ctrl *txq_ctrl, int fd)
 		return -rte_errno;
 	}
 
-	if (txq_ctrl->is_hairpin)
+	if (txq_ctrl->type != MLX5_TXQ_TYPE_STANDARD)
 		return 0;
 	MLX5_ASSERT(ppriv);
 	/*
 	 * As rdma-core, UARs are mapped in size of OS page
 	 * size. Ref to libmlx5 function: mlx5_init_context()
 	 */
-	uar_va = (uintptr_t)primary_ppriv->uar_table[txq->idx].db;
+	uar_va = (uintptr_t)txq_ctrl->bf_reg;
 	offset = uar_va & (page_size - 1); /* Offset in page. */
 	addr = rte_mem_map(NULL, page_size, RTE_PROT_WRITE, RTE_MAP_SHARED,
-			   fd, txq_ctrl->uar_mmap_offset);
+			    fd, txq_ctrl->uar_mmap_offset);
 	if (!addr) {
-		DRV_LOG(ERR, "Port %u mmap failed for BF reg of txq %u.",
+		DRV_LOG(ERR,
+			"port %u mmap failed for BF reg of txq %u",
 			txq->port_id, txq->idx);
 		rte_errno = ENXIO;
 		return -rte_errno;
 	}
 	addr = RTE_PTR_ADD(addr, offset);
-	ppriv->uar_table[txq->idx].db = addr;
-#ifndef RTE_ARCH_64
-	ppriv->uar_table[txq->idx].sl_p =
-			primary_ppriv->uar_table[txq->idx].sl_p;
-#endif
+	ppriv->uar_table[txq->idx] = addr;
+	txq_uar_ncattr_init(txq_ctrl, page_size);
 	return 0;
 }
 
@@ -581,9 +619,9 @@ txq_uar_uninit_secondary(struct mlx5_txq_ctrl *txq_ctrl)
 		rte_errno = ENOMEM;
 	}
 
-	if (txq_ctrl->is_hairpin)
+	if (txq_ctrl->type != MLX5_TXQ_TYPE_STANDARD)
 		return;
-	addr = ppriv->uar_table[txq_ctrl->txq.idx].db;
+	addr = ppriv->uar_table[txq_ctrl->txq.idx];
 	rte_mem_unmap(RTE_PTR_ALIGN_FLOOR(addr, page_size), page_size);
 }
 
@@ -596,23 +634,18 @@ txq_uar_uninit_secondary(struct mlx5_txq_ctrl *txq_ctrl)
 void
 mlx5_tx_uar_uninit_secondary(struct rte_eth_dev *dev)
 {
-	struct mlx5_proc_priv *ppriv = (struct mlx5_proc_priv *)
-					dev->process_private;
-	const size_t page_size = rte_mem_page_size();
-	void *addr;
+	struct mlx5_priv *priv = dev->data->dev_private;
+	struct mlx5_txq_data *txq;
+	struct mlx5_txq_ctrl *txq_ctrl;
 	unsigned int i;
 
-	if (page_size == (size_t)-1) {
-		DRV_LOG(ERR, "Failed to get mem page size");
-		return;
-	}
 	MLX5_ASSERT(rte_eal_process_type() == RTE_PROC_SECONDARY);
-	for (i = 0; i != ppriv->uar_table_sz; ++i) {
-		if (!ppriv->uar_table[i].db)
+	for (i = 0; i != priv->txqs_n; ++i) {
+		if (!(*priv->txqs)[i])
 			continue;
-		addr = ppriv->uar_table[i].db;
-		rte_mem_unmap(RTE_PTR_ALIGN_FLOOR(addr, page_size), page_size);
-
+		txq = (*priv->txqs)[i];
+		txq_ctrl = container_of(txq, struct mlx5_txq_ctrl, txq);
+		txq_uar_uninit_secondary(txq_ctrl);
 	}
 }
 
@@ -642,7 +675,7 @@ mlx5_tx_uar_init_secondary(struct rte_eth_dev *dev, int fd)
 			continue;
 		txq = (*priv->txqs)[i];
 		txq_ctrl = container_of(txq, struct mlx5_txq_ctrl, txq);
-		if (txq_ctrl->is_hairpin)
+		if (txq_ctrl->type != MLX5_TXQ_TYPE_STANDARD)
 			continue;
 		MLX5_ASSERT(txq->idx == (uint16_t)i);
 		ret = txq_uar_init_secondary(txq_ctrl, fd);
@@ -708,7 +741,6 @@ txq_calc_wqebb_cnt(struct mlx5_txq_ctrl *txq_ctrl)
 		   MLX5_WSEG_SIZE -
 		   MLX5_ESEG_MIN_INLINE_SIZE +
 		   txq_ctrl->max_inline_data;
-	wqe_size = RTE_MAX(wqe_size, MLX5_WQE_SIZE);
 	return rte_align32pow2(wqe_size * desc) / MLX5_WQE_SIZE;
 }
 
@@ -728,7 +760,7 @@ txq_calc_inline_max(struct mlx5_txq_ctrl *txq_ctrl)
 	struct mlx5_priv *priv = txq_ctrl->priv;
 	unsigned int wqe_size;
 
-	wqe_size = mlx5_dev_get_max_wq_size(priv->sh) / desc;
+	wqe_size = priv->sh->device_attr.max_qp_wr / desc;
 	if (!wqe_size)
 		return 0;
 	/*
@@ -754,30 +786,25 @@ static void
 txq_set_params(struct mlx5_txq_ctrl *txq_ctrl)
 {
 	struct mlx5_priv *priv = txq_ctrl->priv;
-	struct mlx5_port_config *config = &priv->config;
-	struct mlx5_dev_cap *dev_cap = &priv->sh->dev_cap;
+	struct mlx5_dev_config *config = &priv->config;
 	unsigned int inlen_send; /* Inline data for ordinary SEND.*/
 	unsigned int inlen_empw; /* Inline data for enhanced MPW. */
 	unsigned int inlen_mode; /* Minimal required Inline data. */
 	unsigned int txqs_inline; /* Min Tx queues to enable inline. */
 	uint64_t dev_txoff = priv->dev_data->dev_conf.txmode.offloads;
-	bool tso = txq_ctrl->txq.offloads & (RTE_ETH_TX_OFFLOAD_TCP_TSO |
-					    RTE_ETH_TX_OFFLOAD_VXLAN_TNL_TSO |
-					    RTE_ETH_TX_OFFLOAD_GRE_TNL_TSO |
-					    RTE_ETH_TX_OFFLOAD_IP_TNL_TSO |
-					    RTE_ETH_TX_OFFLOAD_UDP_TNL_TSO);
+	bool tso = txq_ctrl->txq.offloads & (DEV_TX_OFFLOAD_TCP_TSO |
+					    DEV_TX_OFFLOAD_VXLAN_TNL_TSO |
+					    DEV_TX_OFFLOAD_GRE_TNL_TSO |
+					    DEV_TX_OFFLOAD_IP_TNL_TSO |
+					    DEV_TX_OFFLOAD_UDP_TNL_TSO);
 	bool vlan_inline;
 	unsigned int temp;
 
-	txq_ctrl->txq.fast_free =
-		!!((txq_ctrl->txq.offloads & RTE_ETH_TX_OFFLOAD_MBUF_FAST_FREE) &&
-		   !(txq_ctrl->txq.offloads & RTE_ETH_TX_OFFLOAD_MULTI_SEGS) &&
-		   !config->mprq.enabled);
 	if (config->txqs_inline == MLX5_ARG_UNSET)
 		txqs_inline =
 #if defined(RTE_ARCH_ARM64)
-		(priv->pci_dev && priv->pci_dev->id.device_id ==
-			PCI_DEVICE_ID_MELLANOX_BLUEFIELD) ?
+		(priv->pci_dev->id.device_id ==
+			PCI_DEVICE_ID_MELLANOX_CONNECTX5BF) ?
 			MLX5_INLINE_MAX_TXQS_BLUEFIELD :
 #endif
 			MLX5_INLINE_MAX_TXQS;
@@ -830,7 +857,7 @@ txq_set_params(struct mlx5_txq_ctrl *txq_ctrl)
 	 * tx_burst routine.
 	 */
 	txq_ctrl->txq.vlan_en = config->hw_vlan_insert;
-	vlan_inline = (dev_txoff & RTE_ETH_TX_OFFLOAD_VLAN_INSERT) &&
+	vlan_inline = (dev_txoff & DEV_TX_OFFLOAD_VLAN_INSERT) &&
 		      !config->hw_vlan_insert;
 	/*
 	 * If there are few Tx queues it is prioritized
@@ -938,21 +965,11 @@ txq_set_params(struct mlx5_txq_ctrl *txq_ctrl)
 						    MLX5_MAX_TSO_HEADER);
 		txq_ctrl->txq.tso_en = 1;
 	}
-	if (((RTE_ETH_TX_OFFLOAD_VXLAN_TNL_TSO & txq_ctrl->txq.offloads) &&
-	    (dev_cap->tunnel_en & MLX5_TUNNELED_OFFLOADS_VXLAN_CAP)) |
-	   ((RTE_ETH_TX_OFFLOAD_GRE_TNL_TSO & txq_ctrl->txq.offloads) &&
-	    (dev_cap->tunnel_en & MLX5_TUNNELED_OFFLOADS_GRE_CAP)) |
-	   ((RTE_ETH_TX_OFFLOAD_GENEVE_TNL_TSO & txq_ctrl->txq.offloads) &&
-	    (dev_cap->tunnel_en & MLX5_TUNNELED_OFFLOADS_GENEVE_CAP)) |
-	   (dev_cap->swp  & MLX5_SW_PARSING_TSO_CAP))
-		txq_ctrl->txq.tunnel_en = 1;
-	txq_ctrl->txq.swp_en = (((RTE_ETH_TX_OFFLOAD_IP_TNL_TSO |
-				  RTE_ETH_TX_OFFLOAD_UDP_TNL_TSO) &
-				  txq_ctrl->txq.offloads) && (dev_cap->swp &
-				  MLX5_SW_PARSING_TSO_CAP)) |
-				((RTE_ETH_TX_OFFLOAD_OUTER_IPV4_CKSUM &
-				 txq_ctrl->txq.offloads) && (dev_cap->swp &
-				 MLX5_SW_PARSING_CSUM_CAP));
+	txq_ctrl->txq.tunnel_en = config->tunnel_en | config->swp;
+	txq_ctrl->txq.swp_en = ((DEV_TX_OFFLOAD_IP_TNL_TSO |
+				 DEV_TX_OFFLOAD_UDP_TNL_TSO |
+				 DEV_TX_OFFLOAD_OUTER_IPV4_CKSUM) &
+				txq_ctrl->txq.offloads) && config->swp;
 }
 
 /**
@@ -973,7 +990,7 @@ static int
 txq_adjust_params(struct mlx5_txq_ctrl *txq_ctrl)
 {
 	struct mlx5_priv *priv = txq_ctrl->priv;
-	struct mlx5_port_config *config = &priv->config;
+	struct mlx5_dev_config *config = &priv->config;
 	unsigned int max_inline;
 
 	max_inline = txq_calc_inline_max(txq_ctrl);
@@ -997,7 +1014,8 @@ txq_adjust_params(struct mlx5_txq_ctrl *txq_ctrl)
 			" satisfied (%u) on port %u, try the smaller"
 			" Tx queue size (%d)",
 			txq_ctrl->txq.inlen_mode, max_inline,
-			priv->dev_data->port_id, priv->sh->dev_cap.max_qp_wr);
+			priv->dev_data->port_id,
+			priv->sh->device_attr.max_qp_wr);
 		goto error;
 	}
 	if (txq_ctrl->txq.inlen_send > max_inline &&
@@ -1008,7 +1026,8 @@ txq_adjust_params(struct mlx5_txq_ctrl *txq_ctrl)
 			" satisfied (%u) on port %u, try the smaller"
 			" Tx queue size (%d)",
 			txq_ctrl->txq.inlen_send, max_inline,
-			priv->dev_data->port_id, priv->sh->dev_cap.max_qp_wr);
+			priv->dev_data->port_id,
+			priv->sh->device_attr.max_qp_wr);
 		goto error;
 	}
 	if (txq_ctrl->txq.inlen_empw > max_inline &&
@@ -1019,7 +1038,8 @@ txq_adjust_params(struct mlx5_txq_ctrl *txq_ctrl)
 			" satisfied (%u) on port %u, try the smaller"
 			" Tx queue size (%d)",
 			txq_ctrl->txq.inlen_empw, max_inline,
-			priv->dev_data->port_id, priv->sh->dev_cap.max_qp_wr);
+			priv->dev_data->port_id,
+			priv->sh->device_attr.max_qp_wr);
 		goto error;
 	}
 	if (txq_ctrl->txq.tso_en && max_inline < MLX5_MAX_TSO_HEADER) {
@@ -1028,7 +1048,8 @@ txq_adjust_params(struct mlx5_txq_ctrl *txq_ctrl)
 			" satisfied (%u) on port %u, try the smaller"
 			" Tx queue size (%d)",
 			MLX5_MAX_TSO_HEADER, max_inline,
-			priv->dev_data->port_id, priv->sh->dev_cap.max_qp_wr);
+			priv->dev_data->port_id,
+			priv->sh->device_attr.max_qp_wr);
 		goto error;
 	}
 	if (txq_ctrl->txq.inlen_send > max_inline) {
@@ -1083,7 +1104,6 @@ mlx5_txq_new(struct rte_eth_dev *dev, uint16_t idx, uint16_t desc,
 {
 	struct mlx5_priv *priv = dev->data->dev_private;
 	struct mlx5_txq_ctrl *tmpl;
-	uint16_t max_wqe;
 
 	tmpl = mlx5_malloc(MLX5_MEM_RTE | MLX5_MEM_ZERO, sizeof(*tmpl) +
 			   desc * sizeof(struct rte_mbuf *), 0, socket);
@@ -1091,11 +1111,13 @@ mlx5_txq_new(struct rte_eth_dev *dev, uint16_t idx, uint16_t desc,
 		rte_errno = ENOMEM;
 		return NULL;
 	}
-	if (mlx5_mr_ctrl_init(&tmpl->txq.mr_ctrl,
-			      &priv->sh->cdev->mr_scache.dev_gen, socket)) {
+	if (mlx5_mr_btree_init(&tmpl->txq.mr_ctrl.cache_bh,
+			       MLX5_MR_BTREE_CACHE_N, socket)) {
 		/* rte_errno is already set. */
 		goto error;
 	}
+	/* Save pointer of global generation number to check memory event. */
+	tmpl->txq.mr_ctrl.dev_gen_ptr = &priv->sh->share_cache.dev_gen;
 	MLX5_ASSERT(desc > MLX5_TX_COMP_THRESH);
 	tmpl->txq.offloads = conf->offloads |
 			     dev->data->dev_conf.txmode.offloads;
@@ -1109,21 +1131,21 @@ mlx5_txq_new(struct rte_eth_dev *dev, uint16_t idx, uint16_t desc,
 	txq_set_params(tmpl);
 	if (txq_adjust_params(tmpl))
 		goto error;
-	max_wqe = mlx5_dev_get_max_wq_size(priv->sh);
-	if (txq_calc_wqebb_cnt(tmpl) > max_wqe) {
+	if (txq_calc_wqebb_cnt(tmpl) >
+	    priv->sh->device_attr.max_qp_wr) {
 		DRV_LOG(ERR,
 			"port %u Tx WQEBB count (%d) exceeds the limit (%d),"
 			" try smaller queue size",
-			dev->data->port_id, txq_calc_wqebb_cnt(tmpl), max_wqe);
+			dev->data->port_id, txq_calc_wqebb_cnt(tmpl),
+			priv->sh->device_attr.max_qp_wr);
 		rte_errno = ENOMEM;
 		goto error;
 	}
-	rte_atomic_fetch_add_explicit(&tmpl->refcnt, 1, rte_memory_order_relaxed);
-	tmpl->is_hairpin = false;
+	__atomic_fetch_add(&tmpl->refcnt, 1, __ATOMIC_RELAXED);
+	tmpl->type = MLX5_TXQ_TYPE_STANDARD;
 	LIST_INSERT_HEAD(&priv->txqsctrl, tmpl, next);
 	return tmpl;
 error:
-	mlx5_mr_btree_free(&tmpl->txq.mr_ctrl.cache_bh);
 	mlx5_free(tmpl);
 	return NULL;
 }
@@ -1162,8 +1184,8 @@ mlx5_txq_hairpin_new(struct rte_eth_dev *dev, uint16_t idx, uint16_t desc,
 	tmpl->txq.port_id = dev->data->port_id;
 	tmpl->txq.idx = idx;
 	tmpl->hairpin_conf = *hairpin_conf;
-	tmpl->is_hairpin = true;
-	rte_atomic_fetch_add_explicit(&tmpl->refcnt, 1, rte_memory_order_relaxed);
+	tmpl->type = MLX5_TXQ_TYPE_HAIRPIN;
+	__atomic_fetch_add(&tmpl->refcnt, 1, __ATOMIC_RELAXED);
 	LIST_INSERT_HEAD(&priv->txqsctrl, tmpl, next);
 	return tmpl;
 }
@@ -1188,60 +1210,9 @@ mlx5_txq_get(struct rte_eth_dev *dev, uint16_t idx)
 
 	if (txq_data) {
 		ctrl = container_of(txq_data, struct mlx5_txq_ctrl, txq);
-		rte_atomic_fetch_add_explicit(&ctrl->refcnt, 1, rte_memory_order_relaxed);
+		__atomic_fetch_add(&ctrl->refcnt, 1, __ATOMIC_RELAXED);
 	}
 	return ctrl;
-}
-
-/**
- * Get an external Tx queue.
- *
- * @param dev
- *   Pointer to Ethernet device.
- * @param idx
- *   External Tx queue index.
- *
- * @return
- *   A pointer to the queue if it exists, NULL otherwise.
- */
-struct mlx5_external_q *
-mlx5_ext_txq_get(struct rte_eth_dev *dev, uint16_t idx)
-{
-	struct mlx5_priv *priv = dev->data->dev_private;
-
-	return mlx5_is_external_txq(dev, idx) ?
-		&priv->ext_txqs[idx - MLX5_EXTERNAL_TX_QUEUE_ID_MIN] : NULL;
-}
-
-/**
- * Verify the external Tx Queue list is empty.
- *
- * @param dev
- *   Pointer to Ethernet device.
- *
- * @return
- *   The number of object not released.
- */
-int
-mlx5_ext_txq_verify(struct rte_eth_dev *dev)
-{
-	struct mlx5_priv *priv = dev->data->dev_private;
-	uint32_t i;
-	int ret = 0;
-
-	if (priv->ext_txqs == NULL)
-		return 0;
-
-	for (i = MLX5_EXTERNAL_TX_QUEUE_ID_MIN; i <= UINT16_MAX ; ++i) {
-		struct mlx5_external_q *txq = mlx5_ext_txq_get(dev, i);
-
-		if (txq == NULL || txq->refcnt < 2)
-			continue;
-		DRV_LOG(DEBUG, "Port %u external TxQ %u still referenced.",
-			dev->data->port_id, i);
-		++ret;
-	}
-	return ret;
 }
 
 /**
@@ -1261,10 +1232,10 @@ mlx5_txq_release(struct rte_eth_dev *dev, uint16_t idx)
 	struct mlx5_priv *priv = dev->data->dev_private;
 	struct mlx5_txq_ctrl *txq_ctrl;
 
-	if (priv->txqs == NULL || (*priv->txqs)[idx] == NULL)
+	if (!(*priv->txqs)[idx])
 		return 0;
 	txq_ctrl = container_of((*priv->txqs)[idx], struct mlx5_txq_ctrl, txq);
-	if (rte_atomic_fetch_sub_explicit(&txq_ctrl->refcnt, 1, rte_memory_order_relaxed) - 1 > 1)
+	if (__atomic_sub_fetch(&txq_ctrl->refcnt, 1, __ATOMIC_RELAXED) > 1)
 		return 1;
 	if (txq_ctrl->obj) {
 		priv->obj_ops.txq_obj_release(txq_ctrl->obj);
@@ -1272,7 +1243,7 @@ mlx5_txq_release(struct rte_eth_dev *dev, uint16_t idx)
 		mlx5_free(txq_ctrl->obj);
 		txq_ctrl->obj = NULL;
 	}
-	if (!txq_ctrl->is_hairpin) {
+	if (txq_ctrl->type == MLX5_TXQ_TYPE_STANDARD) {
 		if (txq_ctrl->txq.fcqs) {
 			mlx5_free(txq_ctrl->txq.fcqs);
 			txq_ctrl->txq.fcqs = NULL;
@@ -1280,8 +1251,8 @@ mlx5_txq_release(struct rte_eth_dev *dev, uint16_t idx)
 		txq_free_elts(txq_ctrl);
 		dev->data->tx_queue_state[idx] = RTE_ETH_QUEUE_STATE_STOPPED;
 	}
-	if (!rte_atomic_load_explicit(&txq_ctrl->refcnt, rte_memory_order_relaxed)) {
-		if (!txq_ctrl->is_hairpin)
+	if (!__atomic_load_n(&txq_ctrl->refcnt, __ATOMIC_RELAXED)) {
+		if (txq_ctrl->type == MLX5_TXQ_TYPE_STANDARD)
 			mlx5_mr_btree_free(&txq_ctrl->txq.mr_ctrl.cache_bh);
 		LIST_REMOVE(txq_ctrl, next);
 		mlx5_free(txq_ctrl);
@@ -1310,7 +1281,7 @@ mlx5_txq_releasable(struct rte_eth_dev *dev, uint16_t idx)
 	if (!(*priv->txqs)[idx])
 		return -1;
 	txq = container_of((*priv->txqs)[idx], struct mlx5_txq_ctrl, txq);
-	return (rte_atomic_load_explicit(&txq->refcnt, rte_memory_order_relaxed) == 1);
+	return (__atomic_load_n(&txq->refcnt, __ATOMIC_RELAXED) == 1);
 }
 
 /**
@@ -1337,74 +1308,6 @@ mlx5_txq_verify(struct rte_eth_dev *dev)
 	return ret;
 }
 
-int
-mlx5_txq_get_sqn(struct mlx5_txq_ctrl *txq)
-{
-	return txq->is_hairpin ? txq->obj->sq->id : txq->obj->sq_obj.sq->id;
-}
-
-int
-rte_pmd_mlx5_external_sq_enable(uint16_t port_id, uint32_t sq_num)
-{
-	struct rte_eth_dev *dev;
-	struct mlx5_priv *priv;
-	uint32_t flow;
-
-	if (rte_eth_dev_is_valid_port(port_id) < 0) {
-		DRV_LOG(ERR, "There is no Ethernet device for port %u.",
-			port_id);
-		rte_errno = ENODEV;
-		return -rte_errno;
-	}
-	dev = &rte_eth_devices[port_id];
-	priv = dev->data->dev_private;
-	if ((!priv->representor && !priv->master) ||
-	    !priv->sh->config.dv_esw_en) {
-		DRV_LOG(ERR, "Port %u must be represetnor or master port in E-Switch mode.",
-			port_id);
-		rte_errno = EINVAL;
-		return -rte_errno;
-	}
-	if (sq_num == 0) {
-		DRV_LOG(ERR, "Invalid SQ number.");
-		rte_errno = EINVAL;
-		return -rte_errno;
-	}
-#ifdef HAVE_MLX5_HWS_SUPPORT
-	if (priv->sh->config.dv_flow_en == 2) {
-		bool sq_miss_created = false;
-
-		if (priv->sh->config.fdb_def_rule) {
-			if (mlx5_flow_hw_esw_create_sq_miss_flow(dev, sq_num, true))
-				return -rte_errno;
-			sq_miss_created = true;
-		}
-
-		if (priv->sh->config.repr_matching &&
-		    mlx5_flow_hw_tx_repr_matching_flow(dev, sq_num, true)) {
-			if (sq_miss_created)
-				mlx5_flow_hw_esw_destroy_sq_miss_flow(dev, sq_num);
-			return -rte_errno;
-		}
-
-		if (!priv->sh->config.repr_matching &&
-		    priv->sh->config.dv_xmeta_en == MLX5_XMETA_MODE_META32_HWS &&
-		    mlx5_flow_hw_create_tx_default_mreg_copy_flow(dev, sq_num, true)) {
-			if (sq_miss_created)
-				mlx5_flow_hw_esw_destroy_sq_miss_flow(dev, sq_num);
-			return -rte_errno;
-		}
-		return 0;
-	}
-#endif
-	flow = mlx5_flow_create_devx_sq_miss_flow(dev, sq_num);
-	if (flow > 0)
-		return 0;
-	DRV_LOG(ERR, "Port %u failed to create default miss flow for SQ %u.",
-		port_id, sq_num);
-	return -rte_errno;
-}
-
 /**
  * Set the Tx queue dynamic timestamp (mask and offset)
  *
@@ -1420,21 +1323,12 @@ mlx5_txq_dynf_timestamp_set(struct rte_eth_dev *dev)
 	int off, nbit;
 	unsigned int i;
 	uint64_t mask = 0;
-	uint64_t ts_mask;
 
-	if (sh->dev_cap.rt_timestamp ||
-	    !sh->cdev->config.hca_attr.dev_freq_khz)
-		ts_mask = MLX5_TS_MASK_SECS << 32;
-	else
-		ts_mask = rte_align64pow2(MLX5_TS_MASK_SECS * 1000ull *
-				sh->cdev->config.hca_attr.dev_freq_khz);
-	ts_mask = rte_cpu_to_be_64(ts_mask - 1ull);
 	nbit = rte_mbuf_dynflag_lookup
 				(RTE_MBUF_DYNFLAG_TX_TIMESTAMP_NAME, NULL);
 	off = rte_mbuf_dynfield_lookup
 				(RTE_MBUF_DYNFIELD_TIMESTAMP_NAME, NULL);
-	if (nbit >= 0 && off >= 0 &&
-	    (sh->txpp.refcnt || priv->sh->cdev->config.hca_attr.wait_on_time))
+	if (nbit >= 0 && off >= 0 && sh->txpp.refcnt)
 		mask = 1ULL << nbit;
 	for (i = 0; i != priv->txqs_n; ++i) {
 		data = (*priv->txqs)[i];
@@ -1443,152 +1337,5 @@ mlx5_txq_dynf_timestamp_set(struct rte_eth_dev *dev)
 		data->sh = sh;
 		data->ts_mask = mask;
 		data->ts_offset = off;
-		data->rt_timestamp = sh->dev_cap.rt_timestamp;
-		data->rt_timemask = (data->offloads &
-				     RTE_ETH_TX_OFFLOAD_SEND_ON_TIMESTAMP) ?
-				     ts_mask : 0;
 	}
-}
-
-int mlx5_count_aggr_ports(struct rte_eth_dev *dev)
-{
-	struct mlx5_priv *priv = dev->data->dev_private;
-
-	return priv->sh->bond.n_port;
-}
-
-int mlx5_map_aggr_tx_affinity(struct rte_eth_dev *dev, uint16_t tx_queue_id,
-			      uint8_t affinity)
-{
-	struct mlx5_txq_ctrl *txq_ctrl;
-	struct mlx5_txq_data *txq;
-	struct mlx5_priv *priv;
-
-	priv = dev->data->dev_private;
-	if (!mlx5_devx_obj_ops_en(priv->sh)) {
-		DRV_LOG(ERR, "Tx affinity mapping isn't supported by Verbs API.");
-		rte_errno = ENOTSUP;
-		return -rte_errno;
-	}
-	txq = (*priv->txqs)[tx_queue_id];
-	if (!txq)
-		return -1;
-	txq_ctrl = container_of(txq, struct mlx5_txq_ctrl, txq);
-	if (tx_queue_id >= priv->txqs_n) {
-		DRV_LOG(ERR, "port %u Tx queue index out of range (%u >= %u)",
-			dev->data->port_id, tx_queue_id, priv->txqs_n);
-		rte_errno = EOVERFLOW;
-		return -rte_errno;
-	}
-	if (affinity > priv->num_lag_ports) {
-		DRV_LOG(ERR, "port %u unable to setup Tx queue index %u"
-			" affinity is %u exceeds the maximum %u", dev->data->port_id,
-			tx_queue_id, affinity, priv->num_lag_ports);
-		rte_errno = EINVAL;
-		return -rte_errno;
-	}
-	DRV_LOG(DEBUG, "port %u configuring queue %u for aggregated affinity %u",
-		dev->data->port_id, tx_queue_id, affinity);
-	txq_ctrl->txq.tx_aggr_affinity = affinity;
-	return 0;
-}
-
-/**
- * Validate given external TxQ rte_flow index, and get pointer to concurrent
- * external TxQ object to map/unmap.
- *
- * @param[in] port_id
- *   The port identifier of the Ethernet device.
- * @param[in] dpdk_idx
- *   Tx Queue index in rte_flow.
- *
- * @return
- *   Pointer to concurrent external TxQ on success,
- *   NULL otherwise and rte_errno is set.
- */
-static struct mlx5_external_q *
-mlx5_external_tx_queue_get_validate(uint16_t port_id, uint16_t dpdk_idx)
-{
-	struct rte_eth_dev *dev;
-	struct mlx5_priv *priv;
-	int ret;
-
-	if (dpdk_idx < MLX5_EXTERNAL_TX_QUEUE_ID_MIN) {
-		DRV_LOG(ERR, "Queue index %u should be in range: [%u, %u].",
-			dpdk_idx, MLX5_EXTERNAL_TX_QUEUE_ID_MIN, UINT16_MAX);
-		rte_errno = EINVAL;
-		return NULL;
-	}
-	ret = mlx5_devx_extq_port_validate(port_id);
-	if (unlikely(ret))
-		return NULL;
-	dev = &rte_eth_devices[port_id];
-	priv = dev->data->dev_private;
-	/*
-	 * When user configures remote PD and CTX and device creates TxQ by
-	 * DevX, external TxQs array is allocated.
-	 */
-	MLX5_ASSERT(priv->ext_txqs != NULL);
-	return &priv->ext_txqs[dpdk_idx - MLX5_EXTERNAL_TX_QUEUE_ID_MIN];
-}
-
-int
-rte_pmd_mlx5_external_tx_queue_id_map(uint16_t port_id, uint16_t dpdk_idx,
-				      uint32_t hw_idx)
-{
-	struct mlx5_external_q *ext_txq;
-	uint32_t unmapped = 0;
-
-	ext_txq = mlx5_external_tx_queue_get_validate(port_id, dpdk_idx);
-	if (ext_txq == NULL)
-		return -rte_errno;
-	if (!rte_atomic_compare_exchange_strong_explicit(&ext_txq->refcnt, &unmapped, 1,
-					 rte_memory_order_relaxed, rte_memory_order_relaxed)) {
-		if (ext_txq->hw_id != hw_idx) {
-			DRV_LOG(ERR, "Port %u external TxQ index %u "
-				"is already mapped to HW index (requesting is "
-				"%u, existing is %u).",
-				port_id, dpdk_idx, hw_idx, ext_txq->hw_id);
-			rte_errno = EEXIST;
-			return -rte_errno;
-		}
-		DRV_LOG(WARNING, "Port %u external TxQ index %u "
-			"is already mapped to the requested HW index (%u)",
-			port_id, dpdk_idx, hw_idx);
-
-	} else {
-		ext_txq->hw_id = hw_idx;
-		DRV_LOG(DEBUG, "Port %u external TxQ index %u "
-			"is successfully mapped to the requested HW index (%u)",
-			port_id, dpdk_idx, hw_idx);
-	}
-	return 0;
-}
-
-int
-rte_pmd_mlx5_external_tx_queue_id_unmap(uint16_t port_id, uint16_t dpdk_idx)
-{
-	struct mlx5_external_q *ext_txq;
-	uint32_t mapped = 1;
-
-	ext_txq = mlx5_external_tx_queue_get_validate(port_id, dpdk_idx);
-	if (ext_txq == NULL)
-		return -rte_errno;
-	if (ext_txq->refcnt > 1) {
-		DRV_LOG(ERR, "Port %u external TxQ index %u still referenced.",
-			port_id, dpdk_idx);
-		rte_errno = EINVAL;
-		return -rte_errno;
-	}
-	if (!rte_atomic_compare_exchange_strong_explicit(&ext_txq->refcnt, &mapped, 0,
-					 rte_memory_order_relaxed, rte_memory_order_relaxed)) {
-		DRV_LOG(ERR, "Port %u external TxQ index %u doesn't exist.",
-			port_id, dpdk_idx);
-		rte_errno = EINVAL;
-		return -rte_errno;
-	}
-	DRV_LOG(DEBUG,
-		"Port %u external TxQ index %u is successfully unmapped.",
-		port_id, dpdk_idx);
-	return 0;
 }

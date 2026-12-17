@@ -1,147 +1,69 @@
 #!/usr/bin/env bash
-# ============================================================================
-#  RELEASE build for DPDK_ub on 90.91.177.156
-#
-#   1) builds  DPDK 24.11.7-rc1 (with lib/ub_ring + drivers/net/ub_ring)
-#   2) installs DPDK into a NON-SYSTEM prefix  (default: <repo>/install)
-#      -> the system DPDK 23.11 in /usr/lib64 is left untouched
-#   3) builds  demo2 + demo3 + demo4 + demo5 (client + server / ub_mempool demo)
-#      -> pkg-config + RPATH make the demos load librte_*.so.25 from
-#         $PREFIX, never /usr/lib64 (demo2/demo4 also load
-#         librte_net_ub_ring via their PMD; demo3 does not use the PMD at all;
-#         demo5 uses the ub_mempool libs)
-#
-#  Prereqs (install once; the server has NO internet):
-#    meson >= 1.1, ninja, cmake, gcc, pkg-config, python3 + pyelftools
-#      on an online machine:   bash scripts/fetch_deps.sh
-#      copy the deps/ dir here: bash scripts/install_deps.sh
-#
-#  Usage:  [PREFIX=/some/non-system/dir] ./scripts/build_release.sh
-#
-#  Debug variant: ./scripts/build_debug.sh
-#    (meson -Dbuildtype=debug => -O0 -g for all of DPDK + demo2,
-#     auto-enables UB_RING_FLOW_TRACE; gdb-ready)
-# ============================================================================
+# SPDX-License-Identifier: BSD-3-Clause
+# Build DPDK 20.11, the UB transport and demo2 through demo5.
+# See UB_PORT_20.11.md for prerequisites and runtime options.
 set -euo pipefail
 
 SRC_DIR="$(cd "$(dirname "$0")/.." && pwd)"
-PREFIX="${PREFIX:-$SRC_DIR/install}"          # non-system install prefix
-BUILD_TYPE="release"
-BUILD_DIR="${BUILD_DIR:-$SRC_DIR/build-release}"      # DPDK meson build dir
-DEMO_BUILD_DIR="${DEMO_BUILD_DIR:-$SRC_DIR/demo2/build-release}"   # demo2 cmake build dir
-DEMO3_BUILD_DIR="${DEMO3_BUILD_DIR:-$SRC_DIR/demo3/build-release}" # demo3 cmake build dir
-DEMO4_BUILD_DIR="${DEMO4_BUILD_DIR:-$SRC_DIR/demo4/build-release}" # demo4 cmake build dir
-DEMO5_BUILD_DIR="${DEMO5_BUILD_DIR:-$SRC_DIR/demo5/build-release}" # demo5 cmake build dir
-JOBS="$(nproc)"
-LIBDIR="lib"                                  # deterministic layout: $PREFIX/lib
+BUILD_TYPE=release
+if [[ ${1:-} == --debug ]]; then BUILD_TYPE=debug; fi
+PREFIX="${PREFIX:-$SRC_DIR/install}"
+BUILD_DIR="${BUILD_DIR:-$SRC_DIR/build-$BUILD_TYPE}"
+DEMO_BUILD_DIR="${DEMO_BUILD_DIR:-$SRC_DIR/demo2/build-$BUILD_TYPE}"
+DEMO3_BUILD_DIR="${DEMO3_BUILD_DIR:-$SRC_DIR/demo3/build-$BUILD_TYPE}"
+DEMO4_BUILD_DIR="${DEMO4_BUILD_DIR:-$SRC_DIR/demo4/build-$BUILD_TYPE}"
+DEMO5_BUILD_DIR="${DEMO5_BUILD_DIR:-$SRC_DIR/demo5/build-$BUILD_TYPE}"
+JOBS="${JOBS:-$(nproc)}"
+export PKG_CONFIG_PATH="$PREFIX/lib/pkgconfig"
 
-export PKG_CONFIG_PATH="$PREFIX/$LIBDIR/pkgconfig"
+say() { printf '[build:%s] %s\n' "$BUILD_TYPE" "$*"; }
+die() { say "$*" >&2; exit 1; }
 
-# On the offline server /usr/include/ubs_mem.h is 0640 ubsmd:ubsmd and not
-# readable by the build user.  The readable staging copy lives under
-# /usr/local/ubs_mem/include; CPATH is searched before /usr/include and also
-# covers a stale build dir whose meson cache says has_header = YES.
-if [ -d /usr/local/ubs_mem/include ]; then
-    export CPATH="/usr/local/ubs_mem/include${CPATH:+:$CPATH}"
-fi
-
-say() { printf '\033[1;32m[build:%s] %s\033[0m\n' "$BUILD_TYPE" "$*"; }
-die() { printf '\033[1;31m[build:%s][ERROR] %s\033[0m\n' "$BUILD_TYPE" "$*" >&2; exit 1; }
-
-# ------------------------------------------------ [0/5] prerequisites -------
-say "==> [0/5] checking build tools"
-for t in meson ninja cmake gcc pkg-config python3; do
-    command -v "$t" >/dev/null 2>&1 ||
-        die "'$t' not found.  The server is offline: run scripts/fetch_deps.sh on an online machine, copy deps/ here, then scripts/install_deps.sh"
+for tool in meson ninja cmake gcc pkg-config python3; do
+    command -v "$tool" >/dev/null || die "missing $tool (see scripts/install_deps.sh)"
 done
-python3 -c 'import elftools' 2>/dev/null ||
-    die "python3 module 'pyelftools' is required for the DPDK build (scripts/install_deps.sh)"
-MESON_VER="$(meson --version)"
-printf '%s\n' "$MESON_VER" | awk -F. 'NR==1{ if($1>1 || ($1==1 && $2>=1)) exit 0; exit 1 }' ||
-    die "meson >= 1.1.0 required, got $MESON_VER"
-say "    meson=$MESON_VER  ninja=$(ninja --version)  cmake=$(cmake --version | head -1 | awk '{print $3}')"
+python3 -c 'import elftools' || die "pyelftools required"
+# A source archive unpacked on Windows can lose the Linux execute bits.
+for helper in "$SRC_DIR"/buildtools/*.sh "$SRC_DIR"/buildtools/list-dir-globs.py; do
+    [[ -x $helper ]] || chmod u+x "$helper"
+done
 
-# ------------------------------------------------ [1/5] configure DPDK ------
-say "==> [1/5] meson setup (buildtype=$BUILD_TYPE, prefix=$PREFIX, libdir=$LIBDIR)"
-MESON_OPTS=(--prefix="$PREFIX" --libdir="$LIBDIR" --buildtype=$BUILD_TYPE -Dplatform=generic)
-if [ -d "$BUILD_DIR" ]; then
-    if ! meson setup --reconfigure "$BUILD_DIR" "$SRC_DIR" "${MESON_OPTS[@]}"; then
-        say "reconfigure failed (stale meson db?), recreating $BUILD_DIR"
-        rm -rf "$BUILD_DIR" || die "cannot remove $BUILD_DIR; set BUILD_DIR=... or remove it"
-        meson setup "$BUILD_DIR" "$SRC_DIR" "${MESON_OPTS[@]}"
-    fi
-else
-    meson setup "$BUILD_DIR" "$SRC_DIR" "${MESON_OPTS[@]}"
+opts=(--prefix="$PREFIX" --libdir=lib --buildtype="$BUILD_TYPE" -Dmachine=default
+      -Dub_ring=enabled "-Dubsmem_prefix=${UBSMEM_PREFIX:-}")
+if [[ -f $BUILD_DIR/meson-private/coredata.dat ]]; then
+    opts+=(--reconfigure)
 fi
-
-# ------------------------------------------------ [2/5] build DPDK ----------
-say "==> [2/5] ninja build (-j$JOBS)"
+say "Building DPDK 20.11 and UB in $BUILD_DIR"
+meson setup "$BUILD_DIR" "$SRC_DIR" "${opts[@]}"
 ninja -C "$BUILD_DIR" -j"$JOBS"
+ninja -C "$BUILD_DIR" -j"$JOBS" install
 
-# ------------------------------------------------ [3/5] install DPDK --------
-say "==> [3/5] install into $PREFIX"
-ninja -C "$BUILD_DIR" install
+version="$(pkg-config --modversion libdpdk)"
+[[ $version == 20.11.* ]] || die "unexpected libdpdk version $version"
+for lib in ub_dsm ub_mempool ub_mempool_ring ub_ring; do
+    [[ -f $PREFIX/lib/librte_$lib.so.21 ]] || die "missing librte_$lib.so.21 in $PREFIX/lib"
+done
+compgen -G "$PREFIX/lib/dpdk/pmds-21.*/librte_net_ub_ring.so.21" >/dev/null ||
+    die "UB PMD missing under $PREFIX/lib/dpdk"
 
-ls -1 "$PREFIX/$LIBDIR"/librte_eal.so.* >/dev/null 2>&1 ||
-    die "install failed: librte_eal not found in $PREFIX/$LIBDIR"
-PMD_FILE="$(ls "$PREFIX/$LIBDIR/dpdk"/pmds-*/librte_net_ub_ring.so* 2>/dev/null | head -1)"
-[ -n "$PMD_FILE" ] ||
-    die "install failed: librte_net_ub_ring not found under $PREFIX/$LIBDIR/dpdk/pmds-*"
-PMD_DIR="$(dirname "$PMD_FILE")"
-say "    PMD installed: $PMD_DIR"
-
-# ------------------------------------------------ [4/5] build demos ---------
-say "==> [4/5] cmake build demo2 + demo3 + demo4 + demo5 (fresh build dirs, avoids stale pkg-config cache)"
-rm -rf "$DEMO_BUILD_DIR" "$DEMO3_BUILD_DIR" "$DEMO4_BUILD_DIR" "$DEMO5_BUILD_DIR" ||
-    die "cannot remove demo build dirs; set DEMO*_BUILD_DIR=... or remove them"
-cmake -S "$SRC_DIR/demo2" -B "$DEMO_BUILD_DIR" -DCMAKE_BUILD_TYPE=Release
-cmake --build "$DEMO_BUILD_DIR" -j"$JOBS"
-cmake -S "$SRC_DIR/demo3" -B "$DEMO3_BUILD_DIR" -DCMAKE_BUILD_TYPE=Release
-cmake --build "$DEMO3_BUILD_DIR" -j"$JOBS"
-cmake -S "$SRC_DIR/demo4" -B "$DEMO4_BUILD_DIR" -DCMAKE_BUILD_TYPE=Release
-cmake --build "$DEMO4_BUILD_DIR" -j"$JOBS"
-cmake -S "$SRC_DIR/demo5" -B "$DEMO5_BUILD_DIR" -DCMAKE_BUILD_TYPE=Release
-cmake --build "$DEMO5_BUILD_DIR" -j"$JOBS"
-
-# ------------------------------------------------ [5/5] verify linkage ------
-say "==> [5/5] verify demo2 links OUR DPDK (24.11.7-rc1), not the system one (23.11)"
-PKGCONF_VER="$(pkg-config --modversion libdpdk)"
-say "    pkg-config libdpdk = $PKGCONF_VER   (system RPM is 23.11)"
-echo "    --- ldd (librte/ubsm lines): demo2 client ---"
-ldd "$DEMO_BUILD_DIR/client" | grep -E 'librte|ubsm' || true
-echo "    --- ldd (librte/ubsm lines): demo3 client (no rte_net_ub_ring expected) ---"
-ldd "$DEMO3_BUILD_DIR/client" | grep -E 'librte|ubsm' || true
-echo "    --- ldd (librte/ubsm lines): demo4 client (pcap replay, uses PMD) ---"
-ldd "$DEMO4_BUILD_DIR/client" | grep -E 'librte|ubsm' || true
-echo "    --- ldd (librte/ubsm lines): demo5 ub_mempool_demo ---"
-ldd "$DEMO5_BUILD_DIR/ub_mempool_demo" | grep -E 'librte|ubsm' || true
-echo "    --- RPATH/RUNPATH ---"
-readelf -d "$DEMO_BUILD_DIR/client" | grep -E 'RPATH|RUNPATH' || true
-
-printf '%s\n' \
-    "" \
-    "Build OK.  ($BUILD_TYPE)" \
-    "  DPDK prefix   : $PREFIX   (system DPDK 23.11 in /usr/lib64 untouched)" \
-    "  demo2 binaries: $DEMO_BUILD_DIR/client  $DEMO_BUILD_DIR/server" \
-    "  demo3 binaries: $DEMO3_BUILD_DIR/client  $DEMO3_BUILD_DIR/server  (ring index only, no mbuf/PMD)" \
-    "  demo4 binaries: $DEMO4_BUILD_DIR/client  $DEMO4_BUILD_DIR/server  (pcap packet replay)" \
-    "  demo5 binary  : $DEMO5_BUILD_DIR/ub_mempool_demo  (ub_mempool multi-node)" \
-    "" \
-    "Run (as root; UB devices already loaded, no hugepages needed):" \
-    "  demo2: cd $DEMO_BUILD_DIR; ./server --no-huge -l 1-6 --nq=4 [--pn=master] [--un=worker1] [--time=10]" \
-    "         ./client --no-huge -l 1-6 --ns=2 --pktlen=500 [--pn=master] [--un=worker1] [--time=10]" \
-    "  demo3: cd $DEMO3_BUILD_DIR; ./server --no-huge -l 1-6 --nq=4 [--pn=master] [--un=worker1] [--time=10]" \
-    "         ./client --no-huge -l 1-6 --ns=2 [--pn=master] [--un=worker1] [--time=10]" \
-    "  demo4: cd $DEMO4_BUILD_DIR; ./server --no-huge -l 1-6 --nq=4 [--pn=master] [--un=worker1] [--time=10]" \
-    "         ./client --no-huge -l 1-6 --ns=2 --pcap=traffic.pcap [--bw=1000] [--pn=master] [--un=worker1] [--time=10]" \
-    "  demo5: run one process on EACH node; --pn is the full host list (replace <node1>,<node2>):" \
-    "         cd $DEMO5_BUILD_DIR; ./ub_mempool_demo --no-huge -l 1-6 --pn=<node1>,<node2> \\" \
-    "             --queues=4 --tx-threads=2 --rx-threads=2 --time=30" \
-    "" \
-    "Debug build: ./scripts/build_debug.sh; then gdb on demo5, e.g.:" \
-    "  gdb --args $SRC_DIR/demo5/build-debug/ub_mempool_demo --no-huge -l 1-6 \\" \
-    "      --pn=<node1>,<node2> --queues=4 --tx-threads=2 --rx-threads=2 --time=30" \
-    "  (gdb) set pagination off; break rte_ub_mempool_create; run" \
-    "" \
-    "client/server/demo5 carry an RPATH to $PREFIX, so they resolve librte_*.so.25 from" \
-    "$PREFIX (demo2/demo4/demo5 additionally pull librte_net_ub_ring or librte_ub_mempool) and never from /usr/lib64."
+build_demo() {
+    local name="$1" dir="$2" lib="$3" app deps
+    shift 3
+    say "Building $name with DPDK $version"
+    cmake -S "$SRC_DIR/$name" -B "$dir" -U '*DPDK*' \
+        -DCMAKE_BUILD_TYPE="${BUILD_TYPE^}"
+    cmake --build "$dir" -j"$JOBS"
+    for app in "$@"; do
+        deps="$(ldd "$dir/$app")"
+        printf '%s\n' "$deps" | grep -E 'librte_(ub_|net_ub_|eal)|libubsm_sdk|not found' || true
+        [[ $deps != *'not found'* && $deps == *"librte_$lib.so.21 => $PREFIX/lib/"* ]] ||
+            die "check library resolution for $app"
+    done
+}
+build_demo demo2 "$DEMO_BUILD_DIR" ub_ring client server
+build_demo demo3 "$DEMO3_BUILD_DIR" ub_ring client server
+build_demo demo4 "$DEMO4_BUILD_DIR" ub_ring client server
+build_demo demo5 "$DEMO5_BUILD_DIR" ub_mempool_ring ub_mempool_demo
+say "Built client/server pairs in $DEMO_BUILD_DIR, $DEMO3_BUILD_DIR, $DEMO4_BUILD_DIR"
+say "Built $DEMO5_BUILD_DIR/ub_mempool_demo"
+say "Build OK ($BUILD_TYPE). DPDK installed in $PREFIX"

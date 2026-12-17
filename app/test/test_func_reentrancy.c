@@ -20,6 +20,7 @@
 #include <rte_eal.h>
 #include <rte_per_lcore.h>
 #include <rte_lcore.h>
+#include <rte_atomic.h>
 #include <rte_branch_prediction.h>
 #include <rte_ring.h>
 #include <rte_mempool.h>
@@ -51,15 +52,14 @@ typedef void (*case_clean_t)(unsigned lcore_id);
 #define MEMPOOL_ELT_SIZE                    (sizeof(uint32_t))
 #define MEMPOOL_SIZE                        (4)
 
-#define MAX_LCORES	(rte_memzone_max_get() / (MAX_ITER_MULTI * 4U))
+#define MAX_LCORES	(RTE_MAX_MEMZONE / (MAX_ITER_MULTI * 4U))
 
-static RTE_ATOMIC(uint32_t) obj_count;
-static RTE_ATOMIC(uint32_t) synchro;
+static rte_atomic32_t obj_count = RTE_ATOMIC32_INIT(0);
+static rte_atomic32_t synchro = RTE_ATOMIC32_INIT(0);
 
 #define WAIT_SYNCHRO_FOR_WORKERS()   do { \
 	if (lcore_self != rte_get_main_lcore())                  \
-		rte_wait_until_equal_32((uint32_t *)(uintptr_t)&synchro, 1, \
-				rte_memory_order_relaxed); \
+		while (rte_atomic32_read(&synchro) == 0);        \
 } while(0)
 
 /*
@@ -68,15 +68,12 @@ static RTE_ATOMIC(uint32_t) synchro;
 static int
 test_eal_init_once(__rte_unused void *arg)
 {
-	char appname[] = __FILE__;
 	unsigned lcore_self =  rte_lcore_id();
-	char *argv[] = { appname, NULL };
 
 	WAIT_SYNCHRO_FOR_WORKERS();
 
-	/* silent the check in the caller */
-	rte_atomic_store_explicit(&obj_count, 1, rte_memory_order_relaxed);
-	if (rte_eal_init(RTE_DIM(argv) - 1, argv) != -1)
+	rte_atomic32_set(&obj_count, 1); /* silent the check in the caller */
+	if (rte_eal_init(0, NULL) != -1)
 		return -1;
 
 	return 0;
@@ -92,14 +89,12 @@ ring_clean(unsigned int lcore_id)
 	char ring_name[MAX_STRING_SIZE];
 	int i;
 
-	rp = rte_ring_lookup("fr_test_once");
-	rte_ring_free(rp);
-
 	for (i = 0; i < MAX_ITER_MULTI; i++) {
 		snprintf(ring_name, sizeof(ring_name),
 				"fr_test_%d_%d", lcore_id, i);
 		rp = rte_ring_lookup(ring_name);
-		rte_ring_free(rp);
+		if (rp != NULL)
+			rte_ring_free(rp);
 	}
 }
 
@@ -117,7 +112,7 @@ ring_create_lookup(__rte_unused void *arg)
 	for (i = 0; i < MAX_ITER_ONCE; i++) {
 		rp = rte_ring_create("fr_test_once", 4096, SOCKET_ID_ANY, 0);
 		if (rp != NULL)
-			rte_atomic_fetch_add_explicit(&obj_count, 1, rte_memory_order_relaxed);
+			rte_atomic32_inc(&obj_count);
 	}
 
 	/* create/lookup new ring several times */
@@ -153,14 +148,13 @@ mempool_clean(unsigned int lcore_id)
 	char mempool_name[MAX_STRING_SIZE];
 	int i;
 
-	mp = rte_mempool_lookup("fr_test_once");
-	rte_mempool_free(mp);
-
+	/* verify all ring created successful */
 	for (i = 0; i < MAX_ITER_MULTI; i++) {
 		snprintf(mempool_name, sizeof(mempool_name), "fr_test_%d_%d",
 			 lcore_id, i);
 		mp = rte_mempool_lookup(mempool_name);
-		rte_mempool_free(mp);
+		if (mp != NULL)
+			rte_mempool_free(mp);
 	}
 }
 
@@ -182,7 +176,7 @@ mempool_create_lookup(__rte_unused void *arg)
 					my_obj_init, NULL,
 					SOCKET_ID_ANY, 0);
 		if (mp != NULL)
-			rte_atomic_fetch_add_explicit(&obj_count, 1, rte_memory_order_relaxed);
+			rte_atomic32_inc(&obj_count);
 	}
 
 	/* create/lookup new ring several times */
@@ -213,9 +207,6 @@ hash_clean(unsigned lcore_id)
 	char hash_name[MAX_STRING_SIZE];
 	struct rte_hash *handle;
 	int i;
-
-	handle = rte_hash_find_existing("fr_test_once");
-	rte_hash_free(handle);
 
 	for (i = 0; i < MAX_ITER_MULTI; i++) {
 		snprintf(hash_name, sizeof(hash_name), "fr_test_%d_%d",  lcore_id, i);
@@ -248,10 +239,10 @@ hash_create_free(__rte_unused void *arg)
 	for (i = 0; i < MAX_ITER_ONCE; i++) {
 		handle = rte_hash_create(&hash_params);
 		if (handle != NULL)
-			rte_atomic_fetch_add_explicit(&obj_count, 1, rte_memory_order_relaxed);
+			rte_atomic32_inc(&obj_count);
 	}
 
-	/* create multiple times simultaneously */
+	/* create mutiple times simultaneously */
 	for (i = 0; i < MAX_ITER_MULTI; i++) {
 		snprintf(hash_name, sizeof(hash_name), "fr_test_%d_%d", lcore_self, i);
 		hash_params.name = hash_name;
@@ -280,9 +271,6 @@ fbk_clean(unsigned lcore_id)
 	char fbk_name[MAX_STRING_SIZE];
 	struct rte_fbk_hash_table *handle;
 	int i;
-
-	handle = rte_fbk_hash_find_existing("fr_test_once");
-	rte_fbk_hash_free(handle);
 
 	for (i = 0; i < MAX_ITER_MULTI; i++) {
 		snprintf(fbk_name, sizeof(fbk_name), "fr_test_%d_%d",  lcore_id, i);
@@ -315,10 +303,10 @@ fbk_create_free(__rte_unused void *arg)
 	for (i = 0; i < MAX_ITER_ONCE; i++) {
 		handle = rte_fbk_hash_create(&fbk_params);
 		if (handle != NULL)
-			rte_atomic_fetch_add_explicit(&obj_count, 1, rte_memory_order_relaxed);
+			rte_atomic32_inc(&obj_count);
 	}
 
-	/* create multiple fbk tables simultaneously */
+	/* create mutiple fbk tables simultaneously */
 	for (i = 0; i < MAX_ITER_MULTI; i++) {
 		snprintf(fbk_name, sizeof(fbk_name), "fr_test_%d_%d", lcore_self, i);
 		fbk_params.name = fbk_name;
@@ -350,9 +338,6 @@ lpm_clean(unsigned int lcore_id)
 	struct rte_lpm *lpm;
 	int i;
 
-	lpm = rte_lpm_find_existing("fr_test_once");
-	rte_lpm_free(lpm);
-
 	for (i = 0; i < MAX_LPM_ITER_TIMES; i++) {
 		snprintf(lpm_name, sizeof(lpm_name), "fr_test_%d_%d",  lcore_id, i);
 
@@ -380,10 +365,10 @@ lpm_create_free(__rte_unused void *arg)
 	for (i = 0; i < MAX_ITER_ONCE; i++) {
 		lpm = rte_lpm_create("fr_test_once",  SOCKET_ID_ANY, &config);
 		if (lpm != NULL)
-			rte_atomic_fetch_add_explicit(&obj_count, 1, rte_memory_order_relaxed);
+			rte_atomic32_inc(&obj_count);
 	}
 
-	/* create multiple fbk tables simultaneously */
+	/* create mutiple fbk tables simultaneously */
 	for (i = 0; i < MAX_LPM_ITER_TIMES; i++) {
 		snprintf(lpm_name, sizeof(lpm_name), "fr_test_%d_%d", lcore_self, i);
 		lpm = rte_lpm_create(lpm_name, SOCKET_ID_ANY, &config);
@@ -433,18 +418,18 @@ struct test_case test_cases[] = {
 static int
 launch_test(struct test_case *pt_case)
 {
-	unsigned int lcore_id;
-	unsigned int cores;
-	unsigned int count;
 	int ret = 0;
+	unsigned lcore_id;
+	unsigned cores_save = rte_lcore_count();
+	unsigned cores = RTE_MIN(cores_save, MAX_LCORES);
+	unsigned count;
 
 	if (pt_case->func == NULL)
 		return -1;
 
-	rte_atomic_store_explicit(&obj_count, 0, rte_memory_order_relaxed);
-	rte_atomic_store_explicit(&synchro, 0, rte_memory_order_relaxed);
+	rte_atomic32_set(&obj_count, 0);
+	rte_atomic32_set(&synchro, 0);
 
-	cores = RTE_MIN(rte_lcore_count(), MAX_LCORES);
 	RTE_LCORE_FOREACH_WORKER(lcore_id) {
 		if (cores == 1)
 			break;
@@ -452,22 +437,24 @@ launch_test(struct test_case *pt_case)
 		rte_eal_remote_launch(pt_case->func, pt_case->arg, lcore_id);
 	}
 
-	rte_atomic_store_explicit(&synchro, 1, rte_memory_order_relaxed);
+	rte_atomic32_set(&synchro, 1);
 
 	if (pt_case->func(pt_case->arg) < 0)
 		ret = -1;
 
+	cores = cores_save;
 	RTE_LCORE_FOREACH_WORKER(lcore_id) {
+		if (cores == 1)
+			break;
+		cores--;
 		if (rte_eal_wait_lcore(lcore_id) < 0)
 			ret = -1;
-	}
 
-	RTE_LCORE_FOREACH(lcore_id) {
 		if (pt_case->clean != NULL)
 			pt_case->clean(lcore_id);
 	}
 
-	count = rte_atomic_load_explicit(&obj_count, rte_memory_order_relaxed);
+	count = rte_atomic32_read(&obj_count);
 	if (count != 1) {
 		printf("%s: common object allocated %d times (should be 1)\n",
 			pt_case->name, count);
@@ -485,9 +472,6 @@ test_func_reentrancy(void)
 {
 	uint32_t case_id;
 	struct test_case *pt_case = NULL;
-
-	if (RTE_EXEC_ENV_IS_WINDOWS)
-		return TEST_SKIPPED;
 
 	if (rte_lcore_count() < 2) {
 		printf("Not enough cores for func_reentrancy_autotest, expecting at least 2\n");
@@ -511,4 +495,4 @@ test_func_reentrancy(void)
 	return 0;
 }
 
-REGISTER_FAST_TEST(func_reentrancy_autotest, false, true, test_func_reentrancy);
+REGISTER_TEST_COMMAND(func_reentrancy_autotest, test_func_reentrancy);

@@ -25,13 +25,16 @@ The DPDK development process has the following features:
 * Patches are reviewed publicly on the mailing list.
 * Successfully reviewed patches are merged to the repository.
 * Patches should be sent to the target repository or sub-tree, see below.
+* All sub-repositories are merged into main repository for ``-rc1`` and ``-rc2`` versions of the release.
+* After the ``-rc2`` release all patches should target the main repository.
 
 The mailing list for DPDK development is `dev@dpdk.org <https://mails.dpdk.org/archives/dev/>`_.
 Contributors will need to `register for the mailing list <https://mails.dpdk.org/listinfo/dev>`_ in order to submit patches.
 It is also worth registering for the DPDK `Patchwork <https://patches.dpdk.org/project/dpdk/list/>`_
 
-If you are using the GitHub service, pushing to a branch will trigger GitHub
-Actions to automatically build your changes and run unit tests and ABI checks.
+If you are using the GitHub service, you can link your repository to
+the ``travis-ci.org`` build service.  When you push patches to your GitHub
+repository, the travis service will automatically build your changes.
 
 The development process requires some familiarity with the ``git`` version control system.
 Refer to the `Pro Git Book <http://www.git-scm.com/book/>`_ for further information.
@@ -142,12 +145,6 @@ Make your planned changes in the cloned ``dpdk`` repo. Here are some guidelines 
 
 * Follow the :ref:`coding_style` guidelines.
 
-* If you are a new contributor, or if your mail address changed,
-  you may update the ``.mailmap`` file.
-  Otherwise the new name or address will be added by a maintainer.
-  Keeping this file up-to-date will help when someone wants to contact you
-  about the changes you contributed to.
-
 * If you add new files or directories you should add your name to the ``MAINTAINERS`` file.
 
 * Initial submission of new PMDs should be prepared against a corresponding repo.
@@ -164,10 +161,6 @@ Make your planned changes in the cloned ``dpdk`` repo. Here are some guidelines 
   the :doc:`ABI policy <abi_policy>` and :ref:`ABI versioning <abi_versioning>`
   guides. New external functions should also be added in alphabetical order.
 
-* Any new API function should be used in ``/app`` test directory.
-
-* When introducing a new device API, at least one driver should implement it.
-
 * Important changes will require an addition to the release notes in ``doc/guides/rel_notes/``.
   See the :ref:`Release Notes section of the Documentation Guidelines <doc_guidelines>` for details.
 
@@ -181,8 +174,6 @@ Make your planned changes in the cloned ``dpdk`` repo. Here are some guidelines 
 * Add documentation, if relevant, in the form of Doxygen comments or a User Guide in RST format.
   See the :ref:`Documentation Guidelines <doc_guidelines>`.
 
-* Code and related documentation must be updated atomically in the same patch.
-
 Once the changes have been made you should commit them to your local repo.
 
 For small changes, that do not require specific explanations, it is better to keep things together in the
@@ -190,6 +181,11 @@ same patch.
 Larger changes that require different explanations should be separated into logical patches in a patchset.
 A good way of thinking about whether a patch should be split is to consider whether the change could be
 applied without dependencies as a backport.
+
+It is better to keep the related documentation changes in the same patch
+file as the code, rather than one big documentation patch at the end of a
+patchset. This makes it easier for future maintenance and development of the
+code.
 
 As a guide to how patches should be structured run ``git log`` on similar files.
 
@@ -269,10 +265,9 @@ Here are some guidelines for the body of a commit message:
      Update the docs, fixing description of some parameter.
 
      Fixes: abcdefgh1234 ("doc: add some parameter")
+     Cc: author@example.com
 
      Signed-off-by: Alex Smith <alex.smith@example.com>
-     ---
-     Cc: author@example.com
 
 * When fixing an error or warning it is useful to add the error message and instructions on how to reproduce it.
 
@@ -299,10 +294,9 @@ in the body of the commit message. For example::
 
      Coverity issue: 12345
      Fixes: abcdefgh1234 ("doc: add some parameter")
+     Cc: author@example.com
 
      Signed-off-by: Alex Smith <alex.smith@example.com>
-     ---
-     Cc: author@example.com
 
 
 `Bugzilla <https://bugs.dpdk.org>`_
@@ -319,10 +313,9 @@ For example::
 
     Bugzilla ID: 12345
     Fixes: abcdefgh1234 ("doc: add some parameter")
+    Cc: author@example.com
 
     Signed-off-by: Alex Smith <alex.smith@example.com>
-    ---
-    Cc: author@example.com
 
 Patch for Stable Releases
 ~~~~~~~~~~~~~~~~~~~~~~~~~
@@ -362,36 +355,6 @@ Where ``NNNNN`` is patchwork ID for patch or series::
      Signed-off-by: Alex Smith <alex.smith@example.com>
      ---
      Depends-on: series-10000 ("Title of the series")
-
-Tag order
-~~~~~~~~~
-
-There is a pattern indicating how certain tags should relate to each other.
-
-Example of proper tag sequence::
-
-     Coverity issue:
-     Bugzilla ID:
-     Fixes:
-     Cc:
-
-     Reported-by:
-     Suggested-by:
-     Signed-off-by:
-     Acked-by:
-     Reviewed-by:
-     Tested-by:
-
-Between first and second tag section there is and empty line.
-
-While ``Signed-off-by:`` is an obligatory tag and must exist in each commit,
-all other tags are optional.
-Any tag, as long as it is in proper location to other adjacent tags (if present),
-may occur multiple times.
-
-Tags after the first occurrence of ``Signed-off-by:`` shall be laid out
-in a chronological order.
-
 
 Creating Patches
 ----------------
@@ -464,16 +427,13 @@ updating the Linux kernel sources.
 
 The path to the original Linux script must be set in the environment variable ``DPDK_CHECKPATCH_PATH``.
 
-Spell checking of commonly misspelled words is enabled
-by default if installed in ``/usr/share/codespell/dictionary.txt``.
-A different dictionary path can be specified
+Spell checking of commonly misspelled words
+can be enabled by downloading the codespell dictionary::
+
+   https://raw.githubusercontent.com/codespell-project/codespell/master/codespell_lib/data/dictionary.txt
+
+The path to the downloaded ``dictionary.txt`` must be set
 in the environment variable ``DPDK_CHECKPATCH_CODESPELL``.
-
-There is a DPDK script to build an adjusted dictionary
-from the multiple codespell dictionaries::
-
-   git clone https://github.com/codespell-project/codespell.git
-   devtools/build-dict.sh codespell/ > codespell-dpdk.txt
 
 Environment variables required by the development tools,
 are loaded from the following files, in order of preference::
@@ -498,10 +458,6 @@ The script usage is::
 
 For both of the above scripts, the -n option is used to specify a number of commits from HEAD,
 and the -r option allows the user specify a ``git log`` range.
-
-Additionally, when contributing to the DTS tool, patches should also be checked using
-the ``dts-check-format.sh`` script in the ``devtools`` directory of the DPDK repo.
-To run the script, extra :ref:`Python dependencies <dts_deps>` are needed.
 
 .. _contrib_check_compilation:
 
@@ -565,6 +521,10 @@ The appropriate maintainer can be found in the ``MAINTAINERS`` file::
 Script ``get-maintainer.sh`` can be used to select maintainers automatically::
 
   git send-email --to-cmd ./devtools/get-maintainer.sh --cc dev@dpdk.org 000*.patch
+
+New additions can be sent without a maintainer::
+
+   git send-email --to dev@dpdk.org 000*.patch
 
 You can test the emails by sending it to yourself or with the ``--dry-run`` option.
 
@@ -697,78 +657,3 @@ patch accepted. The general cycle for patch review and acceptance is:
      than rework of the original.
    * Trivial patches may be merged sooner than described above at the tree committer's
      discretion.
-
-
-Milestones definition
----------------------
-
-Each DPDK release has milestones that help everyone to converge to the release date.
-The following is a list of these milestones together with
-concrete definitions and expectations for a typical release cycle.
-An average cycle lasts 3 months and have 4 release candidates in the last month.
-Test reports are expected to be received after each release candidate.
-The number and expectations of release candidates might vary slightly.
-The schedule is updated in the `roadmap <https://core.dpdk.org/roadmap/#dates>`_.
-
-.. note::
-   Sooner is always better. Deadlines are not ideal dates.
-
-   Integration is never guaranteed but everyone can help.
-
-Roadmap
-~~~~~~~
-
-* Announce new features in libraries, drivers, applications, and examples.
-* To be published before the previous release.
-
-Proposal Deadline
-~~~~~~~~~~~~~~~~~
-
-* Must send an RFC (Request For Comments) or a complete patch of new features.
-* Early RFC gives time for design review before complete implementation.
-* Should include at least the API changes in libraries and applications.
-* Library code should be quite complete at the deadline.
-* Nice to have: driver implementation, example code, and documentation.
-
-rc1
-~~~
-
-* Priority: libraries. No library feature should be accepted after -rc1.
-* API changes or additions must be implemented in libraries.
-* The API must include Doxygen documentation
-  and be part of the relevant .rst files (library-specific and release notes).
-* API should be used in a test application (``/app``).
-* At least one PMD should implement the API.
-  It may be a draft sent in a separate series.
-* The above should be sent to the mailing list at least 2 weeks before -rc1
-  to give time for review and maintainers approval.
-* If no review after 10 days, a reminder should be sent.
-* Nice to have: example code (``/examples``)
-
-rc2
-~~~
-
-* Priority: drivers. No driver feature should be accepted after -rc2.
-* A driver change must include documentation
-  in the relevant .rst files (driver-specific and release notes).
-* Driver changes should be sent to the mailing list before -rc1 is released.
-
-rc3
-~~~
-
-* Priority: applications. No application feature should be accepted after -rc3.
-* New functionality that does not depend on libraries update
-  can be integrated as part of -rc3.
-* The application change must include documentation in the relevant .rst files
-  (application-specific and release notes if significant).
-* Libraries and drivers cleanup are allowed.
-* Small driver reworks.
-
-rc4
-~~~
-
-* Documentation updates.
-* Critical bug fixes only.
-
-.. note::
-   Bug fixes are integrated as early as possible at any stage.

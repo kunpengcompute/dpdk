@@ -1,8 +1,10 @@
 ..  SPDX-License-Identifier: BSD-3-Clause
     Copyright(c) 2019 Arm Limited.
 
-Read-Copy-Update (RCU) Library
-==============================
+.. _RCU_Library:
+
+RCU Library
+============
 
 Lockless data structures provide scalability and determinism.
 They enable use cases where locking may not be allowed

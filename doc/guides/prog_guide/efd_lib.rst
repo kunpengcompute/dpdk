@@ -1,8 +1,10 @@
 ..  SPDX-License-Identifier: BSD-3-Clause
     Copyright(c) 2016-2017 Intel Corporation.
 
-Elastic Flow Distributor (EFD) Library
-======================================
+.. _Efd_Library:
+
+Elastic Flow Distributor Library
+================================
 
 Introduction
 ------------

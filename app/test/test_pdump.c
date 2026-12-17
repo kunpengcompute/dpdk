@@ -6,7 +6,7 @@
 #include <stdint.h>
 #include <limits.h>
 
-#include <ethdev_driver.h>
+#include <rte_ethdev_driver.h>
 #include <rte_pdump.h>
 #include "rte_eal.h"
 #include "rte_lcore.h"
@@ -136,8 +136,8 @@ test_pdump_uninit(void)
 	return ret;
 }
 
-uint32_t
-send_pkts(void *empty __rte_unused)
+void *
+send_pkts(void *empty)
 {
 	int ret = 0;
 	struct rte_mbuf *pbuf[NUM_PACKETS] = { };
@@ -147,21 +147,13 @@ send_pkts(void *empty __rte_unused)
 	ret = test_get_mbuf_from_pool(&mp, pbuf, poolname);
 	if (ret < 0)
 		printf("get_mbuf_from_pool failed\n");
-
-	ret = test_dev_start(portid, mp);
-	if (ret < 0)
-		printf("test_dev_start(%hu, %p) failed, error code: %d\n",
-			portid, mp, ret);
-
-	while (ret >= 0 && flag_for_send_pkts) {
+	do {
 		ret = test_packet_forward(pbuf, portid, QUEUE_ID);
 		if (ret < 0)
 			printf("send pkts Failed\n");
-	};
-
-	rte_eth_dev_stop(portid);
+	} while (flag_for_send_pkts);
 	test_put_mbuf_to_pool(mp, pbuf);
-	return 0;
+	return empty;
 }
 
 /*
@@ -204,10 +196,6 @@ int
 test_pdump(void)
 {
 	int ret = 0;
-
-	if (RTE_EXEC_ENV_IS_FREEBSD)
-		return TEST_SKIPPED;
-
 	if (rte_eal_process_type() == RTE_PROC_PRIMARY) {
 		printf("IN PRIMARY PROCESS\n");
 		ret = run_pdump_server_tests();
@@ -223,4 +211,4 @@ test_pdump(void)
 	return TEST_SUCCESS;
 }
 
-REGISTER_FAST_TEST(pdump_autotest, true, false, test_pdump);
+REGISTER_TEST_COMMAND(pdump_autotest, test_pdump);

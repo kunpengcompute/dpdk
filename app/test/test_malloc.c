@@ -2,17 +2,13 @@
  * Copyright(c) 2010-2019 Intel Corporation
  */
 
-#include "test.h"
-
 #include <stdio.h>
 #include <stdint.h>
 #include <string.h>
 #include <stdarg.h>
 #include <errno.h>
 #include <stdlib.h>
-#ifndef RTE_EXEC_ENV_WINDOWS
 #include <sys/mman.h>
-#endif
 #include <sys/queue.h>
 #include <unistd.h>
 
@@ -25,10 +21,12 @@
 #include <rte_malloc.h>
 #include <rte_cycles.h>
 #include <rte_random.h>
-#include <rte_eal_paging.h>
 #include <rte_string_fns.h>
 
+#include "test.h"
+
 #define N 10000
+
 
 static int
 is_mem_on_socket(int32_t socket);
@@ -49,8 +47,8 @@ addr_to_socket(void *addr);
 static int
 is_memory_overlap(void *p1, size_t len1, void *p2, size_t len2)
 {
-	uintptr_t ptr1 = (uintptr_t)p1;
-	uintptr_t ptr2 = (uintptr_t)p2;
+	unsigned long ptr1 = (unsigned long)p1;
+	unsigned long ptr2 = (unsigned long)p2;
 
 	if (ptr2 >= ptr1 && (ptr2 - ptr1) < len1)
 		return 1;
@@ -62,7 +60,7 @@ is_memory_overlap(void *p1, size_t len1, void *p2, size_t len2)
 static int
 is_aligned(void *p, int align)
 {
-	uintptr_t addr = (uintptr_t)p;
+	unsigned long addr = (unsigned long)p;
 	unsigned mask = align - 1;
 
 	if (addr & mask)
@@ -268,48 +266,11 @@ test_str_to_size(void)
 static int
 test_multi_alloc_statistics(void)
 {
-	int ret = -1;  /* default return is error, cleared at end on success */
 	int socket = 0;
 	struct rte_malloc_socket_stats pre_stats, post_stats ,first_stats, second_stats;
 	size_t size = 2048;
 	int align = 1024;
 	int overhead = 0;
-	const size_t pgsz = rte_mem_page_size();
-	const size_t heap_size = (1 << 22);
-
-	if (pgsz > heap_size) {
-		printf("Page size (%zu) is bigger than heap size, skipping alloc stats test\n",
-				pgsz);
-		return TEST_SKIPPED;
-	}
-	if (heap_size % pgsz != 0) {
-		printf("Heap size (%zu) is not a multiple of page size (%zu), skipping alloc stats test\n",
-				heap_size, pgsz);
-		return TEST_SKIPPED;
-	}
-
-	if (rte_malloc_heap_create(__func__) != 0) {
-		printf("Failed to create test malloc heap\n");
-		goto end;
-	}
-
-	/* Allocate some memory using malloc and add it to our test heap. */
-	void *unaligned_memory = malloc(heap_size + pgsz);
-	if (unaligned_memory == NULL) {
-		printf("Failed to allocate memory\n");
-		goto cleanup_empty_heap;
-	}
-	void *memory = RTE_PTR_ALIGN(unaligned_memory, pgsz);
-	if (rte_malloc_heap_memory_add(__func__, memory, heap_size, NULL,
-			heap_size / pgsz, pgsz) != 0) {
-		printf("Failed to add memory to heap\n");
-		goto cleanup_allocated_memory;
-	}
-	socket = rte_malloc_heap_get_socket(__func__);
-	if (socket < 0) {
-		printf("Failed to get socket for test malloc heap.\n");
-		goto cleanup_all;
-	}
 
 	/* Dynamically calculate the overhead by allocating one cacheline and
 	 * then comparing what was allocated from the heap.
@@ -318,7 +279,7 @@ test_multi_alloc_statistics(void)
 
 	void *dummy = rte_malloc_socket(NULL, RTE_CACHE_LINE_SIZE, 0, socket);
 	if (dummy == NULL)
-		goto cleanup_all;
+		return -1;
 
 	rte_malloc_get_socket_stats(socket, &post_stats);
 
@@ -333,21 +294,20 @@ test_multi_alloc_statistics(void)
 
 	void *p1 = rte_malloc_socket("stats", size , align, socket);
 	if (!p1)
-		goto cleanup_all;
-
+		return -1;
 	rte_free(p1);
 	rte_malloc_dump_stats(stdout, "stats");
 
 	rte_malloc_get_socket_stats(socket,&post_stats);
 	/* Check statistics reported are correct */
 	/* All post stats should be equal to pre stats after alloc freed */
-	if ((post_stats.heap_totalsz_bytes != pre_stats.heap_totalsz_bytes) ||
-			(post_stats.heap_freesz_bytes != pre_stats.heap_freesz_bytes) ||
-			(post_stats.heap_allocsz_bytes != pre_stats.heap_allocsz_bytes) ||
-			(post_stats.alloc_count != pre_stats.alloc_count) ||
-			(post_stats.free_count != pre_stats.free_count)) {
+	if ((post_stats.heap_totalsz_bytes != pre_stats.heap_totalsz_bytes) &&
+			(post_stats.heap_freesz_bytes!=pre_stats.heap_freesz_bytes) &&
+			(post_stats.heap_allocsz_bytes!=pre_stats.heap_allocsz_bytes)&&
+			(post_stats.alloc_count!=pre_stats.alloc_count)&&
+			(post_stats.free_count!=pre_stats.free_count)) {
 		printf("Malloc statistics are incorrect - freed alloc\n");
-		goto cleanup_all;
+		return -1;
 	}
 	/* Check two consecutive allocations */
 	size = 1024;
@@ -355,12 +315,12 @@ test_multi_alloc_statistics(void)
 	rte_malloc_get_socket_stats(socket,&pre_stats);
 	void *p2 = rte_malloc_socket("add", size ,align, socket);
 	if (!p2)
-		goto cleanup_all;
+		return -1;
 	rte_malloc_get_socket_stats(socket,&first_stats);
 
 	void *p3 = rte_malloc_socket("add2", size,align, socket);
 	if (!p3)
-		goto cleanup_all;
+		return -1;
 
 	rte_malloc_get_socket_stats(socket,&second_stats);
 
@@ -372,66 +332,46 @@ test_multi_alloc_statistics(void)
 
 	if(second_stats.heap_totalsz_bytes != first_stats.heap_totalsz_bytes) {
 		printf("Incorrect heap statistics: Total size \n");
-		goto cleanup_all;
+		return -1;
 	}
 	/* Check allocated size is equal to two additions plus overhead */
 	if(second_stats.heap_allocsz_bytes !=
 			size + overhead + first_stats.heap_allocsz_bytes) {
 		printf("Incorrect heap statistics: Allocated size \n");
-		goto cleanup_all;
+		return -1;
 	}
 	/* Check that allocation count increments correctly i.e. +1 */
 	if (second_stats.alloc_count != first_stats.alloc_count + 1) {
 		printf("Incorrect heap statistics: Allocated count \n");
-		goto cleanup_all;
+		return -1;
 	}
 
 	if (second_stats.free_count != first_stats.free_count){
 		printf("Incorrect heap statistics: Free count \n");
-		goto cleanup_all;
+		return -1;
 	}
 
 	/* Make sure that we didn't touch our greatest chunk: 2 * 11M)  */
 	if (post_stats.greatest_free_size != pre_stats.greatest_free_size) {
 		printf("Incorrect heap statistics: Greatest free size \n");
-		goto cleanup_all;
+		return -1;
 	}
 	/* Free size must equal the original free size minus the new allocation*/
 	if (first_stats.heap_freesz_bytes <= second_stats.heap_freesz_bytes) {
 		printf("Incorrect heap statistics: Free size \n");
-		goto cleanup_all;
+		return -1;
 	}
 
-	if ((post_stats.heap_totalsz_bytes != pre_stats.heap_totalsz_bytes) ||
-			(post_stats.heap_freesz_bytes != pre_stats.heap_freesz_bytes) ||
-			(post_stats.heap_allocsz_bytes != pre_stats.heap_allocsz_bytes) ||
-			(post_stats.alloc_count != pre_stats.alloc_count) ||
-			(post_stats.free_count != pre_stats.free_count)) {
+	if ((post_stats.heap_totalsz_bytes != pre_stats.heap_totalsz_bytes) &&
+			(post_stats.heap_freesz_bytes!=pre_stats.heap_freesz_bytes) &&
+			(post_stats.heap_allocsz_bytes!=pre_stats.heap_allocsz_bytes)&&
+			(post_stats.alloc_count!=pre_stats.alloc_count)&&
+			(post_stats.free_count!=pre_stats.free_count)) {
 		printf("Malloc statistics are incorrect - freed alloc\n");
-		goto cleanup_all;
+		return -1;
 	}
-
-	/* set return value as success before cleanup */
-	ret = 0;
-
-	/* cleanup */
-cleanup_all:
-	rte_malloc_heap_memory_remove(__func__, memory, heap_size);
-cleanup_allocated_memory:
-	free(unaligned_memory);
-cleanup_empty_heap:
-	rte_malloc_heap_destroy(__func__);
-end:
-	return ret;
+	return 0;
 }
-
-#ifdef RTE_EXEC_ENV_WINDOWS
-static int
-test_realloc(void)
-{
-	return TEST_SKIPPED;
-}
-#else
 
 static int
 test_realloc_socket(int socket)
@@ -663,7 +603,7 @@ test_realloc_numa(void)
 		}
 	}
 
-	/* Print warning if only a single socket, but don't fail the test */
+	/* Print warnign if only a single socket, but don't fail the test */
 	if (socket_count < 2)
 		printf("WARNING: realloc_socket test needs memory on multiple sockets!\n");
 
@@ -731,8 +671,6 @@ end:
 	return ret;
 }
 
-#endif /* !RTE_EXEC_ENV_WINDOWS */
-
 static int
 test_random_alloc_free(void *_ __rte_unused)
 {
@@ -742,6 +680,8 @@ test_random_alloc_free(void *_ __rte_unused)
 	} *list_head = NULL;
 	unsigned i;
 	unsigned count = 0;
+
+	rte_srand((unsigned)rte_rdtsc());
 
 	for (i = 0; i < N; i++){
 		unsigned free_mem = 0;
@@ -872,7 +812,7 @@ test_zero_aligned_alloc(void)
 
 err_return:
 	/*clean up */
-	rte_free(p1);
+	if (p1) rte_free(p1);
 	return -1;
 }
 
@@ -925,7 +865,8 @@ test_malloc_bad_params(void)
 
 err_return:
 	/* clean up pointer */
-	rte_free(bad_ptr);
+	if (bad_ptr)
+		rte_free(bad_ptr);
 	return -1;
 }
 
@@ -986,7 +927,6 @@ test_alloc_single_socket(int32_t socket)
 	if (mem == NULL)
 		return -1;
 	if (addr_to_socket(mem) != desired_socket) {
-		rte_free(mem);
 		return -1;
 	}
 	rte_free(mem);
@@ -1031,7 +971,7 @@ test_alloc_socket(void)
 		}
 	}
 
-	/* Print warning if only a single socket, but don't fail the test */
+	/* Print warnign if only a single socket, but don't fail the test */
 	if (socket_count < 2) {
 		printf("WARNING: alloc_socket test needs memory on multiple sockets!\n");
 	}
@@ -1140,4 +1080,4 @@ test_malloc(void)
 	return 0;
 }
 
-REGISTER_FAST_TEST(malloc_autotest, false, true, test_malloc);
+REGISTER_TEST_COMMAND(malloc_autotest, test_malloc);

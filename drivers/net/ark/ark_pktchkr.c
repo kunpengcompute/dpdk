@@ -2,14 +2,14 @@
  * Copyright (c) 2015-2018 Atomic Rules LLC
  */
 
-#include <stdlib.h>
+#include <getopt.h>
+#include <sys/time.h>
+#include <locale.h>
 #include <unistd.h>
-#include <sys/socket.h>
-#include <arpa/inet.h>
 
 #include <rte_string_fns.h>
+#include <rte_ethdev_driver.h>
 #include <rte_malloc.h>
-#include <rte_byteorder.h>
 
 #include "ark_pktchkr.h"
 #include "ark_logs.h"
@@ -117,7 +117,7 @@ ark_pktchkr_stopped(ark_pkt_chkr_t handle)
 	struct ark_pkt_chkr_inst *inst = (struct ark_pkt_chkr_inst *)handle;
 	uint32_t r = inst->sregs->pkt_start_stop;
 
-	return (((r >> 16) & 1) == 1) || (r == 0);
+	return (((r >> 16) & 1) == 1);
 }
 
 void
@@ -377,11 +377,12 @@ static int32_t parse_ipv4_string(char const *ip_address);
 static int32_t
 parse_ipv4_string(char const *ip_address)
 {
-	struct in_addr addr;
+	unsigned int ip[4];
 
-	if (inet_pton(AF_INET, ip_address, &addr) != 1)
+	if (sscanf(ip_address, "%u.%u.%u.%u",
+		   &ip[0], &ip[1], &ip[2], &ip[3]) != 4)
 		return 0;
-	return rte_be_to_cpu_32(addr.s_addr);
+	return ip[3] + ip[2] * 0x100 + ip[1] * 0x10000ul + ip[0] * 0x1000000ul;
 }
 
 void

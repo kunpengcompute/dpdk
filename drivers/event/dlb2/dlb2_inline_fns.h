@@ -5,8 +5,6 @@
 #ifndef _DLB2_INLINE_FNS_H_
 #define _DLB2_INLINE_FNS_H_
 
-#include <eventdev_pmd.h>
-
 /* Inline functions required in more than one source file. */
 
 static inline struct dlb2_eventdev *
@@ -30,14 +28,6 @@ dlb2_movdir64b(void *dest, void *src)
 	asm volatile(".byte 0x66, 0x0f, 0x38, 0xf8, 0x02"
 		:
 	: "a" (dest), "d" (src));
-}
-
-static inline void
-dlb2_movdir64b_single(void *pp_addr, void *qe4)
-{
-	asm volatile(".byte 0x66, 0x0f, 0x38, 0xf8, 0x02"
-		:
-	: "a" (pp_addr), "d" (qe4));
 }
 
 #endif /* _DLB2_INLINE_FNS_H_ */

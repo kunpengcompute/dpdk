@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: BSD-3-Clause
  *
- * Copyright(c) 2019-2021 Xilinx, Inc.
+ * Copyright(c) 2019-2020 Xilinx, Inc.
  * Copyright(c) 2016-2019 Solarflare Communications Inc.
  *
  * This software was jointly developed between OKTET Labs (under contract
@@ -469,12 +469,7 @@ sfc_ev_link_change(void *arg, efx_link_mode_t link_mode)
 	struct sfc_adapter *sa = evq->sa;
 	struct rte_eth_link new_link;
 
-	/*
-	 * Reading 'sa->port.phy_adv_cap' without acquiring adaptor lock may
-	 * render autonegotiation status inaccurate, but that's not critical,
-	 * as it's unlikely to happen often and may be a practical trade-off.
-	 */
-	sfc_port_link_mode_to_info(link_mode, sa->port.phy_adv_cap, &new_link);
+	sfc_port_link_mode_to_info(link_mode, &new_link);
 	if (rte_eth_linkstatus_set(sa->eth_dev, &new_link) == 0)
 		evq->sa->port.lsc_seq++;
 
@@ -575,8 +570,6 @@ static const efx_ev_callbacks_t sfc_ev_callbacks_dp_tx = {
 void
 sfc_ev_qpoll(struct sfc_evq *evq)
 {
-	struct sfc_adapter *sa;
-
 	SFC_ASSERT(evq->init_state == SFC_EVQ_STARTED ||
 		   evq->init_state == SFC_EVQ_STARTING);
 
@@ -584,12 +577,12 @@ sfc_ev_qpoll(struct sfc_evq *evq)
 
 	efx_ev_qpoll(evq->common, &evq->read_ptr, evq->callbacks, evq);
 
-	sa = evq->sa;
-	if (unlikely(evq->exception) && sfc_adapter_trylock(sa)) {
+	if (unlikely(evq->exception) && sfc_adapter_trylock(evq->sa)) {
+		struct sfc_adapter *sa = evq->sa;
 		int rc;
 
 		if (evq->dp_rxq != NULL) {
-			sfc_sw_index_t rxq_sw_index;
+			unsigned int rxq_sw_index;
 
 			rxq_sw_index = evq->dp_rxq->dpq.queue_id;
 
@@ -605,7 +598,7 @@ sfc_ev_qpoll(struct sfc_evq *evq)
 		}
 
 		if (evq->dp_txq != NULL) {
-			sfc_sw_index_t txq_sw_index;
+			unsigned int txq_sw_index;
 
 			txq_sw_index = evq->dp_txq->dpq.queue_id;
 
@@ -655,7 +648,6 @@ sfc_ev_qstart(struct sfc_evq *evq, unsigned int hw_index)
 	struct sfc_adapter *sa = evq->sa;
 	efsys_mem_t *esmp;
 	uint32_t evq_flags = sa->evq_flags;
-	uint32_t irq = 0;
 	unsigned int total_delay_us;
 	unsigned int delay_us;
 	int rc;
@@ -670,35 +662,18 @@ sfc_ev_qstart(struct sfc_evq *evq, unsigned int hw_index)
 	(void)memset((void *)esmp->esm_base, 0xff,
 		     efx_evq_size(sa->nic, evq->entries, evq_flags));
 
-	if (sa->intr.lsc_intr && hw_index == sa->mgmt_evq_index) {
+	if ((sa->intr.lsc_intr && hw_index == sa->mgmt_evq_index) ||
+	    (sa->intr.rxq_intr && evq->dp_rxq != NULL))
 		evq_flags |= EFX_EVQ_FLAGS_NOTIFY_INTERRUPT;
-		irq = 0;
-	} else if (sa->intr.rxq_intr && evq->dp_rxq != NULL) {
-		sfc_ethdev_qid_t ethdev_qid;
-
-		ethdev_qid =
-			sfc_ethdev_rx_qid_by_rxq_sw_index(sfc_sa2shared(sa),
-				evq->dp_rxq->dpq.queue_id);
-		if (ethdev_qid != SFC_ETHDEV_QID_INVALID) {
-			evq_flags |= EFX_EVQ_FLAGS_NOTIFY_INTERRUPT;
-			/*
-			 * The first interrupt is used for management EvQ
-			 * (LSC etc). RxQ interrupts follow it.
-			 */
-			irq = 1 + ethdev_qid;
-		} else {
-			evq_flags |= EFX_EVQ_FLAGS_NOTIFY_DISABLED;
-		}
-	} else {
+	else
 		evq_flags |= EFX_EVQ_FLAGS_NOTIFY_DISABLED;
-	}
 
 	evq->init_state = SFC_EVQ_STARTING;
 
 	/* Create the common code event queue */
-	rc = efx_ev_qcreate_irq(sa->nic, hw_index, esmp, evq->entries,
-				0 /* unused on EF10 */, 0, evq_flags,
-				irq, &evq->common);
+	rc = efx_ev_qcreate(sa->nic, hw_index, esmp, evq->entries,
+			    0 /* unused on EF10 */, 0, evq_flags,
+			    &evq->common);
 	if (rc != 0)
 		goto fail_ev_qcreate;
 
@@ -918,7 +893,6 @@ sfc_ev_qinit(struct sfc_adapter *sa,
 
 	/* Allocate DMA space */
 	rc = sfc_dma_alloc(sa, sfc_evq_type2str(type), type_index,
-			   EFX_NIC_DMA_ADDR_EVENT_RING,
 			   efx_evq_size(sa->nic, evq->entries, sa->evq_flags),
 			   socket_id, &evq->mem);
 	if (rc != 0)
@@ -991,7 +965,7 @@ sfc_ev_attach(struct sfc_adapter *sa)
 		goto fail_kvarg_perf_profile;
 	}
 
-	sa->mgmt_evq_index = sfc_mgmt_evq_sw_index(sfc_sa2shared(sa));
+	sa->mgmt_evq_index = 0;
 	rte_spinlock_init(&sa->mgmt_evq_lock);
 
 	rc = sfc_ev_qinit(sa, SFC_EVQ_TYPE_MGMT, 0, sa->evq_min_entries,
