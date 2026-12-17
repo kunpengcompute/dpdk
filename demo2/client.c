@@ -78,23 +78,6 @@ static uint32_t app_opt_uint(int *argc, char **argv, const char *opt,
 	return def;
 }
 
-/* parse "--opt=STR" BEFORE eal_init and strip it from argv (see above) */
-static const char *app_opt_str(int *argc, char **argv, const char *opt,
-			     const char *def)
-{
-	for (int i = 1; i < *argc; i++) {
-		size_t l = strlen(opt);
-		if (strncmp(argv[i], opt, l) == 0 && argv[i][l] == '=') {
-			const char *v = argv[i] + l + 1;
-			for (int j = i; j < *argc - 1; j++)
-				argv[j] = argv[j + 1];
-			(*argc)--;
-			return v;	/* points into argv (never freed) */
-		}
-	}
-	return def;
-}
-
 /* parse "--opt=a,b,c" (comma-separated and/or repeated --opt=) BEFORE
  * eal_init; strips EVERY occurrence from argv so EAL never sees them.
  * Fills out[] with up to maxn names (strdup'd, never freed — demo).
@@ -427,7 +410,8 @@ int main(int argc, char **argv)
 	const char *region[1], *prefix[1];
 	app_opt_strs(&argc, argv, "--region", region, 1, "region1");
 	app_opt_strs(&argc, argv, "--prefix", prefix, 1, "ubring");
-	rte_eal_init(argc, argv);
+	if (rte_eal_init(argc, argv) < 0)
+		return 1;
 	signal(SIGINT, on_sigint);
 	signal(SIGTERM, on_sigint);
 
@@ -436,7 +420,7 @@ int main(int argc, char **argv)
 	for (unsigned int l = 0; l < RTE_MAX_LCORE; l++)
 		if (rte_lcore_is_enabled(l) && l != ml) lc[nl++] = l;
 	/* worker lcores = f flush + 1 collect + senders */
-	if (nl < ns + nf + 1) {
+	if (ns > nl || nf > nl || nl < ns + nf + 1) {
 		fprintf(stderr,
 			"need %u worker lcores (%u flush + 1 collect + %u senders)\n",
 			ns + nf + 1, nf, ns);

@@ -1,5 +1,5 @@
 /* SPDX-License-Identifier: BSD-3-Clause
- * Copyright(c) 2017-2023 Broadcom
+ * Copyright(c) 2017-2018 Broadcom
  * All rights reserved.
  */
 
@@ -7,8 +7,8 @@
 #include <stdbool.h>
 #include <unistd.h>
 
-#include <dev_driver.h>
-#include <ethdev_driver.h>
+#include <rte_dev.h>
+#include <rte_ethdev_driver.h>
 #include <rte_malloc.h>
 #include <rte_cycles.h>
 #include <rte_byteorder.h>
@@ -57,8 +57,8 @@ int rte_pmd_bnxt_set_tx_loopback(uint16_t port, uint8_t on)
 	bp = eth_dev->data->dev_private;
 
 	if (!BNXT_PF(bp)) {
-		PMD_DRV_LOG_LINE(ERR,
-			"Attempt to set Tx loopback on non-PF port %d!",
+		PMD_DRV_LOG(ERR,
+			"Attempt to set Tx loopback on non-PF port %d!\n",
 			port);
 		return -ENOTSUP;
 	}
@@ -99,8 +99,8 @@ int rte_pmd_bnxt_set_all_queues_drop_en(uint16_t port, uint8_t on)
 	bp = eth_dev->data->dev_private;
 
 	if (!BNXT_PF(bp)) {
-		PMD_DRV_LOG_LINE(ERR,
-			"Attempt to set all queues drop on non-PF port!");
+		PMD_DRV_LOG(ERR,
+			"Attempt to set all queues drop on non-PF port!\n");
 		return -ENOTSUP;
 	}
 
@@ -112,7 +112,7 @@ int rte_pmd_bnxt_set_all_queues_drop_en(uint16_t port, uint8_t on)
 		bp->vnic_info[i].bd_stall = !on;
 		rc = bnxt_hwrm_vnic_cfg(bp, &bp->vnic_info[i]);
 		if (rc) {
-			PMD_DRV_LOG_LINE(ERR, "Failed to update PF VNIC %d.", i);
+			PMD_DRV_LOG(ERR, "Failed to update PF VNIC %d.\n", i);
 			return rc;
 		}
 	}
@@ -123,7 +123,7 @@ int rte_pmd_bnxt_set_all_queues_drop_en(uint16_t port, uint8_t on)
 				rte_pmd_bnxt_set_all_queues_drop_en_cb, &on,
 				bnxt_hwrm_vnic_cfg);
 		if (rc) {
-			PMD_DRV_LOG_LINE(ERR, "Failed to update VF VNIC %d.", i);
+			PMD_DRV_LOG(ERR, "Failed to update VF VNIC %d.\n", i);
 			break;
 		}
 	}
@@ -147,8 +147,8 @@ int rte_pmd_bnxt_set_vf_mac_addr(uint16_t port, uint16_t vf,
 
 	rc = rte_eth_dev_info_get(port, &dev_info);
 	if (rc != 0) {
-		PMD_DRV_LOG_LINE(ERR,
-			"Error during getting device (port %u) info: %s",
+		PMD_DRV_LOG(ERR,
+			"Error during getting device (port %u) info: %s\n",
 			port, strerror(-rc));
 
 		return rc;
@@ -160,8 +160,8 @@ int rte_pmd_bnxt_set_vf_mac_addr(uint16_t port, uint16_t vf,
 		return -EINVAL;
 
 	if (!BNXT_PF(bp)) {
-		PMD_DRV_LOG_LINE(ERR,
-			"Attempt to set VF %d mac address on non-PF port %d!",
+		PMD_DRV_LOG(ERR,
+			"Attempt to set VF %d mac address on non-PF port %d!\n",
 			vf, port);
 		return -ENOTSUP;
 	}
@@ -172,12 +172,12 @@ int rte_pmd_bnxt_set_vf_mac_addr(uint16_t port, uint16_t vf,
 }
 
 int rte_pmd_bnxt_set_vf_rate_limit(uint16_t port, uint16_t vf,
-				uint32_t tx_rate, uint64_t q_msk)
+				uint16_t tx_rate, uint64_t q_msk)
 {
 	struct rte_eth_dev *eth_dev;
 	struct rte_eth_dev_info dev_info;
 	struct bnxt *bp;
-	uint32_t tot_rate = 0;
+	uint16_t tot_rate = 0;
 	uint64_t idx;
 	int rc;
 
@@ -189,8 +189,8 @@ int rte_pmd_bnxt_set_vf_rate_limit(uint16_t port, uint16_t vf,
 
 	rc = rte_eth_dev_info_get(port, &dev_info);
 	if (rc != 0) {
-		PMD_DRV_LOG_LINE(ERR,
-			"Error during getting device (port %u) info: %s",
+		PMD_DRV_LOG(ERR,
+			"Error during getting device (port %u) info: %s\n",
 			port, strerror(-rc));
 
 		return rc;
@@ -211,7 +211,7 @@ int rte_pmd_bnxt_set_vf_rate_limit(uint16_t port, uint16_t vf,
 
 	/* Requested BW can't be greater than link speed */
 	if (tot_rate > eth_dev->data->dev_link.link_speed) {
-		PMD_DRV_LOG_LINE(ERR, "Rate > Link speed. Set to %d", tot_rate);
+		PMD_DRV_LOG(ERR, "Rate > Link speed. Set to %d\n", tot_rate);
 		return -EINVAL;
 	}
 
@@ -247,8 +247,8 @@ int rte_pmd_bnxt_set_vf_mac_anti_spoof(uint16_t port, uint16_t vf, uint8_t on)
 
 	rc = rte_eth_dev_info_get(port, &dev_info);
 	if (rc != 0) {
-		PMD_DRV_LOG_LINE(ERR,
-			"Error during getting device (port %u) info: %s",
+		PMD_DRV_LOG(ERR,
+			"Error during getting device (port %u) info: %s\n",
 			port, strerror(-rc));
 
 		return rc;
@@ -256,8 +256,8 @@ int rte_pmd_bnxt_set_vf_mac_anti_spoof(uint16_t port, uint16_t vf, uint8_t on)
 	bp = dev->data->dev_private;
 
 	if (!BNXT_PF(bp)) {
-		PMD_DRV_LOG_LINE(ERR,
-			"Attempt to set mac spoof on non-PF port %d!", port);
+		PMD_DRV_LOG(ERR,
+			"Attempt to set mac spoof on non-PF port %d!\n", port);
 		return -EINVAL;
 	}
 
@@ -306,8 +306,8 @@ int rte_pmd_bnxt_set_vf_vlan_anti_spoof(uint16_t port, uint16_t vf, uint8_t on)
 
 	rc = rte_eth_dev_info_get(port, &dev_info);
 	if (rc != 0) {
-		PMD_DRV_LOG_LINE(ERR,
-			"Error during getting device (port %u) info: %s",
+		PMD_DRV_LOG(ERR,
+			"Error during getting device (port %u) info: %s\n",
 			port, strerror(-rc));
 
 		return rc;
@@ -315,8 +315,8 @@ int rte_pmd_bnxt_set_vf_vlan_anti_spoof(uint16_t port, uint16_t vf, uint8_t on)
 	bp = dev->data->dev_private;
 
 	if (!BNXT_PF(bp)) {
-		PMD_DRV_LOG_LINE(ERR,
-			"Attempt to set VLAN spoof on non-PF port %d!", port);
+		PMD_DRV_LOG(ERR,
+			"Attempt to set VLAN spoof on non-PF port %d!\n", port);
 		return -EINVAL;
 	}
 
@@ -334,7 +334,7 @@ int rte_pmd_bnxt_set_vf_vlan_anti_spoof(uint16_t port, uint16_t vf, uint8_t on)
 				rc = -1;
 		}
 	} else {
-		PMD_DRV_LOG_LINE(ERR, "Failed to update VF VNIC %d.", vf);
+		PMD_DRV_LOG(ERR, "Failed to update VF VNIC %d.\n", vf);
 	}
 
 	return rc;
@@ -363,8 +363,8 @@ rte_pmd_bnxt_set_vf_vlan_stripq(uint16_t port, uint16_t vf, uint8_t on)
 
 	rc = rte_eth_dev_info_get(port, &dev_info);
 	if (rc != 0) {
-		PMD_DRV_LOG_LINE(ERR,
-			"Error during getting device (port %u) info: %s",
+		PMD_DRV_LOG(ERR,
+			"Error during getting device (port %u) info: %s\n",
 			port, strerror(-rc));
 
 		return rc;
@@ -375,8 +375,8 @@ rte_pmd_bnxt_set_vf_vlan_stripq(uint16_t port, uint16_t vf, uint8_t on)
 		return -EINVAL;
 
 	if (!BNXT_PF(bp)) {
-		PMD_DRV_LOG_LINE(ERR,
-			"Attempt to set VF %d stripq on non-PF port %d!",
+		PMD_DRV_LOG(ERR,
+			"Attempt to set VF %d stripq on non-PF port %d!\n",
 			vf, port);
 		return -ENOTSUP;
 	}
@@ -385,7 +385,7 @@ rte_pmd_bnxt_set_vf_vlan_stripq(uint16_t port, uint16_t vf, uint8_t on)
 				rte_pmd_bnxt_set_vf_vlan_stripq_cb, &on,
 				bnxt_hwrm_vnic_cfg);
 	if (rc)
-		PMD_DRV_LOG_LINE(ERR, "Failed to update VF VNIC %d.", vf);
+		PMD_DRV_LOG(ERR, "Failed to update VF VNIC %d.\n", vf);
 
 	return rc;
 }
@@ -407,8 +407,8 @@ int rte_pmd_bnxt_set_vf_rxmode(uint16_t port, uint16_t vf,
 
 	rc = rte_eth_dev_info_get(port, &dev_info);
 	if (rc != 0) {
-		PMD_DRV_LOG_LINE(ERR,
-			"Error during getting device (port %u) info: %s",
+		PMD_DRV_LOG(ERR,
+			"Error during getting device (port %u) info: %s\n",
 			port, strerror(-rc));
 
 		return rc;
@@ -421,18 +421,18 @@ int rte_pmd_bnxt_set_vf_rxmode(uint16_t port, uint16_t vf,
 	if (vf >= bp->pdev->max_vfs)
 		return -EINVAL;
 
-	if (rx_mask & RTE_ETH_VMDQ_ACCEPT_UNTAG) {
-		PMD_DRV_LOG_LINE(ERR, "Currently cannot toggle this setting");
+	if (rx_mask & ETH_VMDQ_ACCEPT_UNTAG) {
+		PMD_DRV_LOG(ERR, "Currently cannot toggle this setting\n");
 		return -ENOTSUP;
 	}
 
 	/* Is this really the correct mapping?  VFd seems to think it is. */
-	if (rx_mask & RTE_ETH_VMDQ_ACCEPT_HASH_UC)
+	if (rx_mask & ETH_VMDQ_ACCEPT_HASH_UC)
 		flag |= BNXT_VNIC_INFO_PROMISC;
 
-	if (rx_mask & RTE_ETH_VMDQ_ACCEPT_BROADCAST)
+	if (rx_mask & ETH_VMDQ_ACCEPT_BROADCAST)
 		flag |= BNXT_VNIC_INFO_BCAST;
-	if (rx_mask & RTE_ETH_VMDQ_ACCEPT_MULTICAST)
+	if (rx_mask & ETH_VMDQ_ACCEPT_MULTICAST)
 		flag |= BNXT_VNIC_INFO_ALLMULTI | BNXT_VNIC_INFO_MCAST;
 
 	if (on)
@@ -445,7 +445,7 @@ int rte_pmd_bnxt_set_vf_rxmode(uint16_t port, uint16_t vf,
 					&bp->pf->vf_info[vf].l2_rx_mask,
 					bnxt_set_rx_mask_no_vlan);
 	if (rc)
-		PMD_DRV_LOG_LINE(ERR, "bnxt_hwrm_func_vf_vnic_set_rxmask failed");
+		PMD_DRV_LOG(ERR, "bnxt_hwrm_func_vf_vnic_set_rxmask failed\n");
 
 	return rc;
 }
@@ -457,8 +457,8 @@ static int bnxt_set_vf_table(struct bnxt *bp, uint16_t vf)
 	struct bnxt_vnic_info vnic;
 
 	if (!BNXT_PF(bp)) {
-		PMD_DRV_LOG_LINE(ERR,
-			"Attempt to set VLAN table on non-PF port!");
+		PMD_DRV_LOG(ERR,
+			"Attempt to set VLAN table on non-PF port!\n");
 		return -EINVAL;
 	}
 
@@ -470,7 +470,7 @@ static int bnxt_set_vf_table(struct bnxt *bp, uint16_t vf)
 		/* This simply indicates there's no driver loaded.
 		 * This is not an error.
 		 */
-		PMD_DRV_LOG_LINE(ERR, "Unable to get default VNIC for VF %d", vf);
+		PMD_DRV_LOG(ERR, "Unable to get default VNIC for VF %d\n", vf);
 	} else {
 		memset(&vnic, 0, sizeof(vnic));
 		vnic.fw_vnic_id = dflt_vnic;
@@ -534,10 +534,10 @@ int rte_pmd_bnxt_set_vf_vlan_filter(uint16_t port, uint16_t vlan,
 				/* Now check that there's space */
 				if (cnt == getpagesize() / sizeof(struct
 				    bnxt_vlan_antispoof_table_entry)) {
-					PMD_DRV_LOG_LINE(ERR,
-					     "VLAN anti-spoof table is full");
-					PMD_DRV_LOG_LINE(ERR,
-						"VF %d cannot add VLAN %u",
+					PMD_DRV_LOG(ERR,
+					     "VLAN anti-spoof table is full\n");
+					PMD_DRV_LOG(ERR,
+						"VF %d cannot add VLAN %u\n",
 						i, vlan);
 					rc = -1;
 					continue;
@@ -598,8 +598,8 @@ int rte_pmd_bnxt_get_vf_stats(uint16_t port,
 
 	rc = rte_eth_dev_info_get(port, &dev_info);
 	if (rc != 0) {
-		PMD_DRV_LOG_LINE(ERR,
-			"Error during getting device (port %u) info: %s",
+		PMD_DRV_LOG(ERR,
+			"Error during getting device (port %u) info: %s\n",
 			port, strerror(-rc));
 
 		return rc;
@@ -610,8 +610,8 @@ int rte_pmd_bnxt_get_vf_stats(uint16_t port,
 		return -EINVAL;
 
 	if (!BNXT_PF(bp)) {
-		PMD_DRV_LOG_LINE(ERR,
-			"Attempt to get VF %d stats on non-PF port %d!",
+		PMD_DRV_LOG(ERR,
+			"Attempt to get VF %d stats on non-PF port %d!\n",
 			vf_id, port);
 		return -ENOTSUP;
 	}
@@ -634,8 +634,8 @@ int rte_pmd_bnxt_reset_vf_stats(uint16_t port,
 
 	rc = rte_eth_dev_info_get(port, &dev_info);
 	if (rc != 0) {
-		PMD_DRV_LOG_LINE(ERR,
-			"Error during getting device (port %u) info: %s",
+		PMD_DRV_LOG(ERR,
+			"Error during getting device (port %u) info: %s\n",
 			port, strerror(-rc));
 
 		return rc;
@@ -646,8 +646,8 @@ int rte_pmd_bnxt_reset_vf_stats(uint16_t port,
 		return -EINVAL;
 
 	if (!BNXT_PF(bp)) {
-		PMD_DRV_LOG_LINE(ERR,
-			"Attempt to reset VF %d stats on non-PF port %d!",
+		PMD_DRV_LOG(ERR,
+			"Attempt to reset VF %d stats on non-PF port %d!\n",
 			vf_id, port);
 		return -ENOTSUP;
 	}
@@ -668,8 +668,8 @@ int rte_pmd_bnxt_get_vf_rx_status(uint16_t port, uint16_t vf_id)
 
 	rc = rte_eth_dev_info_get(port, &dev_info);
 	if (rc != 0) {
-		PMD_DRV_LOG_LINE(ERR,
-			"Error during getting device (port %u) info: %s",
+		PMD_DRV_LOG(ERR,
+			"Error during getting device (port %u) info: %s\n",
 			port, strerror(-rc));
 
 		return rc;
@@ -680,8 +680,8 @@ int rte_pmd_bnxt_get_vf_rx_status(uint16_t port, uint16_t vf_id)
 		return -EINVAL;
 
 	if (!BNXT_PF(bp)) {
-		PMD_DRV_LOG_LINE(ERR,
-			"Attempt to query VF %d RX stats on non-PF port %d!",
+		PMD_DRV_LOG(ERR,
+			"Attempt to query VF %d RX stats on non-PF port %d!\n",
 			vf_id, port);
 		return -ENOTSUP;
 	}
@@ -703,8 +703,8 @@ int rte_pmd_bnxt_get_vf_tx_drop_count(uint16_t port, uint16_t vf_id,
 
 	rc = rte_eth_dev_info_get(port, &dev_info);
 	if (rc != 0) {
-		PMD_DRV_LOG_LINE(ERR,
-			"Error during getting device (port %u) info: %s",
+		PMD_DRV_LOG(ERR,
+			"Error during getting device (port %u) info: %s\n",
 			port, strerror(-rc));
 
 		return rc;
@@ -715,8 +715,8 @@ int rte_pmd_bnxt_get_vf_tx_drop_count(uint16_t port, uint16_t vf_id,
 		return -EINVAL;
 
 	if (!BNXT_PF(bp)) {
-		PMD_DRV_LOG_LINE(ERR,
-			"Attempt to query VF %d TX drops on non-PF port %d!",
+		PMD_DRV_LOG(ERR,
+			"Attempt to query VF %d TX drops on non-PF port %d!\n",
 			vf_id, port);
 		return -ENOTSUP;
 	}
@@ -742,8 +742,8 @@ int rte_pmd_bnxt_mac_addr_add(uint16_t port, struct rte_ether_addr *addr,
 
 	rc = rte_eth_dev_info_get(port, &dev_info);
 	if (rc != 0) {
-		PMD_DRV_LOG_LINE(ERR,
-			"Error during getting device (port %u) info: %s",
+		PMD_DRV_LOG(ERR,
+			"Error during getting device (port %u) info: %s\n",
 			port, strerror(-rc));
 
 		return rc;
@@ -754,8 +754,8 @@ int rte_pmd_bnxt_mac_addr_add(uint16_t port, struct rte_ether_addr *addr,
 		return -EINVAL;
 
 	if (!BNXT_PF(bp)) {
-		PMD_DRV_LOG_LINE(ERR,
-			"Attempt to config VF %d MAC on non-PF port %d!",
+		PMD_DRV_LOG(ERR,
+			"Attempt to config VF %d MAC on non-PF port %d!\n",
 			vf_id, port);
 		return -ENOTSUP;
 	}
@@ -825,8 +825,8 @@ rte_pmd_bnxt_set_vf_vlan_insert(uint16_t port, uint16_t vf,
 
 	rc = rte_eth_dev_info_get(port, &dev_info);
 	if (rc != 0) {
-		PMD_DRV_LOG_LINE(ERR,
-			"Error during getting device (port %u) info: %s",
+		PMD_DRV_LOG(ERR,
+			"Error during getting device (port %u) info: %s\n",
 			port, strerror(-rc));
 
 		return rc;
@@ -837,8 +837,8 @@ rte_pmd_bnxt_set_vf_vlan_insert(uint16_t port, uint16_t vf,
 		return -EINVAL;
 
 	if (!BNXT_PF(bp)) {
-		PMD_DRV_LOG_LINE(ERR,
-			"Attempt to set VF %d vlan insert on non-PF port %d!",
+		PMD_DRV_LOG(ERR,
+			"Attempt to set VF %d vlan insert on non-PF port %d!\n",
 			vf, port);
 		return -ENOTSUP;
 	}
@@ -869,8 +869,8 @@ int rte_pmd_bnxt_set_vf_persist_stats(uint16_t port, uint16_t vf, uint8_t on)
 	dev = &rte_eth_devices[port];
 	rc = rte_eth_dev_info_get(port, &dev_info);
 	if (rc != 0) {
-		PMD_DRV_LOG_LINE(ERR,
-			"Error during getting device (port %u) info: %s",
+		PMD_DRV_LOG(ERR,
+			"Error during getting device (port %u) info: %s\n",
 			port, strerror(-rc));
 
 		return rc;
@@ -878,8 +878,8 @@ int rte_pmd_bnxt_set_vf_persist_stats(uint16_t port, uint16_t vf, uint8_t on)
 	bp = dev->data->dev_private;
 
 	if (!BNXT_PF(bp)) {
-		PMD_DRV_LOG_LINE(ERR,
-			"Attempt to set persist stats on non-PF port %d!",
+		PMD_DRV_LOG(ERR,
+			"Attempt to set persist stats on non-PF port %d!\n",
 			port);
 		return -EINVAL;
 	}

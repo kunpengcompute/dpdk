@@ -10,6 +10,7 @@
 #include <rte_cycles.h>
 #include <rte_ethdev.h>
 #include <rte_byteorder.h>
+#include <rte_atomic.h>
 #include <rte_malloc.h>
 #include "packet_burst_generator.h"
 #include "test.h"
@@ -18,8 +19,8 @@
 #define NB_SOCKETS                      (2)
 #define MEMPOOL_CACHE_SIZE 250
 #define MAX_PKT_BURST                   (32)
-#define RX_DESC_DEFAULT        (1024)
-#define TX_DESC_DEFAULT        (1024)
+#define RTE_TEST_RX_DESC_DEFAULT        (1024)
+#define RTE_TEST_TX_DESC_DEFAULT        (1024)
 #define RTE_PORT_ALL            (~(uint16_t)0x0)
 
 /* how long test would take at full line rate */
@@ -61,10 +62,12 @@ static struct rte_ether_addr ports_eth_addr[RTE_MAX_ETHPORTS];
 
 static struct rte_eth_conf port_conf = {
 	.rxmode = {
-		.mq_mode = RTE_ETH_MQ_RX_NONE,
+		.mq_mode = ETH_MQ_RX_NONE,
+		.max_rx_pkt_len = RTE_ETHER_MAX_LEN,
+		.split_hdr_size = 0,
 	},
 	.txmode = {
-		.mq_mode = RTE_ETH_MQ_TX_NONE,
+		.mq_mode = ETH_MQ_TX_NONE,
 	},
 	.lpbk_mode = 1,  /* enable loopback */
 };
@@ -94,12 +97,12 @@ enum {
 	LCORE_USED,
 };
 
-struct __rte_cache_aligned lcore_conf {
+struct lcore_conf {
 	uint8_t status;
 	uint8_t socketid;
 	uint16_t nb_ports;
 	uint16_t portlist[RTE_MAX_ETHPORTS];
-};
+} __rte_cache_aligned;
 
 struct lcore_conf lcore_conf[RTE_MAX_LCORE];
 
@@ -153,7 +156,7 @@ check_all_ports_link_status(uint16_t port_num, uint32_t port_mask)
 				continue;
 			}
 			/* clear all_ports_up flag if any link down */
-			if (link.link_status == RTE_ETH_LINK_DOWN) {
+			if (link.link_status == ETH_LINK_DOWN) {
 				all_ports_up = 0;
 				break;
 			}
@@ -265,14 +268,13 @@ init_mbufpool(unsigned nb_mbuf)
 }
 
 static uint16_t
-alloc_lcore(int socketid)
+alloc_lcore(uint16_t socketid)
 {
 	unsigned lcore_id;
 
 	for (lcore_id = 0; lcore_id < RTE_MAX_LCORE; lcore_id++) {
 		if (LCORE_AVAIL != lcore_conf[lcore_id].status ||
-		    (socketid != SOCKET_ID_ANY &&
-		     lcore_conf[lcore_id].socketid != socketid) ||
+		    lcore_conf[lcore_id].socketid != socketid ||
 		    lcore_id == rte_get_main_lcore())
 			continue;
 		lcore_conf[lcore_id].status = LCORE_USED;
@@ -296,7 +298,6 @@ reset_count(void)
 	idle = 0;
 }
 
-#ifndef RTE_EXEC_ENV_WINDOWS
 static void
 stats_display(uint16_t port_id)
 {
@@ -318,6 +319,7 @@ signal_handler(int signum)
 {
 	/*  USR1 signal, stop testing */
 	if (signum == SIGUSR1) {
+		printf("Force Stop!\n");
 		stop = 1;
 	}
 
@@ -325,7 +327,6 @@ signal_handler(int signum)
 	if (signum == SIGUSR2)
 		stats_display(0);
 }
-#endif
 
 struct rte_mbuf **tx_burst;
 
@@ -455,7 +456,6 @@ main_loop(__rte_unused void *args)
 #define PACKET_SIZE 64
 #define FRAME_GAP 12
 #define MAC_PREAMBLE 8
-#define MAX_RETRY_COUNT 5
 	struct rte_mbuf *pkts_burst[MAX_PKT_BURST];
 	unsigned lcore_id;
 	unsigned i, portid, nb_rx = 0, nb_tx = 0;
@@ -463,8 +463,6 @@ main_loop(__rte_unused void *args)
 	int pkt_per_port;
 	uint64_t diff_tsc;
 	uint64_t packets_per_second, total_packets;
-	int retry_cnt = 0;
-	int free_pkt = 0;
 
 	lcore_id = rte_lcore_id();
 	conf = &lcore_conf[lcore_id];
@@ -482,19 +480,10 @@ main_loop(__rte_unused void *args)
 			nb_tx = RTE_MIN(MAX_PKT_BURST, num);
 			nb_tx = rte_eth_tx_burst(portid, 0,
 						&tx_burst[idx], nb_tx);
-			if (nb_tx == 0)
-				retry_cnt++;
 			num -= nb_tx;
 			idx += nb_tx;
-			if (retry_cnt == MAX_RETRY_COUNT) {
-				retry_cnt = 0;
-				break;
-			}
 		}
 	}
-	for (free_pkt = idx; free_pkt < (MAX_TRAFFIC_BURST * conf->nb_ports);
-			free_pkt++)
-		rte_pktmbuf_free(tx_burst[free_pkt]);
 	printf("Total packets inject to prime ports = %u\n", idx);
 
 	packets_per_second = (link_mbps * 1000 * 1000) /
@@ -537,7 +526,7 @@ main_loop(__rte_unused void *args)
 	return 0;
 }
 
-static RTE_ATOMIC(uint64_t) start;
+static rte_atomic64_t start;
 
 static inline int
 poll_burst(void *args)
@@ -575,7 +564,8 @@ poll_burst(void *args)
 		num[portid] = pkt_per_port;
 	}
 
-	rte_wait_until_equal_64((uint64_t *)(uintptr_t)&start, 1, rte_memory_order_acquire);
+	while (!rte_atomic64_read(&start))
+		;
 
 	cur_tsc = rte_rdtsc();
 	while (total) {
@@ -616,10 +606,10 @@ timeout:
 static int
 exec_burst(uint32_t flags, int lcore)
 {
-	unsigned int portid, nb_tx = 0;
+	unsigned i, portid, nb_tx = 0;
 	struct lcore_conf *conf;
 	uint32_t pkt_per_port;
-	int num, i, idx = 0;
+	int num, idx = 0;
 	int diff_tsc;
 
 	conf = &lcore_conf[lcore];
@@ -627,35 +617,34 @@ exec_burst(uint32_t flags, int lcore)
 	pkt_per_port = MAX_TRAFFIC_BURST;
 	num = pkt_per_port * conf->nb_ports;
 
-	/* only when polling first */
-	if (flags == SC_BURST_POLL_FIRST)
-		rte_atomic_store_explicit(&start, 1, rte_memory_order_relaxed);
-	else
-		rte_atomic_store_explicit(&start, 0, rte_memory_order_relaxed);
+	rte_atomic64_init(&start);
 
-	/* start polling thread
-	 * if in POLL_FIRST mode, poll once launched;
-	 * otherwise, not actually poll yet
-	 */
+	/* start polling thread, but not actually poll yet */
 	rte_eal_remote_launch(poll_burst,
 			      (void *)&pkt_per_port, lcore);
 
+	/* Only when polling first */
+	if (flags == SC_BURST_POLL_FIRST)
+		rte_atomic64_set(&start, 1);
+
 	/* start xmit */
-	i = 0;
 	while (num) {
 		nb_tx = RTE_MIN(MAX_PKT_BURST, num);
-		portid = conf->portlist[i];
-		nb_tx = rte_eth_tx_burst(portid, 0, &tx_burst[idx], nb_tx);
-		idx += nb_tx;
-		num -= nb_tx;
-		i = (i >= conf->nb_ports - 1) ? 0 : (i + 1);
+		for (i = 0; i < conf->nb_ports; i++) {
+			portid = conf->portlist[i];
+			nb_tx = rte_eth_tx_burst(portid, 0,
+					 &tx_burst[idx], nb_tx);
+			idx += nb_tx;
+			num -= nb_tx;
+		}
+
 	}
 
-	rte_delay_us(5 * US_PER_S);
+	sleep(5);
 
 	/* only when polling second  */
 	if (flags == SC_BURST_XMIT_FIRST)
-		rte_atomic_store_explicit(&start, 1, rte_memory_order_release);
+		rte_atomic64_set(&start, 1);
 
 	/* wait for polling finished */
 	diff_tsc = rte_eal_wait_lcore(lcore);
@@ -682,10 +671,8 @@ test_pmd_perf(void)
 
 	printf("Start PMD RXTX cycles cost test.\n");
 
-#ifndef RTE_EXEC_ENV_WINDOWS
 	signal(SIGUSR1, signal_handler);
 	signal(SIGUSR2, signal_handler);
-#endif
 
 	nb_ports = rte_eth_dev_count_avail();
 	if (nb_ports < NB_ETHPORTS_USED) {
@@ -702,8 +689,8 @@ test_pmd_perf(void)
 	init_mbufpool(NB_MBUF);
 
 	if (sc_flag == SC_CONTINUOUS) {
-		nb_rxd = RX_DESC_DEFAULT;
-		nb_txd = TX_DESC_DEFAULT;
+		nb_rxd = RTE_TEST_RX_DESC_DEFAULT;
+		nb_txd = RTE_TEST_TX_DESC_DEFAULT;
 	}
 	printf("CONFIG RXD=%d TXD=%d\n", nb_rxd, nb_txd);
 
@@ -711,18 +698,17 @@ test_pmd_perf(void)
 	num = 0;
 	RTE_ETH_FOREACH_DEV(portid) {
 		if (socketid == -1) {
-			worker_id = alloc_lcore(rte_eth_dev_socket_id(portid));
+			socketid = rte_eth_dev_socket_id(portid);
+			worker_id = alloc_lcore(socketid);
 			if (worker_id == (uint16_t)-1) {
 				printf("No avail lcore to run test\n");
 				return -1;
 			}
-			socketid = rte_lcore_to_socket_id(worker_id);
 			printf("Performance test runs on lcore %u socket %u\n",
 			       worker_id, socketid);
 		}
 
-		if (socketid != rte_eth_dev_socket_id(portid) &&
-		    rte_eth_dev_socket_id(portid) != SOCKET_ID_ANY) {
+		if (socketid != rte_eth_dev_socket_id(portid)) {
 			printf("Skip port %d\n", portid);
 			continue;
 		}
@@ -769,7 +755,7 @@ test_pmd_perf(void)
 				"rte_eth_dev_start: err=%d, port=%d\n",
 				ret, portid);
 
-		/* always enable promiscuous */
+		/* always eanble promiscuous */
 		ret = rte_eth_promiscuous_enable(portid);
 		if (ret != 0)
 			rte_exit(EXIT_FAILURE,
@@ -839,7 +825,7 @@ test_set_rxtx_conf(cmdline_fixed_string_t mode)
 		/* bulk alloc rx, full-featured tx */
 		tx_conf.tx_rs_thresh = 32;
 		tx_conf.tx_free_thresh = 32;
-		port_conf.rxmode.offloads |= RTE_ETH_RX_OFFLOAD_CHECKSUM;
+		port_conf.rxmode.offloads |= DEV_RX_OFFLOAD_CHECKSUM;
 		return 0;
 	} else if (!strcmp(mode, "hybrid")) {
 		/* bulk alloc rx, vector tx
@@ -848,13 +834,13 @@ test_set_rxtx_conf(cmdline_fixed_string_t mode)
 		 */
 		tx_conf.tx_rs_thresh = 32;
 		tx_conf.tx_free_thresh = 32;
-		port_conf.rxmode.offloads |= RTE_ETH_RX_OFFLOAD_CHECKSUM;
+		port_conf.rxmode.offloads |= DEV_RX_OFFLOAD_CHECKSUM;
 		return 0;
 	} else if (!strcmp(mode, "full")) {
 		/* full feature rx,tx pair */
 		tx_conf.tx_rs_thresh = 32;
 		tx_conf.tx_free_thresh = 32;
-		port_conf.rxmode.offloads |= RTE_ETH_RX_OFFLOAD_SCATTER;
+		port_conf.rxmode.offloads |= DEV_RX_OFFLOAD_SCATTER;
 		return 0;
 	}
 
@@ -899,4 +885,4 @@ test_set_rxtx_sc(cmdline_fixed_string_t type)
 	return -1;
 }
 
-REGISTER_PERF_TEST(pmd_perf_autotest, test_pmd_perf);
+REGISTER_TEST_COMMAND(pmd_perf_autotest, test_pmd_perf);

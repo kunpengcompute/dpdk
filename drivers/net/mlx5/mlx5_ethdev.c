@@ -10,8 +10,8 @@
 #include <stdlib.h>
 #include <errno.h>
 
-#include <ethdev_driver.h>
-#include <bus_pci_driver.h>
+#include <rte_ethdev_driver.h>
+#include <rte_bus_pci.h>
 #include <rte_mbuf.h>
 #include <rte_common.h>
 #include <rte_interrupts.h>
@@ -23,11 +23,7 @@
 #include <mlx5_malloc.h>
 
 #include "mlx5_rxtx.h"
-#include "mlx5_rx.h"
-#include "mlx5_tx.h"
 #include "mlx5_autoconf.h"
-#include "mlx5_devx.h"
-#include "rte_pmd_mlx5.h"
 
 /**
  * Get the interface index from device name.
@@ -46,10 +42,7 @@ mlx5_ifindex(const struct rte_eth_dev *dev)
 
 	MLX5_ASSERT(priv);
 	MLX5_ASSERT(priv->if_index);
-	if (priv->master && priv->sh->bond.ifindex > 0)
-		ifindex = priv->sh->bond.ifindex;
-	else
-		ifindex = priv->if_index;
+	ifindex = priv->bond_ifindex > 0 ? priv->bond_ifindex : priv->if_index;
 	if (!ifindex)
 		rte_errno = ENXIO;
 	return ifindex;
@@ -82,10 +75,9 @@ mlx5_dev_configure(struct rte_eth_dev *dev)
 		rte_errno = EINVAL;
 		return -rte_errno;
 	}
-	priv->rss_conf.rss_key = mlx5_realloc(priv->rss_conf.rss_key,
-					      MLX5_MEM_RTE,
-					      MLX5_RSS_HASH_KEY_LEN, 0,
-					      SOCKET_ID_ANY);
+	priv->rss_conf.rss_key =
+		mlx5_realloc(priv->rss_conf.rss_key, MLX5_MEM_RTE,
+			    MLX5_RSS_HASH_KEY_LEN, 0, SOCKET_ID_ANY);
 	if (!priv->rss_conf.rss_key) {
 		DRV_LOG(ERR, "port %u cannot allocate RSS hash key memory (%u)",
 			dev->data->port_id, rxqs_n);
@@ -94,7 +86,7 @@ mlx5_dev_configure(struct rte_eth_dev *dev)
 	}
 
 	if ((dev->data->dev_conf.txmode.offloads &
-			RTE_ETH_TX_OFFLOAD_SEND_ON_TIMESTAMP) &&
+			DEV_TX_OFFLOAD_SEND_ON_TIMESTAMP) &&
 			rte_mbuf_dyn_tx_timestamp_register(NULL, NULL) != 0) {
 		DRV_LOG(ERR, "port %u cannot register Tx timestamp field/flag",
 			dev->data->port_id);
@@ -107,41 +99,16 @@ mlx5_dev_configure(struct rte_eth_dev *dev)
 	       MLX5_RSS_HASH_KEY_LEN);
 	priv->rss_conf.rss_key_len = MLX5_RSS_HASH_KEY_LEN;
 	priv->rss_conf.rss_hf = dev->data->dev_conf.rx_adv_conf.rss_conf.rss_hf;
-	priv->rxq_privs = mlx5_realloc(priv->rxq_privs,
-				       MLX5_MEM_RTE | MLX5_MEM_ZERO,
-				       sizeof(void *) * rxqs_n, 0,
-				       SOCKET_ID_ANY);
-	if (rxqs_n && priv->rxq_privs == NULL) {
-		DRV_LOG(ERR, "port %u cannot allocate rxq private data",
-			dev->data->port_id);
-		rte_errno = ENOMEM;
-		return -rte_errno;
-	}
+	priv->rxqs = (void *)dev->data->rx_queues;
 	priv->txqs = (void *)dev->data->tx_queues;
 	if (txqs_n != priv->txqs_n) {
 		DRV_LOG(INFO, "port %u Tx queues number update: %u -> %u",
 			dev->data->port_id, priv->txqs_n, txqs_n);
 		priv->txqs_n = txqs_n;
 	}
-	if (priv->ext_txqs && txqs_n >= MLX5_EXTERNAL_TX_QUEUE_ID_MIN) {
-		DRV_LOG(ERR, "port %u cannot handle this many Tx queues (%u), "
-			"the maximal number of internal Tx queues is %u",
-			dev->data->port_id, txqs_n,
-			MLX5_EXTERNAL_TX_QUEUE_ID_MIN - 1);
-		rte_errno = EINVAL;
-		return -rte_errno;
-	}
-	if (rxqs_n > priv->sh->dev_cap.ind_table_max_size) {
+	if (rxqs_n > priv->config.ind_table_max_size) {
 		DRV_LOG(ERR, "port %u cannot handle this many Rx queues (%u)",
 			dev->data->port_id, rxqs_n);
-		rte_errno = EINVAL;
-		return -rte_errno;
-	}
-	if (priv->ext_rxqs && rxqs_n >= RTE_PMD_MLX5_EXTERNAL_RX_QUEUE_ID_MIN) {
-		DRV_LOG(ERR, "port %u cannot handle this many Rx queues (%u), "
-			"the maximal number of internal Rx queues is %u",
-			dev->data->port_id, rxqs_n,
-			RTE_PMD_MLX5_EXTERNAL_RX_QUEUE_ID_MIN - 1);
 		rte_errno = EINVAL;
 		return -rte_errno;
 	}
@@ -154,12 +121,6 @@ mlx5_dev_configure(struct rte_eth_dev *dev)
 	ret = mlx5_proc_priv_init(dev);
 	if (ret)
 		return ret;
-	ret = mlx5_dev_set_mtu(dev, dev->data->mtu);
-	if (ret) {
-		DRV_LOG(ERR, "port %u failed to set MTU to %u", dev->data->port_id,
-			dev->data->mtu);
-		return ret;
-	}
 	return 0;
 }
 
@@ -195,13 +156,16 @@ mlx5_dev_configure_rss_reta(struct rte_eth_dev *dev)
 		return -rte_errno;
 	}
 	for (i = 0, j = 0; i < rxqs_n; i++) {
-		struct mlx5_rxq_ctrl *rxq_ctrl = mlx5_rxq_ctrl_get(dev, i);
+		struct mlx5_rxq_data *rxq_data;
+		struct mlx5_rxq_ctrl *rxq_ctrl;
 
-		if (rxq_ctrl && !rxq_ctrl->is_hairpin)
+		rxq_data = (*priv->rxqs)[i];
+		rxq_ctrl = container_of(rxq_data, struct mlx5_rxq_ctrl, rxq);
+		if (rxq_ctrl && rxq_ctrl->type == MLX5_RXQ_TYPE_STANDARD)
 			rss_queue_arr[j++] = i;
 	}
 	rss_queue_n = j;
-	if (rss_queue_n > priv->sh->dev_cap.ind_table_max_size) {
+	if (rss_queue_n > priv->config.ind_table_max_size) {
 		DRV_LOG(ERR, "port %u cannot handle this many Rx queues (%u)",
 			dev->data->port_id, rss_queue_n);
 		rte_errno = EINVAL;
@@ -217,8 +181,8 @@ mlx5_dev_configure_rss_reta(struct rte_eth_dev *dev)
 	 * The result is always rounded to the next power of two.
 	 */
 	reta_idx_n = (1 << log2above((rss_queue_n & (rss_queue_n - 1)) ?
-				     priv->sh->dev_cap.ind_table_max_size :
-				     rss_queue_n));
+				priv->config.ind_table_max_size :
+				rss_queue_n));
 	ret = mlx5_rss_reta_index_resize(dev, reta_idx_n);
 	if (ret) {
 		mlx5_free(rss_queue_arr);
@@ -256,8 +220,8 @@ mlx5_set_default_params(struct rte_eth_dev *dev, struct rte_eth_dev_info *info)
 	info->default_txportconf.ring_size = 256;
 	info->default_rxportconf.burst_size = MLX5_RX_DEFAULT_BURST;
 	info->default_txportconf.burst_size = MLX5_TX_DEFAULT_BURST;
-	if (priv->link_speed_capa >> rte_bsf32(RTE_ETH_LINK_SPEED_100G)) {
-		/* if supports at least 100G */
+	if ((priv->link_speed_capa & ETH_LINK_SPEED_200G) |
+		(priv->link_speed_capa & ETH_LINK_SPEED_100G)) {
 		info->default_rxportconf.nb_queues = 16;
 		info->default_txportconf.nb_queues = 16;
 		if (dev->data->nb_rx_queues > 2 ||
@@ -290,7 +254,7 @@ static void
 mlx5_set_txlimit_params(struct rte_eth_dev *dev, struct rte_eth_dev_info *info)
 {
 	struct mlx5_priv *priv = dev->data->dev_private;
-	struct mlx5_port_config *config = &priv->config;
+	struct mlx5_dev_config *config = &priv->config;
 	unsigned int inlen;
 	uint16_t nb_max;
 
@@ -315,54 +279,6 @@ mlx5_set_txlimit_params(struct rte_eth_dev *dev, struct rte_eth_dev_info *info)
 }
 
 /**
- * Get maximal work queue size in WQEs
- *
- * @param sh
- *   Pointer to the device shared context.
- * @return
- *   Maximal number of WQEs in queue
- */
-uint16_t
-mlx5_dev_get_max_wq_size(struct mlx5_dev_ctx_shared *sh)
-{
-	uint16_t max_wqe = MLX5_WQ_INDEX_MAX;
-
-	if (sh->cdev->config.devx) {
-		/* use HCA properties for DevX config */
-		MLX5_ASSERT(sh->cdev->config.hca_attr.log_max_wq_sz != 0);
-		MLX5_ASSERT(sh->cdev->config.hca_attr.log_max_wq_sz < MLX5_WQ_INDEX_WIDTH);
-		if (sh->cdev->config.hca_attr.log_max_wq_sz != 0 &&
-		    sh->cdev->config.hca_attr.log_max_wq_sz < MLX5_WQ_INDEX_WIDTH)
-			max_wqe = 1u << sh->cdev->config.hca_attr.log_max_wq_sz;
-	} else {
-		/* use IB device capabilities */
-		MLX5_ASSERT(sh->dev_cap.max_qp_wr > 0);
-		MLX5_ASSERT((unsigned int)sh->dev_cap.max_qp_wr <= MLX5_WQ_INDEX_MAX);
-		if (sh->dev_cap.max_qp_wr > 0 &&
-		    (uint32_t)sh->dev_cap.max_qp_wr <= MLX5_WQ_INDEX_MAX)
-			max_wqe = (uint16_t)sh->dev_cap.max_qp_wr;
-	}
-	return max_wqe;
-}
-
-/**
- * Get switch port ID for given DPDK port.
- *
- * @param dev
- *   Pointer to Ethernet device structure.
- * @return
- *   Switch port ID reported through rte_eth_dev_info_get().
- */
-static uint16_t
-mlx5_dev_switch_info_port_id_get(struct rte_eth_dev *dev)
-{
-	if (rte_eth_dev_is_repr(dev))
-		return dev->data->port_id;
-
-	return UINT16_MAX;
-}
-
-/**
  * DPDK callback to get information about the device.
  *
  * @param dev
@@ -374,20 +290,19 @@ int
 mlx5_dev_infos_get(struct rte_eth_dev *dev, struct rte_eth_dev_info *info)
 {
 	struct mlx5_priv *priv = dev->data->dev_private;
+	struct mlx5_dev_config *config = &priv->config;
 	unsigned int max;
-	uint16_t max_wqe;
 
-	info->min_mtu = priv->min_mtu;
-	info->max_mtu = priv->max_mtu;
-	info->max_rx_pktlen = info->max_mtu + MLX5_ETH_OVERHEAD;
 	/* FIXME: we should ask the device for these values. */
 	info->min_rx_bufsize = 32;
+	info->max_rx_pktlen = 65536;
 	info->max_lro_pkt_size = MLX5_MAX_LRO_SIZE;
 	/*
 	 * Since we need one CQ per QP, the limit is the minimum number
 	 * between the two values.
 	 */
-	max = RTE_MIN(priv->sh->dev_cap.max_cq, priv->sh->dev_cap.max_qp);
+	max = RTE_MIN(priv->sh->device_attr.max_cq,
+		      priv->sh->device_attr.max_qp);
 	/* max_rx_queues is uint16_t. */
 	max = RTE_MIN(max, (unsigned int)UINT16_MAX);
 	info->max_rx_queues = max;
@@ -395,35 +310,54 @@ mlx5_dev_infos_get(struct rte_eth_dev *dev, struct rte_eth_dev_info *info)
 	info->max_mac_addrs = MLX5_MAX_UC_MAC_ADDRESSES;
 	info->rx_queue_offload_capa = mlx5_get_rx_queue_offloads(dev);
 	info->rx_seg_capa.max_nseg = MLX5_MAX_RXQ_NSEG;
-	info->rx_seg_capa.multi_pools = !priv->config.mprq.enabled;
-	info->rx_seg_capa.offset_allowed = !priv->config.mprq.enabled;
+	info->rx_seg_capa.multi_pools = 1;
+	info->rx_seg_capa.offset_allowed = 1;
 	info->rx_seg_capa.offset_align_log2 = 0;
 	info->rx_offload_capa = (mlx5_get_rx_port_offloads() |
 				 info->rx_queue_offload_capa);
 	info->tx_offload_capa = mlx5_get_tx_port_offloads(dev);
-	info->dev_capa = RTE_ETH_DEV_CAPA_FLOW_SHARED_OBJECT_KEEP;
 	info->if_index = mlx5_ifindex(dev);
 	info->reta_size = priv->reta_idx_n ?
-		priv->reta_idx_n : priv->sh->dev_cap.ind_table_max_size;
+		priv->reta_idx_n : config->ind_table_max_size;
 	info->hash_key_size = MLX5_RSS_HASH_KEY_LEN;
 	info->speed_capa = priv->link_speed_capa;
 	info->flow_type_rss_offloads = ~MLX5_RSS_HF_MASK;
 	mlx5_set_default_params(dev, info);
 	mlx5_set_txlimit_params(dev, info);
-	max_wqe = mlx5_dev_get_max_wq_size(priv->sh);
-	info->rx_desc_lim.nb_max = max_wqe;
-	info->tx_desc_lim.nb_max = max_wqe;
-	if (priv->sh->cdev->config.hca_attr.mem_rq_rmp &&
-	    priv->obj_ops.rxq_obj_new == devx_obj_ops.rxq_obj_new)
-		info->dev_capa |= RTE_ETH_DEV_CAPA_RXQ_SHARE;
 	info->switch_info.name = dev->data->name;
 	info->switch_info.domain_id = priv->domain_id;
-	info->switch_info.port_id = mlx5_dev_switch_info_port_id_get(dev);
-	info->switch_info.rx_domain = 0; /* No sub Rx domains. */
+	info->switch_info.port_id = priv->representor_id;
 	if (priv->representor) {
 		uint16_t port_id;
 
-		MLX5_ETH_FOREACH_DEV(port_id, dev->device) {
+		if (priv->pf_bond >= 0) {
+			/*
+			 * Switch port ID is opaque value with driver defined
+			 * format. Push the PF index in bonding configurations
+			 * in upper four bits of port ID. If we get too many
+			 * representors (more than 4K) or PFs (more than 15)
+			 * this approach must be reconsidered.
+			 */
+			/* Switch port ID for VF representors: 0 - 0xFFE */
+			if ((info->switch_info.port_id != 0xffff &&
+				info->switch_info.port_id >=
+				((1 << MLX5_PORT_ID_BONDING_PF_SHIFT) - 1)) ||
+			    priv->pf_bond > MLX5_PORT_ID_BONDING_PF_MASK) {
+				DRV_LOG(ERR, "can't update switch port ID"
+					     " for bonding device");
+				MLX5_ASSERT(false);
+				return -ENODEV;
+			}
+			/*
+			 * Switch port ID for Host PF representor
+			 * (representor_id is -1) , set to 0xFFF
+			 */
+			if (info->switch_info.port_id == 0xffff)
+				info->switch_info.port_id = 0xfff;
+			info->switch_info.port_id |=
+				priv->pf_bond << MLX5_PORT_ID_BONDING_PF_SHIFT;
+		}
+		MLX5_ETH_FOREACH_DEV(port_id, priv->pci_dev) {
 			struct mlx5_priv *opriv =
 				rte_eth_devices[port_id].data->dev_private;
 
@@ -444,227 +378,6 @@ mlx5_dev_infos_get(struct rte_eth_dev *dev, struct rte_eth_dev_info *info)
 }
 
 /**
- * Calculate representor ID from port switch info.
- *
- * Uint16 representor ID bits definition:
- *   pf: 2
- *   type: 2
- *   vf/sf: 12
- *
- * @param info
- *   Port switch info.
- * @param hpf_type
- *   Use this type if port is HPF.
- *
- * @return
- *   Encoded representor ID.
- */
-uint16_t
-mlx5_representor_id_encode(const struct mlx5_switch_info *info,
-			   enum rte_eth_representor_type hpf_type)
-{
-	enum rte_eth_representor_type type;
-	uint16_t repr = info->port_name;
-	int32_t pf = info->pf_num;
-
-	switch (info->name_type) {
-	case MLX5_PHYS_PORT_NAME_TYPE_UPLINK:
-		if (!info->representor)
-			return UINT16_MAX;
-		type = RTE_ETH_REPRESENTOR_PF;
-		pf = info->mpesw_owner;
-		break;
-	case MLX5_PHYS_PORT_NAME_TYPE_PFSF:
-		type = RTE_ETH_REPRESENTOR_SF;
-		break;
-	case MLX5_PHYS_PORT_NAME_TYPE_PFHPF:
-		type = hpf_type;
-		repr = UINT16_MAX;
-		break;
-	case MLX5_PHYS_PORT_NAME_TYPE_PFVF:
-	default:
-		type = RTE_ETH_REPRESENTOR_VF;
-		break;
-	}
-	return MLX5_REPRESENTOR_ID(pf, type, repr);
-}
-
-static unsigned int
-mlx5_representor_info_count_one(struct mlx5_priv *priv)
-{
-	switch (priv->port_info.type) {
-	case MLX5_PHYS_PORT_NAME_TYPE_PFHPF:
-		return 2;
-	case MLX5_PHYS_PORT_NAME_TYPE_UPLINK:
-		/* Only representor uplinks should be reported */
-		if (!priv->representor)
-			return 0;
-		return 1;
-	case MLX5_PHYS_PORT_NAME_TYPE_NOTSET:
-		/* FALLTHROUGH */
-	case MLX5_PHYS_PORT_NAME_TYPE_LEGACY:
-		/* FALLTHROUGH */
-	case MLX5_PHYS_PORT_NAME_TYPE_PFVF:
-		/* FALLTHROUGH */
-	case MLX5_PHYS_PORT_NAME_TYPE_PFSF:
-		/* FALLTHROUGH */
-	case MLX5_PHYS_PORT_NAME_TYPE_UNKNOWN:
-		/* FALLTHROUGH */
-	default:
-		return 1;
-	}
-}
-
-static unsigned int
-mlx5_representor_info_count(struct rte_eth_dev *dev)
-{
-	struct mlx5_priv *priv = dev->data->dev_private;
-	uint16_t port_id;
-	unsigned int count = 0;
-
-	MLX5_ETH_FOREACH_DEV(port_id, dev->device) {
-		struct mlx5_priv *opriv = rte_eth_devices[port_id].data->dev_private;
-
-		if (!opriv ||
-		    opriv->sh != priv->sh ||
-		    opriv->domain_id != priv->domain_id)
-			continue;
-
-		count += mlx5_representor_info_count_one(opriv);
-	}
-
-	return count;
-}
-
-static void
-mlx5_representor_info_fill_one(struct mlx5_priv *priv,
-			       struct rte_eth_representor_info *info)
-{
-	struct rte_eth_representor_range *range;
-	unsigned int count;
-
-	count = mlx5_representor_info_count_one(priv);
-	if (count == 0)
-		return;
-
-	if (info->nb_ranges + count > info->nb_ranges_alloc) {
-		DRV_LOG(ERR, "port %u representor info already full", priv->dev_data->port_id);
-		return;
-	}
-
-	range = &info->ranges[info->nb_ranges];
-
-	switch (priv->port_info.type) {
-	case MLX5_PHYS_PORT_NAME_TYPE_UPLINK:
-		range->type = RTE_ETH_REPRESENTOR_PF;
-		range->controller = priv->port_info.ctrl_num;
-		range->pf = priv->port_info.port_num;
-		range->id_base = priv->dev_data->port_id;
-		range->id_end = range->id_base;
-		snprintf(range->name, sizeof(range->name), "pf%d", range->pf);
-		break;
-	case MLX5_PHYS_PORT_NAME_TYPE_PFSF:
-		/* Secondly, fill in SF variant. */
-		range->type = RTE_ETH_REPRESENTOR_SF;
-		range->controller = priv->port_info.ctrl_num;
-		range->pf = priv->port_info.pf_num;
-		range->sf = priv->port_info.port_num;
-		range->id_base = priv->dev_data->port_id;
-		range->id_end = range->id_base;
-		snprintf(range->name, sizeof(range->name), "pf%dsf", range->pf);
-		break;
-	case MLX5_PHYS_PORT_NAME_TYPE_PFHPF:
-		/*
-		 * Host PF can be probed either through VF(0xffff) or SF(0xffff).
-		 * Firstly fill in VF variant.
-		 */
-		range->type = RTE_ETH_REPRESENTOR_VF;
-		range->controller = priv->port_info.ctrl_num;
-		range->pf = priv->port_info.pf_num;
-		range->vf = UINT16_MAX;
-		range->id_base = priv->dev_data->port_id;
-		range->id_end = range->id_base;
-		snprintf(range->name, sizeof(range->name), "pf%dvf", range->pf);
-
-		/* Move the SF variant. */
-		range++;
-
-		/* Fill in SF variant. */
-		range->type = RTE_ETH_REPRESENTOR_SF;
-		range->controller = priv->port_info.ctrl_num;
-		range->pf = priv->port_info.pf_num;
-		range->sf = UINT16_MAX;
-		range->id_base = priv->dev_data->port_id;
-		range->id_end = range->id_base;
-		snprintf(range->name, sizeof(range->name), "pf%dsf", range->pf);
-		break;
-	case MLX5_PHYS_PORT_NAME_TYPE_PFVF:
-		/* FALLTHROUGH */
-	case MLX5_PHYS_PORT_NAME_TYPE_NOTSET:
-		/* FALLTHROUGH */
-	case MLX5_PHYS_PORT_NAME_TYPE_LEGACY:
-		/* FALLTHROUGH */
-	case MLX5_PHYS_PORT_NAME_TYPE_UNKNOWN:
-		range->type = RTE_ETH_REPRESENTOR_VF;
-		range->controller = priv->port_info.ctrl_num;
-		range->pf = priv->port_info.pf_num;
-		range->vf = priv->port_info.port_num;
-		range->id_base = priv->dev_data->port_id;
-		range->id_end = range->id_base;
-		snprintf(range->name, sizeof(range->name), "pf%dvf", range->pf);
-		break;
-	}
-
-	info->nb_ranges += count;
-}
-
-static unsigned int
-mlx5_representor_info_fill(struct rte_eth_dev *dev,
-			   struct rte_eth_representor_info *info)
-{
-	struct mlx5_priv *priv = dev->data->dev_private;
-	uint16_t port_id;
-
-	info->controller = priv->port_info.ctrl_num;
-	info->pf = RTE_DEV_TO_PCI(dev->device)->addr.function;
-
-	MLX5_ETH_FOREACH_DEV(port_id, dev->device) {
-		struct mlx5_priv *opriv = rte_eth_devices[port_id].data->dev_private;
-
-		if (!opriv ||
-		    opriv->sh != priv->sh ||
-		    opriv->domain_id != priv->domain_id)
-			continue;
-
-		mlx5_representor_info_fill_one(opriv, info);
-	}
-
-	return info->nb_ranges;
-}
-
-/**
- * DPDK callback to get information about representor.
- *
- * @param dev
- *   Pointer to Ethernet device structure.
- * @param[out] info
- *   Nullable info structure output buffer.
- *
- * @return
- *   negative on error, or the number of representor ranges.
- */
-int
-mlx5_representor_info_get(struct rte_eth_dev *dev,
-			  struct rte_eth_representor_info *info)
-{
-	if (info == NULL)
-		return mlx5_representor_info_count(dev);
-
-	return mlx5_representor_info_fill(dev, info);
-
-}
-
-/**
  * Get firmware version of a device.
  *
  * @param dev
@@ -681,7 +394,7 @@ int
 mlx5_fw_version_get(struct rte_eth_dev *dev, char *fw_ver, size_t fw_size)
 {
 	struct mlx5_priv *priv = dev->data->dev_private;
-	struct mlx5_dev_cap *attr = &priv->sh->dev_cap;
+	struct mlx5_dev_attr *attr = &priv->sh->device_attr;
 	size_t size = strnlen(attr->fw_ver, sizeof(attr->fw_ver)) + 1;
 
 	if (fw_size < size)
@@ -701,7 +414,7 @@ mlx5_fw_version_get(struct rte_eth_dev *dev, char *fw_ver, size_t fw_size)
  *   A pointer to the supported Packet types array.
  */
 const uint32_t *
-mlx5_dev_supported_ptypes_get(struct rte_eth_dev *dev, size_t *no_of_elements)
+mlx5_dev_supported_ptypes_get(struct rte_eth_dev *dev)
 {
 	static const uint32_t ptypes[] = {
 		/* refers to rxq_cq_to_pkt_type() */
@@ -718,16 +431,14 @@ mlx5_dev_supported_ptypes_get(struct rte_eth_dev *dev, size_t *no_of_elements)
 		RTE_PTYPE_INNER_L4_FRAG,
 		RTE_PTYPE_INNER_L4_TCP,
 		RTE_PTYPE_INNER_L4_UDP,
+		RTE_PTYPE_UNKNOWN
 	};
 
 	if (dev->rx_pkt_burst == mlx5_rx_burst ||
-	    dev->rx_pkt_burst == mlx5_rx_burst_out_of_order ||
 	    dev->rx_pkt_burst == mlx5_rx_burst_mprq ||
 	    dev->rx_pkt_burst == mlx5_rx_burst_vec ||
-	    dev->rx_pkt_burst == mlx5_rx_burst_mprq_vec) {
-		*no_of_elements = RTE_DIM(ptypes);
+	    dev->rx_pkt_burst == mlx5_rx_burst_mprq_vec)
 		return ptypes;
-	}
 	return NULL;
 }
 
@@ -745,19 +456,13 @@ mlx5_dev_supported_ptypes_get(struct rte_eth_dev *dev, size_t *no_of_elements)
 int
 mlx5_dev_set_mtu(struct rte_eth_dev *dev, uint16_t mtu)
 {
+	struct mlx5_priv *priv = dev->data->dev_private;
 	uint16_t kern_mtu = 0;
 	int ret;
 
 	ret = mlx5_get_mtu(dev, &kern_mtu);
 	if (ret)
 		return ret;
-
-	if (kern_mtu == mtu) {
-		DRV_LOG(DEBUG, "port %u adapter MTU was already set to %u",
-			dev->data->port_id, mtu);
-		return 0;
-	}
-
 	/* Set kernel interface MTU first. */
 	ret = mlx5_set_mtu(dev, mtu);
 	if (ret)
@@ -766,6 +471,7 @@ mlx5_dev_set_mtu(struct rte_eth_dev *dev, uint16_t mtu)
 	if (ret)
 		return ret;
 	if (kern_mtu == mtu) {
+		priv->mtu = mtu;
 		DRV_LOG(DEBUG, "port %u adapter MTU set to %u",
 			dev->data->port_id, mtu);
 		return 0;
@@ -789,12 +495,7 @@ mlx5_select_rx_function(struct rte_eth_dev *dev)
 	eth_rx_burst_t rx_pkt_burst = mlx5_rx_burst;
 
 	MLX5_ASSERT(dev != NULL);
-	if (mlx5_shared_rq_enabled(dev)) {
-		rx_pkt_burst = mlx5_rx_burst_out_of_order;
-		DRV_LOG(DEBUG, "port %u forced to use SPRQ"
-			" Rx function with Out-of-Order completions",
-			dev->data->port_id);
-	} else if (mlx5_check_vec_rx_support(dev) > 0) {
+	if (mlx5_check_vec_rx_support(dev) > 0) {
 		if (mlx5_mprq_enabled(dev)) {
 			rx_pkt_burst = mlx5_rx_burst_mprq_vec;
 			DRV_LOG(DEBUG, "port %u selected vectorized"
@@ -849,7 +550,7 @@ mlx5_port_to_eswitch_info(uint16_t port, bool valid)
 	}
 	dev = &rte_eth_devices[port];
 	priv = dev->data->dev_private;
-	if (!priv->sh->esw_mode) {
+	if (!(priv->representor || priv->master)) {
 		rte_errno = EINVAL;
 		return NULL;
 	}
@@ -876,7 +577,7 @@ mlx5_dev_to_eswitch_info(struct rte_eth_dev *dev)
 	struct mlx5_priv *priv;
 
 	priv = dev->data->dev_private;
-	if (!priv->sh->esw_mode) {
+	if (!(priv->representor || priv->master)) {
 		rte_errno = EINVAL;
 		return NULL;
 	}
@@ -898,9 +599,9 @@ int
 mlx5_hairpin_cap_get(struct rte_eth_dev *dev, struct rte_eth_hairpin_cap *cap)
 {
 	struct mlx5_priv *priv = dev->data->dev_private;
-	struct mlx5_hca_attr *hca_attr;
+	struct mlx5_dev_config *config = &priv->config;
 
-	if (!mlx5_devx_obj_ops_en(priv->sh)) {
+	if (!priv->sh->devx || !config->dest_tir || !config->dv_flow_en) {
 		rte_errno = ENOTSUP;
 		return -rte_errno;
 	}
@@ -908,66 +609,5 @@ mlx5_hairpin_cap_get(struct rte_eth_dev *dev, struct rte_eth_hairpin_cap *cap)
 	cap->max_rx_2_tx = 1;
 	cap->max_tx_2_rx = 1;
 	cap->max_nb_desc = 8192;
-	hca_attr = &priv->sh->cdev->config.hca_attr;
-	cap->rx_cap.locked_device_memory = hca_attr->hairpin_data_buffer_locked;
-	cap->rx_cap.rte_memory = 0;
-	cap->tx_cap.locked_device_memory = 0;
-	cap->tx_cap.rte_memory = hca_attr->hairpin_sq_wq_in_host_mem;
 	return 0;
-}
-
-/**
- * Indicate to ethdev layer, what configuration must be restored.
- *
- * @param[in] dev
- *   Pointer to Ethernet device structure.
- * @param[in] op
- *   Type of operation which might require.
- * @param[out] flags
- *   Restore flags will be stored here.
- */
-uint64_t
-mlx5_get_restore_flags(__rte_unused struct rte_eth_dev *dev,
-		       __rte_unused enum rte_eth_dev_operation op)
-{
-	/* mlx5 PMD does not require any configuration restore. */
-	return 0;
-}
-
-/**
- * Query minimum and maximum allowed MTU value on the device.
- *
- * This functions will always return valid MTU bounds.
- * In case platform-specific implementation fails or current platform does not support it,
- * the fallback default values will be used.
- *
- * @param[in] dev
- *   Pointer to Ethernet device
- * @param[out] min_mtu
- *   Minimum MTU value output buffer.
- * @param[out] max_mtu
- *   Maximum MTU value output buffer.
- */
-void
-mlx5_get_mtu_bounds(struct rte_eth_dev *dev, uint16_t *min_mtu, uint16_t *max_mtu)
-{
-	int ret;
-
-	MLX5_ASSERT(min_mtu != NULL);
-	MLX5_ASSERT(max_mtu != NULL);
-
-	ret = mlx5_os_get_mtu_bounds(dev, min_mtu, max_mtu);
-	if (ret < 0) {
-		if (ret != -ENOTSUP)
-			DRV_LOG(INFO, "port %u failed to query MTU bounds, using fallback values",
-				dev->data->port_id);
-		*min_mtu = MLX5_ETH_MIN_MTU;
-		*max_mtu = MLX5_ETH_MAX_MTU;
-
-		/* This function does not fail. Clear rte_errno. */
-		rte_errno = 0;
-	}
-
-	DRV_LOG(INFO, "port %u minimum MTU is %u", dev->data->port_id, *min_mtu);
-	DRV_LOG(INFO, "port %u maximum MTU is %u", dev->data->port_id, *max_mtu);
 }

@@ -6,21 +6,16 @@
 #define RTE_PMD_MLX5_COMMON_OS_H_
 
 #include <stdio.h>
-#include <malloc.h>
 
-#include <rte_compat.h>
 #include <rte_pci.h>
-#include <bus_pci_driver.h>
 #include <rte_debug.h>
 #include <rte_atomic.h>
 #include <rte_log.h>
 #include <rte_kvargs.h>
 #include <rte_devargs.h>
-#include <rte_interrupts.h>
 
 #include "mlx5_autoconf.h"
 #include "mlx5_glue.h"
-#include "mlx5_malloc.h"
 
 /**
  * Get device name. Given an ibv_device pointer - return a
@@ -205,119 +200,5 @@ mlx5_os_get_devx_uar_page_id(void *uar)
 	return 0;
 #endif
 }
-
-__rte_internal
-static inline void *
-mlx5_os_umem_reg(void *ctx, void *addr, size_t size, uint32_t access)
-{
-	return mlx5_glue->devx_umem_reg(ctx, addr, size, access);
-}
-
-__rte_internal
-static inline int
-mlx5_os_umem_dereg(void *pumem)
-{
-	return mlx5_glue->devx_umem_dereg(pumem);
-}
-
-static inline void *
-mlx5_os_devx_create_event_channel(void *ctx, int flags)
-{
-	return mlx5_glue->devx_create_event_channel(ctx, flags);
-}
-
-static inline void
-mlx5_os_devx_destroy_event_channel(void *eventc)
-{
-	mlx5_glue->devx_destroy_event_channel(eventc);
-}
-
-static inline int
-mlx5_os_devx_subscribe_devx_event(void *eventc,
-				  void *obj,
-				  uint16_t events_sz, uint16_t events_num[],
-				  uint64_t cookie)
-{
-	return mlx5_glue->devx_subscribe_devx_event(eventc, obj, events_sz,
-						    events_num, cookie);
-}
-
-/**
- * Memory allocation optionally with alignment.
- *
- * @param[in] align
- *    Alignment size (may be zero)
- * @param[in] size
- *    Size in bytes to allocate
- *
- * @return
- *    Valid pointer to allocated memory, NULL in case of failure
- */
-static inline void *
-mlx5_os_malloc(size_t align, size_t size)
-{
-	void *buf;
-
-	if (posix_memalign(&buf, align, size))
-		return NULL;
-	return buf;
-}
-
-/**
- * This API de-allocates a memory that originally could have been
- * allocated aligned or non-aligned. In Linux it is a wrapper
- * around free().
- *
- * @param[in] addr
- *    Pointer to address to free
- *
- */
-static inline void
-mlx5_os_free(void *addr)
-{
-	free(addr);
-}
-
-void
-mlx5_set_context_attr(struct rte_device *dev, struct ibv_context *ctx);
-
-/**
- * This is used to query system_image_guid as describing in PRM.
- *
- * @param dev[in]
- *  Pointer to a device instance as PCIe id.
- * @param guid[out]
- *  Pointer to the buffer to hold device guid.
- *  Guid is uint64_t and corresponding to 17 bytes string.
- * @param len[in]
- *  Guid buffer length, 17 bytes at least.
- *
- * @return
- *  -1 if internal failure.
- *  0 if OFED doesn't support.
- *  >0 if success.
- */
-__rte_internal
-int
-mlx5_get_device_guid(const struct rte_pci_addr *dev, uint8_t *guid, size_t len);
-
-__rte_internal
-struct rte_intr_handle *
-mlx5_os_interrupt_handler_create(int mode, bool set_fd_nonblock, int fd,
-				 rte_intr_callback_fn cb, void *cb_arg);
-
-__rte_internal
-void
-mlx5_os_interrupt_handler_destroy(struct rte_intr_handle *intr_handle,
-				  rte_intr_callback_fn cb, void *cb_arg);
-
-/**
- * Return true if given IB device is associated with a networking bond.
- *
- * @param dev[in]
- *   Pointer to IB device.
- */
-__rte_internal
-bool mlx5_os_is_device_bond(const void *dev);
 
 #endif /* RTE_PMD_MLX5_COMMON_OS_H_ */

@@ -1,7 +1,7 @@
 /* SPDX-License-Identifier: BSD-3-Clause
  *
  * Copyright (C) 2014-2016 Freescale Semiconductor, Inc.
- * Copyright 2018-2020,2023-2024 NXP
+ * Copyright 2018-2020 NXP
  *
  */
 
@@ -41,8 +41,6 @@
 
 /* opaque token for static dequeues */
 #define QMAN_SDQCR_TOKEN    0xbb
-
-#define BMAN_VALID_RSLT_NUM_MASK 0x7
 
 enum qbman_sdqcr_dct {
 	qbman_sdqcr_dct_null = 0,
@@ -341,9 +339,17 @@ struct qbman_swp *qbman_swp_init(const struct qbman_swp_desc *d)
 	eqcr_pi = qbman_cinh_read(&p->sys, QBMAN_CINH_SWP_EQCR_PI);
 	p->eqcr.pi = eqcr_pi & p->eqcr.pi_ci_mask;
 	p->eqcr.pi_vb = eqcr_pi & QB_VALID_BIT;
-	p->eqcr.ci = qbman_cinh_read(&p->sys, QBMAN_CINH_SWP_EQCR_CI)
-			& p->eqcr.pi_ci_mask;
-	p->eqcr.available = p->eqcr.pi_ring_size;
+	if ((p->desc.qman_version & QMAN_REV_MASK) >= QMAN_REV_5000
+			&& (d->cena_access_mode == qman_cena_fastest_access))
+		p->eqcr.ci = qbman_cinh_read(&p->sys, QBMAN_CINH_SWP_EQCR_PI)
+					     & p->eqcr.pi_ci_mask;
+	else
+		p->eqcr.ci = qbman_cinh_read(&p->sys, QBMAN_CINH_SWP_EQCR_CI)
+					     & p->eqcr.pi_ci_mask;
+	p->eqcr.available = p->eqcr.pi_ring_size -
+				qm_cyc_diff(p->eqcr.pi_ring_size,
+				p->eqcr.ci & (p->eqcr.pi_ci_mask<<1),
+				p->eqcr.pi & (p->eqcr.pi_ci_mask<<1));
 
 	portal_idx_map[p->desc.idx] = p;
 	return p;
@@ -1008,9 +1014,9 @@ static int qbman_swp_enqueue_multiple_direct(struct qbman_swp *s,
 				QBMAN_CENA_SWP_EQCR(eqcr_pi & half_mask));
 		p[0] = cl[0] | s->eqcr.pi_vb;
 		if (flags && (flags[i] & QBMAN_ENQUEUE_FLAG_DCA)) {
-			struct qbman_eq_desc *desc = (struct qbman_eq_desc *)p;
+			struct qbman_eq_desc *d = (struct qbman_eq_desc *)p;
 
-			desc->eq.dca = (1 << QB_ENQUEUE_CMD_DCA_EN_SHIFT) |
+			d->eq.dca = (1 << QB_ENQUEUE_CMD_DCA_EN_SHIFT) |
 				((flags[i]) & QBMAN_EQCR_DCA_IDXMASK);
 		}
 		eqcr_pi++;
@@ -1867,12 +1873,6 @@ void qbman_pull_desc_set_channel(struct qbman_pull_desc *d, uint32_t chid,
 	d->pull.dq_src = chid;
 }
 
-/**
- * qbman_pull_desc_set_rad() - Decide whether reschedule the fq after dequeue
- *
- * @rad: 1 = Reschedule the FQ after dequeue.
- *	 0 = Allow the FQ to remain active after dequeue.
- */
 void qbman_pull_desc_set_rad(struct qbman_pull_desc *d, int rad)
 {
 	if (d->pull.verb & (1 << QB_VDQCR_VERB_RLS_SHIFT)) {
@@ -1881,7 +1881,7 @@ void qbman_pull_desc_set_rad(struct qbman_pull_desc *d, int rad)
 		else
 			d->pull.verb &= ~(1 << QB_VDQCR_VERB_RAD_SHIFT);
 	} else {
-		pr_warn("The RAD feature is not valid when RLS = 0\n");
+		printf("The RAD feature is not valid when RLS = 0\n");
 	}
 }
 
@@ -2630,7 +2630,7 @@ struct qbman_acquire_rslt {
 	uint16_t reserved;
 	uint8_t num;
 	uint8_t reserved2[3];
-	uint64_t buf[BMAN_VALID_RSLT_NUM_MASK];
+	uint64_t buf[7];
 };
 
 static int qbman_swp_acquire_direct(struct qbman_swp *s, uint16_t bpid,
@@ -2638,9 +2638,8 @@ static int qbman_swp_acquire_direct(struct qbman_swp *s, uint16_t bpid,
 {
 	struct qbman_acquire_desc *p;
 	struct qbman_acquire_rslt *r;
-	int num;
 
-	if (!num_buffers || (num_buffers > BMAN_VALID_RSLT_NUM_MASK))
+	if (!num_buffers || (num_buffers > 7))
 		return -EINVAL;
 
 	/* Start the management command */
@@ -2671,13 +2670,12 @@ static int qbman_swp_acquire_direct(struct qbman_swp *s, uint16_t bpid,
 		return -EIO;
 	}
 
-	num = r->num & BMAN_VALID_RSLT_NUM_MASK;
-	QBMAN_BUG_ON(num > num_buffers);
+	QBMAN_BUG_ON(r->num > num_buffers);
 
 	/* Copy the acquired buffers to the caller's array */
-	u64_from_le32_copy(buffers, &r->buf[0], num);
+	u64_from_le32_copy(buffers, &r->buf[0], r->num);
 
-	return num;
+	return (int)r->num;
 }
 
 static int qbman_swp_acquire_cinh_direct(struct qbman_swp *s, uint16_t bpid,
@@ -2685,9 +2683,8 @@ static int qbman_swp_acquire_cinh_direct(struct qbman_swp *s, uint16_t bpid,
 {
 	struct qbman_acquire_desc *p;
 	struct qbman_acquire_rslt *r;
-	int num;
 
-	if (!num_buffers || (num_buffers > BMAN_VALID_RSLT_NUM_MASK))
+	if (!num_buffers || (num_buffers > 7))
 		return -EINVAL;
 
 	/* Start the management command */
@@ -2718,13 +2715,12 @@ static int qbman_swp_acquire_cinh_direct(struct qbman_swp *s, uint16_t bpid,
 		return -EIO;
 	}
 
-	num = r->num & BMAN_VALID_RSLT_NUM_MASK;
-	QBMAN_BUG_ON(num > num_buffers);
+	QBMAN_BUG_ON(r->num > num_buffers);
 
 	/* Copy the acquired buffers to the caller's array */
-	u64_from_le32_copy(buffers, &r->buf[0], num);
+	u64_from_le32_copy(buffers, &r->buf[0], r->num);
 
-	return num;
+	return (int)r->num;
 }
 
 int qbman_swp_acquire(struct qbman_swp *s, uint16_t bpid, uint64_t *buffers,

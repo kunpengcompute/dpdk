@@ -10,11 +10,9 @@
 BEGIN {
 	split(FOLDERS,deny_folders," ");
 	split(EXPRESSIONS,deny_expr," ");
-	split(SKIP_FILES,skip_files," ");
 	in_file=0;
 	in_comment=0;
 	count=0;
-	warned=0;
 	comment_start="/*"
 	comment_end="*/"
 }
@@ -22,9 +20,6 @@ BEGIN {
 # state machine assumes the comments structure is enforced by
 # checkpatches.pl
 (in_file) {
-	if ($0 ~ "^@@") {
-		in_comment = 0
-	}
 	# comment start
 	if (index($0,comment_start) > 0) {
 		in_comment = 1
@@ -34,11 +29,14 @@ BEGIN {
 		for (i in deny_expr) {
 			forbidden_added = "^\\+.*" deny_expr[i];
 			forbidden_removed="^-.*" deny_expr[i];
+			current = expressions[deny_expr[i]]
 			if ($0 ~ forbidden_added) {
-				count = count + 1
+				count = count + 1;
+				expressions[deny_expr[i]] = current + 1
 			}
 			if ($0 ~ forbidden_removed) {
-				count = count - 1
+				count = count - 1;
+				expressions[deny_expr[i]] = current - 1
 			}
 		}
 	}
@@ -48,39 +46,23 @@ BEGIN {
 	}
 }
 # switch to next file , check if the balance of add/remove
-# of previous file had new additions
+# of previous filehad new additions
 ($0 ~ "^\\+\\+\\+ b/") {
 	in_file = 0;
 	if (count > 0) {
-		warned = warned + 1
-		print "Warning in " substr(last_file,7) ":"
+		exit;
 	}
-	count = 0
 	for (i in deny_folders) {
-		if (!($0 ~ "^\\+\\+\\+ b/" deny_folders[i])) {
-			continue
-		}
-		skip = 0
-		for (j in skip_files) {
-			if (!($0 ~ "^\\+\\+\\+ b/" skip_files[j])) {
-				continue
-			}
-			skip = 1
-			break
-		}
-		if (skip == 0) {
+		re = "^\\+\\+\\+ b/" deny_folders[i];
+		if ($0 ~ re) {
 			in_file = 1
 			last_file = $0
 		}
-		break
 	}
 }
 END {
 	if (count > 0) {
-		warned = warned + 1
 		print "Warning in " substr(last_file,7) ":"
-	}
-	if (warned > 0) {
 		print MESSAGE
 		exit RET_ON_FAIL
 	}

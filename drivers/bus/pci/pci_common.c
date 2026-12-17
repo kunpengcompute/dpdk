@@ -13,10 +13,9 @@
 #include <rte_errno.h>
 #include <rte_interrupts.h>
 #include <rte_log.h>
-#include <bus_driver.h>
+#include <rte_bus.h>
 #include <rte_pci.h>
 #include <rte_bus_pci.h>
-#include <rte_lcore.h>
 #include <rte_per_lcore.h>
 #include <rte_memory.h>
 #include <rte_eal.h>
@@ -25,7 +24,6 @@
 #include <rte_common.h>
 #include <rte_devargs.h>
 #include <rte_vfio.h>
-#include <rte_tailq.h>
 
 #include "private.h"
 
@@ -45,38 +43,6 @@ const char *rte_pci_get_sysfs_path(void)
 	return path;
 }
 
-#ifdef RTE_EXEC_ENV_WINDOWS
-#define asprintf pci_asprintf
-
-static int
-__rte_format_printf(2, 3)
-pci_asprintf(char **buffer, const char *format, ...)
-{
-	int size, ret;
-	va_list arg;
-
-	va_start(arg, format);
-	size = vsnprintf(NULL, 0, format, arg);
-	va_end(arg);
-	if (size < 0)
-		return -1;
-	size++;
-
-	*buffer = malloc(size);
-	if (*buffer == NULL)
-		return -1;
-
-	va_start(arg, format);
-	ret = vsnprintf(*buffer, size, format, arg);
-	va_end(arg);
-	if (ret != size - 1) {
-		free(*buffer);
-		return -1;
-	}
-	return ret;
-}
-#endif /* RTE_EXEC_ENV_WINDOWS */
-
 static struct rte_devargs *
 pci_devargs_lookup(const struct rte_pci_addr *pci_addr)
 {
@@ -92,31 +58,27 @@ pci_devargs_lookup(const struct rte_pci_addr *pci_addr)
 }
 
 void
-pci_common_set(struct rte_pci_device *dev)
+pci_name_set(struct rte_pci_device *dev)
 {
 	struct rte_devargs *devargs;
 
 	/* Each device has its internal, canonical name set. */
 	rte_pci_device_name(&dev->addr,
 			dev->name, sizeof(dev->name));
-	dev->device.name = dev->name;
-
 	devargs = pci_devargs_lookup(&dev->addr);
 	dev->device.devargs = devargs;
 
-	if (dev->bus_info != NULL ||
-			asprintf(&dev->bus_info, "vendor_id=%"PRIx16", device_id=%"PRIx16,
-				dev->id.vendor_id, dev->id.device_id) != -1)
-		dev->device.bus_info = dev->bus_info;
-}
-
-void
-pci_free(struct rte_pci_device_internal *pdev)
-{
-	if (pdev == NULL)
-		return;
-	free(pdev->device.bus_info);
-	free(pdev);
+	/* When using a blocklist, only blocked devices will have
+	 * an rte_devargs. Allowed devices won't have one.
+	 */
+	if (devargs != NULL)
+		/* If an rte_devargs exists, the generic rte_device uses the
+		 * given name as its name.
+		 */
+		dev->device.name = dev->device.devargs->name;
+	else
+		/* Otherwise, it uses the internal, canonical form. */
+		dev->device.name = dev->name;
 }
 
 /* map a particular resource from a file */
@@ -131,12 +93,13 @@ pci_map_resource(void *requested_addr, int fd, off_t offset, size_t size,
 		RTE_PROT_READ | RTE_PROT_WRITE,
 		RTE_MAP_SHARED | additional_flags, fd, offset);
 	if (mapaddr == NULL) {
-		PCI_LOG(ERR, "%s(): cannot map resource(%d, %p, 0x%zx, 0x%llx): %s (%p)",
+		RTE_LOG(ERR, EAL,
+			"%s(): cannot map resource(%d, %p, 0x%zx, 0x%llx): %s (%p)\n",
 			__func__, fd, requested_addr, size,
 			(unsigned long long)offset,
 			rte_strerror(rte_errno), mapaddr);
 	} else
-		PCI_LOG(DEBUG, "  PCI memory mapped at %p", mapaddr);
+		RTE_LOG(DEBUG, EAL, "  PCI memory mapped at %p\n", mapaddr);
 
 	return mapaddr;
 }
@@ -150,11 +113,12 @@ pci_unmap_resource(void *requested_addr, size_t size)
 
 	/* Unmap the PCI memory resource of device */
 	if (rte_mem_unmap(requested_addr, size)) {
-		PCI_LOG(ERR, "%s(): cannot mem unmap(%p, %#zx): %s",
+		RTE_LOG(ERR, EAL, "%s(): cannot mem unmap(%p, %#zx): %s\n",
 			__func__, requested_addr, size,
 			rte_strerror(rte_errno));
 	} else
-		PCI_LOG(DEBUG, "  PCI memory unmapped at %p", requested_addr);
+		RTE_LOG(DEBUG, EAL, "  PCI memory unmapped at %p\n",
+				requested_addr);
 }
 /*
  * Match the PCI Driver and Device using the ID Table
@@ -169,18 +133,18 @@ rte_pci_match(const struct rte_pci_driver *pci_drv,
 	     id_table++) {
 		/* check if device's identifiers match the driver's ones */
 		if (id_table->vendor_id != pci_dev->id.vendor_id &&
-				id_table->vendor_id != RTE_PCI_ANY_ID)
+				id_table->vendor_id != PCI_ANY_ID)
 			continue;
 		if (id_table->device_id != pci_dev->id.device_id &&
-				id_table->device_id != RTE_PCI_ANY_ID)
+				id_table->device_id != PCI_ANY_ID)
 			continue;
 		if (id_table->subsystem_vendor_id !=
 		    pci_dev->id.subsystem_vendor_id &&
-		    id_table->subsystem_vendor_id != RTE_PCI_ANY_ID)
+		    id_table->subsystem_vendor_id != PCI_ANY_ID)
 			continue;
 		if (id_table->subsystem_device_id !=
 		    pci_dev->id.subsystem_device_id &&
-		    id_table->subsystem_device_id != RTE_PCI_ANY_ID)
+		    id_table->subsystem_device_id != PCI_ANY_ID)
 			continue;
 		if (id_table->class_id != pci_dev->id.class_id &&
 				id_table->class_id != RTE_CLASS_ANY_ID)
@@ -214,29 +178,37 @@ rte_pci_probe_one_driver(struct rte_pci_driver *dr,
 		/* Match of device and driver failed */
 		return 1;
 
-	PCI_LOG(DEBUG, "PCI device "PCI_PRI_FMT" on NUMA socket %i",
-		loc->domain, loc->bus, loc->devid, loc->function,
-		dev->device.numa_node);
+	RTE_LOG(DEBUG, EAL, "PCI device "PCI_PRI_FMT" on NUMA socket %i\n",
+			loc->domain, loc->bus, loc->devid, loc->function,
+			dev->device.numa_node);
 
 	/* no initialization when marked as blocked, return without error */
 	if (dev->device.devargs != NULL &&
 		dev->device.devargs->policy == RTE_DEV_BLOCKED) {
-		PCI_LOG(INFO, "  Device is blocked, not initializing");
+		RTE_LOG(INFO, EAL, "  Device is blocked, not initializing\n");
 		return 1;
 	}
 
-	if (dev->device.numa_node < 0 && rte_socket_count() > 1)
-		PCI_LOG(INFO, "Device %s is not NUMA-aware", dev->name);
+	if (dev->device.numa_node < 0) {
+		RTE_LOG(WARNING, EAL, "  Invalid NUMA socket, default to 0\n");
+		dev->device.numa_node = 0;
+	}
 
 	already_probed = rte_dev_is_probed(&dev->device);
 	if (already_probed && !(dr->drv_flags & RTE_PCI_DRV_PROBE_AGAIN)) {
-		PCI_LOG(DEBUG, "Device %s is already probed", dev->device.name);
+		RTE_LOG(DEBUG, EAL, "Device %s is already probed\n",
+				dev->device.name);
 		return -EEXIST;
 	}
 
-	PCI_LOG(DEBUG, "  probe driver: %x:%x %s", dev->id.vendor_id,
+	RTE_LOG(DEBUG, EAL, "  probe driver: %x:%x %s\n", dev->id.vendor_id,
 		dev->id.device_id, dr->driver.name);
 
+	/*
+	 * reference driver structure
+	 * This needs to be before rte_pci_map_device(), as it enables to use
+	 * driver flags for adjusting configuration.
+	 */
 	if (!already_probed) {
 		enum rte_iova_mode dev_iova_mode;
 		enum rte_iova_mode iova_mode;
@@ -245,54 +217,28 @@ rte_pci_probe_one_driver(struct rte_pci_driver *dr,
 		iova_mode = rte_eal_iova_mode();
 		if (dev_iova_mode != RTE_IOVA_DC &&
 		    dev_iova_mode != iova_mode) {
-			PCI_LOG(ERR, "  Expecting '%s' IOVA mode but current mode is '%s', not initializing",
+			RTE_LOG(ERR, EAL, "  Expecting '%s' IOVA mode but current mode is '%s', not initializing\n",
 				dev_iova_mode == RTE_IOVA_PA ? "PA" : "VA",
 				iova_mode == RTE_IOVA_PA ? "PA" : "VA");
 			return -EINVAL;
 		}
 
-		/* Allocate interrupt instance for pci device */
-		dev->intr_handle =
-			rte_intr_instance_alloc(RTE_INTR_INSTANCE_F_PRIVATE);
-		if (dev->intr_handle == NULL) {
-			PCI_LOG(ERR, "Failed to create interrupt instance for %s",
-				dev->device.name);
-			return -ENOMEM;
-		}
-
-		dev->vfio_req_intr_handle =
-			rte_intr_instance_alloc(RTE_INTR_INSTANCE_F_PRIVATE);
-		if (dev->vfio_req_intr_handle == NULL) {
-			rte_intr_instance_free(dev->intr_handle);
-			dev->intr_handle = NULL;
-			PCI_LOG(ERR, "Failed to create vfio req interrupt instance for %s",
-				dev->device.name);
-			return -ENOMEM;
-		}
-
-		/*
-		 * Reference driver structure.
-		 * This needs to be before rte_pci_map_device(), as it enables
-		 * to use driver flags for adjusting configuration.
-		 */
 		dev->driver = dr;
-		if (dev->driver->drv_flags & RTE_PCI_DRV_NEED_MAPPING) {
-			ret = rte_pci_map_device(dev);
-			if (ret != 0) {
-				dev->driver = NULL;
-				rte_intr_instance_free(dev->vfio_req_intr_handle);
-				dev->vfio_req_intr_handle = NULL;
-				rte_intr_instance_free(dev->intr_handle);
-				dev->intr_handle = NULL;
-				return ret;
-			}
+	}
+
+	if (!already_probed && (dr->drv_flags & RTE_PCI_DRV_NEED_MAPPING)) {
+		/* map resources for devices that use igb_uio */
+		ret = rte_pci_map_device(dev);
+		if (ret != 0) {
+			dev->driver = NULL;
+			return ret;
 		}
 	}
 
-	PCI_LOG(INFO, "Probe PCI driver: %s (%x:%04x) device: "PCI_PRI_FMT" (socket %i)",
-		dr->driver.name, dev->id.vendor_id, dev->id.device_id,
-		loc->domain, loc->bus, loc->devid, loc->function,
-		dev->device.numa_node);
+	RTE_LOG(INFO, EAL, "Probe PCI driver: %s (%x:%x) device: "PCI_PRI_FMT" (socket %i)\n",
+			dr->driver.name, dev->id.vendor_id, dev->id.device_id,
+			loc->domain, loc->bus, loc->devid, loc->function,
+			dev->device.numa_node);
 	/* call the driver probe() function */
 	ret = dr->probe(dr, dev);
 	if (already_probed)
@@ -306,10 +252,6 @@ rte_pci_probe_one_driver(struct rte_pci_driver *dr,
 			!(ret > 0 &&
 				(dr->drv_flags & RTE_PCI_DRV_KEEP_MAPPED_RES)))
 			rte_pci_unmap_device(dev);
-		rte_intr_instance_free(dev->vfio_req_intr_handle);
-		dev->vfio_req_intr_handle = NULL;
-		rte_intr_instance_free(dev->intr_handle);
-		dev->intr_handle = NULL;
 	} else {
 		dev->device.driver = &dr->driver;
 	}
@@ -334,12 +276,12 @@ rte_pci_detach_dev(struct rte_pci_device *dev)
 	dr = dev->driver;
 	loc = &dev->addr;
 
-	PCI_LOG(DEBUG, "PCI device "PCI_PRI_FMT" on NUMA socket %i",
-		loc->domain, loc->bus, loc->devid,
-		loc->function, dev->device.numa_node);
+	RTE_LOG(DEBUG, EAL, "PCI device "PCI_PRI_FMT" on NUMA socket %i\n",
+			loc->domain, loc->bus, loc->devid,
+			loc->function, dev->device.numa_node);
 
-	PCI_LOG(DEBUG, "  remove driver: %x:%x %s", dev->id.vendor_id,
-		dev->id.device_id, dr->driver.name);
+	RTE_LOG(DEBUG, EAL, "  remove driver: %x:%x %s\n", dev->id.vendor_id,
+			dev->id.device_id, dr->driver.name);
 
 	if (dr->remove) {
 		ret = dr->remove(dev);
@@ -354,11 +296,6 @@ rte_pci_detach_dev(struct rte_pci_device *dev)
 	if (dr->drv_flags & RTE_PCI_DRV_NEED_MAPPING)
 		/* unmap resources for devices that use igb_uio */
 		rte_pci_unmap_device(dev);
-
-	rte_intr_instance_free(dev->intr_handle);
-	dev->intr_handle = NULL;
-	rte_intr_instance_free(dev->vfio_req_intr_handle);
-	dev->vfio_req_intr_handle = NULL;
 
 	return 0;
 }
@@ -408,7 +345,8 @@ pci_probe(void)
 		ret = pci_probe_all_drivers(dev);
 		if (ret < 0) {
 			if (ret != -EEXIST) {
-				PCI_LOG(ERR, "Requested device " PCI_PRI_FMT " cannot be used",
+				RTE_LOG(ERR, EAL, "Requested device "
+					PCI_PRI_FMT " cannot be used\n",
 					dev->addr.domain, dev->addr.bus,
 					dev->addr.devid, dev->addr.function);
 				rte_errno = errno;
@@ -419,45 +357,6 @@ pci_probe(void)
 	}
 
 	return (probed && probed == failed) ? -1 : 0;
-}
-
-static int
-pci_cleanup(void)
-{
-	struct rte_pci_device *dev, *tmp_dev;
-	int error = 0;
-
-	RTE_TAILQ_FOREACH_SAFE(dev, &rte_pci_bus.device_list, next, tmp_dev) {
-		struct rte_pci_driver *drv = dev->driver;
-		int ret = 0;
-
-		if (drv == NULL || drv->remove == NULL)
-			goto free;
-
-		ret = drv->remove(dev);
-		if (ret < 0) {
-			rte_errno = errno;
-			error = -1;
-		}
-		dev->driver = NULL;
-
-		if (drv->drv_flags & RTE_PCI_DRV_NEED_MAPPING)
-			rte_pci_unmap_device(dev);
-
-		dev->device.driver = NULL;
-
-free:
-		/* free interrupt handles */
-		rte_intr_instance_free(dev->intr_handle);
-		dev->intr_handle = NULL;
-		rte_intr_instance_free(dev->vfio_req_intr_handle);
-		dev->vfio_req_intr_handle = NULL;
-
-		TAILQ_REMOVE(&rte_pci_bus.device_list, dev, next);
-		pci_free(RTE_PCI_DEVICE_INTERNAL(dev));
-	}
-
-	return error;
 }
 
 /* dump one device */
@@ -509,6 +408,7 @@ void
 rte_pci_register(struct rte_pci_driver *driver)
 {
 	TAILQ_INSERT_TAIL(&rte_pci_bus.driver_list, driver, next);
+	driver->bus = &rte_pci_bus;
 }
 
 /* unregister a driver */
@@ -516,6 +416,7 @@ void
 rte_pci_unregister(struct rte_pci_driver *driver)
 {
 	TAILQ_REMOVE(&rte_pci_bus.driver_list, driver, next);
+	driver->bus = NULL;
 }
 
 /* Add a device to PCI bus */
@@ -581,8 +482,8 @@ pci_find_device_by_addr(const void *failure_addr)
 			len = pdev->mem_resource[i].len;
 			end = start + len;
 			if (check_point >= start && check_point < end) {
-				PCI_LOG(DEBUG, "Failure address %16.16"
-					PRIx64" belongs to device %s!",
+				RTE_LOG(DEBUG, EAL, "Failure address %16.16"
+					PRIx64" belongs to device %s!\n",
 					check_point, pdev->device.name);
 				return pdev;
 			}
@@ -621,7 +522,8 @@ pci_hot_unplug_handler(struct rte_device *dev)
 		ret = pci_uio_remap_resource(pdev);
 		break;
 	default:
-		PCI_LOG(DEBUG, "Not managed by a supported kernel driver, skipped");
+		RTE_LOG(DEBUG, EAL,
+			"Not managed by a supported kernel driver, skipped\n");
 		ret = -1;
 		break;
 	}
@@ -643,7 +545,8 @@ pci_sigbus_handler(const void *failure_addr)
 		/* The sigbus error is caused of hot-unplug. */
 		ret = pci_hot_unplug_handler(&pdev->device);
 		if (ret) {
-			PCI_LOG(ERR, "Failed to handle hot-unplug for device %s",
+			RTE_LOG(ERR, EAL,
+				"Failed to handle hot-unplug for device %s",
 				pdev->name);
 			ret = -1;
 		}
@@ -668,7 +571,7 @@ pci_unplug(struct rte_device *dev)
 	if (ret == 0) {
 		rte_pci_remove_device(pdev);
 		rte_devargs_remove(dev->devargs);
-		pci_free(RTE_PCI_DEVICE_INTERNAL(pdev));
+		free(pdev);
 	}
 	return ret;
 }
@@ -767,7 +670,8 @@ rte_pci_get_iommu_class(void)
 				continue;
 
 			dev_iova_mode = pci_device_iova_mode(drv, dev);
-			PCI_LOG(DEBUG, "PCI driver %s for device "PCI_PRI_FMT" wants IOVA as '%s'",
+			RTE_LOG(DEBUG, EAL, "PCI driver %s for device "
+				PCI_PRI_FMT " wants IOVA as '%s'\n",
 				drv->driver.name,
 				dev->addr.domain, dev->addr.bus,
 				dev->addr.devid, dev->addr.function,
@@ -782,8 +686,8 @@ rte_pci_get_iommu_class(void)
 	if (iommu_no_va == 1) {
 		iova_mode = RTE_IOVA_PA;
 		if (devices_want_va) {
-			PCI_LOG(WARNING, "Some devices want 'VA' but IOMMU does not support 'VA'.");
-			PCI_LOG(WARNING, "The devices that want 'VA' won't initialize.");
+			RTE_LOG(WARNING, EAL, "Some devices want 'VA' but IOMMU does not support 'VA'.\n");
+			RTE_LOG(WARNING, EAL, "The devices that want 'VA' won't initialize.\n");
 		}
 	} else if (devices_want_va && !devices_want_pa) {
 		iova_mode = RTE_IOVA_VA;
@@ -792,69 +696,15 @@ rte_pci_get_iommu_class(void)
 	} else {
 		iova_mode = RTE_IOVA_DC;
 		if (devices_want_va) {
-			PCI_LOG(WARNING, "Some devices want 'VA' but forcing 'DC' because other devices want 'PA'.");
-			PCI_LOG(WARNING, "Depending on the final decision by the EAL, not all devices may be able to initialize.");
+			RTE_LOG(WARNING, EAL, "Some devices want 'VA' but forcing 'DC' because other devices want 'PA'.\n");
+			RTE_LOG(WARNING, EAL, "Depending on the final decision by the EAL, not all devices may be able to initialize.\n");
 		}
 	}
 	return iova_mode;
 }
 
-bool
-rte_pci_has_capability_list(const struct rte_pci_device *dev)
-{
-	uint16_t status;
-
-	if (rte_pci_read_config(dev, &status, sizeof(status), RTE_PCI_STATUS) != sizeof(status))
-		return false;
-
-	return (status & RTE_PCI_STATUS_CAP_LIST) != 0;
-}
-
 off_t
-rte_pci_find_capability(const struct rte_pci_device *dev, uint8_t cap)
-{
-	return rte_pci_find_next_capability(dev, cap, 0);
-}
-
-off_t
-rte_pci_find_next_capability(const struct rte_pci_device *dev, uint8_t cap,
-	off_t offset)
-{
-	uint8_t pos;
-	int ttl;
-
-	if (offset == 0)
-		offset = RTE_PCI_CAPABILITY_LIST;
-	else
-		offset += RTE_PCI_CAP_NEXT;
-	ttl = (RTE_PCI_CFG_SPACE_SIZE - RTE_PCI_STD_HEADER_SIZEOF) / RTE_PCI_CAP_SIZEOF;
-
-	if (rte_pci_read_config(dev, &pos, sizeof(pos), offset) < 0)
-		return -1;
-
-	while (pos && ttl--) {
-		uint16_t ent;
-		uint8_t id;
-
-		offset = pos;
-		if (rte_pci_read_config(dev, &ent, sizeof(ent), offset) < 0)
-			return -1;
-
-		id = ent & 0xff;
-		if (id == 0xff)
-			break;
-
-		if (id == cap)
-			return offset;
-
-		pos = (ent >> 8);
-	}
-
-	return 0;
-}
-
-off_t
-rte_pci_find_ext_capability(const struct rte_pci_device *dev, uint32_t cap)
+rte_pci_find_ext_capability(struct rte_pci_device *dev, uint32_t cap)
 {
 	off_t offset = RTE_PCI_CFG_SPACE_SIZE;
 	uint32_t header;
@@ -864,7 +714,7 @@ rte_pci_find_ext_capability(const struct rte_pci_device *dev, uint32_t cap)
 	ttl = (RTE_PCI_CFG_SPACE_EXP_SIZE - RTE_PCI_CFG_SPACE_SIZE) / 8;
 
 	if (rte_pci_read_config(dev, &header, 4, offset) < 0) {
-		PCI_LOG(ERR, "error in reading extended capabilities");
+		RTE_LOG(ERR, EAL, "error in reading extended capabilities\n");
 		return -1;
 	}
 
@@ -885,7 +735,8 @@ rte_pci_find_ext_capability(const struct rte_pci_device *dev, uint32_t cap)
 			break;
 
 		if (rte_pci_read_config(dev, &header, 4, offset) < 0) {
-			PCI_LOG(ERR, "error in reading extended capabilities");
+			RTE_LOG(ERR, EAL,
+				"error in reading extended capabilities\n");
 			return -1;
 		}
 
@@ -895,53 +746,14 @@ rte_pci_find_ext_capability(const struct rte_pci_device *dev, uint32_t cap)
 	return 0;
 }
 
-int
-rte_pci_set_bus_master(const struct rte_pci_device *dev, bool enable)
-{
-	uint16_t old_cmd, cmd;
-
-	if (rte_pci_read_config(dev, &old_cmd, sizeof(old_cmd),
-				RTE_PCI_COMMAND) < 0) {
-		PCI_LOG(ERR, "error in reading PCI command register");
-		return -1;
-	}
-
-	if (enable)
-		cmd = old_cmd | RTE_PCI_COMMAND_MASTER;
-	else
-		cmd = old_cmd & ~RTE_PCI_COMMAND_MASTER;
-
-	if (cmd == old_cmd)
-		return 0;
-
-	if (rte_pci_write_config(dev, &cmd, sizeof(cmd),
-				 RTE_PCI_COMMAND) < 0) {
-		PCI_LOG(ERR, "error in writing PCI command register");
-		return -1;
-	}
-
-	return 0;
-}
-
-int
-rte_pci_pasid_set_state(const struct rte_pci_device *dev,
-		off_t offset, bool enable)
-{
-	uint16_t pasid = enable;
-	return rte_pci_write_config(dev, &pasid, sizeof(pasid),
-			offset + RTE_PCI_PASID_CTRL) != sizeof(pasid) ? -1 : 0;
-}
-
 struct rte_pci_bus rte_pci_bus = {
 	.bus = {
 		.scan = rte_pci_scan,
 		.probe = pci_probe,
-		.cleanup = pci_cleanup,
 		.find_device = pci_find_device,
 		.plug = pci_plug,
 		.unplug = pci_unplug,
 		.parse = pci_parse,
-		.devargs_parse = rte_pci_devargs_parse,
 		.dma_map = pci_dma_map,
 		.dma_unmap = pci_dma_unmap,
 		.get_iommu_class = rte_pci_get_iommu_class,
@@ -954,4 +766,3 @@ struct rte_pci_bus rte_pci_bus = {
 };
 
 RTE_REGISTER_BUS(pci, rte_pci_bus.bus);
-RTE_LOG_REGISTER_DEFAULT(pci_bus_logtype, NOTICE);

@@ -13,11 +13,7 @@ Contributor's Guidelines
     abi_policy
     abi_versioning
     documentation
-    unit_test
-    new_library
-    new_driver
     patches
-    linux_uapi
     vulnerability
     stable
     cheatsheet

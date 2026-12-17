@@ -2,11 +2,11 @@
 # Copyright(c) 2010-2018 Intel Corporation
 
 if is_windows
-    build = false
-    reason = 'not supported on Windows'
-    subdir_done()
+	build = false
+	reason = 'not supported on Windows'
+	subdir_done()
 endif
 
 deps += ['pci', 'kvargs', 'rawdev']
-driver_sdk_headers += files('bus_ifpga_driver.h')
-sources = files('ifpga_bus.c')
+headers = files('rte_bus_ifpga.h')
+sources = files('ifpga_common.c', 'ifpga_bus.c')

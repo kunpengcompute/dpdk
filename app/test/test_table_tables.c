@@ -2,8 +2,6 @@
  * Copyright(c) 2010-2016 Intel Corporation
  */
 
-#ifndef RTE_EXEC_ENV_WINDOWS
-
 #include <string.h>
 #include <rte_byteorder.h>
 #include <rte_table_lpm_ipv6.h>
@@ -30,8 +28,7 @@ table_test table_tests[] = {
 			APP_METADATA_OFFSET(0));			\
 	key = RTE_MBUF_METADATA_UINT8_PTR(mbuf,			\
 			APP_METADATA_OFFSET(32));			\
-	if (mbuf->priv_size + mbuf->buf_len >= 64)			\
-		memset(key, 0, 32);					\
+	memset(key, 0, 32);						\
 	k32 = (uint32_t *) key;						\
 	k32[0] = (value);						\
 	*signature = pipeline_test_hash(key, NULL, 0, 0);			\
@@ -53,7 +50,7 @@ struct rte_bucket_4_8 {
 	uint64_t next_valid;
 	uint64_t key[4];
 	/* Cache line 1 */
-	uint8_t data[];
+	uint8_t data[0];
 };
 
 #if RTE_TABLE_HASH_LRU_STRATEGY == 3
@@ -292,10 +289,10 @@ test_table_lpm(void)
 	struct rte_mbuf *mbufs[RTE_PORT_IN_BURST_SIZE_MAX];
 	void *table;
 	char *entries[RTE_PORT_IN_BURST_SIZE_MAX];
-	uint64_t entry;
+	char entry;
 	void *entry_ptr;
 	int key_found;
-	uint32_t entry_size = sizeof(entry);
+	uint32_t entry_size = 1;
 
 	/* Initialize params and create tables */
 	struct rte_table_lpm_params lpm_params = {
@@ -357,7 +354,7 @@ test_table_lpm(void)
 	struct rte_table_lpm_key lpm_key;
 	lpm_key.ip = 0xadadadad;
 
-	table = rte_table_lpm_ops.f_create(&lpm_params, 0, entry_size);
+	table = rte_table_lpm_ops.f_create(&lpm_params, 0, 1);
 	if (table == NULL)
 		return -9;
 
@@ -458,10 +455,10 @@ test_table_lpm_ipv6(void)
 	struct rte_mbuf *mbufs[RTE_PORT_IN_BURST_SIZE_MAX];
 	void *table;
 	char *entries[RTE_PORT_IN_BURST_SIZE_MAX];
-	uint64_t entry;
+	char entry;
 	void *entry_ptr;
 	int key_found;
-	uint32_t entry_size = sizeof(entry);
+	uint32_t entry_size = 1;
 
 	/* Initialize params and create tables */
 	struct rte_table_lpm_ipv6_params lpm_params = {
@@ -525,10 +522,10 @@ test_table_lpm_ipv6(void)
 	/* Add */
 	struct rte_table_lpm_ipv6_key lpm_key;
 
-	lpm_key.ip.a[0] = 0xad;
-	lpm_key.ip.a[1] = 0xad;
-	lpm_key.ip.a[2] = 0xad;
-	lpm_key.ip.a[3] = 0xad;
+	lpm_key.ip[0] = 0xad;
+	lpm_key.ip[1] = 0xad;
+	lpm_key.ip[2] = 0xad;
+	lpm_key.ip[3] = 0xad;
 
 	table = rte_table_lpm_ipv6_ops.f_create(&lpm_params, 0, entry_size);
 	if (table == NULL)
@@ -1054,5 +1051,3 @@ test_table_hash_cuckoo(void)
 
 	return 0;
 }
-
-#endif /* !RTE_EXEC_ENV_WINDOWS */

@@ -43,8 +43,8 @@ const uint32_t nb_entries = 5*1024*1024;
 const uint32_t nb_total_tsx_insertion = 4.5*1024*1024;
 uint32_t rounded_nb_total_tsx_insertion;
 
-static RTE_ATOMIC(uint64_t) gcycles;
-static RTE_ATOMIC(uint64_t) ginsertions;
+static rte_atomic64_t gcycles;
+static rte_atomic64_t ginsertions;
 
 static int use_htm;
 
@@ -84,8 +84,8 @@ test_hash_multiwriter_worker(void *arg)
 	}
 
 	cycles = rte_rdtsc_precise() - begin;
-	rte_atomic_fetch_add_explicit(&gcycles, cycles, rte_memory_order_relaxed);
-	rte_atomic_fetch_add_explicit(&ginsertions, i - offset, rte_memory_order_relaxed);
+	rte_atomic64_add(&gcycles, cycles);
+	rte_atomic64_add(&ginsertions, i - offset);
 
 	for (; i < offset + tbl_multiwriter_test_params.nb_tsx_insertion; i++)
 		tbl_multiwriter_test_params.keys[i]
@@ -146,6 +146,8 @@ test_hash_multiwriter(void)
 		tbl_multiwriter_test_params.nb_tsx_insertion)
 		* tbl_multiwriter_test_params.nb_tsx_insertion;
 
+	rte_srand(rte_rdtsc());
+
 	keys = rte_malloc(NULL, sizeof(uint32_t) * nb_entries, 0);
 
 	if (keys == NULL) {
@@ -166,8 +168,11 @@ test_hash_multiwriter(void)
 
 	tbl_multiwriter_test_params.found = found;
 
-	rte_atomic_store_explicit(&gcycles, 0, rte_memory_order_relaxed);
-	rte_atomic_store_explicit(&ginsertions, 0, rte_memory_order_relaxed);
+	rte_atomic64_init(&gcycles);
+	rte_atomic64_clear(&gcycles);
+
+	rte_atomic64_init(&ginsertions);
+	rte_atomic64_clear(&ginsertions);
 
 	/* Get list of enabled cores */
 	i = 0;
@@ -233,8 +238,8 @@ test_hash_multiwriter(void)
 	printf("No key corrupted during multiwriter insertion.\n");
 
 	unsigned long long int cycles_per_insertion =
-		rte_atomic_load_explicit(&gcycles, rte_memory_order_relaxed)/
-		rte_atomic_load_explicit(&ginsertions, rte_memory_order_relaxed);
+		rte_atomic64_read(&gcycles)/
+		rte_atomic64_read(&ginsertions);
 
 	printf(" cycles per insertion: %llu\n", cycles_per_insertion);
 
@@ -285,4 +290,4 @@ test_hash_multiwriter_main(void)
 	return 0;
 }
 
-REGISTER_PERF_TEST(hash_multiwriter_autotest, test_hash_multiwriter_main);
+REGISTER_TEST_COMMAND(hash_multiwriter_autotest, test_hash_multiwriter_main);

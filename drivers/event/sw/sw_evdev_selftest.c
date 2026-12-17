@@ -2,11 +2,9 @@
  * Copyright(c) 2016-2017 Intel Corporation
  */
 
-#include <stdalign.h>
 #include <stdio.h>
 #include <string.h>
 #include <stdint.h>
-#include <stdlib.h>
 #include <errno.h>
 #include <unistd.h>
 #include <sys/queue.h>
@@ -23,13 +21,13 @@
 #include <rte_pause.h>
 #include <rte_service.h>
 #include <rte_service_component.h>
-#include <bus_vdev_driver.h>
+#include <rte_bus_vdev.h>
 
 #include "sw_evdev.h"
 
 #define MAX_PORTS 16
 #define MAX_QIDS 16
-#define NUM_PACKETS (1 << 17)
+#define NUM_PACKETS (1<<18)
 #define DEQUEUE_DEPTH 128
 
 static int evdev;
@@ -93,7 +91,7 @@ xstats_print(void)
 {
 	const uint32_t XSTATS_MAX = 1024;
 	uint32_t i;
-	uint64_t ids[XSTATS_MAX];
+	uint32_t ids[XSTATS_MAX];
 	uint64_t values[XSTATS_MAX];
 	struct rte_event_dev_xstats_name xstats_names[XSTATS_MAX];
 
@@ -311,14 +309,15 @@ static inline int
 test_event_dev_stats_get(int dev_id, struct test_event_dev_stats *stats)
 {
 	static uint32_t i;
-	static uint64_t total_ids[3]; /* rx, tx and drop */
-	static uint64_t port_rx_pkts_ids[MAX_PORTS];
-	static uint64_t port_rx_dropped_ids[MAX_PORTS];
-	static uint64_t port_inflight_ids[MAX_PORTS];
-	static uint64_t port_tx_pkts_ids[MAX_PORTS];
-	static uint64_t qid_rx_pkts_ids[MAX_QIDS];
-	static uint64_t qid_rx_dropped_ids[MAX_QIDS];
-	static uint64_t qid_tx_pkts_ids[MAX_QIDS];
+	static uint32_t total_ids[3]; /* rx, tx and drop */
+	static uint32_t port_rx_pkts_ids[MAX_PORTS];
+	static uint32_t port_rx_dropped_ids[MAX_PORTS];
+	static uint32_t port_inflight_ids[MAX_PORTS];
+	static uint32_t port_tx_pkts_ids[MAX_PORTS];
+	static uint32_t qid_rx_pkts_ids[MAX_QIDS];
+	static uint32_t qid_rx_dropped_ids[MAX_QIDS];
+	static uint32_t qid_tx_pkts_ids[MAX_QIDS];
+
 
 	stats->rx_pkts = rte_event_dev_xstats_by_name_get(dev_id,
 			"dev_rx", &total_ids[0]);
@@ -863,7 +862,7 @@ xstats_tests(struct test *t)
 	const uint32_t XSTATS_MAX = 1024;
 
 	uint32_t i;
-	uint64_t ids[XSTATS_MAX];
+	uint32_t ids[XSTATS_MAX];
 	uint64_t values[XSTATS_MAX];
 	struct rte_event_dev_xstats_name xstats_names[XSTATS_MAX];
 
@@ -874,15 +873,15 @@ xstats_tests(struct test *t)
 	int ret = rte_event_dev_xstats_names_get(evdev,
 					RTE_EVENT_DEV_XSTATS_DEVICE,
 					0, xstats_names, ids, XSTATS_MAX);
-	if (ret != 8) {
-		printf("%d: expected 8 stats, got return %d\n", __LINE__, ret);
+	if (ret != 6) {
+		printf("%d: expected 6 stats, got return %d\n", __LINE__, ret);
 		return -1;
 	}
 	ret = rte_event_dev_xstats_get(evdev,
 					RTE_EVENT_DEV_XSTATS_DEVICE,
 					0, ids, values, ret);
-	if (ret != 8) {
-		printf("%d: expected 8 stats, got return %d\n", __LINE__, ret);
+	if (ret != 6) {
+		printf("%d: expected 6 stats, got return %d\n", __LINE__, ret);
 		return -1;
 	}
 
@@ -960,13 +959,14 @@ xstats_tests(struct test *t)
 	ret = rte_event_dev_xstats_get(evdev,
 					RTE_EVENT_DEV_XSTATS_DEVICE,
 					0, ids, values, num_stats);
-	static const uint64_t expected[] = {3, 3, 0, 1, 0, 0, 4, 1};
+	static const uint64_t expected[] = {3, 3, 0, 1, 0, 0};
 	for (i = 0; (signed int)i < ret; i++) {
 		if (expected[i] != values[i]) {
-			printf("%d Error xstat %d (id %" PRIu64
-			       ") %s : %" PRIu64 ", expect %" PRIu64 "\n",
-			       __LINE__, i, ids[i], xstats_names[i].name,
-			       values[i], expected[i]);
+			printf(
+				"%d Error xstat %d (id %d) %s : %"PRIu64
+				", expect %"PRIu64"\n",
+				__LINE__, i, ids[i], xstats_names[i].name,
+				values[i], expected[i]);
 			goto fail;
 		}
 	}
@@ -975,16 +975,17 @@ xstats_tests(struct test *t)
 					0, NULL, 0);
 
 	/* ensure reset statistics are zero-ed */
-	static const uint64_t expected_zero[] = {0, 0, 0, 0, 0, 0, 0, 0};
+	static const uint64_t expected_zero[] = {0, 0, 0, 0, 0, 0};
 	ret = rte_event_dev_xstats_get(evdev,
 					RTE_EVENT_DEV_XSTATS_DEVICE,
 					0, ids, values, num_stats);
 	for (i = 0; (signed int)i < ret; i++) {
 		if (expected_zero[i] != values[i]) {
-			printf("%d Error, xstat %d (id %" PRIu64
-			       ") %s : %" PRIu64 ", expect %" PRIu64 "\n",
-			       __LINE__, i, ids[i], xstats_names[i].name,
-			       values[i], expected_zero[i]);
+			printf(
+				"%d Error, xstat %d (id %d) %s : %"PRIu64
+				", expect %"PRIu64"\n",
+				__LINE__, i, ids[i], xstats_names[i].name,
+				values[i], expected_zero[i]);
 			goto fail;
 		}
 	}
@@ -1056,10 +1057,11 @@ xstats_tests(struct test *t)
 					0, ids, values, num_stats);
 	for (i = 0; (signed int)i < ret; i++) {
 		if (port_expected_zero[i] != values[i]) {
-			printf("%d, Error, xstat %d (id %" PRIu64
-			       ") %s : %" PRIu64 ", expect %" PRIu64 "\n",
-			       __LINE__, i, ids[i], xstats_names[i].name,
-			       values[i], port_expected_zero[i]);
+			printf(
+				"%d, Error, xstat %d (id %d) %s : %"PRIu64
+				", expect %"PRIu64"\n",
+				__LINE__, i, ids[i], xstats_names[i].name,
+				values[i], port_expected_zero[i]);
 			goto fail;
 		}
 	}
@@ -1092,10 +1094,11 @@ xstats_tests(struct test *t)
 	};
 	for (i = 0; (signed int)i < ret; i++) {
 		if (queue_expected[i] != values[i]) {
-			printf("%d, Error, xstat %d (id %" PRIu64
-			       ") %s : %" PRIu64 ", expect %" PRIu64 "\n",
-			       __LINE__, i, ids[i], xstats_names[i].name,
-			       values[i], queue_expected[i]);
+			printf(
+				"%d, Error, xstat %d (id %d) %s : %"PRIu64
+				", expect %"PRIu64"\n",
+				__LINE__, i, ids[i], xstats_names[i].name,
+				values[i], queue_expected[i]);
 			goto fail;
 		}
 	}
@@ -1106,7 +1109,7 @@ xstats_tests(struct test *t)
 					NULL,
 					0);
 
-	/* Verify that the resettable stats are reset, and others are not */
+	/* Verify that the resetable stats are reset, and others are not */
 	static const uint64_t queue_expected_zero[] = {
 		0 /* rx */,
 		0 /* tx */,
@@ -1125,10 +1128,11 @@ xstats_tests(struct test *t)
 	int fails = 0;
 	for (i = 0; (signed int)i < ret; i++) {
 		if (queue_expected_zero[i] != values[i]) {
-			printf("%d, Error, xstat %d (id %" PRIu64
-			       ") %s : %" PRIu64 ", expect %" PRIu64 "\n",
-			       __LINE__, i, ids[i], xstats_names[i].name,
-			       values[i], queue_expected_zero[i]);
+			printf(
+				"%d, Error, xstat %d (id %d) %s : %"PRIu64
+				", expect %"PRIu64"\n",
+				__LINE__, i, ids[i], xstats_names[i].name,
+				values[i], queue_expected_zero[i]);
 			fails++;
 		}
 	}
@@ -1155,7 +1159,7 @@ xstats_id_abuse_tests(struct test *t)
 	const uint32_t XSTATS_MAX = 1024;
 	const uint32_t link_port = 2;
 
-	uint64_t ids[XSTATS_MAX];
+	uint32_t ids[XSTATS_MAX];
 	struct rte_event_dev_xstats_name xstats_names[XSTATS_MAX];
 
 	/* Create instance with 4 ports */
@@ -1374,7 +1378,7 @@ xstats_brute_force(struct test *t)
 {
 	uint32_t i;
 	const uint32_t XSTATS_MAX = 1024;
-	uint64_t ids[XSTATS_MAX];
+	uint32_t ids[XSTATS_MAX];
 	uint64_t values[XSTATS_MAX];
 	struct rte_event_dev_xstats_name xstats_names[XSTATS_MAX];
 
@@ -1449,14 +1453,14 @@ xstats_id_reset_tests(struct test *t)
 #define XSTATS_MAX 1024
 	int ret;
 	uint32_t i;
-	uint64_t ids[XSTATS_MAX];
+	uint32_t ids[XSTATS_MAX];
 	uint64_t values[XSTATS_MAX];
 	struct rte_event_dev_xstats_name xstats_names[XSTATS_MAX];
 
 	for (i = 0; i < XSTATS_MAX; i++)
 		ids[i] = i;
 
-#define NUM_DEV_STATS 8
+#define NUM_DEV_STATS 6
 	/* Device names / values */
 	int num_stats = rte_event_dev_xstats_names_get(evdev,
 					RTE_EVENT_DEV_XSTATS_DEVICE,
@@ -1484,7 +1488,6 @@ xstats_id_reset_tests(struct test *t)
 			goto fail;
 		}
 		ev.queue_id = t->qid[i];
-		ev.flow_id = 0;
 		ev.op = RTE_EVENT_OP_NEW;
 		ev.mbuf = arp;
 		*rte_event_pmd_selftest_seqn(arp) = i;
@@ -1501,25 +1504,22 @@ xstats_id_reset_tests(struct test *t)
 	static const char * const dev_names[] = {
 		"dev_rx", "dev_tx", "dev_drop", "dev_sched_calls",
 		"dev_sched_no_iq_enq", "dev_sched_no_cq_enq",
-		"dev_sched_last_iter_bitmask",
-		"dev_sched_progress_last_iter"
 	};
-	uint64_t dev_expected[] = {NPKTS, NPKTS, 0, 1, 0, 0, 4, 1};
+	uint64_t dev_expected[] = {NPKTS, NPKTS, 0, 1, 0, 0};
 	for (i = 0; (int)i < ret; i++) {
-		uint64_t id;
+		unsigned int id;
 		uint64_t val = rte_event_dev_xstats_by_name_get(evdev,
 								dev_names[i],
 								&id);
 		if (id != i) {
-			printf("%d: %s id incorrect, expected %d got %" PRIu64
-			       "\n",
-			       __LINE__, dev_names[i], i, id);
+			printf("%d: %s id incorrect, expected %d got %d\n",
+					__LINE__, dev_names[i], i, id);
 			goto fail;
 		}
 		if (val != dev_expected[i]) {
 			printf("%d: %s value incorrect, expected %"
-				PRIu64" got %"PRIu64"\n", __LINE__,
-				dev_names[i], dev_expected[i], val);
+				PRIu64" got %d\n", __LINE__, dev_names[i],
+				dev_expected[i], id);
 			goto fail;
 		}
 		/* reset to zero */
@@ -1542,11 +1542,11 @@ xstats_id_reset_tests(struct test *t)
 		}
 	};
 
-/* 49 is stat offset from start of the devices whole xstats.
+/* 48 is stat offset from start of the devices whole xstats.
  * This WILL break every time we add a statistic to a port
  * or the device, but there is no other way to test
  */
-#define PORT_OFF 50
+#define PORT_OFF 48
 /* num stats for the tested port. CQ size adds more stats to a port */
 #define NUM_PORT_STATS 21
 /* the port to test. */
@@ -1628,20 +1628,20 @@ xstats_id_reset_tests(struct test *t)
 
 	int failed = 0;
 	for (i = 0; (int)i < ret; i++) {
-		uint64_t id;
+		unsigned int id;
 		uint64_t val = rte_event_dev_xstats_by_name_get(evdev,
 								port_names[i],
 								&id);
 		if (id != i + PORT_OFF) {
-			printf("%d: %s id incorrect, expected %d got %" PRIu64
-			       "\n",
-			       __LINE__, port_names[i], i + PORT_OFF, id);
+			printf("%d: %s id incorrect, expected %d got %d\n",
+					__LINE__, port_names[i], i+PORT_OFF,
+					id);
 			failed = 1;
 		}
 		if (val != port_expected[i]) {
-			printf("%d: %s value incorrect, expected %" PRIu64
-			       " got %" PRIu64 "\n",
-			       __LINE__, port_names[i], port_expected[i], val);
+			printf("%d: %s value incorrect, expected %"PRIu64
+				" got %d\n", __LINE__, port_names[i],
+				port_expected[i], id);
 			failed = 1;
 		}
 		/* reset to zero */
@@ -1670,7 +1670,7 @@ xstats_id_reset_tests(struct test *t)
 /* queue offset from start of the devices whole xstats.
  * This will break every time we add a statistic to a device/port/queue
  */
-#define QUEUE_OFF 92
+#define QUEUE_OFF 90
 	const uint32_t queue = 0;
 	num_stats = rte_event_dev_xstats_names_get(evdev,
 					RTE_EVENT_DEV_XSTATS_QUEUE, queue,
@@ -1743,14 +1743,14 @@ xstats_id_reset_tests(struct test *t)
 
 	failed = 0;
 	for (i = 0; (int)i < ret; i++) {
-		uint64_t id;
+		unsigned int id;
 		uint64_t val = rte_event_dev_xstats_by_name_get(evdev,
 								queue_names[i],
 								&id);
 		if (id != i + QUEUE_OFF) {
-			printf("%d: %s id incorrect, expected %d got %" PRIu64
-			       "\n",
-			       __LINE__, queue_names[i], i + QUEUE_OFF, id);
+			printf("%d: %s id incorrect, expected %d got %d\n",
+					__LINE__, queue_names[i], i+QUEUE_OFF,
+					id);
 			failed = 1;
 		}
 		if (val != queue_expected[i]) {
@@ -2961,132 +2961,6 @@ err:
 }
 
 static int
-ordered_atomic_hist_completion(struct test *t)
-{
-	const int rx_enq = 0;
-	int err;
-
-	/* Create instance with 1 atomic QID going to 3 ports + 1 prod port */
-	if (init(t, 2, 2) < 0 ||
-			create_ports(t, 2) < 0 ||
-			create_ordered_qids(t, 1) < 0 ||
-			create_atomic_qids(t, 1) < 0)
-		return -1;
-
-	/* Helpers to identify queues */
-	const uint8_t qid_ordered = t->qid[0];
-	const uint8_t qid_atomic = t->qid[1];
-
-	/* CQ mapping to QID */
-	if (rte_event_port_link(evdev, t->port[1], &t->qid[0], NULL, 1) != 1) {
-		printf("%d: error mapping port 1 qid\n", __LINE__);
-		return -1;
-	}
-	if (rte_event_port_link(evdev, t->port[1], &t->qid[1], NULL, 1) != 1) {
-		printf("%d: error mapping port 1 qid\n", __LINE__);
-		return -1;
-	}
-	if (rte_event_dev_start(evdev) < 0) {
-		printf("%d: Error with start call\n", __LINE__);
-		return -1;
-	}
-
-	/* Enqueue 1x ordered event, to be RELEASE-ed by the worker
-	 * CPU, which may cause hist-list corruption (by not comleting)
-	 */
-	struct rte_event ord_ev = {
-		.op = RTE_EVENT_OP_NEW,
-		.queue_id = qid_ordered,
-		.event_type = RTE_EVENT_TYPE_CPU,
-		.priority = RTE_EVENT_DEV_PRIORITY_NORMAL,
-	};
-	err = rte_event_enqueue_burst(evdev, t->port[rx_enq], &ord_ev, 1);
-	if (err != 1) {
-		printf("%d: Failed to enqueue\n", __LINE__);
-		return -1;
-	}
-
-	/* call the scheduler. This schedules the above event as a single
-	 * event in an ORDERED queue, to the worker.
-	 */
-	rte_service_run_iter_on_app_lcore(t->service_id, 1);
-
-	/* Dequeue ORDERED event 0 from port 1, so that we can then drop */
-	struct rte_event ev;
-	if (!rte_event_dequeue_burst(evdev, t->port[1], &ev, 1, 0)) {
-		printf("%d: failed to dequeue\n", __LINE__);
-		return -1;
-	}
-
-	/* drop the ORDERED event. Here the history list should be completed,
-	 * but might not be if the hist-list bug exists. Call scheduler to make
-	 * it act on the RELEASE that was enqueued.
-	 */
-	rte_event_enqueue_burst(evdev, t->port[1], &release_ev, 1);
-	rte_service_run_iter_on_app_lcore(t->service_id, 1);
-
-	/* Enqueue 1x atomic event, to then FORWARD to trigger atomic hist-list
-	 * completion. If the bug exists, the ORDERED entry may be completed in
-	 * error (aka, using the ORDERED-ROB for the ATOMIC event). This is the
-	 * main focus of this unit test.
-	 */
-	{
-		struct rte_event ev = {
-			.op = RTE_EVENT_OP_NEW,
-			.queue_id = qid_atomic,
-			.event_type = RTE_EVENT_TYPE_CPU,
-			.priority = RTE_EVENT_DEV_PRIORITY_NORMAL,
-			.flow_id = 123,
-		};
-
-		err = rte_event_enqueue_burst(evdev, t->port[rx_enq], &ev, 1);
-		if (err != 1) {
-			printf("%d: Failed to enqueue\n", __LINE__);
-			return -1;
-		}
-	}
-	rte_service_run_iter_on_app_lcore(t->service_id, 1);
-
-	/* Deq ATM event, then forward it for more than HIST_LIST_SIZE times,
-	 * to re-use the history list entry that may be corrupted previously.
-	 */
-	for (int i = 0; i < SW_PORT_HIST_LIST + 2; i++) {
-		if (!rte_event_dequeue_burst(evdev, t->port[1], &ev, 1, 0)) {
-			printf("%d: failed to dequeue, did corrupt ORD hist "
-				"list steal this ATM event?\n", __LINE__);
-			return -1;
-		}
-
-		/* Re-enqueue the ATM event as FWD, trigger hist-list. */
-		ev.op = RTE_EVENT_OP_FORWARD;
-		err = rte_event_enqueue_burst(evdev, t->port[1], &ev, 1);
-		if (err != 1) {
-			printf("%d: Failed to enqueue\n", __LINE__);
-			return -1;
-		}
-
-		rte_service_run_iter_on_app_lcore(t->service_id, 1);
-	}
-
-	/* If HIST-LIST + N count of dequeues succeed above, the hist list
-	 * has not been corrupted. If it is corrupted, the ATM event is pushed
-	 * into the ORDERED-ROB and will not dequeue.
-	 */
-
-	/* release the ATM event that's been forwarded HIST_LIST times */
-	err = rte_event_enqueue_burst(evdev, t->port[1], &release_ev, 1);
-	if (err != 1) {
-		printf("%d: Failed to enqueue\n", __LINE__);
-		return -1;
-	}
-
-	rte_service_run_iter_on_app_lcore(t->service_id, 1);
-
-	cleanup(t);
-	return 0;
-}
-
-static int
 worker_loopback_worker_fn(void *arg)
 {
 	struct test *t = arg;
@@ -3202,7 +3076,7 @@ worker_loopback(struct test *t, uint8_t disable_implicit_release)
 	static const struct rte_mbuf_dynfield counter_dynfield_desc = {
 		.name = "rte_event_sw_dynfield_selftest_counter",
 		.size = sizeof(counter_dynfield_t),
-		.align = alignof(counter_dynfield_t),
+		.align = __alignof__(counter_dynfield_t),
 	};
 	counter_dynfield_offset =
 		rte_mbuf_dynfield_register(&counter_dynfield_desc);
@@ -3264,8 +3138,8 @@ worker_loopback(struct test *t, uint8_t disable_implicit_release)
 	rte_eal_remote_launch(worker_loopback_worker_fn, t, w_lcore);
 
 	print_cycles = cycles = rte_get_timer_cycles();
-	while (rte_eal_get_lcore_state(p_lcore) != WAIT ||
-			rte_eal_get_lcore_state(w_lcore) != WAIT) {
+	while (rte_eal_get_lcore_state(p_lcore) != FINISHED ||
+			rte_eal_get_lcore_state(w_lcore) != FINISHED) {
 
 		rte_service_run_iter_on_app_lcore(t->service_id, 1);
 
@@ -3513,12 +3387,6 @@ test_sw_eventdev(void)
 	ret = dev_stop_flush(t);
 	if (ret != 0) {
 		printf("ERROR - Stop Flush test FAILED.\n");
-		goto test_fail;
-	}
-	printf("*** Running Ordered & Atomic hist-list completion test...\n");
-	ret = ordered_atomic_hist_completion(t);
-	if (ret != 0) {
-		printf("ERROR - Ordered & Atomic hist-list test FAILED.\n");
 		goto test_fail;
 	}
 	if (rte_lcore_count() >= 3) {

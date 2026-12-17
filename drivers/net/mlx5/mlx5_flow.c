@@ -3,15 +3,16 @@
  * Copyright 2016 Mellanox Technologies, Ltd
  */
 
+#include <netinet/in.h>
+#include <sys/queue.h>
 #include <stdalign.h>
 #include <stdint.h>
 #include <string.h>
 #include <stdbool.h>
-#include <sys/queue.h>
 
 #include <rte_common.h>
 #include <rte_ether.h>
-#include <ethdev_driver.h>
+#include <rte_ethdev_driver.h>
 #include <rte_eal_paging.h>
 #include <rte_flow.h>
 #include <rte_cycles.h>
@@ -28,31 +29,9 @@
 #include "mlx5.h"
 #include "mlx5_flow.h"
 #include "mlx5_flow_os.h"
-#include "mlx5_rx.h"
-#include "mlx5_tx.h"
+#include "mlx5_rxtx.h"
 #include "mlx5_common_os.h"
 #include "rte_pmd_mlx5.h"
-
-const uint64_t mlx5_rss_hash_fields[] = {
-	[MLX5_RSS_HASH_IDX_IPV4]     = MLX5_RSS_HASH_IPV4,
-	[MLX5_RSS_HASH_IDX_IPV4_TCP] = MLX5_RSS_HASH_IPV4_TCP,
-	[MLX5_RSS_HASH_IDX_IPV4_UDP] = MLX5_RSS_HASH_IPV4_UDP,
-	[MLX5_RSS_HASH_IDX_IPV4_ESP] = MLX5_RSS_HASH_IPV4_ESP,
-	[MLX5_RSS_HASH_IDX_IPV6]     = MLX5_RSS_HASH_IPV6,
-	[MLX5_RSS_HASH_IDX_IPV6_TCP] = MLX5_RSS_HASH_IPV6_TCP,
-	[MLX5_RSS_HASH_IDX_IPV6_UDP] = MLX5_RSS_HASH_IPV6_UDP,
-	[MLX5_RSS_HASH_IDX_IPV6_ESP] = MLX5_RSS_HASH_IPV6_ESP,
-	[MLX5_RSS_HASH_IDX_TCP]      = MLX5_TCP_IBV_RX_HASH,
-	[MLX5_RSS_HASH_IDX_UDP]      = MLX5_UDP_IBV_RX_HASH,
-	[MLX5_RSS_HASH_IDX_ESP_SPI]  = MLX5_RSS_HASH_ESP_SPI,
-	[MLX5_RSS_HASH_IDX_NONE]     = MLX5_RSS_HASH_NONE,
-};
-
-/*
- * Shared array for quick translation between port_id and vport mask/values
- * used for HWS rules.
- */
-struct flow_hw_port_info mlx5_flow_hw_port_infos[RTE_MAX_ETHPORTS];
 
 struct tunnel_default_miss_ctx {
 	uint16_t *queue;
@@ -65,47 +44,12 @@ struct tunnel_default_miss_ctx {
 	};
 };
 
-void
-mlx5_indirect_list_handles_release(struct rte_eth_dev *dev)
-{
-	struct mlx5_priv *priv = dev->data->dev_private;
-#ifdef HAVE_MLX5_HWS_SUPPORT
-	struct rte_flow_error error;
-#endif
-
-	while (!LIST_EMPTY(&priv->indirect_list_head)) {
-		struct mlx5_indirect_list *e =
-			LIST_FIRST(&priv->indirect_list_head);
-
-		LIST_REMOVE(e, entry);
-		switch (e->type) {
-#ifdef HAVE_MLX5_HWS_SUPPORT
-		case MLX5_INDIRECT_ACTION_LIST_TYPE_MIRROR:
-			mlx5_hw_mirror_destroy(dev, (struct mlx5_mirror *)e);
-		break;
-		case MLX5_INDIRECT_ACTION_LIST_TYPE_LEGACY:
-			mlx5_destroy_legacy_indirect(dev, e);
-			break;
-		case MLX5_INDIRECT_ACTION_LIST_TYPE_REFORMAT:
-			mlx5_reformat_action_destroy(dev,
-				(struct rte_flow_action_list_handle *)e, &error);
-			break;
-#endif
-		default:
-			DRV_LOG(ERR, "invalid indirect list type");
-			MLX5_ASSERT(false);
-			break;
-		}
-	}
-}
-
 static int
 flow_tunnel_add_default_miss(struct rte_eth_dev *dev,
 			     struct rte_flow *flow,
 			     const struct rte_flow_attr *attr,
 			     const struct rte_flow_action *app_actions,
 			     uint32_t flow_idx,
-			     const struct mlx5_flow_tunnel *tunnel,
 			     struct tunnel_default_miss_ctx *ctx,
 			     struct rte_flow_error *error);
 static struct mlx5_flow_tunnel *
@@ -118,6 +62,10 @@ tunnel_flow_group_to_flow_table(struct rte_eth_dev *dev,
 				uint32_t group, uint32_t *table,
 				struct rte_flow_error *error);
 
+static struct mlx5_flow_workspace *mlx5_flow_push_thread_workspace(void);
+static void mlx5_flow_pop_thread_workspace(void);
+
+
 /** Device flow drivers. */
 extern const struct mlx5_flow_driver_ops mlx5_flow_verbs_drv_ops;
 
@@ -125,11 +73,8 @@ const struct mlx5_flow_driver_ops mlx5_flow_null_drv_ops;
 
 const struct mlx5_flow_driver_ops *flow_drv_ops[] = {
 	[MLX5_FLOW_TYPE_MIN] = &mlx5_flow_null_drv_ops,
-#if defined(HAVE_IBV_FLOW_DV_SUPPORT) || !defined(HAVE_INFINIBAND_VERBS_H)
+#ifdef HAVE_IBV_FLOW_DV_SUPPORT
 	[MLX5_FLOW_TYPE_DV] = &mlx5_flow_dv_drv_ops,
-#endif
-#ifdef HAVE_MLX5_HWS_SUPPORT
-	[MLX5_FLOW_TYPE_HW] = &mlx5_flow_hw_drv_ops,
 #endif
 	[MLX5_FLOW_TYPE_VERBS] = &mlx5_flow_verbs_drv_ops,
 	[MLX5_FLOW_TYPE_MAX] = &mlx5_flow_null_drv_ops
@@ -152,35 +97,9 @@ struct mlx5_flow_expand_node {
 	uint64_t rss_types;
 	/**<
 	 * RSS types bit-field associated with this node
-	 * (see RTE_ETH_RSS_* definitions).
-	 */
-	uint64_t node_flags;
-	/**<
-	 *  Bit-fields that define how the node is used in the expansion.
-	 * (see MLX5_EXPANSION_NODE_* definitions).
+	 * (see ETH_RSS_* definitions).
 	 */
 };
-
-/** Keep same format with mlx5_flow_expand_rss to share the buffer for expansion. */
-struct mlx5_flow_expand_sqn {
-	uint32_t entries; /** Number of entries */
-	struct {
-		struct rte_flow_item *pattern; /**< Expanded pattern array. */
-		uint32_t priority; /**< Priority offset for each expansion. */
-	} entry[];
-};
-
-/* Optional expand field. The expansion alg will not go deeper. */
-#define MLX5_EXPANSION_NODE_OPTIONAL (UINT64_C(1) << 0)
-
-/* The node is not added implicitly as expansion to the flow pattern.
- * If the node type does not match the flow pattern item type, the
- * expansion alg will go deeper to its next items.
- * In the current implementation, the list of next nodes indexes can
- * have up to one node with this flag set and it has to be the last
- * node index (before the list terminator).
- */
-#define MLX5_EXPANSION_NODE_EXPLICIT (UINT64_C(1) << 1)
 
 /** Object returned by mlx5_flow_expand_rss(). */
 struct mlx5_flow_expand_rss {
@@ -192,226 +111,106 @@ struct mlx5_flow_expand_rss {
 	} entry[];
 };
 
-static void
-mlx5_dbg__print_pattern(const struct rte_flow_item *item);
-
-static const struct mlx5_flow_expand_node *
-mlx5_flow_expand_rss_adjust_node(const struct rte_flow_item *pattern,
-		unsigned int item_idx,
-		const struct mlx5_flow_expand_node graph[],
-		const struct mlx5_flow_expand_node *node);
-
-static __rte_always_inline int
-mlx5_need_cache_flow(const struct mlx5_priv *priv,
-		     const struct rte_flow_attr *attr)
-{
-	return priv->isolated && priv->sh->config.dv_flow_en == 1 &&
-		(attr ? !attr->group : true) &&
-		priv->mode_info.mode == RTE_PMD_MLX5_FLOW_ENGINE_MODE_STANDBY &&
-		(!priv->sh->config.dv_esw_en || !priv->sh->config.fdb_def_rule);
-}
-
-static bool
-mlx5_flow_is_rss_expandable_item(const struct rte_flow_item *item)
-{
-	switch (item->type) {
-	case RTE_FLOW_ITEM_TYPE_ETH:
-	case RTE_FLOW_ITEM_TYPE_VLAN:
-	case RTE_FLOW_ITEM_TYPE_IPV4:
-	case RTE_FLOW_ITEM_TYPE_IPV6:
-	case RTE_FLOW_ITEM_TYPE_UDP:
-	case RTE_FLOW_ITEM_TYPE_TCP:
-	case RTE_FLOW_ITEM_TYPE_ESP:
-	case RTE_FLOW_ITEM_TYPE_ICMP:
-	case RTE_FLOW_ITEM_TYPE_ICMP6:
-	case RTE_FLOW_ITEM_TYPE_VXLAN:
-	case RTE_FLOW_ITEM_TYPE_NVGRE:
-	case RTE_FLOW_ITEM_TYPE_GRE:
-	case RTE_FLOW_ITEM_TYPE_GENEVE:
-	case RTE_FLOW_ITEM_TYPE_MPLS:
-	case RTE_FLOW_ITEM_TYPE_VXLAN_GPE:
-	case RTE_FLOW_ITEM_TYPE_GRE_KEY:
-	case RTE_FLOW_ITEM_TYPE_IPV6_FRAG_EXT:
-	case RTE_FLOW_ITEM_TYPE_GTP:
-		return true;
-	default:
-		break;
-	}
-	return false;
-}
-
-/**
- * Network Service Header (NSH) and its next protocol values
- * are described in RFC-8393.
- */
-static enum rte_flow_item_type
-mlx5_nsh_proto_to_item_type(uint8_t proto_spec, uint8_t proto_mask)
-{
-	enum rte_flow_item_type type;
-
-	switch (proto_mask & proto_spec) {
-	case 0:
-		type = RTE_FLOW_ITEM_TYPE_VOID;
-		break;
-	case RTE_VXLAN_GPE_TYPE_IPV4:
-		type = RTE_FLOW_ITEM_TYPE_IPV4;
-		break;
-	case RTE_VXLAN_GPE_TYPE_IPV6:
-		type = RTE_VXLAN_GPE_TYPE_IPV6;
-		break;
-	case RTE_VXLAN_GPE_TYPE_ETH:
-		type = RTE_FLOW_ITEM_TYPE_ETH;
-		break;
-	default:
-		type = RTE_FLOW_ITEM_TYPE_END;
-	}
-	return type;
-}
-
-static enum rte_flow_item_type
-mlx5_inet_proto_to_item_type(uint8_t proto_spec, uint8_t proto_mask)
-{
-	enum rte_flow_item_type type;
-
-	switch (proto_mask & proto_spec) {
-	case 0:
-		type = RTE_FLOW_ITEM_TYPE_VOID;
-		break;
-	case IPPROTO_UDP:
-		type = RTE_FLOW_ITEM_TYPE_UDP;
-		break;
-	case IPPROTO_TCP:
-		type = RTE_FLOW_ITEM_TYPE_TCP;
-		break;
-	case IPPROTO_IPIP:
-		type = RTE_FLOW_ITEM_TYPE_IPV4;
-		break;
-	case IPPROTO_IPV6:
-		type = RTE_FLOW_ITEM_TYPE_IPV6;
-		break;
-	case IPPROTO_ESP:
-		type = RTE_FLOW_ITEM_TYPE_ESP;
-		break;
-	default:
-		type = RTE_FLOW_ITEM_TYPE_END;
-	}
-	return type;
-}
-
-static enum rte_flow_item_type
-mlx5_ethertype_to_item_type(rte_be16_t type_spec,
-			    rte_be16_t type_mask, bool is_tunnel)
-{
-	enum rte_flow_item_type type;
-
-	switch (rte_be_to_cpu_16(type_spec & type_mask)) {
-	case 0:
-		type = RTE_FLOW_ITEM_TYPE_VOID;
-		break;
-	case RTE_ETHER_TYPE_TEB:
-		type = is_tunnel ?
-		       RTE_FLOW_ITEM_TYPE_ETH : RTE_FLOW_ITEM_TYPE_END;
-		break;
-	case RTE_ETHER_TYPE_VLAN:
-		type = !is_tunnel ?
-		       RTE_FLOW_ITEM_TYPE_VLAN : RTE_FLOW_ITEM_TYPE_END;
-		break;
-	case RTE_ETHER_TYPE_IPV4:
-		type = RTE_FLOW_ITEM_TYPE_IPV4;
-		break;
-	case RTE_ETHER_TYPE_IPV6:
-		type = RTE_FLOW_ITEM_TYPE_IPV6;
-		break;
-	default:
-		type = RTE_FLOW_ITEM_TYPE_END;
-	}
-	return type;
-}
-
 static enum rte_flow_item_type
 mlx5_flow_expand_rss_item_complete(const struct rte_flow_item *item)
 {
-#define MLX5_XSET_ITEM_MASK_SPEC(type, fld)                              \
-	do {                                                             \
-		const void *m = item->mask;                              \
-		const void *s = item->spec;                              \
-		mask = m ?                                               \
-			((const struct rte_flow_item_##type *)m)->fld :  \
-			rte_flow_item_##type##_mask.fld;                 \
-		spec = ((const struct rte_flow_item_##type *)s)->fld;    \
-	} while (0)
-
-	enum rte_flow_item_type ret;
-	uint16_t spec, mask;
+	enum rte_flow_item_type ret = RTE_FLOW_ITEM_TYPE_VOID;
+	uint16_t ether_type = 0;
+	uint16_t ether_type_m;
+	uint8_t ip_next_proto = 0;
+	uint8_t ip_next_proto_m;
 
 	if (item == NULL || item->spec == NULL)
-		return RTE_FLOW_ITEM_TYPE_VOID;
+		return ret;
 	switch (item->type) {
 	case RTE_FLOW_ITEM_TYPE_ETH:
-		MLX5_XSET_ITEM_MASK_SPEC(eth, hdr.ether_type);
-		if (!mask)
-			return RTE_FLOW_ITEM_TYPE_VOID;
-		ret = mlx5_ethertype_to_item_type(spec, mask, false);
+		if (item->mask)
+			ether_type_m = ((const struct rte_flow_item_eth *)
+						(item->mask))->type;
+		else
+			ether_type_m = rte_flow_item_eth_mask.type;
+		if (ether_type_m != RTE_BE16(0xFFFF))
+			break;
+		ether_type = ((const struct rte_flow_item_eth *)
+				(item->spec))->type;
+		if (rte_be_to_cpu_16(ether_type) == RTE_ETHER_TYPE_IPV4)
+			ret = RTE_FLOW_ITEM_TYPE_IPV4;
+		else if (rte_be_to_cpu_16(ether_type) == RTE_ETHER_TYPE_IPV6)
+			ret = RTE_FLOW_ITEM_TYPE_IPV6;
+		else if (rte_be_to_cpu_16(ether_type) == RTE_ETHER_TYPE_VLAN)
+			ret = RTE_FLOW_ITEM_TYPE_VLAN;
+		else
+			ret = RTE_FLOW_ITEM_TYPE_END;
 		break;
 	case RTE_FLOW_ITEM_TYPE_VLAN:
-		MLX5_XSET_ITEM_MASK_SPEC(vlan, hdr.eth_proto);
-		if (!mask)
-			return RTE_FLOW_ITEM_TYPE_VOID;
-		ret = mlx5_ethertype_to_item_type(spec, mask, false);
+		if (item->mask)
+			ether_type_m = ((const struct rte_flow_item_vlan *)
+						(item->mask))->inner_type;
+		else
+			ether_type_m = rte_flow_item_vlan_mask.inner_type;
+		if (ether_type_m != RTE_BE16(0xFFFF))
+			break;
+		ether_type = ((const struct rte_flow_item_vlan *)
+				(item->spec))->inner_type;
+		if (rte_be_to_cpu_16(ether_type) == RTE_ETHER_TYPE_IPV4)
+			ret = RTE_FLOW_ITEM_TYPE_IPV4;
+		else if (rte_be_to_cpu_16(ether_type) == RTE_ETHER_TYPE_IPV6)
+			ret = RTE_FLOW_ITEM_TYPE_IPV6;
+		else if (rte_be_to_cpu_16(ether_type) == RTE_ETHER_TYPE_VLAN)
+			ret = RTE_FLOW_ITEM_TYPE_VLAN;
+		else
+			ret = RTE_FLOW_ITEM_TYPE_END;
 		break;
 	case RTE_FLOW_ITEM_TYPE_IPV4:
-		MLX5_XSET_ITEM_MASK_SPEC(ipv4, hdr.next_proto_id);
-		if (!mask)
-			return RTE_FLOW_ITEM_TYPE_VOID;
-		ret = mlx5_inet_proto_to_item_type(spec, mask);
+		if (item->mask)
+			ip_next_proto_m = ((const struct rte_flow_item_ipv4 *)
+					(item->mask))->hdr.next_proto_id;
+		else
+			ip_next_proto_m =
+				rte_flow_item_ipv4_mask.hdr.next_proto_id;
+		if (ip_next_proto_m != 0xFF)
+			break;
+		ip_next_proto = ((const struct rte_flow_item_ipv4 *)
+				(item->spec))->hdr.next_proto_id;
+		if (ip_next_proto == IPPROTO_UDP)
+			ret = RTE_FLOW_ITEM_TYPE_UDP;
+		else if (ip_next_proto == IPPROTO_TCP)
+			ret = RTE_FLOW_ITEM_TYPE_TCP;
+		else if (ip_next_proto == IPPROTO_IP)
+			ret = RTE_FLOW_ITEM_TYPE_IPV4;
+		else if (ip_next_proto == IPPROTO_IPV6)
+			ret = RTE_FLOW_ITEM_TYPE_IPV6;
+		else
+			ret = RTE_FLOW_ITEM_TYPE_END;
 		break;
 	case RTE_FLOW_ITEM_TYPE_IPV6:
-		MLX5_XSET_ITEM_MASK_SPEC(ipv6, hdr.proto);
-		if (!mask)
-			return RTE_FLOW_ITEM_TYPE_VOID;
-		ret = mlx5_inet_proto_to_item_type(spec, mask);
-		break;
-	case RTE_FLOW_ITEM_TYPE_GENEVE:
-		MLX5_XSET_ITEM_MASK_SPEC(geneve, protocol);
-		ret = mlx5_ethertype_to_item_type(spec, mask, true);
-		break;
-	case RTE_FLOW_ITEM_TYPE_GRE:
-		MLX5_XSET_ITEM_MASK_SPEC(gre, protocol);
-		ret = mlx5_ethertype_to_item_type(spec, mask, true);
-		break;
-	case RTE_FLOW_ITEM_TYPE_VXLAN_GPE:
-		MLX5_XSET_ITEM_MASK_SPEC(vxlan_gpe, hdr.proto);
-		ret = mlx5_nsh_proto_to_item_type(spec, mask);
+		if (item->mask)
+			ip_next_proto_m = ((const struct rte_flow_item_ipv6 *)
+						(item->mask))->hdr.proto;
+		else
+			ip_next_proto_m =
+				rte_flow_item_ipv6_mask.hdr.proto;
+		if (ip_next_proto_m != 0xFF)
+			break;
+		ip_next_proto = ((const struct rte_flow_item_ipv6 *)
+				(item->spec))->hdr.proto;
+		if (ip_next_proto == IPPROTO_UDP)
+			ret = RTE_FLOW_ITEM_TYPE_UDP;
+		else if (ip_next_proto == IPPROTO_TCP)
+			ret = RTE_FLOW_ITEM_TYPE_TCP;
+		else if (ip_next_proto == IPPROTO_IP)
+			ret = RTE_FLOW_ITEM_TYPE_IPV4;
+		else if (ip_next_proto == IPPROTO_IPV6)
+			ret = RTE_FLOW_ITEM_TYPE_IPV6;
+		else
+			ret = RTE_FLOW_ITEM_TYPE_END;
 		break;
 	default:
 		ret = RTE_FLOW_ITEM_TYPE_VOID;
 		break;
 	}
 	return ret;
-#undef MLX5_XSET_ITEM_MASK_SPEC
 }
-
-static const int *
-mlx5_flow_expand_rss_skip_explicit(const struct mlx5_flow_expand_node graph[],
-		const int *next_node)
-{
-	const struct mlx5_flow_expand_node *node = NULL;
-	const int *next = next_node;
-
-	while (next && *next) {
-		/*
-		 * Skip the nodes with the MLX5_EXPANSION_NODE_EXPLICIT
-		 * flag set, because they were not found in the flow pattern.
-		 */
-		node = &graph[*next];
-		if (!(node->node_flags & MLX5_EXPANSION_NODE_EXPLICIT))
-			break;
-		next = node->next;
-	}
-	return next;
-}
-
-#define MLX5_RSS_EXP_ELT_N 32
 
 /**
  * Expand RSS flows into several possible flows according to the RSS hash
@@ -424,7 +223,7 @@ mlx5_flow_expand_rss_skip_explicit(const struct mlx5_flow_expand_node graph[],
  * @param[in] pattern
  *   User flow pattern.
  * @param[in] types
- *   RSS types to expand (see RTE_ETH_RSS_* definitions).
+ *   RSS types to expand (see ETH_RSS_* definitions).
  * @param[in] graph
  *   Input graph to expand @p pattern according to @p types.
  * @param[in] graph_root_index
@@ -436,7 +235,6 @@ mlx5_flow_expand_rss_skip_explicit(const struct mlx5_flow_expand_node graph[],
  *   set, the following errors are defined:
  *
  *   -E2BIG: graph-depth @p graph is too deep.
- *   -EINVAL: @p size has not enough space for expanded pattern.
  */
 static int
 mlx5_flow_expand_rss(struct mlx5_flow_expand_rss *buf, size_t size,
@@ -444,13 +242,14 @@ mlx5_flow_expand_rss(struct mlx5_flow_expand_rss *buf, size_t size,
 		     const struct mlx5_flow_expand_node graph[],
 		     int graph_root_index)
 {
+	const int elt_n = 8;
 	const struct rte_flow_item *item;
 	const struct mlx5_flow_expand_node *node = &graph[graph_root_index];
 	const int *next_node;
-	const int *stack[MLX5_RSS_EXP_ELT_N];
+	const int *stack[elt_n];
 	int stack_pos = 0;
-	struct rte_flow_item flow_items[MLX5_RSS_EXP_ELT_N];
-	unsigned int i, item_idx, last_expand_item_idx = 0;
+	struct rte_flow_item flow_items[elt_n];
+	unsigned int i;
 	size_t lsize;
 	size_t user_pattern_size = 0;
 	void *addr = NULL;
@@ -458,37 +257,24 @@ mlx5_flow_expand_rss(struct mlx5_flow_expand_rss *buf, size_t size,
 	struct rte_flow_item missed_item;
 	int missed = 0;
 	int elt = 0;
-	const struct rte_flow_item *last_expand_item = NULL;
+	const struct rte_flow_item *last_item = NULL;
 
 	memset(&missed_item, 0, sizeof(missed_item));
 	lsize = offsetof(struct mlx5_flow_expand_rss, entry) +
-		MLX5_RSS_EXP_ELT_N * sizeof(buf->entry[0]);
-	if (lsize > size)
-		return -EINVAL;
-	buf->entry[0].priority = 0;
-	buf->entry[0].pattern = (void *)&buf->entry[MLX5_RSS_EXP_ELT_N];
-	buf->entries = 0;
-	addr = buf->entry[0].pattern;
-	for (item = pattern, item_idx = 0;
-			item->type != RTE_FLOW_ITEM_TYPE_END;
-			item++, item_idx++) {
-		if (!mlx5_flow_is_rss_expandable_item(item)) {
-			user_pattern_size += sizeof(*item);
-			continue;
-		}
-		last_expand_item = item;
-		last_expand_item_idx = item_idx;
-		i = 0;
-		while (node->next && node->next[i]) {
+		elt_n * sizeof(buf->entry[0]);
+	if (lsize <= size) {
+		buf->entry[0].priority = 0;
+		buf->entry[0].pattern = (void *)&buf->entry[elt_n];
+		buf->entries = 0;
+		addr = buf->entry[0].pattern;
+	}
+	for (item = pattern; item->type != RTE_FLOW_ITEM_TYPE_END; item++) {
+		if (item->type != RTE_FLOW_ITEM_TYPE_VOID)
+			last_item = item;
+		for (i = 0; node->next && node->next[i]; ++i) {
 			next = &graph[node->next[i]];
 			if (next->type == item->type)
 				break;
-			if (next->node_flags & MLX5_EXPANSION_NODE_EXPLICIT) {
-				node = next;
-				i = 0;
-			} else {
-				++i;
-			}
 		}
 		if (next)
 			node = next;
@@ -496,12 +282,12 @@ mlx5_flow_expand_rss(struct mlx5_flow_expand_rss *buf, size_t size,
 	}
 	user_pattern_size += sizeof(*item); /* Handle END item. */
 	lsize += user_pattern_size;
-	if (lsize > size)
-		return -EINVAL;
 	/* Copy the user pattern in the first entry of the buffer. */
-	rte_memcpy(addr, pattern, user_pattern_size);
-	addr = (void *)(((uintptr_t)addr) + user_pattern_size);
-	buf->entries = 1;
+	if (lsize <= size) {
+		rte_memcpy(addr, pattern, user_pattern_size);
+		addr = (void *)(((uintptr_t)addr) + user_pattern_size);
+		buf->entries = 1;
+	}
 	/* Start expanding. */
 	memset(flow_items, 0, sizeof(flow_items));
 	user_pattern_size -= sizeof(*item);
@@ -509,7 +295,7 @@ mlx5_flow_expand_rss(struct mlx5_flow_expand_rss *buf, size_t size,
 	 * Check if the last valid item has spec set, need complete pattern,
 	 * and the pattern can be used for expansion.
 	 */
-	missed_item.type = mlx5_flow_expand_rss_item_complete(last_expand_item);
+	missed_item.type = mlx5_flow_expand_rss_item_complete(last_item);
 	if (missed_item.type == RTE_FLOW_ITEM_TYPE_END) {
 		/* Item type END indicates expansion is not required. */
 		return lsize;
@@ -517,19 +303,12 @@ mlx5_flow_expand_rss(struct mlx5_flow_expand_rss *buf, size_t size,
 	if (missed_item.type != RTE_FLOW_ITEM_TYPE_VOID) {
 		next = NULL;
 		missed = 1;
-		i = 0;
-		while (node->next && node->next[i]) {
+		for (i = 0; node->next && node->next[i]; ++i) {
 			next = &graph[node->next[i]];
 			if (next->type == missed_item.type) {
 				flow_items[0].type = missed_item.type;
 				flow_items[1].type = RTE_FLOW_ITEM_TYPE_END;
 				break;
-			}
-			if (next->node_flags & MLX5_EXPANSION_NODE_EXPLICIT) {
-				node = next;
-				i = 0;
-			} else {
-				++i;
 			}
 			next = NULL;
 		}
@@ -538,9 +317,7 @@ mlx5_flow_expand_rss(struct mlx5_flow_expand_rss *buf, size_t size,
 		elt = 2; /* missed item + item end. */
 		node = next;
 		lsize += elt * sizeof(*item) + user_pattern_size;
-		if (lsize > size)
-			return -EINVAL;
-		if (node->rss_types & types) {
+		if ((node->rss_types & types) && lsize <= size) {
 			buf->entry[buf->entries].priority = 1;
 			buf->entry[buf->entries].pattern = addr;
 			buf->entries++;
@@ -551,19 +328,14 @@ mlx5_flow_expand_rss(struct mlx5_flow_expand_rss *buf, size_t size,
 			addr = (void *)(((uintptr_t)addr) +
 					elt * sizeof(*item));
 		}
-	} else if (last_expand_item != NULL) {
-		node = mlx5_flow_expand_rss_adjust_node(pattern,
-				last_expand_item_idx, graph, node);
 	}
 	memset(flow_items, 0, sizeof(flow_items));
-	next_node = mlx5_flow_expand_rss_skip_explicit(graph,
-			node->next);
+	next_node = node->next;
 	stack[stack_pos] = next_node;
 	node = next_node ? &graph[*next_node] : NULL;
 	while (node) {
 		flow_items[stack_pos].type = node->type;
 		if (node->rss_types & types) {
-			size_t n;
 			/*
 			 * compute the number of items to copy from the
 			 * expansion and copy it.
@@ -573,182 +345,91 @@ mlx5_flow_expand_rss(struct mlx5_flow_expand_rss *buf, size_t size,
 			elt = stack_pos + 2;
 			flow_items[stack_pos + 1].type = RTE_FLOW_ITEM_TYPE_END;
 			lsize += elt * sizeof(*item) + user_pattern_size;
-			if (lsize > size)
-				return -EINVAL;
-			n = elt * sizeof(*item);
-			MLX5_ASSERT((buf->entries) < MLX5_RSS_EXP_ELT_N);
-			buf->entry[buf->entries].priority =
-				stack_pos + 1 + missed;
-			buf->entry[buf->entries].pattern = addr;
-			buf->entries++;
-			rte_memcpy(addr, buf->entry[0].pattern,
-				   user_pattern_size);
-			addr = (void *)(((uintptr_t)addr) +
-					user_pattern_size);
-			rte_memcpy(addr, &missed_item,
-				   missed * sizeof(*item));
-			addr = (void *)(((uintptr_t)addr) +
-				missed * sizeof(*item));
-			rte_memcpy(addr, flow_items, n);
-			addr = (void *)(((uintptr_t)addr) + n);
+			if (lsize <= size) {
+				size_t n = elt * sizeof(*item);
+
+				buf->entry[buf->entries].priority =
+					stack_pos + 1 + missed;
+				buf->entry[buf->entries].pattern = addr;
+				buf->entries++;
+				rte_memcpy(addr, buf->entry[0].pattern,
+					   user_pattern_size);
+				addr = (void *)(((uintptr_t)addr) +
+						user_pattern_size);
+				rte_memcpy(addr, &missed_item,
+					   missed * sizeof(*item));
+				addr = (void *)(((uintptr_t)addr) +
+					missed * sizeof(*item));
+				rte_memcpy(addr, flow_items, n);
+				addr = (void *)(((uintptr_t)addr) + n);
+			}
 		}
 		/* Go deeper. */
-		if (!(node->node_flags & MLX5_EXPANSION_NODE_OPTIONAL) &&
-				node->next) {
-			next_node = mlx5_flow_expand_rss_skip_explicit(graph,
-					node->next);
-			if (stack_pos++ == MLX5_RSS_EXP_ELT_N) {
+		if (node->next) {
+			next_node = node->next;
+			if (stack_pos++ == elt_n) {
 				rte_errno = E2BIG;
 				return -rte_errno;
 			}
 			stack[stack_pos] = next_node;
 		} else if (*(next_node + 1)) {
 			/* Follow up with the next possibility. */
-			next_node = mlx5_flow_expand_rss_skip_explicit(graph,
-					++next_node);
-		} else if (!stack_pos) {
-			/*
-			 * Completing the traverse over the different paths.
-			 * The next_node is advanced to the terminator.
-			 */
 			++next_node;
 		} else {
 			/* Move to the next path. */
-			while (stack_pos) {
+			if (stack_pos)
 				next_node = stack[--stack_pos];
-				next_node++;
-				if (*next_node)
-					break;
-			}
-			next_node = mlx5_flow_expand_rss_skip_explicit(graph,
-					next_node);
+			next_node++;
 			stack[stack_pos] = next_node;
 		}
-		node = next_node && *next_node ? &graph[*next_node] : NULL;
+		node = *next_node ? &graph[*next_node] : NULL;
 	};
-	return lsize;
-}
-
-/**
- * Expand SQN flows into several possible flows according to the Tx queue
- * number
- *
- * @param[in] buf
- *   Buffer to store the result expansion.
- * @param[in] size
- *   Buffer size in bytes. If 0, @p buf can be NULL.
- * @param[in] pattern
- *   User flow pattern.
- * @param[in] sq_specs
- *   Buffer to store sq spec.
- *
- * @return
- *   0 for success and negative value for failure
- *
- */
-static int
-mlx5_flow_expand_sqn(struct mlx5_flow_expand_sqn *buf, size_t size,
-		     const struct rte_flow_item *pattern,
-		     struct mlx5_rte_flow_item_sq *sq_specs)
-{
-	const struct rte_flow_item *item;
-	bool port_representor = false;
-	size_t user_pattern_size = 0;
-	struct rte_eth_dev *dev;
-	struct mlx5_priv *priv;
-	void *addr = NULL;
-	uint16_t port_id;
-	size_t lsize;
-	int elt = 2;
-	uint16_t i;
-
-	buf->entries = 0;
-	for (item = pattern; item->type != RTE_FLOW_ITEM_TYPE_END; item++) {
-		if (item->type == RTE_FLOW_ITEM_TYPE_PORT_REPRESENTOR) {
-			const struct rte_flow_item_ethdev *pid_v = item->spec;
-
-			if (!pid_v)
-				return 0;
-			port_id = pid_v->port_id;
-			port_representor = true;
+	/* no expanded flows but we have missed item, create one rule for it */
+	if (buf->entries == 1 && missed != 0) {
+		elt = 2;
+		lsize += elt * sizeof(*item) + user_pattern_size;
+		if (lsize <= size) {
+			buf->entry[buf->entries].priority = 1;
+			buf->entry[buf->entries].pattern = addr;
+			buf->entries++;
+			flow_items[0].type = missed_item.type;
+			flow_items[1].type = RTE_FLOW_ITEM_TYPE_END;
+			rte_memcpy(addr, buf->entry[0].pattern,
+				   user_pattern_size);
+			addr = (void *)(((uintptr_t)addr) + user_pattern_size);
+			rte_memcpy(addr, flow_items, elt * sizeof(*item));
 		}
-		user_pattern_size += sizeof(*item);
 	}
-	if (!port_representor)
-		return 0;
-	dev = &rte_eth_devices[port_id];
-	priv = dev->data->dev_private;
-	buf->entry[0].pattern = (void *)&buf->entry[priv->txqs_n];
-	lsize = offsetof(struct mlx5_flow_expand_sqn, entry) +
-		sizeof(buf->entry[0]) * priv->txqs_n;
-	if (lsize + (user_pattern_size + sizeof(struct rte_flow_item) * elt) * priv->txqs_n > size)
-		return -EINVAL;
-	addr = buf->entry[0].pattern;
-	for (i = 0; i != priv->txqs_n; ++i) {
-		struct rte_flow_item pattern_add[] = {
-			{
-				.type = (enum rte_flow_item_type)
-					MLX5_RTE_FLOW_ITEM_TYPE_SQ,
-				.spec = &sq_specs[i],
-			},
-			{
-				.type = RTE_FLOW_ITEM_TYPE_END,
-			},
-		};
-		struct mlx5_txq_ctrl *txq = mlx5_txq_get(dev, i);
-
-		if (txq == NULL)
-			return -EINVAL;
-		buf->entry[i].pattern = addr;
-		sq_specs[i].queue = mlx5_txq_get_sqn(txq);
-		mlx5_txq_release(dev, i);
-		rte_memcpy(addr, pattern, user_pattern_size);
-		addr = (void *)(((uintptr_t)addr) + user_pattern_size);
-		rte_memcpy(addr, pattern_add, sizeof(struct rte_flow_item) * elt);
-		addr = (void *)(((uintptr_t)addr) + sizeof(struct rte_flow_item) * elt);
-		buf->entries++;
-	}
-	return 0;
+	return lsize;
 }
 
 enum mlx5_expansion {
 	MLX5_EXPANSION_ROOT,
 	MLX5_EXPANSION_ROOT_OUTER,
+	MLX5_EXPANSION_ROOT_ETH_VLAN,
+	MLX5_EXPANSION_ROOT_OUTER_ETH_VLAN,
 	MLX5_EXPANSION_OUTER_ETH,
+	MLX5_EXPANSION_OUTER_ETH_VLAN,
 	MLX5_EXPANSION_OUTER_VLAN,
 	MLX5_EXPANSION_OUTER_IPV4,
 	MLX5_EXPANSION_OUTER_IPV4_UDP,
 	MLX5_EXPANSION_OUTER_IPV4_TCP,
-	MLX5_EXPANSION_OUTER_IPV4_ESP,
-	MLX5_EXPANSION_OUTER_IPV4_ICMP,
 	MLX5_EXPANSION_OUTER_IPV6,
 	MLX5_EXPANSION_OUTER_IPV6_UDP,
 	MLX5_EXPANSION_OUTER_IPV6_TCP,
-	MLX5_EXPANSION_OUTER_IPV6_ESP,
-	MLX5_EXPANSION_OUTER_IPV6_ICMP6,
 	MLX5_EXPANSION_VXLAN,
-	MLX5_EXPANSION_STD_VXLAN,
-	MLX5_EXPANSION_L3_VXLAN,
 	MLX5_EXPANSION_VXLAN_GPE,
 	MLX5_EXPANSION_GRE,
-	MLX5_EXPANSION_NVGRE,
-	MLX5_EXPANSION_GRE_KEY,
 	MLX5_EXPANSION_MPLS,
 	MLX5_EXPANSION_ETH,
+	MLX5_EXPANSION_ETH_VLAN,
 	MLX5_EXPANSION_VLAN,
 	MLX5_EXPANSION_IPV4,
 	MLX5_EXPANSION_IPV4_UDP,
 	MLX5_EXPANSION_IPV4_TCP,
-	MLX5_EXPANSION_IPV4_ESP,
-	MLX5_EXPANSION_IPV4_ICMP,
 	MLX5_EXPANSION_IPV6,
 	MLX5_EXPANSION_IPV6_UDP,
 	MLX5_EXPANSION_IPV6_TCP,
-	MLX5_EXPANSION_IPV6_ESP,
-	MLX5_EXPANSION_IPV6_ICMP6,
-	MLX5_EXPANSION_IPV6_FRAG_EXT,
-	MLX5_EXPANSION_GTP,
-	MLX5_EXPANSION_GENEVE,
 };
 
 /** Supported expansion of items. */
@@ -765,7 +446,23 @@ static const struct mlx5_flow_expand_node mlx5_support_expansion[] = {
 						  MLX5_EXPANSION_OUTER_IPV6),
 		.type = RTE_FLOW_ITEM_TYPE_END,
 	},
+	[MLX5_EXPANSION_ROOT_ETH_VLAN] = {
+		.next = MLX5_FLOW_EXPAND_RSS_NEXT(MLX5_EXPANSION_ETH_VLAN),
+		.type = RTE_FLOW_ITEM_TYPE_END,
+	},
+	[MLX5_EXPANSION_ROOT_OUTER_ETH_VLAN] = {
+		.next = MLX5_FLOW_EXPAND_RSS_NEXT
+						(MLX5_EXPANSION_OUTER_ETH_VLAN),
+		.type = RTE_FLOW_ITEM_TYPE_END,
+	},
 	[MLX5_EXPANSION_OUTER_ETH] = {
+		.next = MLX5_FLOW_EXPAND_RSS_NEXT(MLX5_EXPANSION_OUTER_IPV4,
+						  MLX5_EXPANSION_OUTER_IPV6,
+						  MLX5_EXPANSION_MPLS),
+		.type = RTE_FLOW_ITEM_TYPE_ETH,
+		.rss_types = 0,
+	},
+	[MLX5_EXPANSION_OUTER_ETH_VLAN] = {
 		.next = MLX5_FLOW_EXPAND_RSS_NEXT(MLX5_EXPANSION_OUTER_VLAN),
 		.type = RTE_FLOW_ITEM_TYPE_ETH,
 		.rss_types = 0,
@@ -774,90 +471,53 @@ static const struct mlx5_flow_expand_node mlx5_support_expansion[] = {
 		.next = MLX5_FLOW_EXPAND_RSS_NEXT(MLX5_EXPANSION_OUTER_IPV4,
 						  MLX5_EXPANSION_OUTER_IPV6),
 		.type = RTE_FLOW_ITEM_TYPE_VLAN,
-		.node_flags = MLX5_EXPANSION_NODE_EXPLICIT,
 	},
 	[MLX5_EXPANSION_OUTER_IPV4] = {
 		.next = MLX5_FLOW_EXPAND_RSS_NEXT
 			(MLX5_EXPANSION_OUTER_IPV4_UDP,
 			 MLX5_EXPANSION_OUTER_IPV4_TCP,
-			 MLX5_EXPANSION_OUTER_IPV4_ESP,
-			 MLX5_EXPANSION_OUTER_IPV4_ICMP,
 			 MLX5_EXPANSION_GRE,
-			 MLX5_EXPANSION_NVGRE,
 			 MLX5_EXPANSION_IPV4,
 			 MLX5_EXPANSION_IPV6),
 		.type = RTE_FLOW_ITEM_TYPE_IPV4,
-		.rss_types = RTE_ETH_RSS_IPV4 | RTE_ETH_RSS_FRAG_IPV4 |
-			RTE_ETH_RSS_NONFRAG_IPV4_OTHER,
+		.rss_types = ETH_RSS_IPV4 | ETH_RSS_FRAG_IPV4 |
+			ETH_RSS_NONFRAG_IPV4_OTHER,
 	},
 	[MLX5_EXPANSION_OUTER_IPV4_UDP] = {
 		.next = MLX5_FLOW_EXPAND_RSS_NEXT(MLX5_EXPANSION_VXLAN,
-						  MLX5_EXPANSION_VXLAN_GPE,
-						  MLX5_EXPANSION_MPLS,
-						  MLX5_EXPANSION_GENEVE,
-						  MLX5_EXPANSION_GTP),
+						  MLX5_EXPANSION_VXLAN_GPE),
 		.type = RTE_FLOW_ITEM_TYPE_UDP,
-		.rss_types = RTE_ETH_RSS_NONFRAG_IPV4_UDP,
+		.rss_types = ETH_RSS_NONFRAG_IPV4_UDP,
 	},
 	[MLX5_EXPANSION_OUTER_IPV4_TCP] = {
 		.type = RTE_FLOW_ITEM_TYPE_TCP,
-		.rss_types = RTE_ETH_RSS_NONFRAG_IPV4_TCP,
-	},
-	[MLX5_EXPANSION_OUTER_IPV4_ESP] = {
-		.type = RTE_FLOW_ITEM_TYPE_ESP,
-		.rss_types = RTE_ETH_RSS_ESP,
-	},
-	[MLX5_EXPANSION_OUTER_IPV4_ICMP] = {
-		.type = RTE_FLOW_ITEM_TYPE_ICMP,
+		.rss_types = ETH_RSS_NONFRAG_IPV4_TCP,
 	},
 	[MLX5_EXPANSION_OUTER_IPV6] = {
 		.next = MLX5_FLOW_EXPAND_RSS_NEXT
 			(MLX5_EXPANSION_OUTER_IPV6_UDP,
 			 MLX5_EXPANSION_OUTER_IPV6_TCP,
-			 MLX5_EXPANSION_OUTER_IPV6_ESP,
-			 MLX5_EXPANSION_OUTER_IPV6_ICMP6,
 			 MLX5_EXPANSION_IPV4,
-			 MLX5_EXPANSION_IPV6,
-			 MLX5_EXPANSION_GRE,
-			 MLX5_EXPANSION_NVGRE),
+			 MLX5_EXPANSION_IPV6),
 		.type = RTE_FLOW_ITEM_TYPE_IPV6,
-		.rss_types = RTE_ETH_RSS_IPV6 | RTE_ETH_RSS_FRAG_IPV6 |
-			RTE_ETH_RSS_NONFRAG_IPV6_OTHER,
+		.rss_types = ETH_RSS_IPV6 | ETH_RSS_FRAG_IPV6 |
+			ETH_RSS_NONFRAG_IPV6_OTHER,
 	},
 	[MLX5_EXPANSION_OUTER_IPV6_UDP] = {
 		.next = MLX5_FLOW_EXPAND_RSS_NEXT(MLX5_EXPANSION_VXLAN,
-						  MLX5_EXPANSION_VXLAN_GPE,
-						  MLX5_EXPANSION_MPLS,
-						  MLX5_EXPANSION_GENEVE,
-						  MLX5_EXPANSION_GTP),
+						  MLX5_EXPANSION_VXLAN_GPE),
 		.type = RTE_FLOW_ITEM_TYPE_UDP,
-		.rss_types = RTE_ETH_RSS_NONFRAG_IPV6_UDP,
+		.rss_types = ETH_RSS_NONFRAG_IPV6_UDP,
 	},
 	[MLX5_EXPANSION_OUTER_IPV6_TCP] = {
 		.type = RTE_FLOW_ITEM_TYPE_TCP,
-		.rss_types = RTE_ETH_RSS_NONFRAG_IPV6_TCP,
-	},
-	[MLX5_EXPANSION_OUTER_IPV6_ESP] = {
-		.type = RTE_FLOW_ITEM_TYPE_ESP,
-		.rss_types = RTE_ETH_RSS_ESP,
-	},
-	[MLX5_EXPANSION_OUTER_IPV6_ICMP6] = {
-		.type = RTE_FLOW_ITEM_TYPE_ICMP6,
+		.rss_types = ETH_RSS_NONFRAG_IPV6_TCP,
 	},
 	[MLX5_EXPANSION_VXLAN] = {
 		.next = MLX5_FLOW_EXPAND_RSS_NEXT(MLX5_EXPANSION_ETH,
 						  MLX5_EXPANSION_IPV4,
 						  MLX5_EXPANSION_IPV6),
 		.type = RTE_FLOW_ITEM_TYPE_VXLAN,
-	},
-	[MLX5_EXPANSION_STD_VXLAN] = {
-			.next = MLX5_FLOW_EXPAND_RSS_NEXT(MLX5_EXPANSION_ETH),
-					.type = RTE_FLOW_ITEM_TYPE_VXLAN,
-	},
-	[MLX5_EXPANSION_L3_VXLAN] = {
-			.next = MLX5_FLOW_EXPAND_RSS_NEXT(MLX5_EXPANSION_IPV4,
-					MLX5_EXPANSION_IPV6),
-					.type = RTE_FLOW_ITEM_TYPE_VXLAN,
 	},
 	[MLX5_EXPANSION_VXLAN_GPE] = {
 		.next = MLX5_FLOW_EXPAND_RSS_NEXT(MLX5_EXPANSION_ETH,
@@ -866,32 +526,20 @@ static const struct mlx5_flow_expand_node mlx5_support_expansion[] = {
 		.type = RTE_FLOW_ITEM_TYPE_VXLAN_GPE,
 	},
 	[MLX5_EXPANSION_GRE] = {
-		.next = MLX5_FLOW_EXPAND_RSS_NEXT(MLX5_EXPANSION_ETH,
-						  MLX5_EXPANSION_IPV4,
-						  MLX5_EXPANSION_IPV6,
-						  MLX5_EXPANSION_GRE_KEY,
-						  MLX5_EXPANSION_MPLS),
+		.next = MLX5_FLOW_EXPAND_RSS_NEXT(MLX5_EXPANSION_IPV4),
 		.type = RTE_FLOW_ITEM_TYPE_GRE,
-	},
-	[MLX5_EXPANSION_GRE_KEY] = {
-		.next = MLX5_FLOW_EXPAND_RSS_NEXT(MLX5_EXPANSION_IPV4,
-						  MLX5_EXPANSION_IPV6,
-						  MLX5_EXPANSION_MPLS),
-		.type = RTE_FLOW_ITEM_TYPE_GRE_KEY,
-		.node_flags = MLX5_EXPANSION_NODE_OPTIONAL,
-	},
-	[MLX5_EXPANSION_NVGRE] = {
-		.next = MLX5_FLOW_EXPAND_RSS_NEXT(MLX5_EXPANSION_ETH),
-		.type = RTE_FLOW_ITEM_TYPE_NVGRE,
 	},
 	[MLX5_EXPANSION_MPLS] = {
 		.next = MLX5_FLOW_EXPAND_RSS_NEXT(MLX5_EXPANSION_IPV4,
-						  MLX5_EXPANSION_IPV6,
-						  MLX5_EXPANSION_ETH),
+						  MLX5_EXPANSION_IPV6),
 		.type = RTE_FLOW_ITEM_TYPE_MPLS,
-		.node_flags = MLX5_EXPANSION_NODE_OPTIONAL,
 	},
 	[MLX5_EXPANSION_ETH] = {
+		.next = MLX5_FLOW_EXPAND_RSS_NEXT(MLX5_EXPANSION_IPV4,
+						  MLX5_EXPANSION_IPV6),
+		.type = RTE_FLOW_ITEM_TYPE_ETH,
+	},
+	[MLX5_EXPANSION_ETH_VLAN] = {
 		.next = MLX5_FLOW_EXPAND_RSS_NEXT(MLX5_EXPANSION_VLAN),
 		.type = RTE_FLOW_ITEM_TYPE_ETH,
 	},
@@ -899,90 +547,56 @@ static const struct mlx5_flow_expand_node mlx5_support_expansion[] = {
 		.next = MLX5_FLOW_EXPAND_RSS_NEXT(MLX5_EXPANSION_IPV4,
 						  MLX5_EXPANSION_IPV6),
 		.type = RTE_FLOW_ITEM_TYPE_VLAN,
-		.node_flags = MLX5_EXPANSION_NODE_EXPLICIT,
 	},
 	[MLX5_EXPANSION_IPV4] = {
 		.next = MLX5_FLOW_EXPAND_RSS_NEXT(MLX5_EXPANSION_IPV4_UDP,
-						  MLX5_EXPANSION_IPV4_TCP,
-						  MLX5_EXPANSION_IPV4_ESP,
-						  MLX5_EXPANSION_IPV4_ICMP),
+						  MLX5_EXPANSION_IPV4_TCP),
 		.type = RTE_FLOW_ITEM_TYPE_IPV4,
-		.rss_types = RTE_ETH_RSS_IPV4 | RTE_ETH_RSS_FRAG_IPV4 |
-			RTE_ETH_RSS_NONFRAG_IPV4_OTHER,
+		.rss_types = ETH_RSS_IPV4 | ETH_RSS_FRAG_IPV4 |
+			ETH_RSS_NONFRAG_IPV4_OTHER,
 	},
 	[MLX5_EXPANSION_IPV4_UDP] = {
 		.type = RTE_FLOW_ITEM_TYPE_UDP,
-		.rss_types = RTE_ETH_RSS_NONFRAG_IPV4_UDP,
+		.rss_types = ETH_RSS_NONFRAG_IPV4_UDP,
 	},
 	[MLX5_EXPANSION_IPV4_TCP] = {
 		.type = RTE_FLOW_ITEM_TYPE_TCP,
-		.rss_types = RTE_ETH_RSS_NONFRAG_IPV4_TCP,
-	},
-	[MLX5_EXPANSION_IPV4_ESP] = {
-		.type = RTE_FLOW_ITEM_TYPE_ESP,
-		.rss_types = RTE_ETH_RSS_ESP,
-	},
-	[MLX5_EXPANSION_IPV4_ICMP] = {
-		.type = RTE_FLOW_ITEM_TYPE_ICMP,
+		.rss_types = ETH_RSS_NONFRAG_IPV4_TCP,
 	},
 	[MLX5_EXPANSION_IPV6] = {
 		.next = MLX5_FLOW_EXPAND_RSS_NEXT(MLX5_EXPANSION_IPV6_UDP,
-						  MLX5_EXPANSION_IPV6_TCP,
-						  MLX5_EXPANSION_IPV6_ESP,
-						  MLX5_EXPANSION_IPV6_ICMP6,
-						  MLX5_EXPANSION_IPV6_FRAG_EXT),
+						  MLX5_EXPANSION_IPV6_TCP),
 		.type = RTE_FLOW_ITEM_TYPE_IPV6,
-		.rss_types = RTE_ETH_RSS_IPV6 | RTE_ETH_RSS_FRAG_IPV6 |
-			RTE_ETH_RSS_NONFRAG_IPV6_OTHER,
+		.rss_types = ETH_RSS_IPV6 | ETH_RSS_FRAG_IPV6 |
+			ETH_RSS_NONFRAG_IPV6_OTHER,
 	},
 	[MLX5_EXPANSION_IPV6_UDP] = {
 		.type = RTE_FLOW_ITEM_TYPE_UDP,
-		.rss_types = RTE_ETH_RSS_NONFRAG_IPV6_UDP,
+		.rss_types = ETH_RSS_NONFRAG_IPV6_UDP,
 	},
 	[MLX5_EXPANSION_IPV6_TCP] = {
 		.type = RTE_FLOW_ITEM_TYPE_TCP,
-		.rss_types = RTE_ETH_RSS_NONFRAG_IPV6_TCP,
-	},
-	[MLX5_EXPANSION_IPV6_ESP] = {
-		.type = RTE_FLOW_ITEM_TYPE_ESP,
-		.rss_types = RTE_ETH_RSS_ESP,
-	},
-	[MLX5_EXPANSION_IPV6_FRAG_EXT] = {
-		.type = RTE_FLOW_ITEM_TYPE_IPV6_FRAG_EXT,
-	},
-	[MLX5_EXPANSION_IPV6_ICMP6] = {
-		.type = RTE_FLOW_ITEM_TYPE_ICMP6,
-	},
-	[MLX5_EXPANSION_GTP] = {
-		.next = MLX5_FLOW_EXPAND_RSS_NEXT(MLX5_EXPANSION_IPV4,
-						  MLX5_EXPANSION_IPV6),
-		.type = RTE_FLOW_ITEM_TYPE_GTP,
-	},
-	[MLX5_EXPANSION_GENEVE] = {
-		.next = MLX5_FLOW_EXPAND_RSS_NEXT(MLX5_EXPANSION_ETH,
-						  MLX5_EXPANSION_IPV4,
-						  MLX5_EXPANSION_IPV6),
-		.type = RTE_FLOW_ITEM_TYPE_GENEVE,
+		.rss_types = ETH_RSS_NONFRAG_IPV6_TCP,
 	},
 };
 
-static struct rte_flow_action_handle *
-mlx5_action_handle_create(struct rte_eth_dev *dev,
-			  const struct rte_flow_indir_action_conf *conf,
+static struct rte_flow_shared_action *
+mlx5_shared_action_create(struct rte_eth_dev *dev,
+			  const struct rte_flow_shared_action_conf *conf,
 			  const struct rte_flow_action *action,
 			  struct rte_flow_error *error);
-static int mlx5_action_handle_destroy
+static int mlx5_shared_action_destroy
 				(struct rte_eth_dev *dev,
-				 struct rte_flow_action_handle *handle,
+				 struct rte_flow_shared_action *shared_action,
 				 struct rte_flow_error *error);
-static int mlx5_action_handle_update
+static int mlx5_shared_action_update
 				(struct rte_eth_dev *dev,
-				 struct rte_flow_action_handle *handle,
-				 const void *update,
+				 struct rte_flow_shared_action *shared_action,
+				 const struct rte_flow_action *action,
 				 struct rte_flow_error *error);
-static int mlx5_action_handle_query
+static int mlx5_shared_action_query
 				(struct rte_eth_dev *dev,
-				 const struct rte_flow_action_handle *handle,
+				 const struct rte_flow_shared_action *action,
 				 void *data,
 				 struct rte_flow_error *error);
 static int
@@ -1011,118 +625,6 @@ mlx5_flow_tunnel_get_restore_info(struct rte_eth_dev *dev,
 				  struct rte_mbuf *m,
 				  struct rte_flow_restore_info *info,
 				  struct rte_flow_error *err);
-static struct rte_flow_item_flex_handle *
-mlx5_flow_flex_item_create(struct rte_eth_dev *dev,
-			   const struct rte_flow_item_flex_conf *conf,
-			   struct rte_flow_error *error);
-static int
-mlx5_flow_flex_item_release(struct rte_eth_dev *dev,
-			    const struct rte_flow_item_flex_handle *handle,
-			    struct rte_flow_error *error);
-static int
-mlx5_flow_info_get(struct rte_eth_dev *dev,
-		   struct rte_flow_port_info *port_info,
-		   struct rte_flow_queue_info *queue_info,
-		   struct rte_flow_error *error);
-static int
-mlx5_flow_port_configure(struct rte_eth_dev *dev,
-			 const struct rte_flow_port_attr *port_attr,
-			 uint16_t nb_queue,
-			 const struct rte_flow_queue_attr *queue_attr[],
-			 struct rte_flow_error *err);
-
-static struct rte_flow_pattern_template *
-mlx5_flow_pattern_template_create(struct rte_eth_dev *dev,
-		const struct rte_flow_pattern_template_attr *attr,
-		const struct rte_flow_item items[],
-		struct rte_flow_error *error);
-
-static int
-mlx5_flow_pattern_template_destroy(struct rte_eth_dev *dev,
-				   struct rte_flow_pattern_template *template,
-				   struct rte_flow_error *error);
-static struct rte_flow_actions_template *
-mlx5_flow_actions_template_create(struct rte_eth_dev *dev,
-			const struct rte_flow_actions_template_attr *attr,
-			const struct rte_flow_action actions[],
-			const struct rte_flow_action masks[],
-			struct rte_flow_error *error);
-static int
-mlx5_flow_actions_template_destroy(struct rte_eth_dev *dev,
-				   struct rte_flow_actions_template *template,
-				   struct rte_flow_error *error);
-
-static struct rte_flow_template_table *
-mlx5_flow_table_create(struct rte_eth_dev *dev,
-		       const struct rte_flow_template_table_attr *attr,
-		       struct rte_flow_pattern_template *item_templates[],
-		       uint8_t nb_item_templates,
-		       struct rte_flow_actions_template *action_templates[],
-		       uint8_t nb_action_templates,
-		       struct rte_flow_error *error);
-static int
-mlx5_flow_table_destroy(struct rte_eth_dev *dev,
-			struct rte_flow_template_table *table,
-			struct rte_flow_error *error);
-static int
-mlx5_flow_group_set_miss_actions(struct rte_eth_dev *dev,
-				 uint32_t group_id,
-				 const struct rte_flow_group_attr *attr,
-				 const struct rte_flow_action actions[],
-				 struct rte_flow_error *error);
-
-static int
-mlx5_action_handle_query_update(struct rte_eth_dev *dev,
-				struct rte_flow_action_handle *handle,
-				const void *update, void *query,
-				enum rte_flow_query_update_mode qu_mode,
-				struct rte_flow_error *error);
-
-static struct rte_flow_action_list_handle *
-mlx5_action_list_handle_create(struct rte_eth_dev *dev,
-			       const struct rte_flow_indir_action_conf *conf,
-			       const struct rte_flow_action *actions,
-			       struct rte_flow_error *error);
-
-static int
-mlx5_action_list_handle_destroy(struct rte_eth_dev *dev,
-				struct rte_flow_action_list_handle *handle,
-				struct rte_flow_error *error);
-
-static int
-mlx5_flow_action_list_handle_query_update(struct rte_eth_dev *dev,
-					  const
-					  struct rte_flow_action_list_handle *handle,
-					  const void **update, void **query,
-					  enum rte_flow_query_update_mode mode,
-					  struct rte_flow_error *error);
-
-static int
-mlx5_flow_calc_table_hash(struct rte_eth_dev *dev,
-			  const struct rte_flow_template_table *table,
-			  const struct rte_flow_item pattern[],
-			  uint8_t pattern_template_index,
-			  uint32_t *hash, struct rte_flow_error *error);
-static int
-mlx5_flow_calc_encap_hash(struct rte_eth_dev *dev,
-			  const struct rte_flow_item pattern[],
-			  enum rte_flow_encap_hash_field dest_field,
-			  uint8_t *hash,
-			  struct rte_flow_error *error);
-
-static int
-mlx5_template_table_resize(struct rte_eth_dev *dev,
-			   struct rte_flow_template_table *table,
-			   uint32_t nb_rules, struct rte_flow_error *error);
-static int
-mlx5_flow_async_update_resized(struct rte_eth_dev *dev, uint32_t queue,
-			       const struct rte_flow_op_attr *attr,
-			       struct rte_flow *rule, void *user_data,
-			       struct rte_flow_error *error);
-static int
-mlx5_table_resize_complete(struct rte_eth_dev *dev,
-			   struct rte_flow_template_table *table,
-			   struct rte_flow_error *error);
 
 static const struct rte_flow_ops mlx5_flow_ops = {
 	.validate = mlx5_flow_validate,
@@ -1132,39 +634,16 @@ static const struct rte_flow_ops mlx5_flow_ops = {
 	.isolate = mlx5_flow_isolate,
 	.query = mlx5_flow_query,
 	.dev_dump = mlx5_flow_dev_dump,
-	.get_q_aged_flows = mlx5_flow_get_q_aged_flows,
 	.get_aged_flows = mlx5_flow_get_aged_flows,
-	.action_handle_create = mlx5_action_handle_create,
-	.action_handle_destroy = mlx5_action_handle_destroy,
-	.action_handle_update = mlx5_action_handle_update,
-	.action_handle_query = mlx5_action_handle_query,
-	.action_handle_query_update = mlx5_action_handle_query_update,
-	.action_list_handle_create = mlx5_action_list_handle_create,
-	.action_list_handle_destroy = mlx5_action_list_handle_destroy,
+	.shared_action_create = mlx5_shared_action_create,
+	.shared_action_destroy = mlx5_shared_action_destroy,
+	.shared_action_update = mlx5_shared_action_update,
+	.shared_action_query = mlx5_shared_action_query,
 	.tunnel_decap_set = mlx5_flow_tunnel_decap_set,
 	.tunnel_match = mlx5_flow_tunnel_match,
 	.tunnel_action_decap_release = mlx5_flow_tunnel_action_release,
 	.tunnel_item_release = mlx5_flow_tunnel_item_release,
 	.get_restore_info = mlx5_flow_tunnel_get_restore_info,
-	.flex_item_create = mlx5_flow_flex_item_create,
-	.flex_item_release = mlx5_flow_flex_item_release,
-	.info_get = mlx5_flow_info_get,
-	.pick_transfer_proxy = mlx5_flow_pick_transfer_proxy,
-	.configure = mlx5_flow_port_configure,
-	.pattern_template_create = mlx5_flow_pattern_template_create,
-	.pattern_template_destroy = mlx5_flow_pattern_template_destroy,
-	.actions_template_create = mlx5_flow_actions_template_create,
-	.actions_template_destroy = mlx5_flow_actions_template_destroy,
-	.template_table_create = mlx5_flow_table_create,
-	.template_table_destroy = mlx5_flow_table_destroy,
-	.group_set_miss_actions = mlx5_flow_group_set_miss_actions,
-	.action_list_handle_query_update =
-		mlx5_flow_action_list_handle_query_update,
-	.flow_calc_table_hash = mlx5_flow_calc_table_hash,
-	.flow_calc_encap_hash = mlx5_flow_calc_encap_hash,
-	.flow_template_table_resize = mlx5_template_table_resize,
-	.flow_update_resized = mlx5_flow_async_update_resized,
-	.flow_template_table_resize_complete = mlx5_table_resize_complete,
 };
 
 /* Tunnel information. */
@@ -1216,6 +695,11 @@ static struct mlx5_flow_tunnel_info tunnels_info[] = {
 	},
 };
 
+/* Key of thread specific flow workspace data. */
+static pthread_key_t key_workspace;
+
+/* Thread specific flow workspace data once initialization data. */
+static pthread_once_t key_workspace_init;
 
 
 /**
@@ -1241,8 +725,7 @@ mlx5_flow_get_reg_id(struct rte_eth_dev *dev,
 		     struct rte_flow_error *error)
 {
 	struct mlx5_priv *priv = dev->data->dev_private;
-	struct mlx5_sh_config *config = &priv->sh->config;
-	struct mlx5_dev_registers *reg = &priv->sh->registers;
+	struct mlx5_dev_config *config = &priv->config;
 	enum modify_reg start_reg;
 	bool skip_mtr_reg = false;
 
@@ -1259,16 +742,10 @@ mlx5_flow_get_reg_id(struct rte_eth_dev *dev,
 			return REG_C_0;
 		case MLX5_XMETA_MODE_META32:
 			return REG_C_1;
-		case MLX5_XMETA_MODE_META32_HWS:
-			return REG_C_1;
 		}
 		break;
 	case MLX5_METADATA_TX:
-		if (config->dv_flow_en == 2 && config->dv_xmeta_en == MLX5_XMETA_MODE_META32_HWS) {
-			return REG_C_1;
-		} else {
-			return REG_A;
-		}
+		return REG_A;
 	case MLX5_METADATA_FDB:
 		switch (config->dv_xmeta_en) {
 		case MLX5_XMETA_MODE_LEGACY:
@@ -1277,14 +754,11 @@ mlx5_flow_get_reg_id(struct rte_eth_dev *dev,
 			return REG_C_0;
 		case MLX5_XMETA_MODE_META32:
 			return REG_C_1;
-		case MLX5_XMETA_MODE_META32_HWS:
-			return REG_C_1;
 		}
 		break;
 	case MLX5_FLOW_MARK:
 		switch (config->dv_xmeta_en) {
 		case MLX5_XMETA_MODE_LEGACY:
-		case MLX5_XMETA_MODE_META32_HWS:
 			return REG_NON;
 		case MLX5_XMETA_MODE_META16:
 			return REG_C_1;
@@ -1292,29 +766,26 @@ mlx5_flow_get_reg_id(struct rte_eth_dev *dev,
 			return REG_C_0;
 		}
 		break;
-	case MLX5_MTR_ID:
+	case MLX5_MTR_SFX:
 		/*
-		 * If meter color and meter id share one register, flow match
+		 * If meter color and flow match share one register, flow match
 		 * should use the meter color register for match.
 		 */
 		if (priv->mtr_reg_share)
-			return reg->aso_reg;
+			return priv->mtr_color_reg;
 		else
-			return reg->aso_reg != REG_C_2 ? REG_C_2 :
+			return priv->mtr_color_reg != REG_C_2 ? REG_C_2 :
 			       REG_C_3;
 	case MLX5_MTR_COLOR:
-	case MLX5_ASO_FLOW_HIT:
-	case MLX5_ASO_CONNTRACK:
-	case MLX5_SAMPLE_ID:
-		/* All features use the same REG_C. */
-		MLX5_ASSERT(reg->aso_reg != REG_NON);
-		return reg->aso_reg;
+	case MLX5_ASO_FLOW_HIT: /* Both features use the same REG_C. */
+		MLX5_ASSERT(priv->mtr_color_reg != REG_NON);
+		return priv->mtr_color_reg;
 	case MLX5_COPY_MARK:
 		/*
 		 * Metadata COPY_MARK register using is in meter suffix sub
 		 * flow while with meter. It's safe to share the same register.
 		 */
-		return reg->aso_reg != REG_C_2 ? REG_C_2 : REG_C_3;
+		return priv->mtr_color_reg != REG_C_2 ? REG_C_2 : REG_C_3;
 	case MLX5_APP_TAG:
 		/*
 		 * If meter is enable, it will engage the register for color
@@ -1323,14 +794,14 @@ mlx5_flow_get_reg_id(struct rte_eth_dev *dev,
 		 * match.
 		 * If meter is disable, free to use all available registers.
 		 */
-		start_reg = reg->aso_reg != REG_C_2 ? REG_C_2 :
+		start_reg = priv->mtr_color_reg != REG_C_2 ? REG_C_2 :
 			    (priv->mtr_reg_share ? REG_C_3 : REG_C_4);
 		skip_mtr_reg = !!(priv->mtr_en && start_reg == REG_C_2);
-		if (id > (uint32_t)(REG_C_7 - start_reg))
+		if (id > (REG_C_7 - start_reg))
 			return rte_flow_error_set(error, EINVAL,
 						  RTE_FLOW_ERROR_TYPE_ITEM,
 						  NULL, "invalid tag id");
-		if (priv->sh->flow_mreg_c[id + start_reg - REG_C_0] == REG_NON)
+		if (config->flow_mreg_c[id + start_reg - REG_C_0] == REG_NON)
 			return rte_flow_error_set(error, ENOTSUP,
 						  RTE_FLOW_ERROR_TYPE_ITEM,
 						  NULL, "unsupported tag id");
@@ -1340,21 +811,21 @@ mlx5_flow_get_reg_id(struct rte_eth_dev *dev,
 		 * If the available index REG_C_y >= REG_C_x, skip the
 		 * color register.
 		 */
-		if (skip_mtr_reg && priv->sh->flow_mreg_c
-		    [id + start_reg - REG_C_0] >= reg->aso_reg) {
-			if (id >= (uint32_t)(REG_C_7 - start_reg))
+		if (skip_mtr_reg && config->flow_mreg_c
+		    [id + start_reg - REG_C_0] >= priv->mtr_color_reg) {
+			if (id >= (REG_C_7 - start_reg))
 				return rte_flow_error_set(error, EINVAL,
 						       RTE_FLOW_ERROR_TYPE_ITEM,
 							NULL, "invalid tag id");
-			if (priv->sh->flow_mreg_c
+			if (config->flow_mreg_c
 			    [id + 1 + start_reg - REG_C_0] != REG_NON)
-				return priv->sh->flow_mreg_c
+				return config->flow_mreg_c
 					       [id + 1 + start_reg - REG_C_0];
 			return rte_flow_error_set(error, ENOTSUP,
 						  RTE_FLOW_ERROR_TYPE_ITEM,
 						  NULL, "unsupported tag id");
 		}
-		return priv->sh->flow_mreg_c[id + start_reg - REG_C_0];
+		return config->flow_mreg_c[id + start_reg - REG_C_0];
 	}
 	MLX5_ASSERT(false);
 	return rte_flow_error_set(error, EINVAL,
@@ -1375,6 +846,7 @@ bool
 mlx5_flow_ext_mreg_supported(struct rte_eth_dev *dev)
 {
 	struct mlx5_priv *priv = dev->data->dev_private;
+	struct mlx5_dev_config *config = &priv->config;
 
 	/*
 	 * Having available reg_c can be regarded inclusively as supporting
@@ -1384,67 +856,7 @@ mlx5_flow_ext_mreg_supported(struct rte_eth_dev *dev)
 	 * - reg_c's are preserved across different domain (FDB and NIC) on
 	 *   packet loopback by flow lookup miss.
 	 */
-	return priv->sh->flow_mreg_c[2] != REG_NON;
-}
-
-/**
- * Get the lowest priority.
- *
- * @param[in] dev
- *   Pointer to the Ethernet device structure.
- * @param[in] attributes
- *   Pointer to device flow rule attributes.
- *
- * @return
- *   The value of lowest priority of flow.
- */
-uint32_t
-mlx5_get_lowest_priority(struct rte_eth_dev *dev,
-			  const struct rte_flow_attr *attr)
-{
-	struct mlx5_priv *priv = dev->data->dev_private;
-
-	if (!attr->group && !(attr->transfer && priv->fdb_def_rule))
-		return priv->sh->flow_max_priority - 2;
-	return MLX5_NON_ROOT_FLOW_MAX_PRIO - 1;
-}
-
-/**
- * Calculate matcher priority of the flow.
- *
- * @param[in] dev
- *   Pointer to the Ethernet device structure.
- * @param[in] attr
- *   Pointer to device flow rule attributes.
- * @param[in] subpriority
- *   The priority based on the items.
- * @param[in] external
- *   Flow is user flow.
- * @return
- *   The matcher priority of the flow.
- */
-uint16_t
-mlx5_get_matcher_priority(struct rte_eth_dev *dev,
-			  const struct rte_flow_attr *attr,
-			  uint32_t subpriority, bool external)
-{
-	uint16_t priority = (uint16_t)attr->priority;
-	struct mlx5_priv *priv = dev->data->dev_private;
-
-	/* NIC root rules */
-	if (!attr->group && !attr->transfer) {
-		if (attr->priority == MLX5_FLOW_LOWEST_PRIO_INDICATOR)
-			priority = priv->sh->flow_max_priority - 1;
-		return mlx5_os_flow_adjust_priority(dev, priority, subpriority);
-	/* FDB root rules */
-	} else if (attr->transfer && (!external || !priv->fdb_def_rule) &&
-		   attr->group == 0 &&
-		   attr->priority == MLX5_FLOW_LOWEST_PRIO_INDICATOR) {
-		return (priv->sh->flow_max_priority - 1) * 3;
-	}
-	if (attr->priority == MLX5_FLOW_LOWEST_PRIO_INDICATOR)
-		priority = MLX5_NON_ROOT_FLOW_MAX_PRIO;
-	return priority * 3 + subpriority;
+	return config->flow_mreg_c[2] != REG_NON;
 }
 
 /**
@@ -1468,8 +880,7 @@ mlx5_get_matcher_priority(struct rte_eth_dev *dev,
  *   0 on success, a negative errno value otherwise and rte_errno is set.
  */
 int
-mlx5_flow_item_acceptable(const struct rte_eth_dev *dev,
-			  const struct rte_flow_item *item,
+mlx5_flow_item_acceptable(const struct rte_flow_item *item,
 			  const uint8_t *mask,
 			  const uint8_t *nic_mask,
 			  unsigned int size,
@@ -1486,8 +897,6 @@ mlx5_flow_item_acceptable(const struct rte_eth_dev *dev,
 						  item,
 						  "mask enables non supported"
 						  " bits");
-	if (mlx5_hws_active(dev))
-		return 0;
 	if (!item->spec && (item->mask || item->last))
 		return rte_flow_error_set(error, EINVAL,
 					  RTE_FLOW_ERROR_TYPE_ITEM, item,
@@ -1521,7 +930,7 @@ mlx5_flow_item_acceptable(const struct rte_eth_dev *dev,
  * @param[in] tunnel
  *   1 when the hash field is for a tunnel item.
  * @param[in] layer_types
- *   RTE_ETH_RSS_* types.
+ *   ETH_RSS_* types.
  * @param[in] hash_fields
  *   Item hash fields.
  *
@@ -1577,7 +986,7 @@ flow_rxq_tunnel_ptype_update(struct mlx5_rxq_ctrl *rxq_ctrl)
 }
 
 /**
- * Set the Rx queue flags (Mark/Flag and Tunnel Ptypes) according to the device
+ * Set the Rx queue flags (Mark/Flag and Tunnel Ptypes) according to the devive
  * flow.
  *
  * @param[in] dev
@@ -1585,48 +994,42 @@ flow_rxq_tunnel_ptype_update(struct mlx5_rxq_ctrl *rxq_ctrl)
  * @param[in] dev_handle
  *   Pointer to device flow handle structure.
  */
-void
+static void
 flow_drv_rxq_flags_set(struct rte_eth_dev *dev,
 		       struct mlx5_flow_handle *dev_handle)
 {
 	struct mlx5_priv *priv = dev->data->dev_private;
+	const int mark = dev_handle->mark;
 	const int tunnel = !!(dev_handle->layers & MLX5_FLOW_LAYER_TUNNEL);
-	struct mlx5_ind_table_obj *ind_tbl = NULL;
+	struct mlx5_hrxq *hrxq;
 	unsigned int i;
 
-	if (dev_handle->fate_action == MLX5_FLOW_FATE_QUEUE) {
-		struct mlx5_hrxq *hrxq;
-
-		hrxq = mlx5_ipool_get(priv->sh->ipool[MLX5_IPOOL_HRXQ],
-			      dev_handle->rix_hrxq);
-		if (hrxq)
-			ind_tbl = hrxq->ind_table;
-	} else if (dev_handle->fate_action == MLX5_FLOW_FATE_SHARED_RSS) {
-		struct mlx5_shared_action_rss *shared_rss;
-
-		shared_rss = mlx5_ipool_get
-			(priv->sh->ipool[MLX5_IPOOL_RSS_SHARED_ACTIONS],
-			 dev_handle->rix_srss);
-		if (shared_rss)
-			ind_tbl = shared_rss->ind_tbl;
-	}
-	if (!ind_tbl)
+	if (dev_handle->fate_action != MLX5_FLOW_FATE_QUEUE)
 		return;
-	for (i = 0; i != ind_tbl->queues_n; ++i) {
-		int idx = ind_tbl->queues[i];
-		struct mlx5_rxq_ctrl *rxq_ctrl;
+	hrxq = mlx5_ipool_get(priv->sh->ipool[MLX5_IPOOL_HRXQ],
+			      dev_handle->rix_hrxq);
+	if (!hrxq)
+		return;
+	for (i = 0; i != hrxq->ind_table->queues_n; ++i) {
+		int idx = hrxq->ind_table->queues[i];
+		struct mlx5_rxq_ctrl *rxq_ctrl =
+			container_of((*priv->rxqs)[idx],
+				     struct mlx5_rxq_ctrl, rxq);
 
-		if (mlx5_is_external_rxq(dev, idx))
-			continue;
-		rxq_ctrl = mlx5_rxq_ctrl_get(dev, idx);
-		MLX5_ASSERT(rxq_ctrl != NULL);
-		if (rxq_ctrl == NULL)
-			continue;
 		/*
 		 * To support metadata register copy on Tx loopback,
 		 * this must be always enabled (metadata may arive
 		 * from other port - not from local flows only.
 		 */
+		if (priv->config.dv_flow_en &&
+		    priv->config.dv_xmeta_en != MLX5_XMETA_MODE_LEGACY &&
+		    mlx5_flow_ext_mreg_supported(dev)) {
+			rxq_ctrl->rxq.mark = 1;
+			rxq_ctrl->flow_mark_n = 1;
+		} else if (mark) {
+			rxq_ctrl->rxq.mark = 1;
+			rxq_ctrl->flow_mark_n++;
+		}
 		if (tunnel) {
 			unsigned int j;
 
@@ -1644,45 +1047,6 @@ flow_drv_rxq_flags_set(struct rte_eth_dev *dev,
 	}
 }
 
-static void
-flow_rxq_mark_flag_set(struct rte_eth_dev *dev)
-{
-	struct mlx5_priv *priv = dev->data->dev_private;
-	struct mlx5_rxq_ctrl *rxq_ctrl;
-	uint16_t port_id;
-
-	if (priv->sh->shared_mark_enabled)
-		return;
-	if (priv->master || priv->representor) {
-		MLX5_ETH_FOREACH_DEV(port_id, dev->device) {
-			struct mlx5_priv *opriv =
-				rte_eth_devices[port_id].data->dev_private;
-
-			if (!opriv ||
-			    opriv->sh != priv->sh ||
-			    opriv->domain_id != priv->domain_id ||
-			    opriv->mark_enabled)
-				continue;
-			LIST_FOREACH(rxq_ctrl, &opriv->rxqsctrl, next) {
-				rxq_ctrl->rxq.mark = 1;
-			}
-			LIST_FOREACH(rxq_ctrl, &opriv->sh->shared_rxqs, next) {
-				rxq_ctrl->rxq.mark = 1;
-			}
-			opriv->mark_enabled = 1;
-		}
-	} else {
-		LIST_FOREACH(rxq_ctrl, &priv->rxqsctrl, next) {
-			rxq_ctrl->rxq.mark = 1;
-		}
-		LIST_FOREACH(rxq_ctrl, &priv->sh->shared_rxqs, next) {
-			rxq_ctrl->rxq.mark = 1;
-		}
-		priv->mark_enabled = 1;
-	}
-	priv->sh->shared_mark_enabled = 1;
-}
-
 /**
  * Set the Rx queue flags (Mark/Flag and Tunnel Ptypes) for a flow
  *
@@ -1697,11 +1061,7 @@ flow_rxq_flags_set(struct rte_eth_dev *dev, struct rte_flow *flow)
 	struct mlx5_priv *priv = dev->data->dev_private;
 	uint32_t handle_idx;
 	struct mlx5_flow_handle *dev_handle;
-	struct mlx5_flow_workspace *wks = mlx5_flow_get_thread_workspace();
 
-	MLX5_ASSERT(wks);
-	if (wks->mark)
-		flow_rxq_mark_flag_set(dev);
 	SILIST_FOREACH(priv->sh->ipool[MLX5_IPOOL_MLX5_FLOW], flow->dev_handles,
 		       handle_idx, dev_handle, next)
 		flow_drv_rxq_flags_set(dev, dev_handle);
@@ -1721,39 +1081,33 @@ flow_drv_rxq_flags_trim(struct rte_eth_dev *dev,
 			struct mlx5_flow_handle *dev_handle)
 {
 	struct mlx5_priv *priv = dev->data->dev_private;
+	const int mark = dev_handle->mark;
 	const int tunnel = !!(dev_handle->layers & MLX5_FLOW_LAYER_TUNNEL);
-	struct mlx5_ind_table_obj *ind_tbl = NULL;
+	struct mlx5_hrxq *hrxq;
 	unsigned int i;
 
-	if (dev_handle->fate_action == MLX5_FLOW_FATE_QUEUE) {
-		struct mlx5_hrxq *hrxq;
-
-		hrxq = mlx5_ipool_get(priv->sh->ipool[MLX5_IPOOL_HRXQ],
+	if (dev_handle->fate_action != MLX5_FLOW_FATE_QUEUE)
+		return;
+	hrxq = mlx5_ipool_get(priv->sh->ipool[MLX5_IPOOL_HRXQ],
 			      dev_handle->rix_hrxq);
-		if (hrxq)
-			ind_tbl = hrxq->ind_table;
-	} else if (dev_handle->fate_action == MLX5_FLOW_FATE_SHARED_RSS) {
-		struct mlx5_shared_action_rss *shared_rss;
-
-		shared_rss = mlx5_ipool_get
-			(priv->sh->ipool[MLX5_IPOOL_RSS_SHARED_ACTIONS],
-			 dev_handle->rix_srss);
-		if (shared_rss)
-			ind_tbl = shared_rss->ind_tbl;
-	}
-	if (!ind_tbl)
+	if (!hrxq)
 		return;
 	MLX5_ASSERT(dev->data->dev_started);
-	for (i = 0; i != ind_tbl->queues_n; ++i) {
-		int idx = ind_tbl->queues[i];
-		struct mlx5_rxq_ctrl *rxq_ctrl;
+	for (i = 0; i != hrxq->ind_table->queues_n; ++i) {
+		int idx = hrxq->ind_table->queues[i];
+		struct mlx5_rxq_ctrl *rxq_ctrl =
+			container_of((*priv->rxqs)[idx],
+				     struct mlx5_rxq_ctrl, rxq);
 
-		if (mlx5_is_external_rxq(dev, idx))
-			continue;
-		rxq_ctrl = mlx5_rxq_ctrl_get(dev, idx);
-		MLX5_ASSERT(rxq_ctrl != NULL);
-		if (rxq_ctrl == NULL)
-			continue;
+		if (priv->config.dv_flow_en &&
+		    priv->config.dv_xmeta_en != MLX5_XMETA_MODE_LEGACY &&
+		    mlx5_flow_ext_mreg_supported(dev)) {
+			rxq_ctrl->rxq.mark = 1;
+			rxq_ctrl->flow_mark_n = 1;
+		} else if (mark) {
+			rxq_ctrl->flow_mark_n--;
+			rxq_ctrl->rxq.mark = !!rxq_ctrl->flow_mark_n;
+		}
 		if (tunnel) {
 			unsigned int j;
 
@@ -1805,50 +1159,19 @@ flow_rxq_flags_clear(struct rte_eth_dev *dev)
 	unsigned int i;
 
 	for (i = 0; i != priv->rxqs_n; ++i) {
-		struct mlx5_rxq_priv *rxq = mlx5_rxq_get(dev, i);
+		struct mlx5_rxq_ctrl *rxq_ctrl;
 		unsigned int j;
 
-		if (rxq == NULL || rxq->ctrl == NULL)
+		if (!(*priv->rxqs)[i])
 			continue;
-		rxq->ctrl->rxq.mark = 0;
+		rxq_ctrl = container_of((*priv->rxqs)[i],
+					struct mlx5_rxq_ctrl, rxq);
+		rxq_ctrl->flow_mark_n = 0;
+		rxq_ctrl->rxq.mark = 0;
 		for (j = 0; j != MLX5_FLOW_TUNNEL; ++j)
-			rxq->ctrl->flow_tunnels_n[j] = 0;
-		rxq->ctrl->rxq.tunnel = 0;
+			rxq_ctrl->flow_tunnels_n[j] = 0;
+		rxq_ctrl->rxq.tunnel = 0;
 	}
-	priv->mark_enabled = 0;
-	priv->sh->shared_mark_enabled = 0;
-}
-
-static uint64_t mlx5_restore_info_dynflag;
-
-int
-mlx5_flow_rx_metadata_negotiate(struct rte_eth_dev *dev, uint64_t *features)
-{
-	struct mlx5_priv *priv = dev->data->dev_private;
-	uint64_t supported = 0;
-
-	if (!is_tunnel_offload_active(dev)) {
-		supported |= RTE_ETH_RX_METADATA_USER_FLAG;
-		supported |= RTE_ETH_RX_METADATA_USER_MARK;
-		if ((*features & RTE_ETH_RX_METADATA_TUNNEL_ID) != 0) {
-			DRV_LOG(DEBUG,
-				"tunnel offload was not activated, consider setting dv_xmeta_en=%d",
-				MLX5_XMETA_MODE_MISS_INFO);
-		}
-	} else {
-		supported |= RTE_ETH_RX_METADATA_TUNNEL_ID;
-		if ((*features & RTE_ETH_RX_METADATA_TUNNEL_ID) != 0 &&
-				mlx5_restore_info_dynflag == 0)
-			mlx5_restore_info_dynflag = rte_flow_restore_info_dynflag();
-	}
-
-	if (((*features & supported) & RTE_ETH_RX_METADATA_TUNNEL_ID) != 0)
-		priv->tunnel_enabled = 1;
-	else
-		priv->tunnel_enabled = 0;
-
-	*features &= supported;
-	return 0;
 }
 
 /**
@@ -1858,37 +1181,25 @@ mlx5_flow_rx_metadata_negotiate(struct rte_eth_dev *dev, uint64_t *features)
  *   Pointer to the Ethernet device structure.
  */
 void
-mlx5_flow_rxq_dynf_set(struct rte_eth_dev *dev)
+mlx5_flow_rxq_dynf_metadata_set(struct rte_eth_dev *dev)
 {
 	struct mlx5_priv *priv = dev->data->dev_private;
-	uint64_t mark_flag = RTE_MBUF_F_RX_FDIR_ID;
+	struct mlx5_rxq_data *data;
 	unsigned int i;
 
-	if (priv->tunnel_enabled)
-		mark_flag |= mlx5_restore_info_dynflag;
-
 	for (i = 0; i != priv->rxqs_n; ++i) {
-		struct mlx5_rxq_priv *rxq = mlx5_rxq_get(dev, i);
-		struct mlx5_rxq_data *data;
-
-		if (rxq == NULL || rxq->ctrl == NULL)
+		if (!(*priv->rxqs)[i])
 			continue;
-		data = &rxq->ctrl->rxq;
-		if (!data->shared || !rxq->ctrl->started) {
-			if (!rte_flow_dynf_metadata_avail()) {
-				data->dynf_meta = 0;
-				data->flow_meta_mask = 0;
-				data->flow_meta_offset = -1;
-				data->flow_meta_port_mask = 0;
-			} else {
-				data->dynf_meta = 1;
-				data->flow_meta_mask = rte_flow_dynf_metadata_mask;
-				data->flow_meta_offset = rte_flow_dynf_metadata_offs;
-				data->flow_meta_port_mask = priv->sh->dv_meta_mask;
-			}
+		data = (*priv->rxqs)[i];
+		if (!rte_flow_dynf_metadata_avail()) {
+			data->dynf_meta = 0;
+			data->flow_meta_mask = 0;
+			data->flow_meta_offset = -1;
+		} else {
+			data->dynf_meta = 1;
+			data->flow_meta_mask = rte_flow_dynf_metadata_mask;
+			data->flow_meta_offset = rte_flow_dynf_metadata_offs;
 		}
-		data->mark = !!priv->mark_enabled;
-		data->mark_flag = mark_flag;
 	}
 }
 
@@ -1966,8 +1277,7 @@ mlx5_flow_validate_action_flag(uint64_t action_flags,
  *   0 on success, a negative errno value otherwise and rte_errno is set.
  */
 int
-mlx5_flow_validate_action_mark(__rte_unused struct rte_eth_dev *dev,
-			       const struct rte_flow_action *action,
+mlx5_flow_validate_action_mark(const struct rte_flow_action *action,
 			       uint64_t action_flags,
 			       const struct rte_flow_attr *attr,
 			       struct rte_flow_error *error)
@@ -2005,10 +1315,8 @@ mlx5_flow_validate_action_mark(__rte_unused struct rte_eth_dev *dev,
 /*
  * Validate the drop action.
  *
- * @param[in] dev
- *   Pointer to the Ethernet device structure.
- * @param[in] is_root
- *   True if flow is validated for root table. False otherwise.
+ * @param[in] action_flags
+ *   Bit-fields that holds the actions detected until now.
  * @param[in] attr
  *   Attributes of flow that includes this action.
  * @param[out] error
@@ -2018,65 +1326,15 @@ mlx5_flow_validate_action_mark(__rte_unused struct rte_eth_dev *dev,
  *   0 on success, a negative errno value otherwise and rte_errno is set.
  */
 int
-mlx5_flow_validate_action_drop(struct rte_eth_dev *dev,
-			       bool is_root,
+mlx5_flow_validate_action_drop(uint64_t action_flags __rte_unused,
 			       const struct rte_flow_attr *attr,
 			       struct rte_flow_error *error)
 {
-	struct mlx5_priv *priv = dev->data->dev_private;
-
-	if (priv->sh->config.dv_flow_en == 0 && attr->egress)
+	if (attr->egress)
 		return rte_flow_error_set(error, ENOTSUP,
 					  RTE_FLOW_ERROR_TYPE_ATTR_EGRESS, NULL,
 					  "drop action not supported for "
 					  "egress");
-	if (priv->sh->config.dv_flow_en == 1 && is_root && (attr->egress || attr->transfer) &&
-	    !priv->sh->dr_root_drop_action_en) {
-		return rte_flow_error_set(error, ENOTSUP,
-					  RTE_FLOW_ERROR_TYPE_ATTR, NULL,
-					  "drop action not supported for "
-					  "egress and transfer on group 0");
-	}
-	return 0;
-}
-
-/*
- * Check if a queue specified in the queue action is valid.
- *
- * @param[in] dev
- *   Pointer to the Ethernet device structure.
- * @param[in] action
- *   Pointer to the queue action.
- * @param[out] error
- *   Pointer to error structure.
- *
- * @return
- *   0 on success, a negative errno value otherwise and rte_errno is set.
- */
-int
-mlx5_flow_validate_target_queue(struct rte_eth_dev *dev,
-				const struct rte_flow_action *action,
-				struct rte_flow_error *error)
-{
-	const struct rte_flow_action_queue *queue = action->conf;
-	struct mlx5_priv *priv = dev->data->dev_private;
-
-	if (mlx5_is_external_rxq(dev, queue->index))
-		return 0;
-	if (!priv->rxqs_n)
-		return rte_flow_error_set(error, EINVAL,
-					  RTE_FLOW_ERROR_TYPE_ACTION_CONF,
-					  NULL, "No Rx queues configured");
-	if (queue->index >= priv->rxqs_n)
-		return rte_flow_error_set(error, EINVAL,
-					  RTE_FLOW_ERROR_TYPE_ACTION_CONF,
-					  &queue->index,
-					  "queue index out of range");
-	if (mlx5_rxq_get(dev, queue->index) == NULL)
-		return rte_flow_error_set(error, EINVAL,
-					  RTE_FLOW_ERROR_TYPE_ACTION_CONF,
-					  &queue->index,
-					  "queue is not configured");
 	return 0;
 }
 
@@ -2104,82 +1362,33 @@ mlx5_flow_validate_action_queue(const struct rte_flow_action *action,
 				const struct rte_flow_attr *attr,
 				struct rte_flow_error *error)
 {
+	struct mlx5_priv *priv = dev->data->dev_private;
 	const struct rte_flow_action_queue *queue = action->conf;
 
-	if (!queue)
-		return rte_flow_error_set(error, EINVAL,
-					  RTE_FLOW_ERROR_TYPE_ACTION, action,
-					  "no QUEUE action configuration");
 	if (action_flags & MLX5_FLOW_FATE_ACTIONS)
 		return rte_flow_error_set(error, EINVAL,
 					  RTE_FLOW_ERROR_TYPE_ACTION, NULL,
 					  "can't have 2 fate actions in"
 					  " same flow");
+	if (!priv->rxqs_n)
+		return rte_flow_error_set(error, EINVAL,
+					  RTE_FLOW_ERROR_TYPE_ACTION_CONF,
+					  NULL, "No Rx queues configured");
+	if (queue->index >= priv->rxqs_n)
+		return rte_flow_error_set(error, EINVAL,
+					  RTE_FLOW_ERROR_TYPE_ACTION_CONF,
+					  &queue->index,
+					  "queue index out of range");
+	if (!(*priv->rxqs)[queue->index])
+		return rte_flow_error_set(error, EINVAL,
+					  RTE_FLOW_ERROR_TYPE_ACTION_CONF,
+					  &queue->index,
+					  "queue is not configured");
 	if (attr->egress)
 		return rte_flow_error_set(error, ENOTSUP,
 					  RTE_FLOW_ERROR_TYPE_ATTR_EGRESS, NULL,
-					  "queue action not supported for egress.");
-	return mlx5_flow_validate_target_queue(dev, action, error);
-}
-
-/**
- * Validate queue numbers for device RSS.
- *
- * @param[in] dev
- *   Configured device.
- * @param[in] queues
- *   Array of queue numbers.
- * @param[in] queues_n
- *   Size of the @p queues array.
- * @param[out] error
- *   On error, filled with a textual error description.
- * @param[out] queue_idx
- *   On error, filled with an offending queue index in @p queues array.
- *
- * @return
- *   0 on success, a negative errno code on error.
- */
-static int
-mlx5_validate_rss_queues(struct rte_eth_dev *dev,
-			 const uint16_t *queues, uint32_t queues_n,
-			 const char **error, uint32_t *queue_idx)
-{
-	const struct mlx5_priv *priv = dev->data->dev_private;
-	bool is_hairpin = false;
-	bool is_ext_rss = false;
-	uint32_t i;
-
-	for (i = 0; i != queues_n; ++i) {
-		struct mlx5_rxq_ctrl *rxq_ctrl;
-
-		if (mlx5_is_external_rxq(dev, queues[0])) {
-			is_ext_rss = true;
-			continue;
-		}
-		if (is_ext_rss) {
-			*error = "Combining external and regular RSS queues is not supported";
-			*queue_idx = i;
-			return -ENOTSUP;
-		}
-		if (queues[i] >= priv->rxqs_n) {
-			*error = "queue index out of range";
-			*queue_idx = i;
-			return -EINVAL;
-		}
-		rxq_ctrl = mlx5_rxq_ctrl_get(dev, queues[i]);
-		if (rxq_ctrl == NULL) {
-			*error =  "queue is not configured";
-			*queue_idx = i;
-			return -EINVAL;
-		}
-		if (i == 0 && rxq_ctrl->is_hairpin)
-			is_hairpin = true;
-		if (is_hairpin != rxq_ctrl->is_hairpin) {
-			*error = "combining hairpin and regular RSS queues is not supported";
-			*queue_idx = i;
-			return -ENOTSUP;
-		}
-	}
+					  "queue action not supported for "
+					  "egress");
 	return 0;
 }
 
@@ -2203,19 +1412,11 @@ mlx5_validate_action_rss(struct rte_eth_dev *dev,
 {
 	struct mlx5_priv *priv = dev->data->dev_private;
 	const struct rte_flow_action_rss *rss = action->conf;
-	int ret;
-	const char *message;
-	uint32_t queue_idx;
+	enum mlx5_rxq_type rxq_type = MLX5_RXQ_TYPE_UNDEFINED;
+	unsigned int i;
 
-	if (!rss)
-		return rte_flow_error_set
-			(error, EINVAL, RTE_FLOW_ERROR_TYPE_ACTION,
-			 action, "no RSS action configuration");
-	if (rss->func == RTE_ETH_HASH_FUNCTION_SYMMETRIC_TOEPLITZ) {
-		DRV_LOG(WARNING, "port %u symmetric RSS supported with SORT",
-			dev->data->port_id);
-	} else if (rss->func != RTE_ETH_HASH_FUNCTION_DEFAULT &&
-		   rss->func != RTE_ETH_HASH_FUNCTION_TOEPLITZ)
+	if (rss->func != RTE_ETH_HASH_FUNCTION_DEFAULT &&
+	    rss->func != RTE_ETH_HASH_FUNCTION_TOEPLITZ)
 		return rte_flow_error_set(error, ENOTSUP,
 					  RTE_FLOW_ERROR_TYPE_ACTION_CONF,
 					  &rss->func,
@@ -2245,7 +1446,7 @@ mlx5_validate_action_rss(struct rte_eth_dev *dev,
 					  RTE_FLOW_ERROR_TYPE_ACTION_CONF,
 					  &rss->key_len,
 					  "RSS hash key too large");
-	if (rss->queue_num > priv->sh->dev_cap.ind_table_max_size)
+	if (rss->queue_num > priv->config.ind_table_max_size)
 		return rte_flow_error_set(error, ENOTSUP,
 					  RTE_FLOW_ERROR_TYPE_ACTION_CONF,
 					  &rss->queue_num,
@@ -2256,19 +1457,19 @@ mlx5_validate_action_rss(struct rte_eth_dev *dev,
 					  &rss->types,
 					  "some RSS protocols are not"
 					  " supported");
-	if ((rss->types & (RTE_ETH_RSS_L3_SRC_ONLY | RTE_ETH_RSS_L3_DST_ONLY)) &&
-	    !(rss->types & RTE_ETH_RSS_IP))
+	if ((rss->types & (ETH_RSS_L3_SRC_ONLY | ETH_RSS_L3_DST_ONLY)) &&
+	    !(rss->types & ETH_RSS_IP))
 		return rte_flow_error_set(error, EINVAL,
 					  RTE_FLOW_ERROR_TYPE_ACTION_CONF, NULL,
 					  "L3 partial RSS requested but L3 RSS"
 					  " type not specified");
-	if ((rss->types & (RTE_ETH_RSS_L4_SRC_ONLY | RTE_ETH_RSS_L4_DST_ONLY)) &&
-	    !(rss->types & (RTE_ETH_RSS_UDP | RTE_ETH_RSS_TCP)))
+	if ((rss->types & (ETH_RSS_L4_SRC_ONLY | ETH_RSS_L4_DST_ONLY)) &&
+	    !(rss->types & (ETH_RSS_UDP | ETH_RSS_TCP)))
 		return rte_flow_error_set(error, EINVAL,
 					  RTE_FLOW_ERROR_TYPE_ACTION_CONF, NULL,
 					  "L4 partial RSS requested but L4 RSS"
 					  " type not specified");
-	if (!priv->rxqs_n && priv->ext_rxqs == NULL)
+	if (!priv->rxqs_n)
 		return rte_flow_error_set(error, EINVAL,
 					  RTE_FLOW_ERROR_TYPE_ACTION_CONF,
 					  NULL, "No Rx queues configured");
@@ -2276,12 +1477,27 @@ mlx5_validate_action_rss(struct rte_eth_dev *dev,
 		return rte_flow_error_set(error, EINVAL,
 					  RTE_FLOW_ERROR_TYPE_ACTION_CONF,
 					  NULL, "No queues configured");
-	ret = mlx5_validate_rss_queues(dev, rss->queue, rss->queue_num,
-				       &message, &queue_idx);
-	if (ret != 0) {
-		return rte_flow_error_set(error, -ret,
-					  RTE_FLOW_ERROR_TYPE_ACTION_CONF,
-					  &rss->queue[queue_idx], message);
+	for (i = 0; i != rss->queue_num; ++i) {
+		struct mlx5_rxq_ctrl *rxq_ctrl;
+
+		if (rss->queue[i] >= priv->rxqs_n)
+			return rte_flow_error_set
+				(error, EINVAL,
+				 RTE_FLOW_ERROR_TYPE_ACTION_CONF,
+				 &rss->queue[i], "queue index out of range");
+		if (!(*priv->rxqs)[rss->queue[i]])
+			return rte_flow_error_set
+				(error, EINVAL, RTE_FLOW_ERROR_TYPE_ACTION_CONF,
+				 &rss->queue[i], "queue is not configured");
+		rxq_ctrl = container_of((*priv->rxqs)[rss->queue[i]],
+					struct mlx5_rxq_ctrl, rxq);
+		if (i == 0)
+			rxq_type = rxq_ctrl->type;
+		if (rxq_type != rxq_ctrl->type)
+			return rte_flow_error_set
+				(error, ENOTSUP, RTE_FLOW_ERROR_TYPE_ACTION_CONF,
+				 &rss->queue[i],
+				 "combining hairpin and regular RSS queues is not supported");
 	}
 	return 0;
 }
@@ -2341,13 +1557,6 @@ mlx5_flow_validate_action_rss(const struct rte_flow_action *action,
 					  RTE_FLOW_ERROR_TYPE_ACTION_CONF, NULL,
 					  "RSS on eCPRI is not supported now");
 	}
-	if ((item_flags & MLX5_FLOW_LAYER_MPLS) &&
-	    !(item_flags &
-	      (MLX5_FLOW_LAYER_INNER_L2 | MLX5_FLOW_LAYER_INNER_L3)) &&
-	    rss->level > 1)
-		return rte_flow_error_set(error, EINVAL,
-					  RTE_FLOW_ERROR_TYPE_ITEM, NULL,
-					  "MPLS inner RSS needs to specify inner L2/L3 items after MPLS in pattern");
 	return 0;
 }
 
@@ -2414,13 +1623,14 @@ mlx5_flow_validate_action_count(struct rte_eth_dev *dev __rte_unused,
 	return 0;
 }
 
-/*
- * Validate the ASO CT action.
+/**
+ * Verify the @p attributes will be correctly understood by the NIC and store
+ * them in the @p flow if everything is correct.
  *
  * @param[in] dev
  *   Pointer to the Ethernet device structure.
- * @param[in] conntrack
- *   Pointer to the CT action profile.
+ * @param[in] attributes
+ *   Pointer to flow attributes
  * @param[out] error
  *   Pointer to error structure.
  *
@@ -2428,59 +1638,35 @@ mlx5_flow_validate_action_count(struct rte_eth_dev *dev __rte_unused,
  *   0 on success, a negative errno value otherwise and rte_errno is set.
  */
 int
-mlx5_validate_action_ct(struct rte_eth_dev *dev,
-			const struct rte_flow_action_conntrack *conntrack,
-			struct rte_flow_error *error)
+mlx5_flow_validate_attributes(struct rte_eth_dev *dev,
+			      const struct rte_flow_attr *attributes,
+			      struct rte_flow_error *error)
 {
-	RTE_SET_USED(dev);
+	struct mlx5_priv *priv = dev->data->dev_private;
+	uint32_t priority_max = priv->config.flow_prio - 1;
 
-	if (conntrack->state > RTE_FLOW_CONNTRACK_STATE_TIME_WAIT)
+	if (attributes->group)
+		return rte_flow_error_set(error, ENOTSUP,
+					  RTE_FLOW_ERROR_TYPE_ATTR_GROUP,
+					  NULL, "groups is not supported");
+	if (attributes->priority != MLX5_FLOW_PRIO_RSVD &&
+	    attributes->priority >= priority_max)
+		return rte_flow_error_set(error, ENOTSUP,
+					  RTE_FLOW_ERROR_TYPE_ATTR_PRIORITY,
+					  NULL, "priority out of range");
+	if (attributes->egress)
+		return rte_flow_error_set(error, ENOTSUP,
+					  RTE_FLOW_ERROR_TYPE_ATTR_EGRESS, NULL,
+					  "egress is not supported");
+	if (attributes->transfer && !priv->config.dv_esw_en)
+		return rte_flow_error_set(error, ENOTSUP,
+					  RTE_FLOW_ERROR_TYPE_ATTR_TRANSFER,
+					  NULL, "transfer is not supported");
+	if (!attributes->ingress)
 		return rte_flow_error_set(error, EINVAL,
-					  RTE_FLOW_ERROR_TYPE_ACTION, NULL,
-					  "Invalid CT state");
-	if (conntrack->last_index > RTE_FLOW_CONNTRACK_FLAG_RST)
-		return rte_flow_error_set(error, EINVAL,
-					  RTE_FLOW_ERROR_TYPE_ACTION, NULL,
-					  "Invalid last TCP packet flag");
-	return 0;
-}
-
-/**
- * Validate the level value for modify field action.
- *
- * @param[in] data
- *   Pointer to the rte_flow_field_data structure either src or dst.
- * @param[out] error
- *   Pointer to error structure.
- *
- * @return
- *   0 on success, a negative errno value otherwise and rte_errno is set.
- */
-int
-flow_validate_modify_field_level(const struct rte_flow_field_data *data,
-				 struct rte_flow_error *error)
-{
-	if (data->level == 0 || data->field == RTE_FLOW_FIELD_FLEX_ITEM)
-		return 0;
-	if (data->field != RTE_FLOW_FIELD_TAG &&
-	    data->field != (enum rte_flow_field_id)MLX5_RTE_FLOW_FIELD_META_REG) {
-		if (data->level > 1)
-			return rte_flow_error_set(error, ENOTSUP,
-						  RTE_FLOW_ERROR_TYPE_ACTION,
-						  NULL,
-						  "inner header fields modification is not supported");
-		return 0;
-	}
-	if (data->tag_index != 0)
-		return rte_flow_error_set(error, EINVAL,
-					  RTE_FLOW_ERROR_TYPE_ACTION, NULL,
-					  "tag array can be provided using 'level' or 'tag_index' fields, not both");
-	/*
-	 * The tag array for RTE_FLOW_FIELD_TAG type is provided using
-	 * 'tag_index' field. In old API, it was provided using 'level' field
-	 * and it is still supported for backwards compatibility.
-	 */
-	DRV_LOG(DEBUG, "tag array provided in 'level' field instead of 'tag_index' field.");
+					  RTE_FLOW_ERROR_TYPE_ATTR_INGRESS,
+					  NULL,
+					  "ingress attribute is mandatory");
 	return 0;
 }
 
@@ -2500,11 +1686,10 @@ flow_validate_modify_field_level(const struct rte_flow_field_data *data,
  *   0 on success, a negative errno value otherwise and rte_errno is set.
  */
 int
-mlx5_flow_validate_item_icmp6(const struct rte_eth_dev *dev,
-			      const struct rte_flow_item *item,
-			      uint64_t item_flags,
-			      uint8_t target_protocol,
-			      struct rte_flow_error *error)
+mlx5_flow_validate_item_icmp6(const struct rte_flow_item *item,
+			       uint64_t item_flags,
+			       uint8_t target_protocol,
+			       struct rte_flow_error *error)
 {
 	const struct rte_flow_item_icmp6 *mask = item->mask;
 	const int tunnel = !!(item_flags & MLX5_FLOW_LAYER_TUNNEL);
@@ -2519,12 +1704,11 @@ mlx5_flow_validate_item_icmp6(const struct rte_eth_dev *dev,
 					  RTE_FLOW_ERROR_TYPE_ITEM, item,
 					  "protocol filtering not compatible"
 					  " with ICMP6 layer");
-	if (!mlx5_hws_active(dev)) {
-		if (!(item_flags & l3m))
-			return rte_flow_error_set(error, EINVAL,
-						  RTE_FLOW_ERROR_TYPE_ITEM,
-						  item, "IPv6 is mandatory to filter on ICMP6");
-	}
+	if (!(item_flags & l3m))
+		return rte_flow_error_set(error, EINVAL,
+					  RTE_FLOW_ERROR_TYPE_ITEM, item,
+					  "IPv6 is mandatory to filter on"
+					  " ICMP6");
 	if (item_flags & l4m)
 		return rte_flow_error_set(error, EINVAL,
 					  RTE_FLOW_ERROR_TYPE_ITEM, item,
@@ -2532,72 +1716,9 @@ mlx5_flow_validate_item_icmp6(const struct rte_eth_dev *dev,
 	if (!mask)
 		mask = &rte_flow_item_icmp6_mask;
 	ret = mlx5_flow_item_acceptable
-		(dev, item, (const uint8_t *)mask,
+		(item, (const uint8_t *)mask,
 		 (const uint8_t *)&rte_flow_item_icmp6_mask,
 		 sizeof(struct rte_flow_item_icmp6),
-		 MLX5_ITEM_RANGE_NOT_ACCEPTED, error);
-	if (ret < 0)
-		return ret;
-	return 0;
-}
-
-/**
- * Validate ICMP6 echo request/reply item.
- *
- * @param[in] item
- *   Item specification.
- * @param[in] item_flags
- *   Bit-fields that holds the items detected until now.
- * @param[in] ext_vlan_sup
- *   Whether extended VLAN features are supported or not.
- * @param[out] error
- *   Pointer to error structure.
- *
- * @return
- *   0 on success, a negative errno value otherwise and rte_errno is set.
- */
-int
-mlx5_flow_validate_item_icmp6_echo(const struct rte_eth_dev *dev,
-				   const struct rte_flow_item *item,
-				   uint64_t item_flags,
-				   uint8_t target_protocol,
-				   struct rte_flow_error *error)
-{
-	const struct rte_flow_item_icmp6_echo *mask = item->mask;
-	const struct rte_flow_item_icmp6_echo nic_mask = {
-		.hdr.base.type = 0xff,
-		.hdr.base.code = 0xff,
-		.hdr.identifier = RTE_BE16(0xffff),
-		.hdr.sequence = RTE_BE16(0xffff),
-	};
-	const int tunnel = !!(item_flags & MLX5_FLOW_LAYER_TUNNEL);
-	const uint64_t l3m = tunnel ? MLX5_FLOW_LAYER_INNER_L3_IPV6 :
-				      MLX5_FLOW_LAYER_OUTER_L3_IPV6;
-	const uint64_t l4m = tunnel ? MLX5_FLOW_LAYER_INNER_L4 :
-				      MLX5_FLOW_LAYER_OUTER_L4;
-	int ret;
-
-	if (target_protocol != 0xFF && target_protocol != IPPROTO_ICMPV6)
-		return rte_flow_error_set(error, EINVAL,
-					  RTE_FLOW_ERROR_TYPE_ITEM, item,
-					  "protocol filtering not compatible"
-					  " with ICMP6 layer");
-	if (!mlx5_hws_active(dev)) {
-		if (!(item_flags & l3m))
-			return rte_flow_error_set(error, EINVAL,
-						  RTE_FLOW_ERROR_TYPE_ITEM,
-						  item, "IPv6 is mandatory to filter on ICMP6");
-	}
-	if (item_flags & l4m)
-		return rte_flow_error_set(error, EINVAL,
-					  RTE_FLOW_ERROR_TYPE_ITEM, item,
-					  "multiple L4 layers not supported");
-	if (!mask)
-		mask = &nic_mask;
-	ret = mlx5_flow_item_acceptable
-		(dev, item, (const uint8_t *)mask,
-		 (const uint8_t *)&nic_mask,
-		 sizeof(struct rte_flow_item_icmp6_echo),
 		 MLX5_ITEM_RANGE_NOT_ACCEPTED, error);
 	if (ret < 0)
 		return ret;
@@ -2618,8 +1739,7 @@ mlx5_flow_validate_item_icmp6_echo(const struct rte_eth_dev *dev,
  *   0 on success, a negative errno value otherwise and rte_errno is set.
  */
 int
-mlx5_flow_validate_item_icmp(const struct rte_eth_dev *dev,
-			     const struct rte_flow_item *item,
+mlx5_flow_validate_item_icmp(const struct rte_flow_item *item,
 			     uint64_t item_flags,
 			     uint8_t target_protocol,
 			     struct rte_flow_error *error)
@@ -2643,12 +1763,11 @@ mlx5_flow_validate_item_icmp(const struct rte_eth_dev *dev,
 					  RTE_FLOW_ERROR_TYPE_ITEM, item,
 					  "protocol filtering not compatible"
 					  " with ICMP layer");
-	if (!mlx5_hws_active(dev)) {
-		if (!(item_flags & l3m))
-			return rte_flow_error_set(error, EINVAL,
-						  RTE_FLOW_ERROR_TYPE_ITEM,
-						  item, "IPv4 is mandatory to filter on ICMP");
-	}
+	if (!(item_flags & l3m))
+		return rte_flow_error_set(error, EINVAL,
+					  RTE_FLOW_ERROR_TYPE_ITEM, item,
+					  "IPv4 is mandatory to filter"
+					  " on ICMP");
 	if (item_flags & l4m)
 		return rte_flow_error_set(error, EINVAL,
 					  RTE_FLOW_ERROR_TYPE_ITEM, item,
@@ -2656,7 +1775,7 @@ mlx5_flow_validate_item_icmp(const struct rte_eth_dev *dev,
 	if (!mask)
 		mask = &nic_mask;
 	ret = mlx5_flow_item_acceptable
-		(dev, item, (const uint8_t *)mask,
+		(item, (const uint8_t *)mask,
 		 (const uint8_t *)&nic_mask,
 		 sizeof(struct rte_flow_item_icmp),
 		 MLX5_ITEM_RANGE_NOT_ACCEPTED, error);
@@ -2679,16 +1798,15 @@ mlx5_flow_validate_item_icmp(const struct rte_eth_dev *dev,
  *   0 on success, a negative errno value otherwise and rte_errno is set.
  */
 int
-mlx5_flow_validate_item_eth(const struct rte_eth_dev *dev,
-			    const struct rte_flow_item *item,
+mlx5_flow_validate_item_eth(const struct rte_flow_item *item,
 			    uint64_t item_flags, bool ext_vlan_sup,
 			    struct rte_flow_error *error)
 {
 	const struct rte_flow_item_eth *mask = item->mask;
 	const struct rte_flow_item_eth nic_mask = {
-		.hdr.dst_addr.addr_bytes = { 0xff, 0xff, 0xff, 0xff, 0xff, 0xff },
-		.hdr.src_addr.addr_bytes = { 0xff, 0xff, 0xff, 0xff, 0xff, 0xff },
-		.hdr.ether_type = RTE_BE16(0xffff),
+		.dst.addr_bytes = "\xff\xff\xff\xff\xff\xff",
+		.src.addr_bytes = "\xff\xff\xff\xff\xff\xff",
+		.type = RTE_BE16(0xffff),
 		.has_vlan = ext_vlan_sup ? 1 : 0,
 	};
 	int ret;
@@ -2711,13 +1829,9 @@ mlx5_flow_validate_item_eth(const struct rte_eth_dev *dev,
 		return rte_flow_error_set(error, EINVAL,
 					  RTE_FLOW_ERROR_TYPE_ITEM, item,
 					  "L2 layer should not follow VLAN");
-	if (item_flags & MLX5_FLOW_LAYER_GTP)
-		return rte_flow_error_set(error, EINVAL,
-					  RTE_FLOW_ERROR_TYPE_ITEM, item,
-					  "L2 layer should not follow GTP");
 	if (!mask)
 		mask = &rte_flow_item_eth_mask;
-	ret = mlx5_flow_item_acceptable(dev, item, (const uint8_t *)mask,
+	ret = mlx5_flow_item_acceptable(item, (const uint8_t *)mask,
 					(const uint8_t *)&nic_mask,
 					sizeof(struct rte_flow_item_eth),
 					MLX5_ITEM_RANGE_NOT_ACCEPTED, error);
@@ -2748,8 +1862,8 @@ mlx5_flow_validate_item_vlan(const struct rte_flow_item *item,
 	const struct rte_flow_item_vlan *spec = item->spec;
 	const struct rte_flow_item_vlan *mask = item->mask;
 	const struct rte_flow_item_vlan nic_mask = {
-		.hdr.vlan_tci = RTE_BE16(UINT16_MAX),
-		.hdr.eth_proto = RTE_BE16(UINT16_MAX),
+		.tci = RTE_BE16(UINT16_MAX),
+		.inner_type = RTE_BE16(UINT16_MAX),
 	};
 	uint16_t vlan_tag = 0;
 	const int tunnel = !!(item_flags & MLX5_FLOW_LAYER_TUNNEL);
@@ -2771,13 +1885,13 @@ mlx5_flow_validate_item_vlan(const struct rte_flow_item *item,
 					  "VLAN cannot follow L3/L4 layer");
 	if (!mask)
 		mask = &rte_flow_item_vlan_mask;
-	ret = mlx5_flow_item_acceptable(dev, item, (const uint8_t *)mask,
+	ret = mlx5_flow_item_acceptable(item, (const uint8_t *)mask,
 					(const uint8_t *)&nic_mask,
 					sizeof(struct rte_flow_item_vlan),
 					MLX5_ITEM_RANGE_NOT_ACCEPTED, error);
 	if (ret)
 		return ret;
-	if (!tunnel && mask->hdr.vlan_tci != RTE_BE16(0x0fff)) {
+	if (!tunnel && mask->tci != RTE_BE16(0x0fff)) {
 		struct mlx5_priv *priv = dev->data->dev_private;
 
 		if (priv->vmwa_context) {
@@ -2797,8 +1911,8 @@ mlx5_flow_validate_item_vlan(const struct rte_flow_item *item,
 		}
 	}
 	if (spec) {
-		vlan_tag = spec->hdr.vlan_tci;
-		vlan_tag &= mask->hdr.vlan_tci;
+		vlan_tag = spec->tci;
+		vlan_tag &= mask->tci;
 	}
 	/*
 	 * From verbs perspective an empty VLAN is equivalent
@@ -2835,8 +1949,7 @@ mlx5_flow_validate_item_vlan(const struct rte_flow_item *item,
  *   0 on success, a negative errno value otherwise and rte_errno is set.
  */
 int
-mlx5_flow_validate_item_ipv4(const struct rte_eth_dev *dev,
-			     const struct rte_flow_item *item,
+mlx5_flow_validate_item_ipv4(const struct rte_flow_item *item,
 			     uint64_t item_flags,
 			     uint64_t last_item,
 			     uint16_t ether_type,
@@ -2908,7 +2021,7 @@ mlx5_flow_validate_item_ipv4(const struct rte_eth_dev *dev,
 					  RTE_FLOW_ERROR_TYPE_ITEM_MASK, mask,
 					  "partial mask is not supported"
 					  " for protocol");
-	ret = mlx5_flow_item_acceptable(dev, item, (const uint8_t *)mask,
+	ret = mlx5_flow_item_acceptable(item, (const uint8_t *)mask,
 					acc_mask ? (const uint8_t *)acc_mask
 						 : (const uint8_t *)&nic_mask,
 					sizeof(struct rte_flow_item_ipv4),
@@ -2939,8 +2052,7 @@ mlx5_flow_validate_item_ipv4(const struct rte_eth_dev *dev,
  *   0 on success, a negative errno value otherwise and rte_errno is set.
  */
 int
-mlx5_flow_validate_item_ipv6(const struct rte_eth_dev *dev,
-			     const struct rte_flow_item *item,
+mlx5_flow_validate_item_ipv6(const struct rte_flow_item *item,
 			     uint64_t item_flags,
 			     uint64_t last_item,
 			     uint16_t ether_type,
@@ -2951,8 +2063,12 @@ mlx5_flow_validate_item_ipv6(const struct rte_eth_dev *dev,
 	const struct rte_flow_item_ipv6 *spec = item->spec;
 	const struct rte_flow_item_ipv6 nic_mask = {
 		.hdr = {
-			.src_addr = RTE_IPV6_MASK_FULL,
-			.dst_addr = RTE_IPV6_MASK_FULL,
+			.src_addr =
+				"\xff\xff\xff\xff\xff\xff\xff\xff"
+				"\xff\xff\xff\xff\xff\xff\xff\xff",
+			.dst_addr =
+				"\xff\xff\xff\xff\xff\xff\xff\xff"
+				"\xff\xff\xff\xff\xff\xff\xff\xff",
 			.vtc_flow = RTE_BE32(0xffffffff),
 			.proto = 0xff,
 		},
@@ -2976,7 +2092,7 @@ mlx5_flow_validate_item_ipv6(const struct rte_eth_dev *dev,
 					  "which ether type is not IPv6");
 	if (mask && mask->hdr.proto == UINT8_MAX && spec)
 		next_proto = spec->hdr.proto;
-	if (item_flags & MLX5_FLOW_LAYER_IPIP) {
+	if (item_flags & MLX5_FLOW_LAYER_IPV6_ENCAP) {
 		if (next_proto == IPPROTO_IPIP || next_proto == IPPROTO_IPV6)
 			return rte_flow_error_set(error, EINVAL,
 						  RTE_FLOW_ERROR_TYPE_ITEM,
@@ -2987,9 +2103,9 @@ mlx5_flow_validate_item_ipv6(const struct rte_eth_dev *dev,
 	if (next_proto == IPPROTO_HOPOPTS  ||
 	    next_proto == IPPROTO_ROUTING  ||
 	    next_proto == IPPROTO_FRAGMENT ||
+	    next_proto == IPPROTO_ESP	   ||
 	    next_proto == IPPROTO_AH	   ||
-	    next_proto == IPPROTO_DSTOPTS  ||
-	    (!mlx5_hws_active(dev) && next_proto == IPPROTO_ESP))
+	    next_proto == IPPROTO_DSTOPTS)
 		return rte_flow_error_set(error, EINVAL,
 					  RTE_FLOW_ERROR_TYPE_ITEM, item,
 					  "IPv6 proto (next header) should "
@@ -3014,7 +2130,7 @@ mlx5_flow_validate_item_ipv6(const struct rte_eth_dev *dev,
 					  "L3 cannot follow an NVGRE layer.");
 	if (!mask)
 		mask = &rte_flow_item_ipv6_mask;
-	ret = mlx5_flow_item_acceptable(dev, item, (const uint8_t *)mask,
+	ret = mlx5_flow_item_acceptable(item, (const uint8_t *)mask,
 					acc_mask ? (const uint8_t *)acc_mask
 						 : (const uint8_t *)&nic_mask,
 					sizeof(struct rte_flow_item_ipv6),
@@ -3042,8 +2158,7 @@ mlx5_flow_validate_item_ipv6(const struct rte_eth_dev *dev,
  *   0 on success, a negative errno value otherwise and rte_errno is set.
  */
 int
-mlx5_flow_validate_item_udp(const struct rte_eth_dev *dev,
-			    const struct rte_flow_item *item,
+mlx5_flow_validate_item_udp(const struct rte_flow_item *item,
 			    uint64_t item_flags,
 			    uint8_t target_protocol,
 			    struct rte_flow_error *error)
@@ -3056,17 +2171,15 @@ mlx5_flow_validate_item_udp(const struct rte_eth_dev *dev,
 				      MLX5_FLOW_LAYER_OUTER_L4;
 	int ret;
 
-	if (!mlx5_hws_active(dev)) {
-		if (target_protocol != 0xff && target_protocol != IPPROTO_UDP)
-			return rte_flow_error_set(error, EINVAL,
-						  RTE_FLOW_ERROR_TYPE_ITEM,
-						  item, "protocol filtering not compatible with UDP layer");
-		if (!(item_flags & l3m))
-			return rte_flow_error_set(error, EINVAL,
-						  RTE_FLOW_ERROR_TYPE_ITEM,
-						  item,
-						  "L3 is mandatory to filter on L4");
-	}
+	if (target_protocol != 0xff && target_protocol != IPPROTO_UDP)
+		return rte_flow_error_set(error, EINVAL,
+					  RTE_FLOW_ERROR_TYPE_ITEM, item,
+					  "protocol filtering not compatible"
+					  " with UDP layer");
+	if (!(item_flags & l3m))
+		return rte_flow_error_set(error, EINVAL,
+					  RTE_FLOW_ERROR_TYPE_ITEM, item,
+					  "L3 is mandatory to filter on L4");
 	if (item_flags & l4m)
 		return rte_flow_error_set(error, EINVAL,
 					  RTE_FLOW_ERROR_TYPE_ITEM, item,
@@ -3074,7 +2187,7 @@ mlx5_flow_validate_item_udp(const struct rte_eth_dev *dev,
 	if (!mask)
 		mask = &rte_flow_item_udp_mask;
 	ret = mlx5_flow_item_acceptable
-		(dev, item, (const uint8_t *)mask,
+		(item, (const uint8_t *)mask,
 		 (const uint8_t *)&rte_flow_item_udp_mask,
 		 sizeof(struct rte_flow_item_udp), MLX5_ITEM_RANGE_NOT_ACCEPTED,
 		 error);
@@ -3099,8 +2212,7 @@ mlx5_flow_validate_item_udp(const struct rte_eth_dev *dev,
  *   0 on success, a negative errno value otherwise and rte_errno is set.
  */
 int
-mlx5_flow_validate_item_tcp(const struct rte_eth_dev *dev,
-			    const struct rte_flow_item *item,
+mlx5_flow_validate_item_tcp(const struct rte_flow_item *item,
 			    uint64_t item_flags,
 			    uint8_t target_protocol,
 			    const struct rte_flow_item_tcp *flow_mask,
@@ -3115,16 +2227,15 @@ mlx5_flow_validate_item_tcp(const struct rte_eth_dev *dev,
 	int ret;
 
 	MLX5_ASSERT(flow_mask);
-	if (!mlx5_hws_active(dev)) {
-		if (target_protocol != 0xff && target_protocol != IPPROTO_TCP)
-			return rte_flow_error_set(error, EINVAL,
-						  RTE_FLOW_ERROR_TYPE_ITEM,
-						  item, "protocol filtering not compatible with TCP layer");
-		if (!(item_flags & l3m))
-			return rte_flow_error_set(error, EINVAL,
-						  RTE_FLOW_ERROR_TYPE_ITEM,
-						  item, "L3 is mandatory to filter on L4");
-	}
+	if (target_protocol != 0xff && target_protocol != IPPROTO_TCP)
+		return rte_flow_error_set(error, EINVAL,
+					  RTE_FLOW_ERROR_TYPE_ITEM, item,
+					  "protocol filtering not compatible"
+					  " with TCP layer");
+	if (!(item_flags & l3m))
+		return rte_flow_error_set(error, EINVAL,
+					  RTE_FLOW_ERROR_TYPE_ITEM, item,
+					  "L3 is mandatory to filter on L4");
 	if (item_flags & l4m)
 		return rte_flow_error_set(error, EINVAL,
 					  RTE_FLOW_ERROR_TYPE_ITEM, item,
@@ -3132,7 +2243,7 @@ mlx5_flow_validate_item_tcp(const struct rte_eth_dev *dev,
 	if (!mask)
 		mask = &rte_flow_item_tcp_mask;
 	ret = mlx5_flow_item_acceptable
-		(dev, item, (const uint8_t *)mask,
+		(item, (const uint8_t *)mask,
 		 (const uint8_t *)flow_mask,
 		 sizeof(struct rte_flow_item_tcp), MLX5_ITEM_RANGE_NOT_ACCEPTED,
 		 error);
@@ -3144,16 +2255,12 @@ mlx5_flow_validate_item_tcp(const struct rte_eth_dev *dev,
 /**
  * Validate VXLAN item.
  *
- * @param[in] dev
- *   Pointer to the Ethernet device structure.
- * @param[in] udp_dport
- *   UDP destination port
  * @param[in] item
  *   Item specification.
  * @param[in] item_flags
  *   Bit-fields that holds the items detected until now.
- * @param root
- *   Whether action is on root table.
+ * @param[in] target_protocol
+ *   The next protocol in the previous item.
  * @param[out] error
  *   Pointer to error structure.
  *
@@ -3161,72 +2268,49 @@ mlx5_flow_validate_item_tcp(const struct rte_eth_dev *dev,
  *   0 on success, a negative errno value otherwise and rte_errno is set.
  */
 int
-mlx5_flow_validate_item_vxlan(struct rte_eth_dev *dev,
-			      uint16_t udp_dport,
-			      const struct rte_flow_item *item,
+mlx5_flow_validate_item_vxlan(const struct rte_flow_item *item,
 			      uint64_t item_flags,
-			      bool root,
 			      struct rte_flow_error *error)
 {
 	const struct rte_flow_item_vxlan *spec = item->spec;
 	const struct rte_flow_item_vxlan *mask = item->mask;
 	int ret;
-	struct mlx5_priv *priv = dev->data->dev_private;
 	union vni {
 		uint32_t vlan_id;
 		uint8_t vni[4];
 	} id = { .vlan_id = 0, };
-	const struct rte_flow_item_vxlan nic_mask = {
-		.hdr.vni =  { 0xff, 0xff, 0xff },
-		.hdr.rsvd1 = 0xff,
-	};
-	const struct rte_flow_item_vxlan *valid_mask;
+
 
 	if (item_flags & MLX5_FLOW_LAYER_TUNNEL)
 		return rte_flow_error_set(error, ENOTSUP,
 					  RTE_FLOW_ERROR_TYPE_ITEM, item,
 					  "multiple tunnel layers not"
 					  " supported");
-	/* HWS can match entire VXLAN, VXLAN-GBP and VXLAN-GPE headers */
-	if (mlx5_hws_active(dev))
-		return 0;
-	valid_mask = &rte_flow_item_vxlan_mask;
 	/*
 	 * Verify only UDPv4 is present as defined in
 	 * https://tools.ietf.org/html/rfc7348
 	 */
 	if (!(item_flags & MLX5_FLOW_LAYER_OUTER_L4_UDP))
 		return rte_flow_error_set(error, EINVAL,
-					  RTE_FLOW_ERROR_TYPE_ITEM,
-					  item, "no outer UDP layer found");
-	if (!(item_flags & MLX5_FLOW_LAYER_OUTER))
-		return rte_flow_error_set(error, ENOTSUP,
 					  RTE_FLOW_ERROR_TYPE_ITEM, item,
-					  "VXLAN tunnel must be fully defined");
+					  "no outer UDP layer found");
 	if (!mask)
 		mask = &rte_flow_item_vxlan_mask;
-
-	if (priv->sh->steering_format_version !=
-	    MLX5_STEERING_LOGIC_FORMAT_CONNECTX_5 ||
-	    !udp_dport || udp_dport == MLX5_UDP_PORT_VXLAN) {
-		/* non-root table */
-		if (!root && priv->sh->misc5_cap)
-			valid_mask = &nic_mask;
-		/* Group zero in NIC domain */
-		if (!root && priv->sh->tunnel_header_0_1)
-			valid_mask = &nic_mask;
-	}
 	ret = mlx5_flow_item_acceptable
-		(dev, item, (const uint8_t *)mask,
-		 (const uint8_t *)valid_mask,
+		(item, (const uint8_t *)mask,
+		 (const uint8_t *)&rte_flow_item_vxlan_mask,
 		 sizeof(struct rte_flow_item_vxlan),
 		 MLX5_ITEM_RANGE_NOT_ACCEPTED, error);
 	if (ret < 0)
 		return ret;
 	if (spec) {
-		memcpy(&id.vni[1], spec->hdr.vni, 3);
-		memcpy(&id.vni[1], mask->hdr.vni, 3);
+		memcpy(&id.vni[1], spec->vni, 3);
+		memcpy(&id.vni[1], mask->vni, 3);
 	}
+	if (!(item_flags & MLX5_FLOW_LAYER_OUTER))
+		return rte_flow_error_set(error, ENOTSUP,
+					  RTE_FLOW_ERROR_TYPE_ITEM, item,
+					  "VXLAN tunnel must be fully defined");
 	return 0;
 }
 
@@ -3262,13 +2346,7 @@ mlx5_flow_validate_item_vxlan_gpe(const struct rte_flow_item *item,
 		uint8_t vni[4];
 	} id = { .vlan_id = 0, };
 
-	struct rte_flow_item_vxlan_gpe nic_mask = {
-		.vni =  { 0xff, 0xff, 0xff },
-		.protocol = 0xff,
-		.flags = 0xff,
-	};
-
-	if (!priv->sh->config.l3_vxlan_en)
+	if (!priv->config.l3_vxlan_en)
 		return rte_flow_error_set(error, ENOTSUP,
 					  RTE_FLOW_ERROR_TYPE_ITEM, item,
 					  "L3 VXLAN is not enabled by device"
@@ -3283,30 +2361,28 @@ mlx5_flow_validate_item_vxlan_gpe(const struct rte_flow_item *item,
 	 * Verify only UDPv4 is present as defined in
 	 * https://tools.ietf.org/html/rfc7348
 	 */
-	if (!mlx5_hws_active(dev)) {
-		if (!(item_flags & MLX5_FLOW_LAYER_OUTER_L4_UDP))
-			return rte_flow_error_set(error, EINVAL,
-						  RTE_FLOW_ERROR_TYPE_ITEM,
-						  item, "no outer UDP layer found");
-	}
+	if (!(item_flags & MLX5_FLOW_LAYER_OUTER_L4_UDP))
+		return rte_flow_error_set(error, EINVAL,
+					  RTE_FLOW_ERROR_TYPE_ITEM, item,
+					  "no outer UDP layer found");
 	if (!mask)
 		mask = &rte_flow_item_vxlan_gpe_mask;
-	if (mlx5_hws_active(dev) ||
-	    (priv->sh->misc5_cap && priv->sh->tunnel_header_0_1)) {
-		nic_mask.rsvd0[0] = 0xff;
-		nic_mask.rsvd0[1] = 0xff;
-		nic_mask.rsvd1 = 0xff;
-	}
 	ret = mlx5_flow_item_acceptable
-		(dev, item, (const uint8_t *)mask,
-		 (const uint8_t *)&nic_mask,
+		(item, (const uint8_t *)mask,
+		 (const uint8_t *)&rte_flow_item_vxlan_gpe_mask,
 		 sizeof(struct rte_flow_item_vxlan_gpe),
 		 MLX5_ITEM_RANGE_NOT_ACCEPTED, error);
 	if (ret < 0)
 		return ret;
 	if (spec) {
-		memcpy(&id.vni[1], spec->hdr.vni, 3);
-		memcpy(&id.vni[1], mask->hdr.vni, 3);
+		if (spec->protocol)
+			return rte_flow_error_set(error, ENOTSUP,
+						  RTE_FLOW_ERROR_TYPE_ITEM,
+						  item,
+						  "VxLAN-GPE protocol"
+						  " not supported");
+		memcpy(&id.vni[1], spec->vni, 3);
+		memcpy(&id.vni[1], mask->vni, 3);
 	}
 	if (!(item_flags & MLX5_FLOW_LAYER_OUTER))
 		return rte_flow_error_set(error, ENOTSUP,
@@ -3331,8 +2407,7 @@ mlx5_flow_validate_item_vxlan_gpe(const struct rte_flow_item *item,
  *   0 on success, a negative errno value otherwise and rte_errno is set.
  */
 int
-mlx5_flow_validate_item_gre_key(const struct rte_eth_dev *dev,
-				const struct rte_flow_item *item,
+mlx5_flow_validate_item_gre_key(const struct rte_flow_item *item,
 				uint64_t item_flags,
 				const struct rte_flow_item *gre_item,
 				struct rte_flow_error *error)
@@ -3355,10 +2430,10 @@ mlx5_flow_validate_item_gre_key(const struct rte_eth_dev *dev,
 		return rte_flow_error_set(error, ENOTSUP,
 					  RTE_FLOW_ERROR_TYPE_ITEM, item,
 					  "GRE key following a wrong item");
-	gre_mask = gre_item ? gre_item->mask : NULL;
+	gre_mask = gre_item->mask;
 	if (!gre_mask)
 		gre_mask = &rte_flow_item_gre_mask;
-	gre_spec = gre_item ? gre_item->spec : NULL;
+	gre_spec = gre_item->spec;
 	if (gre_spec && (gre_mask->c_rsvd0_ver & RTE_BE16(0x2000)) &&
 			 !(gre_spec->c_rsvd0_ver & RTE_BE16(0x2000)))
 		return rte_flow_error_set(error, EINVAL,
@@ -3368,113 +2443,9 @@ mlx5_flow_validate_item_gre_key(const struct rte_eth_dev *dev,
 	if (!mask)
 		mask = &gre_key_default_mask;
 	ret = mlx5_flow_item_acceptable
-		(dev, item, (const uint8_t *)mask,
+		(item, (const uint8_t *)mask,
 		 (const uint8_t *)&gre_key_default_mask,
 		 sizeof(rte_be32_t), MLX5_ITEM_RANGE_NOT_ACCEPTED, error);
-	return ret;
-}
-
-/**
- * Validate GRE optional item.
- *
- * @param[in] dev
- *   Pointer to the Ethernet device structure.
- * @param[in] item
- *   Item specification.
- * @param[in] item_flags
- *   Bit flags to mark detected items.
- * @param[in] attr
- *   Flow rule attributes.
- * @param[in] gre_item
- *   Pointer to gre_item
- * @param[out] error
- *   Pointer to error structure.
- *
- * @return
- *   0 on success, a negative errno value otherwise and rte_errno is set.
- */
-int
-mlx5_flow_validate_item_gre_option(struct rte_eth_dev *dev,
-				   const struct rte_flow_item *item,
-				   uint64_t item_flags,
-				   const struct rte_flow_attr *attr,
-				   const struct rte_flow_item *gre_item,
-				   struct rte_flow_error *error)
-{
-	const struct rte_flow_item_gre *gre_spec = gre_item ? gre_item->spec : NULL;
-	const struct rte_flow_item_gre *gre_mask = gre_item ? gre_item->mask : NULL;
-	const struct rte_flow_item_gre_opt *spec = item->spec;
-	const struct rte_flow_item_gre_opt *mask = item->mask;
-	struct mlx5_priv *priv = dev->data->dev_private;
-	int ret = 0;
-	struct rte_flow_item_gre_opt nic_mask = {
-		.checksum_rsvd = {
-			.checksum = RTE_BE16(UINT16_MAX),
-			.reserved1 = 0x0,
-		},
-		.key = {
-			.key = RTE_BE32(UINT32_MAX),
-		},
-		.sequence = {
-			.sequence = RTE_BE32(UINT32_MAX),
-		},
-	};
-
-	if (!(item_flags & MLX5_FLOW_LAYER_GRE))
-		return rte_flow_error_set(error, ENOTSUP,
-					  RTE_FLOW_ERROR_TYPE_ITEM, item,
-					  "No preceding GRE header");
-	if (item_flags & MLX5_FLOW_LAYER_INNER)
-		return rte_flow_error_set(error, ENOTSUP,
-					  RTE_FLOW_ERROR_TYPE_ITEM, item,
-					  "GRE option following a wrong item");
-	if ((!spec && !mlx5_hws_active(dev)) || !mask)
-		return rte_flow_error_set(error, EINVAL,
-					  RTE_FLOW_ERROR_TYPE_ITEM, item,
-					  "At least one field gre_option(checksum/key/sequence) must be specified");
-	if (!gre_mask)
-		gre_mask = &rte_flow_item_gre_mask;
-	if (mask->checksum_rsvd.checksum)
-		if (gre_spec && (gre_mask->c_rsvd0_ver & RTE_BE16(0x8000)) &&
-				 !(gre_spec->c_rsvd0_ver & RTE_BE16(0x8000)))
-			return rte_flow_error_set(error, EINVAL,
-						  RTE_FLOW_ERROR_TYPE_ITEM,
-						  item,
-						  "Checksum bit must be on");
-	if (mask->key.key)
-		if (gre_spec && (gre_mask->c_rsvd0_ver & RTE_BE16(0x2000)) &&
-				 !(gre_spec->c_rsvd0_ver & RTE_BE16(0x2000)))
-			return rte_flow_error_set(error, EINVAL,
-						  RTE_FLOW_ERROR_TYPE_ITEM,
-						  item, "Key bit must be on");
-	if (mask->sequence.sequence)
-		if (gre_spec && (gre_mask->c_rsvd0_ver & RTE_BE16(0x1000)) &&
-				 !(gre_spec->c_rsvd0_ver & RTE_BE16(0x1000)))
-			return rte_flow_error_set(error, EINVAL,
-						  RTE_FLOW_ERROR_TYPE_ITEM,
-						  item,
-						  "Sequence bit must be on");
-	if (!mlx5_hws_active(dev)) {
-		if (mask->checksum_rsvd.checksum || mask->sequence.sequence) {
-			if (priv->sh->steering_format_version ==
-			    MLX5_STEERING_LOGIC_FORMAT_CONNECTX_5 ||
-			    ((attr->group ||
-			      (attr->transfer && priv->fdb_def_rule)) &&
-			     !priv->sh->misc5_cap) ||
-			    (!(priv->sh->tunnel_header_0_1 &&
-			       priv->sh->tunnel_header_2_3) &&
-			     !attr->group &&
-			     (!attr->transfer || !priv->fdb_def_rule)))
-				return rte_flow_error_set
-					(error, EINVAL,	RTE_FLOW_ERROR_TYPE_ITEM,
-					 item, "Checksum/Sequence not supported");
-		}
-	}
-	ret = mlx5_flow_item_acceptable
-		(dev, item, (const uint8_t *)mask,
-		 (const uint8_t *)&nic_mask,
-		 sizeof(struct rte_flow_item_gre_opt),
-		 MLX5_ITEM_RANGE_NOT_ACCEPTED, error);
 	return ret;
 }
 
@@ -3494,8 +2465,7 @@ mlx5_flow_validate_item_gre_option(struct rte_eth_dev *dev,
  *   0 on success, a negative errno value otherwise and rte_errno is set.
  */
 int
-mlx5_flow_validate_item_gre(const struct rte_eth_dev *dev,
-			    const struct rte_flow_item *item,
+mlx5_flow_validate_item_gre(const struct rte_flow_item *item,
 			    uint64_t item_flags,
 			    uint8_t target_protocol,
 			    struct rte_flow_error *error)
@@ -3518,16 +2488,14 @@ mlx5_flow_validate_item_gre(const struct rte_eth_dev *dev,
 					  RTE_FLOW_ERROR_TYPE_ITEM, item,
 					  "multiple tunnel layers not"
 					  " supported");
-	if (!mlx5_hws_active(dev)) {
-		if (!(item_flags & MLX5_FLOW_LAYER_OUTER_L3))
-			return rte_flow_error_set(error, ENOTSUP,
-						  RTE_FLOW_ERROR_TYPE_ITEM,
-						  item, "L3 Layer is missing");
-	}
+	if (!(item_flags & MLX5_FLOW_LAYER_OUTER_L3))
+		return rte_flow_error_set(error, ENOTSUP,
+					  RTE_FLOW_ERROR_TYPE_ITEM, item,
+					  "L3 Layer is missing");
 	if (!mask)
 		mask = &rte_flow_item_gre_mask;
 	ret = mlx5_flow_item_acceptable
-		(dev, item, (const uint8_t *)mask,
+		(item, (const uint8_t *)mask,
 		 (const uint8_t *)&nic_mask,
 		 sizeof(struct rte_flow_item_gre), MLX5_ITEM_RANGE_NOT_ACCEPTED,
 		 error);
@@ -3573,15 +2541,15 @@ mlx5_flow_validate_item_geneve(const struct rte_flow_item *item,
 	const struct rte_flow_item_geneve *mask = item->mask;
 	int ret;
 	uint16_t gbhdr;
-	uint8_t opt_len = priv->sh->cdev->config.hca_attr.geneve_max_opt_len ?
+	uint8_t opt_len = priv->config.hca_attr.geneve_max_opt_len ?
 			  MLX5_GENEVE_OPT_LEN_1 : MLX5_GENEVE_OPT_LEN_0;
 	const struct rte_flow_item_geneve nic_mask = {
 		.ver_opt_len_o_c_rsvd0 = RTE_BE16(0x3f80),
-		.vni =  { 0xff, 0xff, 0xff },
+		.vni = "\xff\xff\xff",
 		.protocol = RTE_BE16(UINT16_MAX),
 	};
 
-	if (!priv->sh->cdev->config.hca_attr.tunnel_stateless_geneve_rx)
+	if (!priv->config.hca_attr.tunnel_stateless_geneve_rx)
 		return rte_flow_error_set(error, ENOTSUP,
 					  RTE_FLOW_ERROR_TYPE_ITEM, item,
 					  "L3 Geneve is not enabled by device"
@@ -3603,7 +2571,7 @@ mlx5_flow_validate_item_geneve(const struct rte_flow_item *item,
 	if (!mask)
 		mask = &rte_flow_item_geneve_mask;
 	ret = mlx5_flow_item_acceptable
-				  (dev, item, (const uint8_t *)mask,
+				  (item, (const uint8_t *)mask,
 				   (const uint8_t *)&nic_mask,
 				   sizeof(struct rte_flow_item_geneve),
 				   MLX5_ITEM_RANGE_NOT_ACCEPTED, error);
@@ -3635,148 +2603,6 @@ mlx5_flow_validate_item_geneve(const struct rte_flow_item *item,
 }
 
 /**
- * Validate Geneve TLV option item.
- *
- * @param[in] item
- *   Item specification.
- * @param[in] last_item
- *   Previous validated item in the pattern items.
- * @param[in] geneve_item
- *   Previous GENEVE item specification.
- * @param[in] dev
- *   Pointer to the rte_eth_dev structure.
- * @param[out] error
- *   Pointer to error structure.
- *
- * @return
- *   0 on success, a negative errno value otherwise and rte_errno is set.
- */
-int
-mlx5_flow_validate_item_geneve_opt(const struct rte_flow_item *item,
-				   uint64_t last_item,
-				   const struct rte_flow_item *geneve_item,
-				   struct rte_eth_dev *dev,
-				   struct rte_flow_error *error)
-{
-	struct mlx5_priv *priv = dev->data->dev_private;
-	struct mlx5_dev_ctx_shared *sh = priv->sh;
-	struct mlx5_geneve_tlv_option_resource *geneve_opt_resource;
-	struct mlx5_hca_attr *hca_attr = &sh->cdev->config.hca_attr;
-	uint8_t data_max_supported =
-			hca_attr->max_geneve_tlv_option_data_len * 4;
-	const struct rte_flow_item_geneve *geneve_spec;
-	const struct rte_flow_item_geneve *geneve_mask;
-	const struct rte_flow_item_geneve_opt *spec = item->spec;
-	const struct rte_flow_item_geneve_opt *mask = item->mask;
-	unsigned int i;
-	unsigned int data_len;
-	uint8_t tlv_option_len;
-	uint16_t optlen_m, optlen_v;
-	const struct rte_flow_item_geneve_opt full_mask = {
-		.option_class = RTE_BE16(0xffff),
-		.option_type = 0xff,
-		.option_len = 0x1f,
-	};
-
-	if (!mask)
-		mask = &rte_flow_item_geneve_opt_mask;
-	if (!spec)
-		return rte_flow_error_set
-			(error, ENOTSUP, RTE_FLOW_ERROR_TYPE_ITEM, item,
-			"Geneve TLV opt class/type/length must be specified");
-	if ((uint32_t)spec->option_len > MLX5_GENEVE_OPTLEN_MASK)
-		return rte_flow_error_set
-			(error, ENOTSUP, RTE_FLOW_ERROR_TYPE_ITEM, item,
-			"Geneve TLV opt length exceeds the limit (31)");
-	/* Check if class type and length masks are full. */
-	if (full_mask.option_class != mask->option_class ||
-	    full_mask.option_type != mask->option_type ||
-	    full_mask.option_len != (mask->option_len & full_mask.option_len))
-		return rte_flow_error_set
-			(error, ENOTSUP, RTE_FLOW_ERROR_TYPE_ITEM, item,
-			"Geneve TLV opt class/type/length masks must be full");
-	/* Check if length is supported */
-	if ((uint32_t)spec->option_len >
-			hca_attr->max_geneve_tlv_option_data_len)
-		return rte_flow_error_set
-			(error, ENOTSUP, RTE_FLOW_ERROR_TYPE_ITEM, item,
-			"Geneve TLV opt length not supported");
-	if (hca_attr->max_geneve_tlv_options > 1)
-		DRV_LOG(DEBUG,
-			"max_geneve_tlv_options supports more than 1 option");
-	/* Check GENEVE item preceding. */
-	if (!geneve_item || !(last_item & MLX5_FLOW_LAYER_GENEVE))
-		return rte_flow_error_set
-			(error, ENOTSUP, RTE_FLOW_ERROR_TYPE_ITEM, item,
-			"Geneve opt item must be preceded with Geneve item");
-	geneve_spec = geneve_item->spec;
-	geneve_mask = geneve_item->mask ? geneve_item->mask :
-					  &rte_flow_item_geneve_mask;
-	/* Check if GENEVE TLV option size doesn't exceed option length */
-	if (geneve_spec && (geneve_mask->ver_opt_len_o_c_rsvd0 ||
-			    geneve_spec->ver_opt_len_o_c_rsvd0)) {
-		tlv_option_len = spec->option_len & mask->option_len;
-		optlen_v = rte_be_to_cpu_16(geneve_spec->ver_opt_len_o_c_rsvd0);
-		optlen_v = MLX5_GENEVE_OPTLEN_VAL(optlen_v);
-		optlen_m = rte_be_to_cpu_16(geneve_mask->ver_opt_len_o_c_rsvd0);
-		optlen_m = MLX5_GENEVE_OPTLEN_VAL(optlen_m);
-		if ((optlen_v & optlen_m) <= tlv_option_len)
-			return rte_flow_error_set
-				(error, ENOTSUP, RTE_FLOW_ERROR_TYPE_ITEM, item,
-				 "GENEVE TLV option length exceeds optlen");
-	}
-	/* Check if length is 0 or data is 0. */
-	if (spec->data == NULL || spec->option_len == 0)
-		return rte_flow_error_set
-			(error, ENOTSUP, RTE_FLOW_ERROR_TYPE_ITEM, item,
-			"Geneve TLV opt with zero data/length not supported");
-	/* Check not all data & mask are 0. */
-	data_len = spec->option_len * 4;
-	if (mask->data == NULL) {
-		for (i = 0; i < data_len; i++)
-			if (spec->data[i])
-				break;
-		if (i == data_len)
-			return rte_flow_error_set(error, ENOTSUP,
-				RTE_FLOW_ERROR_TYPE_ITEM, item,
-				"Can't match on Geneve option data 0");
-	} else {
-		for (i = 0; i < data_len; i++)
-			if (spec->data[i] & mask->data[i])
-				break;
-		if (i == data_len)
-			return rte_flow_error_set(error, ENOTSUP,
-				RTE_FLOW_ERROR_TYPE_ITEM, item,
-				"Can't match on Geneve option data and mask 0");
-		/* Check data mask supported. */
-		for (i = data_max_supported; i < data_len ; i++)
-			if (mask->data[i])
-				return rte_flow_error_set(error, ENOTSUP,
-					RTE_FLOW_ERROR_TYPE_ITEM, item,
-					"Data mask is of unsupported size");
-	}
-	/* Check GENEVE option is supported in NIC. */
-	if (!hca_attr->geneve_tlv_opt)
-		return rte_flow_error_set
-			(error, ENOTSUP, RTE_FLOW_ERROR_TYPE_ITEM, item,
-			"Geneve TLV opt not supported");
-	/* Check if we already have geneve option with different type/class. */
-	rte_spinlock_lock(&sh->geneve_tlv_opt_sl);
-	geneve_opt_resource = sh->geneve_tlv_option_resource;
-	if (geneve_opt_resource != NULL)
-		if (geneve_opt_resource->option_class != spec->option_class ||
-		    geneve_opt_resource->option_type != spec->option_type ||
-		    geneve_opt_resource->length != spec->option_len) {
-			rte_spinlock_unlock(&sh->geneve_tlv_opt_sl);
-			return rte_flow_error_set(error, ENOTSUP,
-				RTE_FLOW_ERROR_TYPE_ITEM, item,
-				"Only one Geneve TLV option supported");
-		}
-	rte_spinlock_unlock(&sh->geneve_tlv_opt_sl);
-	return 0;
-}
-
-/**
  * Validate MPLS item.
  *
  * @param[in] dev
@@ -3801,48 +2627,37 @@ mlx5_flow_validate_item_mpls(struct rte_eth_dev *dev __rte_unused,
 			     struct rte_flow_error *error)
 {
 #ifdef HAVE_IBV_DEVICE_MPLS_SUPPORT
-	const struct rte_flow_item_mpls hws_nic_mask = {
-		.label_tc_s = {0xff, 0xff, 0xff},
-		.ttl = 0xff
-	};
-	const struct rte_flow_item_mpls *nic_mask = !mlx5_hws_active(dev) ?
-		&rte_flow_item_mpls_mask : &hws_nic_mask;
 	const struct rte_flow_item_mpls *mask = item->mask;
 	struct mlx5_priv *priv = dev->data->dev_private;
 	int ret;
 
-	if (!mlx5_hws_active(dev)) {
-		/* MPLS has HW support in HWS */
-		if (!priv->sh->dev_cap.mpls_en)
-			return rte_flow_error_set(error, ENOTSUP,
-						  RTE_FLOW_ERROR_TYPE_ITEM,
-						  item, "MPLS not supported or disabled in firmware configuration.");
-		/* MPLS over UDP, GRE is allowed */
-		if (!(prev_layer & (MLX5_FLOW_LAYER_OUTER_L4_UDP |
-				    MLX5_FLOW_LAYER_GRE |
-				    MLX5_FLOW_LAYER_GRE_KEY)))
-			return rte_flow_error_set(error, EINVAL,
-						  RTE_FLOW_ERROR_TYPE_ITEM,
-						  item, "protocol filtering not compatible with MPLS layer");
-		/* Multi-tunnel isn't allowed but MPLS over GRE is an exception. */
-		if ((item_flags & MLX5_FLOW_LAYER_TUNNEL) &&
-		    !(item_flags & MLX5_FLOW_LAYER_GRE))
-			return rte_flow_error_set(error, ENOTSUP,
-						  RTE_FLOW_ERROR_TYPE_ITEM, item,
-						  "multiple tunnel layers not supported");
-	} else {
-		/* Multi-tunnel isn't allowed but MPLS over GRE is an exception. */
-		if ((item_flags & MLX5_FLOW_LAYER_TUNNEL) &&
-		    !(item_flags & MLX5_FLOW_LAYER_MPLS))
-			return rte_flow_error_set(error, ENOTSUP,
-						  RTE_FLOW_ERROR_TYPE_ITEM, item,
-						  "multiple tunnel layers not supported");
-	}
+	if (!priv->config.mpls_en)
+		return rte_flow_error_set(error, ENOTSUP,
+					  RTE_FLOW_ERROR_TYPE_ITEM, item,
+					  "MPLS not supported or"
+					  " disabled in firmware"
+					  " configuration.");
+	/* MPLS over IP, UDP, GRE is allowed */
+	if (!(prev_layer & (MLX5_FLOW_LAYER_OUTER_L3 |
+			    MLX5_FLOW_LAYER_OUTER_L4_UDP |
+			    MLX5_FLOW_LAYER_GRE |
+			    MLX5_FLOW_LAYER_GRE_KEY)))
+		return rte_flow_error_set(error, EINVAL,
+					  RTE_FLOW_ERROR_TYPE_ITEM, item,
+					  "protocol filtering not compatible"
+					  " with MPLS layer");
+	/* Multi-tunnel isn't allowed but MPLS over GRE is an exception. */
+	if ((item_flags & MLX5_FLOW_LAYER_TUNNEL) &&
+	    !(item_flags & MLX5_FLOW_LAYER_GRE))
+		return rte_flow_error_set(error, ENOTSUP,
+					  RTE_FLOW_ERROR_TYPE_ITEM, item,
+					  "multiple tunnel layers not"
+					  " supported");
 	if (!mask)
-		mask = nic_mask;
+		mask = &rte_flow_item_mpls_mask;
 	ret = mlx5_flow_item_acceptable
-		(dev, item, (const uint8_t *)mask,
-		 (const uint8_t *)nic_mask,
+		(item, (const uint8_t *)mask,
+		 (const uint8_t *)&rte_flow_item_mpls_mask,
 		 sizeof(struct rte_flow_item_mpls),
 		 MLX5_ITEM_RANGE_NOT_ACCEPTED, error);
 	if (ret < 0)
@@ -3872,23 +2687,13 @@ mlx5_flow_validate_item_mpls(struct rte_eth_dev *dev __rte_unused,
  *   0 on success, a negative errno value otherwise and rte_errno is set.
  */
 int
-mlx5_flow_validate_item_nvgre(const struct rte_eth_dev *dev,
-			      const struct rte_flow_item *item,
+mlx5_flow_validate_item_nvgre(const struct rte_flow_item *item,
 			      uint64_t item_flags,
 			      uint8_t target_protocol,
 			      struct rte_flow_error *error)
 {
 	const struct rte_flow_item_nvgre *mask = item->mask;
 	int ret;
-
-	const struct rte_flow_item_nvgre hws_nic_mask = {
-		.c_k_s_rsvd0_ver = RTE_BE16(0xB000),
-		.protocol = RTE_BE16(UINT16_MAX),
-		.tni = {0xff, 0xff, 0xff},
-		.flow_id = 0xff
-	};
-	const struct rte_flow_item_nvgre *nic_mask = !mlx5_hws_active(dev) ?
-		&rte_flow_item_nvgre_mask : &hws_nic_mask;
 
 	if (target_protocol != 0xff && target_protocol != IPPROTO_GRE)
 		return rte_flow_error_set(error, EINVAL,
@@ -3900,17 +2705,15 @@ mlx5_flow_validate_item_nvgre(const struct rte_eth_dev *dev,
 					  RTE_FLOW_ERROR_TYPE_ITEM, item,
 					  "multiple tunnel layers not"
 					  " supported");
-	if (!mlx5_hws_active(dev)) {
-		if (!(item_flags & MLX5_FLOW_LAYER_OUTER_L3))
-			return rte_flow_error_set(error, ENOTSUP,
-						  RTE_FLOW_ERROR_TYPE_ITEM,
-						  item, "L3 Layer is missing");
-	}
+	if (!(item_flags & MLX5_FLOW_LAYER_OUTER_L3))
+		return rte_flow_error_set(error, ENOTSUP,
+					  RTE_FLOW_ERROR_TYPE_ITEM, item,
+					  "L3 Layer is missing");
 	if (!mask)
-		mask = nic_mask;
+		mask = &rte_flow_item_nvgre_mask;
 	ret = mlx5_flow_item_acceptable
-		(dev, item, (const uint8_t *)mask,
-		 (const uint8_t *)nic_mask,
+		(item, (const uint8_t *)mask,
+		 (const uint8_t *)&rte_flow_item_nvgre_mask,
 		 sizeof(struct rte_flow_item_nvgre),
 		 MLX5_ITEM_RANGE_NOT_ACCEPTED, error);
 	if (ret < 0)
@@ -3939,8 +2742,7 @@ mlx5_flow_validate_item_nvgre(const struct rte_eth_dev *dev,
  *   0 on success, a negative errno value otherwise and rte_errno is set.
  */
 int
-mlx5_flow_validate_item_ecpri(const struct rte_eth_dev *dev,
-			      const struct rte_flow_item *item,
+mlx5_flow_validate_item_ecpri(const struct rte_flow_item *item,
 			      uint64_t item_flags,
 			      uint64_t last_item,
 			      uint16_t ether_type,
@@ -4003,7 +2805,7 @@ mlx5_flow_validate_item_ecpri(const struct rte_eth_dev *dev,
 		return rte_flow_error_set(error, EINVAL,
 					  RTE_FLOW_ERROR_TYPE_ITEM_MASK, mask,
 					  "message header mask must be after a type mask");
-	return mlx5_flow_item_acceptable(dev, item, (const uint8_t *)mask,
+	return mlx5_flow_item_acceptable(item, (const uint8_t *)mask,
 					 acc_mask ? (const uint8_t *)acc_mask
 						  : (const uint8_t *)&nic_mask,
 					 sizeof(struct rte_flow_item_ecpri),
@@ -4011,56 +2813,27 @@ mlx5_flow_validate_item_ecpri(const struct rte_eth_dev *dev,
 }
 
 /**
- * Validate the NSH item.
+ * Release resource related QUEUE/RSS action split.
  *
- * @param[in] dev
- *   Pointer to Ethernet device on which flow rule is being created on.
- * @param[out] error
- *   Pointer to error structure.
- *
- * @return
- *   0 on success, a negative errno value otherwise and rte_errno is set.
+ * @param dev
+ *   Pointer to Ethernet device.
+ * @param flow
+ *   Flow to release id's from.
  */
-int
-mlx5_flow_validate_item_nsh(struct rte_eth_dev *dev,
-			    const struct rte_flow_item *item,
-			    struct rte_flow_error *error)
+static void
+flow_mreg_split_qrss_release(struct rte_eth_dev *dev,
+			     struct rte_flow *flow)
 {
 	struct mlx5_priv *priv = dev->data->dev_private;
+	uint32_t handle_idx;
+	struct mlx5_flow_handle *dev_handle;
 
-	if (item->mask) {
-		return rte_flow_error_set(error, ENOTSUP,
-					  RTE_FLOW_ERROR_TYPE_ITEM, item,
-					  "NSH fields matching is not supported");
-	}
-
-	if (!priv->sh->config.dv_flow_en) {
-		return rte_flow_error_set(error, ENOTSUP,
-					  RTE_FLOW_ERROR_TYPE_UNSPECIFIED,
-					  NULL, "NSH support requires DV flow interface");
-	}
-
-	if (!priv->sh->cdev->config.hca_attr.tunnel_stateless_vxlan_gpe_nsh) {
-		return rte_flow_error_set(error, ENOTSUP,
-					  RTE_FLOW_ERROR_TYPE_ITEM, item,
-					  "Current FW does not support matching on NSH");
-	}
-
-	return 0;
-}
-
-static uintptr_t
-flow_null_list_create(struct rte_eth_dev *dev __rte_unused,
-		      enum mlx5_flow_type type __rte_unused,
-		      const struct rte_flow_attr *attr __rte_unused,
-		      const struct rte_flow_item items[] __rte_unused,
-		      const struct rte_flow_action actions[] __rte_unused,
-		      bool external __rte_unused,
-		      struct rte_flow_error *error)
-{
-	rte_flow_error_set(error, ENOTSUP,
-			   RTE_FLOW_ERROR_TYPE_UNSPECIFIED, NULL, NULL);
-	return 0;
+	SILIST_FOREACH(priv->sh->ipool[MLX5_IPOOL_MLX5_FLOW], flow->dev_handles,
+		       handle_idx, dev_handle, next)
+		if (dev_handle->split_flow_id)
+			mlx5_ipool_free(priv->sh->ipool
+					[MLX5_IPOOL_RSS_EXPANTION_FLOW_ID],
+					dev_handle->split_flow_id);
 }
 
 static int
@@ -4140,49 +2913,8 @@ flow_null_sync_domain(struct rte_eth_dev *dev __rte_unused,
 	return 0;
 }
 
-int
-flow_null_get_aged_flows(struct rte_eth_dev *dev,
-		    void **context __rte_unused,
-		    uint32_t nb_contexts __rte_unused,
-		    struct rte_flow_error *error __rte_unused)
-{
-	DRV_LOG(ERR, "port %u get aged flows is not supported.",
-		dev->data->port_id);
-	return -ENOTSUP;
-}
-
-uint32_t
-flow_null_counter_allocate(struct rte_eth_dev *dev)
-{
-	DRV_LOG(ERR, "port %u counter allocate is not supported.",
-		dev->data->port_id);
-	return 0;
-}
-
-void
-flow_null_counter_free(struct rte_eth_dev *dev,
-			uint32_t counter __rte_unused)
-{
-	DRV_LOG(ERR, "port %u counter free is not supported.",
-		 dev->data->port_id);
-}
-
-int
-flow_null_counter_query(struct rte_eth_dev *dev,
-			uint32_t counter __rte_unused,
-			bool clear __rte_unused,
-			uint64_t *pkts __rte_unused,
-			uint64_t *bytes __rte_unused,
-			void **action __rte_unused)
-{
-	DRV_LOG(ERR, "port %u counter query is not supported.",
-		 dev->data->port_id);
-	return -ENOTSUP;
-}
-
 /* Void driver to protect from null pointer reference. */
 const struct mlx5_flow_driver_ops mlx5_flow_null_drv_ops = {
-	.list_create = flow_null_list_create,
 	.validate = flow_null_validate,
 	.prepare = flow_null_prepare,
 	.translate = flow_null_translate,
@@ -4191,10 +2923,6 @@ const struct mlx5_flow_driver_ops mlx5_flow_null_drv_ops = {
 	.destroy = flow_null_destroy,
 	.query = flow_null_query,
 	.sync_domain = flow_null_sync_domain,
-	.get_aged_flows = flow_null_get_aged_flows,
-	.counter_alloc = flow_null_counter_allocate,
-	.counter_free = flow_null_counter_free,
-	.counter_query = flow_null_counter_query
 };
 
 /**
@@ -4218,20 +2946,12 @@ flow_get_drv_type(struct rte_eth_dev *dev, const struct rte_flow_attr *attr)
 
 	if (type != MLX5_FLOW_TYPE_MAX)
 		return type;
-	/*
-	 * Currently when dv_flow_en == 2, only HW steering engine is
-	 * supported. New engines can also be chosen here if ready.
-	 */
-	if (priv->sh->config.dv_flow_en == 2)
-		return MLX5_FLOW_TYPE_HW;
-	if (!attr)
-		return MLX5_FLOW_TYPE_MIN;
 	/* If no OS specific type - continue with DV/VERBS selection */
-	if (attr->transfer && priv->sh->config.dv_esw_en)
+	if (attr->transfer && priv->config.dv_esw_en)
 		type = MLX5_FLOW_TYPE_DV;
 	if (!attr->transfer)
-		type = priv->sh->config.dv_flow_en ? MLX5_FLOW_TYPE_DV :
-						     MLX5_FLOW_TYPE_VERBS;
+		type = priv->config.dv_flow_en ? MLX5_FLOW_TYPE_DV :
+						 MLX5_FLOW_TYPE_VERBS;
 	return type;
 }
 
@@ -4411,150 +3131,34 @@ flow_drv_destroy(struct rte_eth_dev *dev, struct rte_flow *flow)
 	const struct mlx5_flow_driver_ops *fops;
 	enum mlx5_flow_drv_type type = flow->drv_type;
 
+	flow_mreg_split_qrss_release(dev, flow);
 	MLX5_ASSERT(type > MLX5_FLOW_TYPE_MIN && type < MLX5_FLOW_TYPE_MAX);
 	fops = flow_get_drv_ops(type);
 	fops->destroy(dev, flow);
 }
 
 /**
- * Flow driver find RSS policy tbl API. This abstracts calling driver
- * specific functions. Parent flow (rte_flow) should have driver
- * type (drv_type). It will find the RSS policy table that has the rss_desc.
- *
- * @param[in] dev
- *   Pointer to Ethernet device.
- * @param[in, out] flow
- *   Pointer to flow structure.
- * @param[in] policy
- *   Pointer to meter policy table.
- * @param[in] rss_desc
- *   Pointer to rss_desc
- */
-static struct mlx5_flow_meter_sub_policy *
-flow_drv_meter_sub_policy_rss_prepare(struct rte_eth_dev *dev,
-		struct rte_flow *flow,
-		struct mlx5_flow_meter_policy *policy,
-		struct mlx5_flow_rss_desc *rss_desc[MLX5_MTR_RTE_COLORS])
-{
-	const struct mlx5_flow_driver_ops *fops;
-	enum mlx5_flow_drv_type type = flow->drv_type;
-
-	MLX5_ASSERT(type > MLX5_FLOW_TYPE_MIN && type < MLX5_FLOW_TYPE_MAX);
-	fops = flow_get_drv_ops(type);
-	return fops->meter_sub_policy_rss_prepare(dev, policy, rss_desc);
-}
-
-/**
- * Flow driver color tag rule API. This abstracts calling driver
- * specific functions. Parent flow (rte_flow) should have driver
- * type (drv_type). It will create the color tag rules in hierarchy meter.
- *
- * @param[in] dev
- *   Pointer to Ethernet device.
- * @param[in, out] flow
- *   Pointer to flow structure.
- * @param[in] fm
- *   Pointer to flow meter structure.
- * @param[in] src_port
- *   The src port this extra rule should use.
- * @param[in] item
- *   The src port id match item.
- * @param[out] error
- *   Pointer to error structure.
- */
-static int
-flow_drv_mtr_hierarchy_rule_create(struct rte_eth_dev *dev,
-		struct rte_flow *flow,
-		struct mlx5_flow_meter_info *fm,
-		int32_t src_port,
-		const struct rte_flow_item *item,
-		struct rte_flow_error *error)
-{
-	const struct mlx5_flow_driver_ops *fops;
-	enum mlx5_flow_drv_type type = flow->drv_type;
-
-	MLX5_ASSERT(type > MLX5_FLOW_TYPE_MIN && type < MLX5_FLOW_TYPE_MAX);
-	fops = flow_get_drv_ops(type);
-	return fops->meter_hierarchy_rule_create(dev, fm,
-						src_port, item, error);
-}
-
-/**
  * Get RSS action from the action list.
  *
- * @param[in] dev
- *   Pointer to Ethernet device.
  * @param[in] actions
  *   Pointer to the list of actions.
- * @param[in] flow
- *   Parent flow structure pointer.
  *
  * @return
  *   Pointer to the RSS action if exist, else return NULL.
  */
 static const struct rte_flow_action_rss*
-flow_get_rss_action(struct rte_eth_dev *dev,
-		    const struct rte_flow_action actions[])
+flow_get_rss_action(const struct rte_flow_action actions[])
 {
-	struct mlx5_priv *priv = dev->data->dev_private;
-	const struct rte_flow_action_rss *rss = NULL;
-	struct mlx5_meter_policy_action_container *acg;
-	struct mlx5_meter_policy_action_container *acy;
-
 	for (; actions->type != RTE_FLOW_ACTION_TYPE_END; actions++) {
 		switch (actions->type) {
 		case RTE_FLOW_ACTION_TYPE_RSS:
-			rss = actions->conf;
-			break;
-		case RTE_FLOW_ACTION_TYPE_SAMPLE:
-		{
-			const struct rte_flow_action_sample *sample =
-								actions->conf;
-			const struct rte_flow_action *act = sample->actions;
-			for (; act->type != RTE_FLOW_ACTION_TYPE_END; act++)
-				if (act->type == RTE_FLOW_ACTION_TYPE_RSS)
-					rss = act->conf;
-			break;
-		}
-		case RTE_FLOW_ACTION_TYPE_METER:
-		{
-			uint32_t mtr_idx;
-			struct mlx5_flow_meter_info *fm;
-			struct mlx5_flow_meter_policy *policy;
-			const struct rte_flow_action_meter *mtr = actions->conf;
-
-			fm = mlx5_flow_meter_find(priv, mtr->mtr_id, &mtr_idx);
-			if (fm && !fm->def_policy) {
-				policy = mlx5_flow_meter_policy_find(dev,
-						fm->policy_id, NULL);
-				MLX5_ASSERT(policy);
-				if (policy->is_hierarchy) {
-					policy =
-				mlx5_flow_meter_hierarchy_get_final_policy(dev,
-									policy);
-					if (!policy)
-						return NULL;
-				}
-				if (policy->is_rss) {
-					acg =
-					&policy->act_cnt[RTE_COLOR_GREEN];
-					acy =
-					&policy->act_cnt[RTE_COLOR_YELLOW];
-					if (acg->fate_action ==
-					    MLX5_FLOW_FATE_SHARED_RSS)
-						rss = acg->rss->conf;
-					else if (acy->fate_action ==
-						 MLX5_FLOW_FATE_SHARED_RSS)
-						rss = acy->rss->conf;
-				}
-			}
-			break;
-		}
+			return (const struct rte_flow_action_rss *)
+			       actions->conf;
 		default:
 			break;
 		}
 	}
-	return rss;
+	return NULL;
 }
 
 /**
@@ -4575,39 +3179,36 @@ flow_aso_age_get_by_idx(struct rte_eth_dev *dev, uint32_t age_idx)
 	uint16_t offset = (age_idx >> 16) & UINT16_MAX;
 	struct mlx5_priv *priv = dev->data->dev_private;
 	struct mlx5_aso_age_mng *mng = priv->sh->aso_age_mng;
-	struct mlx5_aso_age_pool *pool;
+	struct mlx5_aso_age_pool *pool = mng->pools[pool_idx];
 
-	rte_rwlock_read_lock(&mng->resize_rwl);
-	pool = mng->pools[pool_idx];
-	rte_rwlock_read_unlock(&mng->resize_rwl);
 	return &pool->actions[offset - 1];
 }
 
-/* maps indirect action to translated direct in some actions array */
-struct mlx5_translated_action_handle {
-	struct rte_flow_action_handle *action; /**< Indirect action handle. */
-	int index; /**< Index in related array of rte_flow_action. */
+/* maps shared action to translated non shared in some actions array */
+struct mlx5_translated_shared_action {
+	struct rte_flow_shared_action *action; /**< Shared action */
+	int index; /**< Index in related array of rte_flow_action */
 };
 
 /**
- * Translates actions of type RTE_FLOW_ACTION_TYPE_INDIRECT to related
- * direct action if translation possible.
- * This functionality used to run same execution path for both direct and
- * indirect actions on flow create. All necessary preparations for indirect
- * action handling should be performed on *handle* actions list returned
+ * Translates actions of type RTE_FLOW_ACTION_TYPE_SHARED to related
+ * non shared action if translation possible.
+ * This functionality used to run same execution path for both shared & non
+ * shared actions on flow create. All necessary preparations for shared
+ * action handling should be preformed on *shared* actions list returned
  * from this call.
  *
  * @param[in] dev
  *   Pointer to Ethernet device.
  * @param[in] actions
  *   List of actions to translate.
- * @param[out] handle
- *   List to store translated indirect action object handles.
- * @param[in, out] indir_n
- *   Size of *handle* array. On return should be updated with number of
- *   indirect actions retrieved from the *actions* list.
+ * @param[out] shared
+ *   List to store translated shared actions.
+ * @param[in, out] shared_n
+ *   Size of *shared* array. On return should be updated with number of shared
+ *   actions retrieved from the *actions* list.
  * @param[out] translated_actions
- *   List of actions where all indirect actions were translated to direct
+ *   List of actions where all shared actions were translated to non shared
  *   if possible. NULL if no translation took place.
  * @param[out] error
  *   Pointer to the error structure.
@@ -4616,10 +3217,10 @@ struct mlx5_translated_action_handle {
  *   0 on success, a negative errno value otherwise and rte_errno is set.
  */
 static int
-flow_action_handles_translate(struct rte_eth_dev *dev,
+flow_shared_actions_translate(struct rte_eth_dev *dev,
 			      const struct rte_flow_action actions[],
-			      struct mlx5_translated_action_handle *handle,
-			      int *indir_n,
+			      struct mlx5_translated_shared_action *shared,
+			      int *shared_n,
 			      struct rte_flow_action **translated_actions,
 			      struct rte_flow_error *error)
 {
@@ -4628,23 +3229,23 @@ flow_action_handles_translate(struct rte_eth_dev *dev,
 	size_t actions_size;
 	int n;
 	int copied_n = 0;
-	struct mlx5_translated_action_handle *handle_end = NULL;
+	struct mlx5_translated_shared_action *shared_end = NULL;
 
 	for (n = 0; actions[n].type != RTE_FLOW_ACTION_TYPE_END; n++) {
-		if (actions[n].type != RTE_FLOW_ACTION_TYPE_INDIRECT)
+		if (actions[n].type != RTE_FLOW_ACTION_TYPE_SHARED)
 			continue;
-		if (copied_n == *indir_n) {
+		if (copied_n == *shared_n) {
 			return rte_flow_error_set
 				(error, EINVAL, RTE_FLOW_ERROR_TYPE_ACTION_NUM,
 				 NULL, "too many shared actions");
 		}
-		rte_memcpy(&handle[copied_n].action, &actions[n].conf,
+		rte_memcpy(&shared[copied_n].action, &actions[n].conf,
 			   sizeof(actions[n].conf));
-		handle[copied_n].index = n;
+		shared[copied_n].index = n;
 		copied_n++;
 	}
 	n++;
-	*indir_n = copied_n;
+	*shared_n = copied_n;
 	if (!copied_n)
 		return 0;
 	actions_size = sizeof(struct rte_flow_action) * n;
@@ -4654,49 +3255,28 @@ flow_action_handles_translate(struct rte_eth_dev *dev,
 		return -ENOMEM;
 	}
 	memcpy(translated, actions, actions_size);
-	for (handle_end = handle + copied_n; handle < handle_end; handle++) {
+	for (shared_end = shared + copied_n; shared < shared_end; shared++) {
 		struct mlx5_shared_action_rss *shared_rss;
-		uint32_t act_idx = (uint32_t)(uintptr_t)handle->action;
-		uint32_t type = act_idx >> MLX5_INDIRECT_ACTION_TYPE_OFFSET;
-		uint32_t idx = act_idx &
-			       ((1u << MLX5_INDIRECT_ACTION_TYPE_OFFSET) - 1);
+		uint32_t act_idx = (uint32_t)(uintptr_t)shared->action;
+		uint32_t type = act_idx >> MLX5_SHARED_ACTION_TYPE_OFFSET;
+		uint32_t idx = act_idx & ((1u << MLX5_SHARED_ACTION_TYPE_OFFSET)
+									   - 1);
 
 		switch (type) {
-		case MLX5_INDIRECT_ACTION_TYPE_RSS:
+		case MLX5_SHARED_ACTION_TYPE_RSS:
 			shared_rss = mlx5_ipool_get
 			  (priv->sh->ipool[MLX5_IPOOL_RSS_SHARED_ACTIONS], idx);
-			translated[handle->index].type =
+			translated[shared->index].type =
 				RTE_FLOW_ACTION_TYPE_RSS;
-			translated[handle->index].conf =
+			translated[shared->index].conf =
 				&shared_rss->origin;
 			break;
-		case MLX5_INDIRECT_ACTION_TYPE_COUNT:
-			translated[handle->index].type =
-						(enum rte_flow_action_type)
-						MLX5_RTE_FLOW_ACTION_TYPE_COUNT;
-			translated[handle->index].conf = (void *)(uintptr_t)idx;
-			break;
-		case MLX5_INDIRECT_ACTION_TYPE_METER_MARK:
-			translated[handle->index].type =
-						(enum rte_flow_action_type)
-						MLX5_RTE_FLOW_ACTION_TYPE_METER_MARK;
-			translated[handle->index].conf = (void *)(uintptr_t)idx;
-			break;
-		case MLX5_INDIRECT_ACTION_TYPE_AGE:
+		case MLX5_SHARED_ACTION_TYPE_AGE:
 			if (priv->sh->flow_hit_aso_en) {
-				translated[handle->index].type =
+				translated[shared->index].type =
 					(enum rte_flow_action_type)
 					MLX5_RTE_FLOW_ACTION_TYPE_AGE;
-				translated[handle->index].conf =
-							 (void *)(uintptr_t)idx;
-				break;
-			}
-			/* Fall-through */
-		case MLX5_INDIRECT_ACTION_TYPE_CT:
-			if (priv->sh->ct_aso_en) {
-				translated[handle->index].type =
-					RTE_FLOW_ACTION_TYPE_CONNTRACK;
-				translated[handle->index].conf =
+				translated[shared->index].conf =
 							 (void *)(uintptr_t)idx;
 				break;
 			}
@@ -4705,7 +3285,7 @@ flow_action_handles_translate(struct rte_eth_dev *dev,
 			mlx5_free(translated);
 			return rte_flow_error_set
 				(error, EINVAL, RTE_FLOW_ERROR_TYPE_ACTION,
-				 NULL, "invalid indirect action type");
+				 NULL, "invalid shared action type");
 		}
 	}
 	*translated_actions = translated;
@@ -4727,26 +3307,26 @@ flow_action_handles_translate(struct rte_eth_dev *dev,
  */
 static uint32_t
 flow_get_shared_rss_action(struct rte_eth_dev *dev,
-			   struct mlx5_translated_action_handle *handle,
+			   struct mlx5_translated_shared_action *shared,
 			   int shared_n)
 {
-	struct mlx5_translated_action_handle *handle_end;
+	struct mlx5_translated_shared_action *shared_end;
 	struct mlx5_priv *priv = dev->data->dev_private;
 	struct mlx5_shared_action_rss *shared_rss;
 
 
-	for (handle_end = handle + shared_n; handle < handle_end; handle++) {
-		uint32_t act_idx = (uint32_t)(uintptr_t)handle->action;
-		uint32_t type = act_idx >> MLX5_INDIRECT_ACTION_TYPE_OFFSET;
+	for (shared_end = shared + shared_n; shared < shared_end; shared++) {
+		uint32_t act_idx = (uint32_t)(uintptr_t)shared->action;
+		uint32_t type = act_idx >> MLX5_SHARED_ACTION_TYPE_OFFSET;
 		uint32_t idx = act_idx &
-			       ((1u << MLX5_INDIRECT_ACTION_TYPE_OFFSET) - 1);
+				   ((1u << MLX5_SHARED_ACTION_TYPE_OFFSET) - 1);
 		switch (type) {
-		case MLX5_INDIRECT_ACTION_TYPE_RSS:
+		case MLX5_SHARED_ACTION_TYPE_RSS:
 			shared_rss = mlx5_ipool_get
 				(priv->sh->ipool[MLX5_IPOOL_RSS_SHARED_ACTIONS],
 									   idx);
-			rte_atomic_fetch_add_explicit(&shared_rss->refcnt, 1,
-					   rte_memory_order_relaxed);
+			__atomic_add_fetch(&shared_rss->refcnt, 1,
+					   __ATOMIC_RELAXED);
 			return idx;
 		default:
 			break;
@@ -4756,8 +3336,20 @@ flow_get_shared_rss_action(struct rte_eth_dev *dev,
 }
 
 static unsigned int
-find_graph_root(uint32_t rss_level)
+find_graph_root(const struct rte_flow_item pattern[], uint32_t rss_level)
 {
+	const struct rte_flow_item *item;
+	unsigned int has_vlan = 0;
+
+	for (item = pattern; item->type != RTE_FLOW_ITEM_TYPE_END; item++) {
+		if (item->type == RTE_FLOW_ITEM_TYPE_VLAN) {
+			has_vlan = 1;
+			break;
+		}
+	}
+	if (has_vlan)
+		return rss_level < 2 ? MLX5_EXPANSION_ROOT_ETH_VLAN :
+				       MLX5_EXPANSION_ROOT_OUTER_ETH_VLAN;
 	return rss_level < 2 ? MLX5_EXPANSION_ROOT :
 			       MLX5_EXPANSION_ROOT_OUTER;
 }
@@ -4773,7 +3365,7 @@ find_graph_root(uint32_t rss_level)
  *  subflow.
  *
  * @param[in] dev_flow
- *   Pointer the created prefix subflow.
+ *   Pointer the created preifx subflow.
  *
  * @return
  *   The layers get from prefix subflow.
@@ -4861,104 +3453,31 @@ flow_parse_metadata_split_actions_info(const struct rte_flow_action actions[],
 }
 
 /**
- * Check if the action will change packet.
- *
- * @param dev
- *   Pointer to Ethernet device.
- * @param[in] type
- *   action type.
- *
- * @return
- *   true if action will change packet, false otherwise.
- */
-static bool flow_check_modify_action_type(struct rte_eth_dev *dev,
-					  enum rte_flow_action_type type)
-{
-	struct mlx5_priv *priv = dev->data->dev_private;
-
-	switch (type) {
-	case RTE_FLOW_ACTION_TYPE_SET_MAC_SRC:
-	case RTE_FLOW_ACTION_TYPE_SET_MAC_DST:
-	case RTE_FLOW_ACTION_TYPE_SET_IPV4_SRC:
-	case RTE_FLOW_ACTION_TYPE_SET_IPV4_DST:
-	case RTE_FLOW_ACTION_TYPE_SET_IPV6_SRC:
-	case RTE_FLOW_ACTION_TYPE_SET_IPV6_DST:
-	case RTE_FLOW_ACTION_TYPE_SET_TP_SRC:
-	case RTE_FLOW_ACTION_TYPE_SET_TP_DST:
-	case RTE_FLOW_ACTION_TYPE_DEC_TTL:
-	case RTE_FLOW_ACTION_TYPE_SET_TTL:
-	case RTE_FLOW_ACTION_TYPE_INC_TCP_SEQ:
-	case RTE_FLOW_ACTION_TYPE_DEC_TCP_SEQ:
-	case RTE_FLOW_ACTION_TYPE_INC_TCP_ACK:
-	case RTE_FLOW_ACTION_TYPE_DEC_TCP_ACK:
-	case RTE_FLOW_ACTION_TYPE_SET_IPV4_DSCP:
-	case RTE_FLOW_ACTION_TYPE_SET_IPV6_DSCP:
-	case RTE_FLOW_ACTION_TYPE_SET_META:
-	case RTE_FLOW_ACTION_TYPE_SET_TAG:
-	case RTE_FLOW_ACTION_TYPE_OF_POP_VLAN:
-	case RTE_FLOW_ACTION_TYPE_OF_PUSH_VLAN:
-	case RTE_FLOW_ACTION_TYPE_OF_SET_VLAN_VID:
-	case RTE_FLOW_ACTION_TYPE_OF_SET_VLAN_PCP:
-	case RTE_FLOW_ACTION_TYPE_VXLAN_ENCAP:
-	case RTE_FLOW_ACTION_TYPE_VXLAN_DECAP:
-	case RTE_FLOW_ACTION_TYPE_NVGRE_ENCAP:
-	case RTE_FLOW_ACTION_TYPE_NVGRE_DECAP:
-	case RTE_FLOW_ACTION_TYPE_RAW_ENCAP:
-	case RTE_FLOW_ACTION_TYPE_RAW_DECAP:
-	case RTE_FLOW_ACTION_TYPE_MODIFY_FIELD:
-		return true;
-	case RTE_FLOW_ACTION_TYPE_FLAG:
-	case RTE_FLOW_ACTION_TYPE_MARK:
-		if (priv->sh->config.dv_xmeta_en != MLX5_XMETA_MODE_LEGACY &&
-		    priv->sh->config.dv_xmeta_en != MLX5_XMETA_MODE_META32_HWS)
-			return true;
-		else
-			return false;
-	default:
-		return false;
-	}
-}
-
-/**
  * Check meter action from the action list.
  *
- * @param dev
- *   Pointer to Ethernet device.
  * @param[in] actions
  *   Pointer to the list of actions.
- * @param[out] has_mtr
+ * @param[out] mtr
  *   Pointer to the meter exist flag.
- * @param[out] has_modify
- *   Pointer to the flag showing there's packet change action.
- * @param[out] meter_id
- *   Pointer to the meter id.
  *
  * @return
  *   Total number of actions.
  */
 static int
-flow_check_meter_action(struct rte_eth_dev *dev,
-			const struct rte_flow_action actions[],
-			bool *has_mtr, bool *has_modify, uint32_t *meter_id)
+flow_check_meter_action(const struct rte_flow_action actions[], uint32_t *mtr)
 {
-	const struct rte_flow_action_meter *mtr = NULL;
 	int actions_n = 0;
 
-	MLX5_ASSERT(has_mtr);
-	*has_mtr = false;
+	MLX5_ASSERT(mtr);
+	*mtr = 0;
 	for (; actions->type != RTE_FLOW_ACTION_TYPE_END; actions++) {
 		switch (actions->type) {
 		case RTE_FLOW_ACTION_TYPE_METER:
-			mtr = actions->conf;
-			*meter_id = mtr->mtr_id;
-			*has_mtr = true;
+			*mtr = 1;
 			break;
 		default:
 			break;
 		}
-		if (!*has_mtr)
-			*has_modify |= flow_check_modify_action_type(dev,
-								actions->type);
 		actions_n++;
 	}
 	/* Count RTE_FLOW_ACTION_TYPE_END. */
@@ -4990,7 +3509,6 @@ flow_check_hairpin_split(struct rte_eth_dev *dev,
 	int queue_action = 0;
 	int action_n = 0;
 	int split = 0;
-	int push_vlan = 0;
 	const struct rte_flow_action_queue *queue;
 	const struct rte_flow_action_rss *rss;
 	const struct rte_flow_action_raw_encap *raw_encap;
@@ -4999,15 +3517,13 @@ flow_check_hairpin_split(struct rte_eth_dev *dev,
 	if (!attr->ingress)
 		return 0;
 	for (; actions->type != RTE_FLOW_ACTION_TYPE_END; actions++) {
-		if (actions->type == RTE_FLOW_ACTION_TYPE_OF_PUSH_VLAN)
-			push_vlan = 1;
 		switch (actions->type) {
 		case RTE_FLOW_ACTION_TYPE_QUEUE:
 			queue = actions->conf;
 			if (queue == NULL)
 				return 0;
 			conf = mlx5_rxq_get_hairpin_conf(dev, queue->index);
-			if (conf == NULL || conf->tx_explicit != 0)
+			if (conf != NULL && !!conf->tx_explicit)
 				return 0;
 			queue_action = 1;
 			action_n++;
@@ -5017,7 +3533,7 @@ flow_check_hairpin_split(struct rte_eth_dev *dev,
 			if (rss == NULL || rss->queue_num == 0)
 				return 0;
 			conf = mlx5_rxq_get_hairpin_conf(dev, rss->queue[0]);
-			if (conf == NULL || conf->tx_explicit != 0)
+			if (conf != NULL && !!conf->tx_explicit)
 				return 0;
 			queue_action = 1;
 			action_n++;
@@ -5025,13 +3541,9 @@ flow_check_hairpin_split(struct rte_eth_dev *dev,
 		case RTE_FLOW_ACTION_TYPE_VXLAN_ENCAP:
 		case RTE_FLOW_ACTION_TYPE_NVGRE_ENCAP:
 		case RTE_FLOW_ACTION_TYPE_OF_PUSH_VLAN:
+		case RTE_FLOW_ACTION_TYPE_OF_SET_VLAN_VID:
 		case RTE_FLOW_ACTION_TYPE_OF_SET_VLAN_PCP:
 			split++;
-			action_n++;
-			break;
-		case RTE_FLOW_ACTION_TYPE_OF_SET_VLAN_VID:
-			if (push_vlan)
-				split++;
 			action_n++;
 			break;
 		case RTE_FLOW_ACTION_TYPE_RAW_ENCAP:
@@ -5050,28 +3562,30 @@ flow_check_hairpin_split(struct rte_eth_dev *dev,
 	return 0;
 }
 
-int
-flow_dv_mreg_match_cb(void *tool_ctx __rte_unused,
-		      struct mlx5_list_entry *entry, void *cb_ctx)
-{
-	struct mlx5_flow_cb_ctx *ctx = cb_ctx;
-	struct mlx5_flow_mreg_copy_resource *mcp_res =
-			       container_of(entry, typeof(*mcp_res), hlist_ent);
+/* Declare flow create/destroy prototype in advance. */
+static uint32_t
+flow_list_create(struct rte_eth_dev *dev, uint32_t *list,
+		 const struct rte_flow_attr *attr,
+		 const struct rte_flow_item items[],
+		 const struct rte_flow_action actions[],
+		 bool external, struct rte_flow_error *error);
 
-	return mcp_res->mark_id != *(uint32_t *)(ctx->data);
-}
+static void
+flow_list_destroy(struct rte_eth_dev *dev, uint32_t *list,
+		  uint32_t flow_idx);
 
-struct mlx5_list_entry *
-flow_dv_mreg_create_cb(void *tool_ctx, void *cb_ctx)
+struct mlx5_hlist_entry *
+flow_dv_mreg_create_cb(struct mlx5_hlist *list, uint64_t key,
+		       void *cb_ctx)
 {
-	struct rte_eth_dev *dev = tool_ctx;
+	struct rte_eth_dev *dev = list->ctx;
 	struct mlx5_priv *priv = dev->data->dev_private;
 	struct mlx5_flow_cb_ctx *ctx = cb_ctx;
 	struct mlx5_flow_mreg_copy_resource *mcp_res;
 	struct rte_flow_error *error = ctx->error;
 	uint32_t idx = 0;
 	int ret;
-	uint32_t mark_id = *(uint32_t *)(ctx->data);
+	uint32_t mark_id = key;
 	struct rte_flow_attr attr = {
 		.group = MLX5_FLOW_MREG_CP_TABLE_GROUP,
 		.ingress = 1,
@@ -5096,7 +3610,7 @@ flow_dv_mreg_create_cb(void *tool_ctx, void *cb_ctx)
 		[3] = { .type = RTE_FLOW_ACTION_TYPE_END, },
 	};
 
-	/* Fill the register fields in the flow. */
+	/* Fill the register fileds in the flow. */
 	ret = mlx5_flow_get_reg_id(dev, MLX5_FLOW_MARK, 0, error);
 	if (ret < 0)
 		return NULL;
@@ -5137,7 +3651,7 @@ flow_dv_mreg_create_cb(void *tool_ctx, void *cb_ctx)
 		};
 	} else {
 		/* Default rule, wildcard match. */
-		attr.priority = MLX5_FLOW_LOWEST_PRIO_INDICATOR;
+		attr.priority = MLX5_FLOW_PRIO_RSVD;
 		items[0] = (struct rte_flow_item){
 			.type = RTE_FLOW_ITEM_TYPE_END,
 		};
@@ -5161,50 +3675,19 @@ flow_dv_mreg_create_cb(void *tool_ctx, void *cb_ctx)
 		return NULL;
 	}
 	mcp_res->idx = idx;
-	mcp_res->mark_id = mark_id;
 	/*
 	 * The copy Flows are not included in any list. There
 	 * ones are referenced from other Flows and can not
-	 * be applied, removed, deleted in arbitrary order
+	 * be applied, removed, deleted in ardbitrary order
 	 * by list traversing.
 	 */
-	mcp_res->rix_flow = mlx5_flow_list_create(dev, MLX5_FLOW_TYPE_MCP,
-					&attr, items, actions, false, error);
+	mcp_res->rix_flow = flow_list_create(dev, NULL, &attr, items,
+					 actions, false, error);
 	if (!mcp_res->rix_flow) {
 		mlx5_ipool_free(priv->sh->ipool[MLX5_IPOOL_MCP], idx);
 		return NULL;
 	}
 	return &mcp_res->hlist_ent;
-}
-
-struct mlx5_list_entry *
-flow_dv_mreg_clone_cb(void *tool_ctx, struct mlx5_list_entry *oentry,
-		      void *cb_ctx __rte_unused)
-{
-	struct rte_eth_dev *dev = tool_ctx;
-	struct mlx5_priv *priv = dev->data->dev_private;
-	struct mlx5_flow_mreg_copy_resource *mcp_res;
-	uint32_t idx = 0;
-
-	mcp_res = mlx5_ipool_malloc(priv->sh->ipool[MLX5_IPOOL_MCP], &idx);
-	if (!mcp_res) {
-		rte_errno = ENOMEM;
-		return NULL;
-	}
-	memcpy(mcp_res, oentry, sizeof(*mcp_res));
-	mcp_res->idx = idx;
-	return &mcp_res->hlist_ent;
-}
-
-void
-flow_dv_mreg_clone_free_cb(void *tool_ctx, struct mlx5_list_entry *entry)
-{
-	struct mlx5_flow_mreg_copy_resource *mcp_res =
-			       container_of(entry, typeof(*mcp_res), hlist_ent);
-	struct rte_eth_dev *dev = tool_ctx;
-	struct mlx5_priv *priv = dev->data->dev_private;
-
-	mlx5_ipool_free(priv->sh->ipool[MLX5_IPOOL_MCP], mcp_res->idx);
 }
 
 /**
@@ -5237,16 +3720,15 @@ flow_mreg_add_copy_action(struct rte_eth_dev *dev, uint32_t mark_id,
 			  struct rte_flow_error *error)
 {
 	struct mlx5_priv *priv = dev->data->dev_private;
-	struct mlx5_list_entry *entry;
+	struct mlx5_hlist_entry *entry;
 	struct mlx5_flow_cb_ctx ctx = {
 		.dev = dev,
 		.error = error,
-		.data = &mark_id,
 	};
 
 	/* Check if already registered. */
-	MLX5_ASSERT(priv->sh->mreg_cp_tbl);
-	entry = mlx5_hlist_register(priv->sh->mreg_cp_tbl, mark_id, &ctx);
+	MLX5_ASSERT(priv->mreg_cp_tbl);
+	entry = mlx5_hlist_register(priv->mreg_cp_tbl, mark_id, &ctx);
 	if (!entry)
 		return NULL;
 	return container_of(entry, struct mlx5_flow_mreg_copy_resource,
@@ -5254,15 +3736,15 @@ flow_mreg_add_copy_action(struct rte_eth_dev *dev, uint32_t mark_id,
 }
 
 void
-flow_dv_mreg_remove_cb(void *tool_ctx, struct mlx5_list_entry *entry)
+flow_dv_mreg_remove_cb(struct mlx5_hlist *list, struct mlx5_hlist_entry *entry)
 {
 	struct mlx5_flow_mreg_copy_resource *mcp_res =
-			       container_of(entry, typeof(*mcp_res), hlist_ent);
-	struct rte_eth_dev *dev = tool_ctx;
+		container_of(entry, typeof(*mcp_res), hlist_ent);
+	struct rte_eth_dev *dev = list->ctx;
 	struct mlx5_priv *priv = dev->data->dev_private;
 
 	MLX5_ASSERT(mcp_res->rix_flow);
-	mlx5_flow_list_destroy(dev, MLX5_FLOW_TYPE_MCP, mcp_res->rix_flow);
+	flow_list_destroy(dev, NULL, mcp_res->rix_flow);
 	mlx5_ipool_free(priv->sh->ipool[MLX5_IPOOL_MCP], mcp_res->idx);
 }
 
@@ -5285,10 +3767,10 @@ flow_mreg_del_copy_action(struct rte_eth_dev *dev,
 		return;
 	mcp_res = mlx5_ipool_get(priv->sh->ipool[MLX5_IPOOL_MCP],
 				 flow->rix_mreg_copy);
-	if (!mcp_res || !priv->sh->mreg_cp_tbl)
+	if (!mcp_res || !priv->mreg_cp_tbl)
 		return;
 	MLX5_ASSERT(mcp_res->rix_flow);
-	mlx5_hlist_unregister(priv->sh->mreg_cp_tbl, &mcp_res->hlist_ent);
+	mlx5_hlist_unregister(priv->mreg_cp_tbl, &mcp_res->hlist_ent);
 	flow->rix_mreg_copy = 0;
 }
 
@@ -5304,24 +3786,21 @@ flow_mreg_del_copy_action(struct rte_eth_dev *dev,
 static void
 flow_mreg_del_default_copy_action(struct rte_eth_dev *dev)
 {
-	struct mlx5_list_entry *entry;
+	struct mlx5_hlist_entry *entry;
 	struct mlx5_priv *priv = dev->data->dev_private;
-	struct mlx5_flow_cb_ctx ctx;
-	uint32_t mark_id;
 
 	/* Check if default flow is registered. */
-	if (!priv->sh->mreg_cp_tbl)
+	if (!priv->mreg_cp_tbl)
 		return;
-	mark_id = MLX5_DEFAULT_COPY_ID;
-	ctx.data = &mark_id;
-	entry = mlx5_hlist_lookup(priv->sh->mreg_cp_tbl, mark_id, &ctx);
+	entry = mlx5_hlist_lookup(priv->mreg_cp_tbl,
+				  MLX5_DEFAULT_COPY_ID, NULL);
 	if (!entry)
 		return;
-	mlx5_hlist_unregister(priv->sh->mreg_cp_tbl, entry);
+	mlx5_hlist_unregister(priv->mreg_cp_tbl, entry);
 }
 
 /**
- * Add the default copy action in RX_CP_TBL.
+ * Add the default copy action in in RX_CP_TBL.
  *
  * This functions is called in the mlx5_dev_start(). No thread safe
  * is guaranteed.
@@ -5340,12 +3819,10 @@ flow_mreg_add_default_copy_action(struct rte_eth_dev *dev,
 {
 	struct mlx5_priv *priv = dev->data->dev_private;
 	struct mlx5_flow_mreg_copy_resource *mcp_res;
-	struct mlx5_flow_cb_ctx ctx;
-	uint32_t mark_id;
 
 	/* Check whether extensive metadata feature is engaged. */
-	if (!priv->sh->config.dv_flow_en ||
-	    priv->sh->config.dv_xmeta_en == MLX5_XMETA_MODE_LEGACY ||
+	if (!priv->config.dv_flow_en ||
+	    priv->config.dv_xmeta_en == MLX5_XMETA_MODE_LEGACY ||
 	    !mlx5_flow_ext_mreg_supported(dev) ||
 	    !priv->sh->dv_regc0_mask)
 		return 0;
@@ -5353,11 +3830,9 @@ flow_mreg_add_default_copy_action(struct rte_eth_dev *dev,
 	 * Add default mreg copy flow may be called multiple time, but
 	 * only be called once in stop. Avoid register it twice.
 	 */
-	mark_id = MLX5_DEFAULT_COPY_ID;
-	ctx.data = &mark_id;
-	if (mlx5_hlist_lookup(priv->sh->mreg_cp_tbl, mark_id, &ctx))
+	if (mlx5_hlist_lookup(priv->mreg_cp_tbl, MLX5_DEFAULT_COPY_ID, NULL))
 		return 0;
-	mcp_res = flow_mreg_add_copy_action(dev, mark_id, error);
+	mcp_res = flow_mreg_add_copy_action(dev, MLX5_DEFAULT_COPY_ID, error);
 	if (!mcp_res)
 		return -rte_errno;
 	return 0;
@@ -5404,7 +3879,7 @@ flow_mreg_update_copy_table(struct rte_eth_dev *dev,
 			    struct rte_flow_error *error)
 {
 	struct mlx5_priv *priv = dev->data->dev_private;
-	struct mlx5_sh_config *config = &priv->sh->config;
+	struct mlx5_dev_config *config = &priv->config;
 	struct mlx5_flow_mreg_copy_resource *mcp_res;
 	const struct rte_flow_action_mark *mark;
 
@@ -5482,34 +3957,20 @@ flow_hairpin_split(struct rte_eth_dev *dev,
 	struct mlx5_rte_flow_item_tag *tag_item;
 	struct rte_flow_item *item;
 	char *addr;
-	int push_vlan = 0;
 	int encap = 0;
 
 	for (; actions->type != RTE_FLOW_ACTION_TYPE_END; actions++) {
-		if (actions->type == RTE_FLOW_ACTION_TYPE_OF_PUSH_VLAN)
-			push_vlan = 1;
 		switch (actions->type) {
 		case RTE_FLOW_ACTION_TYPE_VXLAN_ENCAP:
 		case RTE_FLOW_ACTION_TYPE_NVGRE_ENCAP:
 		case RTE_FLOW_ACTION_TYPE_OF_PUSH_VLAN:
+		case RTE_FLOW_ACTION_TYPE_OF_SET_VLAN_VID:
 		case RTE_FLOW_ACTION_TYPE_OF_SET_VLAN_PCP:
 			rte_memcpy(actions_tx, actions,
 			       sizeof(struct rte_flow_action));
 			actions_tx++;
 			break;
-		case RTE_FLOW_ACTION_TYPE_OF_SET_VLAN_VID:
-			if (push_vlan) {
-				rte_memcpy(actions_tx, actions,
-					   sizeof(struct rte_flow_action));
-				actions_tx++;
-			} else {
-				rte_memcpy(actions_rx, actions,
-					   sizeof(struct rte_flow_action));
-				actions_rx++;
-			}
-			break;
 		case RTE_FLOW_ACTION_TYPE_COUNT:
-		case RTE_FLOW_ACTION_TYPE_AGE:
 			if (encap) {
 				rte_memcpy(actions_tx, actions,
 					   sizeof(struct rte_flow_action));
@@ -5560,11 +4021,9 @@ flow_hairpin_split(struct rte_eth_dev *dev,
 	rte_memcpy(actions_rx, actions, sizeof(struct rte_flow_action));
 	actions_rx++;
 	set_tag = (void *)actions_rx;
-	*set_tag = (struct mlx5_rte_flow_action_set_tag) {
-		.id = mlx5_flow_get_reg_id(dev, MLX5_HAIRPIN_RX, 0, NULL),
-		.data = flow_id,
-	};
+	set_tag->id = mlx5_flow_get_reg_id(dev, MLX5_HAIRPIN_RX, 0, NULL);
 	MLX5_ASSERT(set_tag->id > REG_NON);
+	set_tag->data = flow_id;
 	tag_action->conf = set_tag;
 	/* Create Tx item list. */
 	rte_memcpy(actions_tx, actions, sizeof(struct rte_flow_action));
@@ -5622,7 +4081,6 @@ flow_create_split_inner(struct rte_eth_dev *dev,
 			struct rte_flow_error *error)
 {
 	struct mlx5_flow *dev_flow;
-	struct mlx5_flow_workspace *wks = mlx5_flow_get_thread_workspace();
 
 	dev_flow = flow_drv_prepare(dev, flow, attr, items, actions,
 				    flow_split_info->flow_idx, error);
@@ -5637,141 +4095,15 @@ flow_create_split_inner(struct rte_eth_dev *dev,
 	/*
 	 * If dev_flow is as one of the suffix flow, some actions in suffix
 	 * flow may need some user defined item layer flags, and pass the
-	 * Metadata rxq mark flag to suffix flow as well.
+	 * Metadate rxq mark flag to suffix flow as well.
 	 */
 	if (flow_split_info->prefix_layers)
 		dev_flow->handle->layers = flow_split_info->prefix_layers;
-	if (flow_split_info->prefix_mark) {
-		MLX5_ASSERT(wks);
-		wks->mark = 1;
-	}
+	if (flow_split_info->prefix_mark)
+		dev_flow->handle->mark = 1;
 	if (sub_flow)
 		*sub_flow = dev_flow;
-#ifdef HAVE_IBV_FLOW_DV_SUPPORT
-	dev_flow->dv.table_id = flow_split_info->table_id;
-#endif
 	return flow_drv_translate(dev, dev_flow, attr, items, actions, error);
-}
-
-/**
- * Get the sub policy of a meter.
- *
- * @param[in] dev
- *   Pointer to Ethernet device.
- * @param[in] flow
- *   Parent flow structure pointer.
- * @param wks
- *   Pointer to thread flow work space.
- * @param[in] attr
- *   Flow rule attributes.
- * @param[in] items
- *   Pattern specification (list terminated by the END pattern item).
- * @param[out] error
- *   Perform verbose error reporting if not NULL.
- *
- * @return
- *   Pointer to the meter sub policy, NULL otherwise and rte_errno is set.
- */
-static struct mlx5_flow_meter_sub_policy *
-get_meter_sub_policy(struct rte_eth_dev *dev,
-		     struct rte_flow *flow,
-		     struct mlx5_flow_workspace *wks,
-		     const struct rte_flow_attr *attr,
-		     const struct rte_flow_item items[],
-		     struct rte_flow_error *error)
-{
-	struct mlx5_flow_meter_policy *policy;
-	struct mlx5_flow_meter_policy *final_policy;
-	struct mlx5_flow_meter_sub_policy *sub_policy = NULL;
-
-	policy = wks->policy;
-	final_policy = policy->is_hierarchy ? wks->final_policy : policy;
-	if (final_policy->is_rss || final_policy->is_queue) {
-		struct mlx5_flow_rss_desc rss_desc_v[MLX5_MTR_RTE_COLORS];
-		struct mlx5_flow_rss_desc *rss_desc[MLX5_MTR_RTE_COLORS] = {0};
-		uint32_t i;
-
-		/*
-		 * This is a tmp dev_flow,
-		 * no need to register any matcher for it in translate.
-		 */
-		wks->skip_matcher_reg = 1;
-		for (i = 0; i < MLX5_MTR_RTE_COLORS; i++) {
-			struct mlx5_flow dev_flow = {0};
-			struct mlx5_flow_handle dev_handle = { {0} };
-			uint8_t fate = final_policy->act_cnt[i].fate_action;
-
-			if (fate == MLX5_FLOW_FATE_SHARED_RSS) {
-				const struct rte_flow_action_rss *rss_act =
-					final_policy->act_cnt[i].rss->conf;
-				struct rte_flow_action rss_actions[2] = {
-					[0] = {
-					.type = RTE_FLOW_ACTION_TYPE_RSS,
-					.conf = rss_act,
-					},
-					[1] = {
-					.type = RTE_FLOW_ACTION_TYPE_END,
-					.conf = NULL,
-					}
-				};
-
-				dev_flow.handle = &dev_handle;
-				dev_flow.ingress = attr->ingress;
-				dev_flow.flow = flow;
-				dev_flow.external = 0;
-#ifdef HAVE_IBV_FLOW_DV_SUPPORT
-				dev_flow.dv.transfer = attr->transfer;
-#endif
-				/**
-				 * Translate RSS action to get rss hash fields.
-				 */
-				if (flow_drv_translate(dev, &dev_flow, attr,
-						items, rss_actions, error))
-					goto exit;
-				rss_desc_v[i] = wks->rss_desc;
-				rss_desc_v[i].symmetric_hash_function =
-						dev_flow.symmetric_hash_function;
-				rss_desc_v[i].key_len = MLX5_RSS_HASH_KEY_LEN;
-				rss_desc_v[i].hash_fields =
-						dev_flow.hash_fields;
-				rss_desc_v[i].queue_num =
-						rss_desc_v[i].hash_fields ?
-						rss_desc_v[i].queue_num : 1;
-				rss_desc_v[i].tunnel =
-						!!(dev_flow.handle->layers &
-						   MLX5_FLOW_LAYER_TUNNEL);
-				/* Use the RSS queues in the containers. */
-				rss_desc_v[i].queue =
-					(uint16_t *)(uintptr_t)rss_act->queue;
-				rss_desc[i] = &rss_desc_v[i];
-			} else if (fate == MLX5_FLOW_FATE_QUEUE) {
-				/* This is queue action. */
-				rss_desc_v[i] = wks->rss_desc;
-				rss_desc_v[i].key_len = 0;
-				rss_desc_v[i].hash_fields = 0;
-				rss_desc_v[i].queue =
-					&final_policy->act_cnt[i].queue;
-				rss_desc_v[i].queue_num = 1;
-				rss_desc[i] = &rss_desc_v[i];
-			} else {
-				rss_desc[i] = NULL;
-			}
-		}
-		sub_policy = flow_drv_meter_sub_policy_rss_prepare(dev,
-						flow, policy, rss_desc);
-	} else {
-		enum mlx5_meter_domain mtr_domain =
-			attr->transfer ? MLX5_MTR_DOMAIN_TRANSFER :
-				(attr->egress ? MLX5_MTR_DOMAIN_EGRESS :
-						MLX5_MTR_DOMAIN_INGRESS);
-		sub_policy = policy->sub_policys[mtr_domain][0];
-	}
-	if (!sub_policy)
-		rte_flow_error_set(error, EINVAL,
-				   RTE_FLOW_ERROR_TYPE_UNSPECIFIED, NULL,
-				   "Failed to get meter sub-policy.");
-exit:
-	return sub_policy;
 }
 
 /**
@@ -5786,14 +4118,8 @@ exit:
  * header will be in the prefix sub flow, as not to take the
  * L3 tunnel header into account.
  *
- * @param[in] dev
+ * @param dev
  *   Pointer to Ethernet device.
- * @param[in] flow
- *   Parent flow structure pointer.
- * @param wks
- *   Pointer to thread flow work space.
- * @param[in] attr
- *   Flow rule attributes.
  * @param[in] items
  *   Pattern specification (list terminated by the END pattern item).
  * @param[out] sfx_items
@@ -5804,85 +4130,115 @@ exit:
  *   Suffix flow actions.
  * @param[out] actions_pre
  *   Prefix flow actions.
- * @param[out] mtr_flow_id
- *   Pointer to meter flow id.
- * @param[out] error
- *   Perform verbose error reporting if not NULL.
+ * @param[out] pattern_sfx
+ *   The pattern items for the suffix flow.
+ * @param[out] tag_sfx
+ *   Pointer to suffix flow tag.
  *
  * @return
- *   0 on success, a negative errno value otherwise and rte_errno is set.
+ *   0 on success.
  */
 static int
 flow_meter_split_prep(struct rte_eth_dev *dev,
-		      struct rte_flow *flow,
-		      struct mlx5_flow_workspace *wks,
-		      const struct rte_flow_attr *attr,
-		      const struct rte_flow_item items[],
-		      struct rte_flow_item sfx_items[],
-		      const struct rte_flow_action actions[],
-		      struct rte_flow_action actions_sfx[],
-		      struct rte_flow_action actions_pre[],
-		      uint32_t *mtr_flow_id,
-		      struct rte_flow_error *error)
+		 const struct rte_flow_item items[],
+		 struct rte_flow_item sfx_items[],
+		 const struct rte_flow_action actions[],
+		 struct rte_flow_action actions_sfx[],
+		 struct rte_flow_action actions_pre[])
 {
 	struct mlx5_priv *priv = dev->data->dev_private;
-	struct mlx5_flow_meter_info *fm = wks->fm;
 	struct rte_flow_action *tag_action = NULL;
 	struct rte_flow_item *tag_item;
 	struct mlx5_rte_flow_action_set_tag *set_tag;
+	struct rte_flow_error error;
 	const struct rte_flow_action_raw_encap *raw_encap;
 	const struct rte_flow_action_raw_decap *raw_decap;
-	struct mlx5_rte_flow_item_tag *tag_item_spec;
-	struct mlx5_rte_flow_item_tag *tag_item_mask;
+	struct mlx5_rte_flow_item_tag *tag_spec;
+	struct mlx5_rte_flow_item_tag *tag_mask;
 	uint32_t tag_id = 0;
-	bool vlan_actions;
-	struct rte_flow_item *orig_sfx_items = sfx_items;
-	const struct rte_flow_item *orig_items = items;
-	struct rte_flow_action *hw_mtr_action;
-	struct rte_flow_action *action_pre_head = NULL;
-	uint16_t flow_src_port = priv->representor_id;
-	bool mtr_first;
-	uint8_t mtr_id_offset = priv->mtr_reg_share ? MLX5_MTR_COLOR_BITS : 0;
-	uint8_t mtr_reg_bits = priv->mtr_reg_share ?
-				MLX5_MTR_IDLE_BITS_IN_COLOR_REG : MLX5_REG_BITS;
-	uint32_t flow_id = 0;
-	uint32_t flow_id_reversed = 0;
-	uint8_t flow_id_bits = 0;
-	bool after_meter = false;
-	int shift;
+	bool copy_vlan = false;
 
+	/* Prepare the actions for prefix and suffix flow. */
+	for (; actions->type != RTE_FLOW_ACTION_TYPE_END; actions++) {
+		struct rte_flow_action **action_cur = NULL;
+
+		switch (actions->type) {
+		case RTE_FLOW_ACTION_TYPE_METER:
+			/* Add the extra tag action first. */
+			tag_action = actions_pre;
+			tag_action->type = (enum rte_flow_action_type)
+					   MLX5_RTE_FLOW_ACTION_TYPE_TAG;
+			actions_pre++;
+			action_cur = &actions_pre;
+			break;
+		case RTE_FLOW_ACTION_TYPE_VXLAN_DECAP:
+		case RTE_FLOW_ACTION_TYPE_NVGRE_DECAP:
+			action_cur = &actions_pre;
+			break;
+		case RTE_FLOW_ACTION_TYPE_RAW_ENCAP:
+			raw_encap = actions->conf;
+			if (raw_encap->size < MLX5_ENCAPSULATION_DECISION_SIZE)
+				action_cur = &actions_pre;
+			break;
+		case RTE_FLOW_ACTION_TYPE_RAW_DECAP:
+			raw_decap = actions->conf;
+			if (raw_decap->size > MLX5_ENCAPSULATION_DECISION_SIZE)
+				action_cur = &actions_pre;
+			break;
+		case RTE_FLOW_ACTION_TYPE_OF_PUSH_VLAN:
+		case RTE_FLOW_ACTION_TYPE_OF_SET_VLAN_VID:
+			copy_vlan = true;
+			break;
+		default:
+			break;
+		}
+		if (!action_cur)
+			action_cur = &actions_sfx;
+		memcpy(*action_cur, actions, sizeof(struct rte_flow_action));
+		(*action_cur)++;
+	}
+	/* Add end action to the actions. */
+	actions_sfx->type = RTE_FLOW_ACTION_TYPE_END;
+	actions_pre->type = RTE_FLOW_ACTION_TYPE_END;
+	actions_pre++;
+	/* Set the tag. */
+	set_tag = (void *)actions_pre;
+	set_tag->id = mlx5_flow_get_reg_id(dev, MLX5_MTR_SFX, 0, &error);
+	mlx5_ipool_malloc(priv->sh->ipool[MLX5_IPOOL_RSS_EXPANTION_FLOW_ID],
+			  &tag_id);
+	if (tag_id >= (1 << (sizeof(tag_id) * 8 - MLX5_MTR_COLOR_BITS))) {
+		DRV_LOG(ERR, "Port %u meter flow id exceed max limit.",
+			dev->data->port_id);
+		mlx5_ipool_free(priv->sh->ipool
+				[MLX5_IPOOL_RSS_EXPANTION_FLOW_ID], tag_id);
+		return 0;
+	} else if (!tag_id) {
+		return 0;
+	}
+	set_tag->data = tag_id << MLX5_MTR_COLOR_BITS;
+	assert(tag_action);
+	tag_action->conf = set_tag;
 	/* Prepare the suffix subflow items. */
 	tag_item = sfx_items++;
-	tag_item->type = (enum rte_flow_item_type)MLX5_RTE_FLOW_ITEM_TYPE_TAG;
 	for (; items->type != RTE_FLOW_ITEM_TYPE_END; items++) {
 		int item_type = items->type;
 
 		switch (item_type) {
 		case RTE_FLOW_ITEM_TYPE_PORT_ID:
-		case RTE_FLOW_ITEM_TYPE_REPRESENTED_PORT:
-		case RTE_FLOW_ITEM_TYPE_PORT_REPRESENTOR:
-			if (mlx5_flow_get_item_vport_id(dev, items, &flow_src_port, NULL, error))
-				return -rte_errno;
-			if (!fm->def_policy && wks->policy->hierarchy_match_port &&
-			    flow_src_port != priv->representor_id) {
-				if (flow_drv_mtr_hierarchy_rule_create(dev,
-								flow, fm,
-								flow_src_port,
-								items,
-								error))
-					return -rte_errno;
-			}
 			memcpy(sfx_items, items, sizeof(*sfx_items));
 			sfx_items++;
 			break;
 		case RTE_FLOW_ITEM_TYPE_VLAN:
-			/*
-			 * Copy VLAN items in case VLAN actions are performed.
-			 * If there are no VLAN actions, these items will be VOID.
-			 */
-			memcpy(sfx_items, items, sizeof(*sfx_items));
-			sfx_items->type = (enum rte_flow_item_type)MLX5_RTE_FLOW_ITEM_TYPE_VLAN;
-			sfx_items++;
+			if (copy_vlan) {
+				memcpy(sfx_items, items, sizeof(*sfx_items));
+				/*
+				 * Convert to internal match item, it is used
+				 * for vlan push and set vid.
+				 */
+				sfx_items->type = (enum rte_flow_item_type)
+						  MLX5_RTE_FLOW_ITEM_TYPE_VLAN;
+				sfx_items++;
+			}
 			break;
 		default:
 			break;
@@ -5890,165 +4246,17 @@ flow_meter_split_prep(struct rte_eth_dev *dev,
 	}
 	sfx_items->type = RTE_FLOW_ITEM_TYPE_END;
 	sfx_items++;
-	mtr_first = priv->sh->meter_aso_en &&
-		(attr->egress || (attr->transfer && flow_src_port != UINT16_MAX));
-	/* For ASO meter, meter must be before tag in TX direction. */
-	if (mtr_first) {
-		action_pre_head = actions_pre++;
-		/* Leave space for tag action. */
-		tag_action = actions_pre++;
-	}
-	/* Prepare the actions for prefix and suffix flow. */
-	vlan_actions = false;
-	for (; actions->type != RTE_FLOW_ACTION_TYPE_END; actions++) {
-		struct rte_flow_action *action_cur = NULL;
-
-		switch (actions->type) {
-		case RTE_FLOW_ACTION_TYPE_METER:
-			if (mtr_first) {
-				action_cur = action_pre_head;
-			} else {
-				/* Leave space for tag action. */
-				tag_action = actions_pre++;
-				action_cur = actions_pre++;
-			}
-			after_meter = true;
-			break;
-		case RTE_FLOW_ACTION_TYPE_VXLAN_DECAP:
-		case RTE_FLOW_ACTION_TYPE_NVGRE_DECAP:
-			action_cur = actions_pre++;
-			break;
-		case RTE_FLOW_ACTION_TYPE_RAW_ENCAP:
-			raw_encap = actions->conf;
-			if (raw_encap->size < MLX5_ENCAPSULATION_DECISION_SIZE)
-				action_cur = actions_pre++;
-			break;
-		case RTE_FLOW_ACTION_TYPE_RAW_DECAP:
-			raw_decap = actions->conf;
-			if (raw_decap->size > MLX5_ENCAPSULATION_DECISION_SIZE)
-				action_cur = actions_pre++;
-			break;
-		case RTE_FLOW_ACTION_TYPE_OF_PUSH_VLAN:
-		case RTE_FLOW_ACTION_TYPE_OF_SET_VLAN_VID:
-			vlan_actions = true;
-			break;
-		case RTE_FLOW_ACTION_TYPE_COUNT:
-			if (fm->def_policy)
-				action_cur = after_meter ?
-						actions_sfx++ : actions_pre++;
-			break;
-		default:
-			break;
-		}
-		if (!action_cur)
-			action_cur = (fm->def_policy) ?
-					actions_sfx++ : actions_pre++;
-		memcpy(action_cur, actions, sizeof(struct rte_flow_action));
-	}
-	/* If there are no VLAN actions, convert VLAN items to VOID in suffix flow items. */
-	if (!vlan_actions) {
-		struct rte_flow_item *it = orig_sfx_items;
-
-		for (; it->type != RTE_FLOW_ITEM_TYPE_END; it++)
-			if (it->type == (enum rte_flow_item_type)MLX5_RTE_FLOW_ITEM_TYPE_VLAN)
-				it->type = RTE_FLOW_ITEM_TYPE_VOID;
-	}
-	/* Add end action to the actions. */
-	actions_sfx->type = RTE_FLOW_ACTION_TYPE_END;
-	if (priv->sh->meter_aso_en) {
-		/**
-		 * For ASO meter, need to add an extra jump action explicitly,
-		 * to jump from meter to policer table.
-		 */
-		struct mlx5_flow_meter_sub_policy *sub_policy;
-		struct mlx5_flow_tbl_data_entry *tbl_data;
-
-		if (!fm->def_policy) {
-			sub_policy = get_meter_sub_policy(dev, flow, wks,
-							  attr, orig_items,
-							  error);
-			if (!sub_policy)
-				return -rte_errno;
-		} else {
-			enum mlx5_meter_domain mtr_domain =
-			attr->transfer ? MLX5_MTR_DOMAIN_TRANSFER :
-				(attr->egress ? MLX5_MTR_DOMAIN_EGRESS :
-						MLX5_MTR_DOMAIN_INGRESS);
-
-			sub_policy =
-			&priv->sh->mtrmng->def_policy[mtr_domain]->sub_policy;
-		}
-		tbl_data = container_of(sub_policy->tbl_rsc,
-					struct mlx5_flow_tbl_data_entry, tbl);
-		hw_mtr_action = actions_pre++;
-		hw_mtr_action->type = (enum rte_flow_action_type)
-				      MLX5_RTE_FLOW_ACTION_TYPE_JUMP;
-		hw_mtr_action->conf = tbl_data->jump.action;
-	}
-	actions_pre->type = RTE_FLOW_ACTION_TYPE_END;
-	actions_pre++;
-	if (!tag_action)
-		return rte_flow_error_set(error, ENOMEM,
-					  RTE_FLOW_ERROR_TYPE_UNSPECIFIED,
-					  NULL, "No tag action space.");
-	if (!mtr_flow_id) {
-		tag_action->type = RTE_FLOW_ACTION_TYPE_VOID;
-		goto exit;
-	}
-	/* Only default-policy Meter creates mtr flow id. */
-	if (fm->def_policy) {
-		mlx5_ipool_malloc(fm->flow_ipool, &tag_id);
-		if (!tag_id)
-			return rte_flow_error_set(error, ENOMEM,
-					RTE_FLOW_ERROR_TYPE_UNSPECIFIED, NULL,
-					"Failed to allocate meter flow id.");
-		flow_id = tag_id - 1;
-		flow_id_bits = (!flow_id) ? 1 :
-				(MLX5_REG_BITS - rte_clz32(flow_id));
-		if ((flow_id_bits + priv->sh->mtrmng->max_mtr_bits) >
-		    mtr_reg_bits) {
-			mlx5_ipool_free(fm->flow_ipool, tag_id);
-			return rte_flow_error_set(error, EINVAL,
-					RTE_FLOW_ERROR_TYPE_UNSPECIFIED, NULL,
-					"Meter flow id exceeds max limit.");
-		}
-		if (flow_id_bits > priv->sh->mtrmng->max_mtr_flow_bits)
-			priv->sh->mtrmng->max_mtr_flow_bits = flow_id_bits;
-	}
-	/* Build tag actions and items for meter_id/meter flow_id. */
-	set_tag = (struct mlx5_rte_flow_action_set_tag *)actions_pre;
-	tag_item_spec = (struct mlx5_rte_flow_item_tag *)sfx_items;
-	tag_item_mask = tag_item_spec + 1;
-	/* Both flow_id and meter_id share the same register. */
-	*set_tag = (struct mlx5_rte_flow_action_set_tag) {
-		.id = (enum modify_reg)mlx5_flow_get_reg_id(dev, MLX5_MTR_ID,
-							    0, error),
-		.offset = mtr_id_offset,
-		.length = mtr_reg_bits,
-		.data = flow->meter,
-	};
-	/*
-	 * The color Reg bits used by flow_id are growing from
-	 * msb to lsb, so must do bit reverse for flow_id val in RegC.
-	 */
-	for (shift = 0; shift < flow_id_bits; shift++)
-		flow_id_reversed = (flow_id_reversed << 1) |
-				((flow_id >> shift) & 0x1);
-	set_tag->data |=
-		flow_id_reversed << (mtr_reg_bits - flow_id_bits);
-	tag_item_spec->id = set_tag->id;
-	tag_item_spec->data = set_tag->data << mtr_id_offset;
-	tag_item_mask->data = UINT32_MAX << mtr_id_offset;
-	tag_action->type = (enum rte_flow_action_type)
-				MLX5_RTE_FLOW_ACTION_TYPE_TAG;
-	tag_action->conf = set_tag;
-	tag_item->spec = tag_item_spec;
+	tag_spec = (struct mlx5_rte_flow_item_tag *)sfx_items;
+	tag_spec->data = tag_id << MLX5_MTR_COLOR_BITS;
+	tag_spec->id = mlx5_flow_get_reg_id(dev, MLX5_MTR_SFX, 0, &error);
+	tag_mask = tag_spec + 1;
+	tag_mask->data = 0xffffff00;
+	tag_item->type = (enum rte_flow_item_type)
+			 MLX5_RTE_FLOW_ITEM_TYPE_TAG;
+	tag_item->spec = tag_spec;
 	tag_item->last = NULL;
-	tag_item->mask = tag_item_mask;
-exit:
-	if (mtr_flow_id)
-		*mtr_flow_id = tag_id;
-	return 0;
+	tag_item->mask = tag_mask;
+	return tag_id;
 }
 
 /**
@@ -6085,8 +4293,6 @@ exit:
  *   Pointer to the Q/RSS action.
  * @param[in] actions_n
  *   Number of original actions.
- * @param[in] mtr_sfx
- *   Check if it is in meter suffix table.
  * @param[out] error
  *   Perform verbose error reporting if not NULL.
  *
@@ -6099,8 +4305,7 @@ flow_mreg_split_qrss_prep(struct rte_eth_dev *dev,
 			  struct rte_flow_action *split_actions,
 			  const struct rte_flow_action *actions,
 			  const struct rte_flow_action *qrss,
-			  int actions_n, int mtr_sfx,
-			  struct rte_flow_error *error)
+			  int actions_n, struct rte_flow_error *error)
 {
 	struct mlx5_priv *priv = dev->data->dev_private;
 	struct mlx5_rte_flow_action_set_tag *set_tag;
@@ -6115,15 +4320,15 @@ flow_mreg_split_qrss_prep(struct rte_eth_dev *dev,
 	 * - Add jump to mreg CP_TBL.
 	 * As a result, there will be one more action.
 	 */
-	memcpy(split_actions, actions, sizeof(*split_actions) * actions_n);
-	/* Count MLX5_RTE_FLOW_ACTION_TYPE_TAG. */
 	++actions_n;
+	memcpy(split_actions, actions, sizeof(*split_actions) * actions_n);
 	set_tag = (void *)(split_actions + actions_n);
 	/*
-	 * If we are not the meter suffix flow, add the tag action.
-	 * Since meter suffix flow already has the tag added.
+	 * If tag action is not set to void(it means we are not the meter
+	 * suffix flow), add the tag action. Since meter suffix flow already
+	 * has the tag added.
 	 */
-	if (!mtr_sfx) {
+	if (split_actions[qrss_idx].type != RTE_FLOW_ACTION_TYPE_VOID) {
 		/*
 		 * Allocate the new subflow ID. This one is unique within
 		 * device and not shared with representors. Otherwise,
@@ -6156,12 +4361,6 @@ flow_mreg_split_qrss_prep(struct rte_eth_dev *dev,
 				MLX5_RTE_FLOW_ACTION_TYPE_TAG,
 			.conf = set_tag,
 		};
-	} else {
-		/*
-		 * If we are the suffix flow of meter, tag already exist.
-		 * Set the QUEUE/RSS action to void.
-		 */
-		split_actions[qrss_idx].type = RTE_FLOW_ACTION_TYPE_VOID;
 	}
 	/* JUMP action to jump to mreg copy table (CP_TBL). */
 	jump = (void *)(set_tag + 1);
@@ -6193,7 +4392,7 @@ flow_mreg_split_qrss_prep(struct rte_eth_dev *dev,
  * @param[out] error
  *   Perform verbose error reporting if not NULL.
  * @param[in] encap_idx
- *   The encap action index.
+ *   The encap action inndex.
  *
  * @return
  *   0 on success, negative value otherwise
@@ -6254,8 +4453,6 @@ flow_mreg_tx_copy_prep(struct rte_eth_dev *dev,
  *   Pointer to the position of the matched action if exists, otherwise is -1.
  * @param[out] qrss_action_pos
  *   Pointer to the position of the Queue/RSS action if exists, otherwise is -1.
- * @param[out] modify_after_mirror
- *   Pointer to the flag of modify action after FDB mirroring.
  *
  * @return
  *   > 0 the total number of actions.
@@ -6265,17 +4462,14 @@ static int
 flow_check_match_action(const struct rte_flow_action actions[],
 			const struct rte_flow_attr *attr,
 			enum rte_flow_action_type action,
-			int *match_action_pos, int *qrss_action_pos,
-			int *modify_after_mirror)
+			int *match_action_pos, int *qrss_action_pos)
 {
 	const struct rte_flow_action_sample *sample;
-	const struct rte_flow_action_raw_decap *decap;
-	const struct rte_flow_action *action_cur = NULL;
 	int actions_n = 0;
+	int jump_flag = 0;
 	uint32_t ratio = 0;
 	int sub_type = 0;
 	int flag = 0;
-	int fdb_mirror = 0;
 
 	*match_action_pos = -1;
 	*qrss_action_pos = -1;
@@ -6284,86 +4478,33 @@ flow_check_match_action(const struct rte_flow_action actions[],
 			flag = 1;
 			*match_action_pos = actions_n;
 		}
-		switch (actions->type) {
-		case RTE_FLOW_ACTION_TYPE_QUEUE:
-		case RTE_FLOW_ACTION_TYPE_RSS:
+		if (actions->type == RTE_FLOW_ACTION_TYPE_QUEUE ||
+		    actions->type == RTE_FLOW_ACTION_TYPE_RSS)
 			*qrss_action_pos = actions_n;
-			break;
-		case RTE_FLOW_ACTION_TYPE_SAMPLE:
+		if (actions->type == RTE_FLOW_ACTION_TYPE_JUMP)
+			jump_flag = 1;
+		if (actions->type == RTE_FLOW_ACTION_TYPE_SAMPLE) {
 			sample = actions->conf;
 			ratio = sample->ratio;
 			sub_type = ((const struct rte_flow_action *)
 					(sample->actions))->type;
-			if (ratio == 1 && attr->transfer &&
-			    sub_type != RTE_FLOW_ACTION_TYPE_END)
-				fdb_mirror = 1;
-			break;
-		case RTE_FLOW_ACTION_TYPE_SET_MAC_SRC:
-		case RTE_FLOW_ACTION_TYPE_SET_MAC_DST:
-		case RTE_FLOW_ACTION_TYPE_SET_IPV4_SRC:
-		case RTE_FLOW_ACTION_TYPE_SET_IPV4_DST:
-		case RTE_FLOW_ACTION_TYPE_SET_IPV6_SRC:
-		case RTE_FLOW_ACTION_TYPE_SET_IPV6_DST:
-		case RTE_FLOW_ACTION_TYPE_SET_TP_SRC:
-		case RTE_FLOW_ACTION_TYPE_SET_TP_DST:
-		case RTE_FLOW_ACTION_TYPE_DEC_TTL:
-		case RTE_FLOW_ACTION_TYPE_SET_TTL:
-		case RTE_FLOW_ACTION_TYPE_INC_TCP_SEQ:
-		case RTE_FLOW_ACTION_TYPE_DEC_TCP_SEQ:
-		case RTE_FLOW_ACTION_TYPE_INC_TCP_ACK:
-		case RTE_FLOW_ACTION_TYPE_DEC_TCP_ACK:
-		case RTE_FLOW_ACTION_TYPE_SET_IPV4_DSCP:
-		case RTE_FLOW_ACTION_TYPE_SET_IPV6_DSCP:
-		case RTE_FLOW_ACTION_TYPE_FLAG:
-		case RTE_FLOW_ACTION_TYPE_MARK:
-		case RTE_FLOW_ACTION_TYPE_SET_META:
-		case RTE_FLOW_ACTION_TYPE_SET_TAG:
-		case RTE_FLOW_ACTION_TYPE_OF_POP_VLAN:
-		case RTE_FLOW_ACTION_TYPE_OF_PUSH_VLAN:
-		case RTE_FLOW_ACTION_TYPE_OF_SET_VLAN_VID:
-		case RTE_FLOW_ACTION_TYPE_OF_SET_VLAN_PCP:
-		case RTE_FLOW_ACTION_TYPE_VXLAN_DECAP:
-		case RTE_FLOW_ACTION_TYPE_NVGRE_DECAP:
-		case RTE_FLOW_ACTION_TYPE_MODIFY_FIELD:
-		case RTE_FLOW_ACTION_TYPE_METER:
-			if (fdb_mirror)
-				*modify_after_mirror = 1;
-			break;
-		case RTE_FLOW_ACTION_TYPE_RAW_DECAP:
-			decap = actions->conf;
-			action_cur = actions;
-			while ((++action_cur)->type == RTE_FLOW_ACTION_TYPE_VOID)
-				;
-			if (action_cur->type == RTE_FLOW_ACTION_TYPE_RAW_ENCAP) {
-				const struct rte_flow_action_raw_encap *encap =
-								action_cur->conf;
-				if (decap->size <=
-					MLX5_ENCAPSULATION_DECISION_SIZE &&
-				    encap->size >
-					MLX5_ENCAPSULATION_DECISION_SIZE)
-					/* L3 encap. */
-					break;
-			}
-			if (fdb_mirror)
-				*modify_after_mirror = 1;
-			break;
-		default:
-			break;
 		}
 		actions_n++;
 	}
-	if (flag && fdb_mirror && !*modify_after_mirror) {
-		/* FDB mirroring uses the destination array to implement
-		 * instead of FLOW_SAMPLER object.
-		 */
-		if (sub_type != RTE_FLOW_ACTION_TYPE_END)
-			flag = 0;
+	if (flag && action == RTE_FLOW_ACTION_TYPE_SAMPLE && attr->transfer) {
+		if (ratio == 1) {
+			/* JUMP Action not support for Mirroring;
+			 * Mirroring support multi-destination;
+			 */
+			if (!jump_flag && sub_type != RTE_FLOW_ACTION_TYPE_END)
+				flag = 0;
+		}
 	}
 	/* Count RTE_FLOW_ACTION_TYPE_END. */
 	return flag ? actions_n + 1 : 0;
 }
 
-#define SAMPLE_SUFFIX_ITEM 3
+#define SAMPLE_SUFFIX_ITEM 2
 
 /**
  * Split the sample flow.
@@ -6376,8 +4517,8 @@ flow_check_match_action(const struct rte_flow_action actions[],
  *
  * @param dev
  *   Pointer to Ethernet device.
- * @param[in] add_tag
- *   Add extra tag action flag.
+ * @param[in] fdb_tx
+ *   FDB egress flow flag.
  * @param[out] sfx_items
  *   Suffix flow match items (list terminated by the END pattern item).
  * @param[in] actions
@@ -6392,8 +4533,6 @@ flow_check_match_action(const struct rte_flow_action actions[],
  *   The sample action position.
  * @param[in] qrss_action_pos
  *   The Queue/RSS action position.
- * @param[in] jump_table
- *   Add extra jump action flag.
  * @param[out] error
  *   Perform verbose error reporting if not NULL.
  *
@@ -6403,8 +4542,7 @@ flow_check_match_action(const struct rte_flow_action actions[],
  */
 static int
 flow_sample_split_prep(struct rte_eth_dev *dev,
-		       int add_tag,
-		       const struct rte_flow_item items[],
+		       uint32_t fdb_tx,
 		       struct rte_flow_item sfx_items[],
 		       const struct rte_flow_action actions[],
 		       struct rte_flow_action actions_sfx[],
@@ -6412,17 +4550,13 @@ flow_sample_split_prep(struct rte_eth_dev *dev,
 		       int actions_n,
 		       int sample_action_pos,
 		       int qrss_action_pos,
-		       int jump_table,
 		       struct rte_flow_error *error)
 {
 	struct mlx5_priv *priv = dev->data->dev_private;
 	struct mlx5_rte_flow_action_set_tag *set_tag;
 	struct mlx5_rte_flow_item_tag *tag_spec;
 	struct mlx5_rte_flow_item_tag *tag_mask;
-	struct rte_flow_action_jump *jump_action;
 	uint32_t tag_id = 0;
-	int append_index = 0;
-	int set_tag_idx = -1;
 	int index;
 	int ret;
 
@@ -6431,53 +4565,33 @@ flow_sample_split_prep(struct rte_eth_dev *dev,
 					  RTE_FLOW_ERROR_TYPE_ACTION,
 					  NULL, "invalid position of sample "
 					  "action in list");
-	/* Prepare the actions for prefix and suffix flow. */
-	if (add_tag) {
-		/* Update the new added tag action index preceding
-		 * the PUSH_VLAN or ENCAP action.
-		 */
-		const struct rte_flow_action_raw_encap *raw_encap;
-		const struct rte_flow_action *action = actions;
-		int encap_idx;
-		int action_idx = 0;
-		int raw_decap_idx = -1;
-		int push_vlan_idx = -1;
-		for (; action->type != RTE_FLOW_ACTION_TYPE_END; action++) {
-			switch (action->type) {
-			case RTE_FLOW_ACTION_TYPE_RAW_DECAP:
-				raw_decap_idx = action_idx;
-				break;
-			case RTE_FLOW_ACTION_TYPE_RAW_ENCAP:
-				raw_encap = action->conf;
-				if (raw_encap->size >
-					MLX5_ENCAPSULATION_DECISION_SIZE) {
-					encap_idx = raw_decap_idx != -1 ?
-						    raw_decap_idx : action_idx;
-					if (encap_idx < sample_action_pos &&
-					    push_vlan_idx == -1)
-						set_tag_idx = encap_idx;
-				}
-				break;
-			case RTE_FLOW_ACTION_TYPE_VXLAN_ENCAP:
-			case RTE_FLOW_ACTION_TYPE_NVGRE_ENCAP:
-				encap_idx = action_idx;
-				if (encap_idx < sample_action_pos &&
-				    push_vlan_idx == -1)
-					set_tag_idx = encap_idx;
-				break;
-			case RTE_FLOW_ACTION_TYPE_OF_PUSH_VLAN:
-			case RTE_FLOW_ACTION_TYPE_OF_SET_VLAN_VID:
-				if (action_idx < sample_action_pos &&
-				    push_vlan_idx == -1) {
-					set_tag_idx = action_idx;
-					push_vlan_idx = action_idx;
-				}
-				break;
-			default:
-				break;
-			}
-			action_idx++;
-		}
+	if (!fdb_tx) {
+		/* Prepare the prefix tag action. */
+		set_tag = (void *)(actions_pre + actions_n + 1);
+		ret = mlx5_flow_get_reg_id(dev, MLX5_APP_TAG, 0, error);
+		if (ret < 0)
+			return ret;
+		set_tag->id = ret;
+		mlx5_ipool_malloc(priv->sh->ipool
+				  [MLX5_IPOOL_RSS_EXPANTION_FLOW_ID], &tag_id);
+		set_tag->data = tag_id;
+		/* Prepare the suffix subflow items. */
+		tag_spec = (void *)(sfx_items + SAMPLE_SUFFIX_ITEM);
+		tag_spec->data = tag_id;
+		tag_spec->id = set_tag->id;
+		tag_mask = tag_spec + 1;
+		tag_mask->data = UINT32_MAX;
+		sfx_items[0] = (struct rte_flow_item){
+			.type = (enum rte_flow_item_type)
+				MLX5_RTE_FLOW_ITEM_TYPE_TAG,
+			.spec = tag_spec,
+			.last = NULL,
+			.mask = tag_mask,
+		};
+		sfx_items[1] = (struct rte_flow_item){
+			.type = (enum rte_flow_item_type)
+				RTE_FLOW_ITEM_TYPE_END,
+		};
 	}
 	/* Prepare the actions for prefix and suffix flow. */
 	if (qrss_action_pos >= 0 && qrss_action_pos < sample_action_pos) {
@@ -6496,101 +4610,24 @@ flow_sample_split_prep(struct rte_eth_dev *dev,
 		memcpy(actions_sfx, actions + qrss_action_pos,
 		       sizeof(struct rte_flow_action));
 		actions_sfx++;
-	} else if (add_tag && set_tag_idx >= 0) {
-		if (set_tag_idx > 0)
-			memcpy(actions_pre, actions,
-			       sizeof(struct rte_flow_action) * set_tag_idx);
-		memcpy(actions_pre + set_tag_idx + 1, actions + set_tag_idx,
-		       sizeof(struct rte_flow_action) *
-		       (sample_action_pos - set_tag_idx));
-		index = sample_action_pos;
 	} else {
 		index = sample_action_pos;
 		if (index != 0)
 			memcpy(actions_pre, actions,
 			       sizeof(struct rte_flow_action) * index);
 	}
-	/* For CX5, add an extra tag action for NIC-RX and E-Switch ingress.
-	 * For CX6DX and above, metadata registers Cx preserve their value,
-	 * add an extra tag action for NIC-RX and E-Switch Domain.
-	 */
-	if (add_tag) {
-		/* Prepare the prefix tag action. */
-		append_index++;
-		set_tag = (void *)(actions_pre + actions_n + append_index);
-		/* Trust VF/SF on CX5 not supported meter so that the reserved
-		 * metadata regC is REG_NON, back to use application tag
-		 * index 0.
-		 */
-		if (unlikely(priv->sh->registers.aso_reg == REG_NON))
-			ret = mlx5_flow_get_reg_id(dev, MLX5_APP_TAG, 0, error);
-		else
-			ret = mlx5_flow_get_reg_id(dev, MLX5_SAMPLE_ID, 0, error);
-		if (ret < 0)
-			return ret;
-		mlx5_ipool_malloc(priv->sh->ipool
-				  [MLX5_IPOOL_RSS_EXPANTION_FLOW_ID], &tag_id);
-		*set_tag = (struct mlx5_rte_flow_action_set_tag) {
-			.id = ret,
-			.data = tag_id,
-		};
-		/* Prepare the suffix subflow items. */
-		tag_spec = (void *)(sfx_items + SAMPLE_SUFFIX_ITEM);
-		tag_spec->data = tag_id;
-		tag_spec->id = set_tag->id;
-		tag_mask = tag_spec + 1;
-		tag_mask->data = UINT32_MAX;
-		for (; items->type != RTE_FLOW_ITEM_TYPE_END; items++) {
-			if (items->type == RTE_FLOW_ITEM_TYPE_PORT_ID ||
-			    items->type == RTE_FLOW_ITEM_TYPE_PORT_REPRESENTOR ||
-			    items->type == RTE_FLOW_ITEM_TYPE_REPRESENTED_PORT) {
-				memcpy(sfx_items, items, sizeof(*sfx_items));
-				sfx_items++;
-				break;
-			}
-		}
-		sfx_items[0] = (struct rte_flow_item){
-			.type = (enum rte_flow_item_type)
-				MLX5_RTE_FLOW_ITEM_TYPE_TAG,
-			.spec = tag_spec,
-			.last = NULL,
-			.mask = tag_mask,
-		};
-		sfx_items[1] = (struct rte_flow_item){
-			.type = (enum rte_flow_item_type)
-				RTE_FLOW_ITEM_TYPE_END,
-		};
-		/* Prepare the tag action in prefix subflow. */
-		set_tag_idx = (set_tag_idx == -1) ? index : set_tag_idx;
-		actions_pre[set_tag_idx] =
+	/* Add the extra tag action for NIC-RX and E-Switch ingress. */
+	if (!fdb_tx) {
+		actions_pre[index++] =
 			(struct rte_flow_action){
 			.type = (enum rte_flow_action_type)
 				MLX5_RTE_FLOW_ACTION_TYPE_TAG,
 			.conf = set_tag,
 		};
-		/* Update next sample position due to add one tag action */
-		index += 1;
 	}
-	/* Copy the sample action into prefix flow. */
 	memcpy(actions_pre + index, actions + sample_action_pos,
 	       sizeof(struct rte_flow_action));
 	index += 1;
-	/* For the modify action after the sample action in E-Switch mirroring,
-	 * Add the extra jump action in prefix subflow and jump into the next
-	 * table, then do the modify action in the new table.
-	 */
-	if (jump_table) {
-		/* Prepare the prefix jump action. */
-		append_index++;
-		jump_action = (void *)(actions_pre + actions_n + append_index);
-		jump_action->group = jump_table;
-		actions_pre[index++] =
-			(struct rte_flow_action){
-			.type = (enum rte_flow_action_type)
-				RTE_FLOW_ACTION_TYPE_JUMP,
-			.conf = jump_action,
-		};
-	}
 	actions_pre[index] = (struct rte_flow_action){
 		.type = (enum rte_flow_action_type)
 			RTE_FLOW_ACTION_TYPE_END,
@@ -6639,7 +4676,7 @@ flow_create_split_metadata(struct rte_eth_dev *dev,
 			   struct rte_flow_error *error)
 {
 	struct mlx5_priv *priv = dev->data->dev_private;
-	struct mlx5_sh_config *config = &priv->sh->config;
+	struct mlx5_dev_config *config = &priv->config;
 	const struct rte_flow_action *qrss = NULL;
 	struct rte_flow_action *ext_actions = NULL;
 	struct mlx5_flow *dev_flow = NULL;
@@ -6664,22 +4701,23 @@ flow_create_split_metadata(struct rte_eth_dev *dev,
 			const struct rte_flow_action_queue *queue;
 
 			queue = qrss->conf;
-			if (mlx5_rxq_is_hairpin(dev, queue->index))
+			if (mlx5_rxq_get_type(dev, queue->index) ==
+			    MLX5_RXQ_TYPE_HAIRPIN)
 				qrss = NULL;
 		} else if (qrss->type == RTE_FLOW_ACTION_TYPE_RSS) {
 			const struct rte_flow_action_rss *rss;
 
 			rss = qrss->conf;
-			if (mlx5_rxq_is_hairpin(dev, rss->queue[0]))
+			if (mlx5_rxq_get_type(dev, rss->queue[0]) ==
+			    MLX5_RXQ_TYPE_HAIRPIN)
 				qrss = NULL;
 		}
 	}
 	if (qrss) {
 		/* Check if it is in meter suffix table. */
-		mtr_sfx = attr->group ==
-			  ((attr->transfer && priv->fdb_def_rule) ?
-			  (MLX5_FLOW_TABLE_LEVEL_METER - 1) :
-			  MLX5_FLOW_TABLE_LEVEL_METER);
+		mtr_sfx = attr->group == (attr->transfer ?
+			  (MLX5_FLOW_TABLE_LEVEL_SUFFIX - 1) :
+			  MLX5_FLOW_TABLE_LEVEL_SUFFIX);
 		/*
 		 * Q/RSS action on NIC Rx should be split in order to pass by
 		 * the mreg copy table (RX_CP_TBL) and then it jumps to the
@@ -6696,19 +4734,29 @@ flow_create_split_metadata(struct rte_eth_dev *dev,
 						  NULL, "no memory to split "
 						  "metadata flow");
 		/*
+		 * If we are the suffix flow of meter, tag already exist.
+		 * Set the tag action to void.
+		 */
+		if (mtr_sfx)
+			ext_actions[qrss - actions].type =
+						RTE_FLOW_ACTION_TYPE_VOID;
+		else
+			ext_actions[qrss - actions].type =
+						(enum rte_flow_action_type)
+						MLX5_RTE_FLOW_ACTION_TYPE_TAG;
+		/*
 		 * Create the new actions list with removed Q/RSS action
 		 * and appended set tag and jump to register copy table
 		 * (RX_CP_TBL). We should preallocate unique tag ID here
 		 * in advance, because it is needed for set tag action.
 		 */
 		qrss_id = flow_mreg_split_qrss_prep(dev, ext_actions, actions,
-						    qrss, actions_n,
-						    mtr_sfx, error);
+						    qrss, actions_n, error);
 		if (!mtr_sfx && !qrss_id) {
 			ret = -rte_errno;
 			goto exit;
 		}
-	} else if (attr->egress) {
+	} else if (attr->egress && !attr->transfer) {
 		/*
 		 * All the actions on NIC Tx should have a metadata register
 		 * copy action to copy reg_a from WQE to reg_c[meta]
@@ -6794,7 +4842,6 @@ flow_create_split_metadata(struct rte_eth_dev *dev,
 		/* Add suffix subflow to execute Q/RSS. */
 		flow_split_info->prefix_layers = layers;
 		flow_split_info->prefix_mark = 0;
-		flow_split_info->table_id = 0;
 		ret = flow_create_split_inner(dev, flow, &dev_flow,
 					      &q_attr, mtr_sfx ? items :
 					      q_items, q_actions,
@@ -6816,70 +4863,6 @@ exit:
 			qrss_id);
 	mlx5_free(ext_actions);
 	return ret;
-}
-
-/**
- * Create meter internal drop flow with the original pattern.
- *
- * @param dev
- *   Pointer to Ethernet device.
- * @param[in] flow
- *   Parent flow structure pointer.
- * @param[in] attr
- *   Flow rule attributes.
- * @param[in] items
- *   Pattern specification (list terminated by the END pattern item).
- * @param[in] flow_split_info
- *   Pointer to flow split info structure.
- * @param[in] fm
- *   Pointer to flow meter structure.
- * @param[out] error
- *   Perform verbose error reporting if not NULL.
- * @return
- *   0 on success, negative value otherwise
- */
-static uint32_t
-flow_meter_create_drop_flow_with_org_pattern(struct rte_eth_dev *dev,
-			struct rte_flow *flow,
-			const struct rte_flow_attr *attr,
-			const struct rte_flow_item items[],
-			struct mlx5_flow_split_info *flow_split_info,
-			struct mlx5_flow_meter_info *fm,
-			struct rte_flow_error *error)
-{
-	struct mlx5_flow *dev_flow = NULL;
-	struct rte_flow_attr drop_attr = *attr;
-	struct rte_flow_action drop_actions[3];
-	struct mlx5_flow_split_info drop_split_info = *flow_split_info;
-
-	MLX5_ASSERT(fm->drop_cnt);
-	drop_actions[0].type =
-		(enum rte_flow_action_type)MLX5_RTE_FLOW_ACTION_TYPE_COUNT;
-	drop_actions[0].conf = (void *)(uintptr_t)fm->drop_cnt;
-	drop_actions[1].type = RTE_FLOW_ACTION_TYPE_DROP;
-	drop_actions[1].conf = NULL;
-	drop_actions[2].type = RTE_FLOW_ACTION_TYPE_END;
-	drop_actions[2].conf = NULL;
-	drop_split_info.external = false;
-	drop_split_info.skip_scale |= 1 << MLX5_SCALE_FLOW_GROUP_BIT;
-	drop_split_info.table_id = MLX5_MTR_TABLE_ID_DROP;
-	drop_attr.group = MLX5_FLOW_TABLE_LEVEL_METER;
-	return flow_create_split_inner(dev, flow, &dev_flow,
-				&drop_attr, items, drop_actions,
-				&drop_split_info, error);
-}
-
-static int
-flow_count_vlan_items(const struct rte_flow_item items[])
-{
-	int items_n = 0;
-
-	for (; items->type != RTE_FLOW_ITEM_TYPE_END; items++) {
-		if (items->type == RTE_FLOW_ITEM_TYPE_VLAN ||
-		    items->type == (enum rte_flow_item_type)MLX5_RTE_FLOW_ITEM_TYPE_VLAN)
-			items_n++;
-	}
-	return items_n;
 }
 
 /**
@@ -6919,89 +4902,27 @@ flow_create_split_meter(struct rte_eth_dev *dev,
 			struct rte_flow_error *error)
 {
 	struct mlx5_priv *priv = dev->data->dev_private;
-	struct mlx5_flow_workspace *wks = mlx5_flow_get_thread_workspace();
 	struct rte_flow_action *sfx_actions = NULL;
 	struct rte_flow_action *pre_actions = NULL;
 	struct rte_flow_item *sfx_items = NULL;
 	struct mlx5_flow *dev_flow = NULL;
 	struct rte_flow_attr sfx_attr = *attr;
-	struct mlx5_flow_meter_info *fm = NULL;
-	uint8_t skip_scale_restore;
-	bool has_mtr = false;
-	bool has_modify = false;
-	bool set_mtr_reg = true;
-	bool is_mtr_hierarchy = false;
-	uint32_t meter_id = 0;
-	uint32_t mtr_idx = 0;
-	uint32_t mtr_flow_id = 0;
+	uint32_t mtr = 0;
+	uint32_t mtr_tag_id = 0;
 	size_t act_size;
 	size_t item_size;
 	int actions_n = 0;
-	int vlan_items_n = 0;
-	int ret = 0;
+	int ret;
 
 	if (priv->mtr_en)
-		actions_n = flow_check_meter_action(dev, actions, &has_mtr,
-						    &has_modify, &meter_id);
-	if (has_mtr) {
-		if (flow->meter) {
-			fm = flow_dv_meter_find_by_idx(priv, flow->meter);
-			if (!fm)
-				return rte_flow_error_set(error, EINVAL,
-						RTE_FLOW_ERROR_TYPE_UNSPECIFIED,
-						NULL, "Meter not found.");
-		} else {
-			fm = mlx5_flow_meter_find(priv, meter_id, &mtr_idx);
-			if (!fm)
-				return rte_flow_error_set(error, EINVAL,
-						RTE_FLOW_ERROR_TYPE_UNSPECIFIED,
-						NULL, "Meter not found.");
-			ret = mlx5_flow_meter_attach(priv, fm,
-						     &sfx_attr, error);
-			if (ret)
-				return -rte_errno;
-			flow->meter = mtr_idx;
-		}
-		MLX5_ASSERT(wks);
-		wks->fm = fm;
-		if (!fm->def_policy) {
-			wks->policy = mlx5_flow_meter_policy_find(dev,
-								  fm->policy_id,
-								  NULL);
-			MLX5_ASSERT(wks->policy);
-			if (wks->policy->mark)
-				wks->mark = 1;
-			if (wks->policy->is_hierarchy) {
-				wks->final_policy =
-				mlx5_flow_meter_hierarchy_get_final_policy(dev,
-								wks->policy);
-				if (!wks->final_policy)
-					return rte_flow_error_set(error,
-					EINVAL,
-					RTE_FLOW_ERROR_TYPE_ACTION, NULL,
-				"Failed to find terminal policy of hierarchy.");
-				is_mtr_hierarchy = true;
-			}
-		}
-		/*
-		 * If it isn't default-policy Meter, and
-		 * 1. Not meter hierarchy and there's no action in flow to change
-		 *    packet (modify/encap/decap etc.), OR
-		 * 2. No drop count needed for this meter.
-		 * Then no need to use regC to save meter id anymore.
-		 */
-		if (!fm->def_policy && ((!has_modify && !is_mtr_hierarchy) || !fm->drop_cnt))
-			set_mtr_reg = false;
-		/* Prefix actions: meter, decap, encap, tag, jump, end, cnt. */
-#define METER_PREFIX_ACTION 7
-		act_size = (sizeof(struct rte_flow_action) *
-			    (actions_n + METER_PREFIX_ACTION)) +
+		actions_n = flow_check_meter_action(actions, &mtr);
+	if (mtr) {
+		/* The five prefix actions: meter, decap, encap, tag, end. */
+		act_size = sizeof(struct rte_flow_action) * (actions_n + 5) +
 			   sizeof(struct mlx5_rte_flow_action_set_tag);
-		/* Flow can have multiple VLAN items. Account for them in suffix items. */
-		vlan_items_n = flow_count_vlan_items(items);
-		/* Suffix items: tag, [vlans], port id, end. */
-#define METER_SUFFIX_ITEM 3
-		item_size = sizeof(struct rte_flow_item) * (METER_SUFFIX_ITEM + vlan_items_n) +
+		/* tag, vlan, port id, end. */
+#define METER_SUFFIX_ITEM 4
+		item_size = sizeof(struct rte_flow_item) * METER_SUFFIX_ITEM +
 			    sizeof(struct mlx5_rte_flow_item_tag) * 2;
 		sfx_actions = mlx5_malloc(MLX5_MEM_ZERO, (act_size + item_size),
 					  0, SOCKET_ID_ANY);
@@ -7012,55 +4933,31 @@ flow_create_split_meter(struct rte_eth_dev *dev,
 						  "meter flow");
 		sfx_items = (struct rte_flow_item *)((char *)sfx_actions +
 			     act_size);
-		/* There's no suffix flow for meter of non-default policy. */
-		if (!fm->def_policy)
-			pre_actions = sfx_actions + 1;
-		else
-			pre_actions = sfx_actions + actions_n;
-		ret = flow_meter_split_prep(dev, flow, wks, &sfx_attr,
-					    items, sfx_items, actions,
-					    sfx_actions, pre_actions,
-					    (set_mtr_reg ? &mtr_flow_id : NULL),
-					    error);
-		if (ret) {
+		pre_actions = sfx_actions + actions_n;
+		mtr_tag_id = flow_meter_split_prep(dev, items, sfx_items,
+						   actions, sfx_actions,
+						   pre_actions);
+		if (!mtr_tag_id) {
 			ret = -rte_errno;
 			goto exit;
 		}
 		/* Add the prefix subflow. */
-		skip_scale_restore = flow_split_info->skip_scale;
-		flow_split_info->skip_scale |=
-			1 << MLX5_SCALE_JUMP_FLOW_GROUP_BIT;
+		flow_split_info->prefix_mark = 0;
 		ret = flow_create_split_inner(dev, flow, &dev_flow,
 					      attr, items, pre_actions,
 					      flow_split_info, error);
-		flow_split_info->skip_scale = skip_scale_restore;
 		if (ret) {
-			if (mtr_flow_id)
-				mlx5_ipool_free(fm->flow_ipool, mtr_flow_id);
 			ret = -rte_errno;
 			goto exit;
 		}
-		if (mtr_flow_id) {
-			dev_flow->handle->split_flow_id = mtr_flow_id;
-			dev_flow->handle->is_meter_flow_id = 1;
-		}
-		if (!fm->def_policy) {
-			if (!set_mtr_reg && fm->drop_cnt)
-				ret =
-			flow_meter_create_drop_flow_with_org_pattern(dev, flow,
-							&sfx_attr, items,
-							flow_split_info,
-							fm, error);
-			goto exit;
-		}
+		dev_flow->handle->split_flow_id = mtr_tag_id;
 		/* Setting the sfx group atrr. */
 		sfx_attr.group = sfx_attr.transfer ?
-				(MLX5_FLOW_TABLE_LEVEL_METER - 1) :
-				 MLX5_FLOW_TABLE_LEVEL_METER;
+				(MLX5_FLOW_TABLE_LEVEL_SUFFIX - 1) :
+				 MLX5_FLOW_TABLE_LEVEL_SUFFIX;
 		flow_split_info->prefix_layers =
 				flow_get_prefix_layer_flags(dev_flow);
-		flow_split_info->prefix_mark |= wks->mark;
-		flow_split_info->table_id = MLX5_MTR_TABLE_ID_SUFFIX;
+		flow_split_info->prefix_mark = dev_flow->handle->mark;
 	}
 	/* Add the prefix subflow. */
 	ret = flow_create_split_metadata(dev, flow,
@@ -7125,7 +5022,7 @@ flow_create_split_sample(struct rte_eth_dev *dev,
 	struct mlx5_flow_dv_sample_resource *sample_res;
 	struct mlx5_flow_tbl_data_entry *sfx_tbl_data;
 	struct mlx5_flow_tbl_resource *sfx_tbl;
-	struct mlx5_flow_workspace *wks = mlx5_flow_get_thread_workspace();
+	union mlx5_flow_tbl_key sfx_table_key;
 #endif
 	size_t act_size;
 	size_t item_size;
@@ -7134,19 +5031,12 @@ flow_create_split_sample(struct rte_eth_dev *dev,
 	int actions_n = 0;
 	int sample_action_pos;
 	int qrss_action_pos;
-	int add_tag = 0;
-	int modify_after_mirror = 0;
-	uint16_t jump_table = 0;
-	const uint32_t next_ft_step = 1;
 	int ret = 0;
-	struct mlx5_priv *item_port_priv = NULL;
-	const struct rte_flow_item *item;
 
 	if (priv->sampler_en)
 		actions_n = flow_check_match_action(actions, attr,
 					RTE_FLOW_ACTION_TYPE_SAMPLE,
-					&sample_action_pos, &qrss_action_pos,
-					&modify_after_mirror);
+					&sample_action_pos, &qrss_action_pos);
 	if (actions_n) {
 		/* The prefix actions must includes sample, tag, end. */
 		act_size = sizeof(struct rte_flow_action) * (actions_n * 2 + 1)
@@ -7160,62 +5050,21 @@ flow_create_split_sample(struct rte_eth_dev *dev,
 						  RTE_FLOW_ERROR_TYPE_ACTION,
 						  NULL, "no memory to split "
 						  "sample flow");
-		for (item = items; item->type != RTE_FLOW_ITEM_TYPE_END; item++) {
-			if (item->type == RTE_FLOW_ITEM_TYPE_PORT_ID) {
-				const struct rte_flow_item_port_id *spec;
-
-				spec = (const struct rte_flow_item_port_id *)item->spec;
-				if (spec)
-					item_port_priv =
-						mlx5_port_to_eswitch_info(spec->id, true);
-				break;
-			} else if (item->type == RTE_FLOW_ITEM_TYPE_REPRESENTED_PORT) {
-				const struct rte_flow_item_ethdev *spec;
-
-				spec = (const struct rte_flow_item_ethdev *)item->spec;
-				if (spec)
-					item_port_priv =
-						mlx5_port_to_eswitch_info(spec->port_id, true);
-				break;
-			} else if (item->type == RTE_FLOW_ITEM_TYPE_PORT_REPRESENTOR) {
-				const struct rte_flow_item_ethdev *spec;
-
-				spec = (const struct rte_flow_item_ethdev *)item->spec;
-				if (spec)
-					item_port_priv =
-						mlx5_port_to_eswitch_info(spec->port_id, true);
-				break;
-			}
-		}
-		/* The representor_id is UINT16_MAX for uplink. */
-		fdb_tx = (attr->transfer &&
-			  flow_source_vport_representor(priv, item_port_priv));
-		/*
-		 * When reg_c_preserve is set, metadata registers Cx preserve
-		 * their value even through packet duplication.
-		 */
-		add_tag = (!fdb_tx ||
-			   priv->sh->cdev->config.hca_attr.reg_c_preserve);
-		if (add_tag)
+		/* The representor_id is -1 for uplink. */
+		fdb_tx = (attr->transfer && priv->representor_id != -1);
+		if (!fdb_tx)
 			sfx_items = (struct rte_flow_item *)((char *)sfx_actions
 					+ act_size);
-		if (modify_after_mirror)
-			jump_table = attr->group * MLX5_FLOW_TABLE_FACTOR +
-				     next_ft_step;
 		pre_actions = sfx_actions + actions_n;
-		tag_id = flow_sample_split_prep(dev, add_tag, items, sfx_items,
+		tag_id = flow_sample_split_prep(dev, fdb_tx, sfx_items,
 						actions, sfx_actions,
 						pre_actions, actions_n,
 						sample_action_pos,
-						qrss_action_pos, jump_table,
-						error);
-		if (tag_id < 0 || (add_tag && !tag_id)) {
+						qrss_action_pos, error);
+		if (tag_id < 0 || (!fdb_tx && !tag_id)) {
 			ret = -rte_errno;
 			goto exit;
 		}
-		if (modify_after_mirror)
-			flow_split_info->skip_scale =
-					1 << MLX5_SCALE_JUMP_FLOW_GROUP_BIT;
 		/* Add the prefix subflow. */
 		ret = flow_create_split_inner(dev, flow, &dev_flow, attr,
 					      items, pre_actions,
@@ -7226,30 +5075,24 @@ flow_create_split_sample(struct rte_eth_dev *dev,
 		}
 		dev_flow->handle->split_flow_id = tag_id;
 #ifdef HAVE_IBV_FLOW_DV_SUPPORT
-		if (!modify_after_mirror) {
-			/* Set the sfx group attr. */
-			sample_res = (struct mlx5_flow_dv_sample_resource *)
-						dev_flow->dv.sample_res;
-			sfx_tbl = (struct mlx5_flow_tbl_resource *)
-						sample_res->normal_path_tbl;
-			sfx_tbl_data = container_of(sfx_tbl,
-						struct mlx5_flow_tbl_data_entry,
-						tbl);
-			sfx_attr.group = sfx_attr.transfer ?
-			(sfx_tbl_data->level - 1) : sfx_tbl_data->level;
-		} else {
-			MLX5_ASSERT(attr->transfer);
-			sfx_attr.group = jump_table;
-		}
+		/* Set the sfx group attr. */
+		sample_res = (struct mlx5_flow_dv_sample_resource *)
+					dev_flow->dv.sample_res;
+		sfx_tbl = (struct mlx5_flow_tbl_resource *)
+					sample_res->normal_path_tbl;
+		sfx_tbl_data = container_of(sfx_tbl,
+					struct mlx5_flow_tbl_data_entry, tbl);
+		sfx_table_key.v64 = sfx_tbl_data->entry.key;
+		sfx_attr.group = sfx_attr.transfer ?
+					(sfx_table_key.table_id - 1) :
+					 sfx_table_key.table_id;
 		flow_split_info->prefix_layers =
 				flow_get_prefix_layer_flags(dev_flow);
-		MLX5_ASSERT(wks);
-		flow_split_info->prefix_mark |= wks->mark;
+		flow_split_info->prefix_mark = dev_flow->handle->mark;
 		/* Suffix group level already be scaled with factor, set
-		 * MLX5_SCALE_FLOW_GROUP_BIT of skip_scale to 1 to avoid scale
-		 * again in translation.
+		 * skip_scale to 1 to avoid scale again in translation.
 		 */
-		flow_split_info->skip_scale = 1 << MLX5_SCALE_FLOW_GROUP_BIT;
+		flow_split_info->skip_scale = 1;
 #endif
 	}
 	/* Add the suffix subflow. */
@@ -7315,17 +5158,55 @@ flow_create_split_outer(struct rte_eth_dev *dev,
 	return ret;
 }
 
-static inline struct mlx5_flow_tunnel *
-flow_tunnel_from_rule(const struct mlx5_flow *flow)
+static struct mlx5_flow_tunnel *
+flow_tunnel_from_rule(struct rte_eth_dev *dev,
+		      const struct rte_flow_attr *attr,
+		      const struct rte_flow_item items[],
+		      const struct rte_flow_action actions[])
 {
 	struct mlx5_flow_tunnel *tunnel;
 
 #pragma GCC diagnostic push
 #pragma GCC diagnostic ignored "-Wcast-qual"
-	tunnel = (typeof(tunnel))flow->tunnel;
+	if (is_flow_tunnel_match_rule(dev, attr, items, actions))
+		tunnel = (struct mlx5_flow_tunnel *)items[0].spec;
+	else if (is_flow_tunnel_steer_rule(dev, attr, items, actions))
+		tunnel = (struct mlx5_flow_tunnel *)actions[0].conf;
+	else
+		tunnel = NULL;
 #pragma GCC diagnostic pop
 
 	return tunnel;
+}
+
+/**
+ * Adjust flow RSS workspace if needed.
+ *
+ * @param wks
+ *   Pointer to thread flow work space.
+ * @param rss_desc
+ *   Pointer to RSS descriptor.
+ * @param[in] nrssq_num
+ *   New RSS queue number.
+ *
+ * @return
+ *   0 on success, -1 otherwise and rte_errno is set.
+ */
+static int
+flow_rss_workspace_adjust(struct mlx5_flow_workspace *wks,
+			  struct mlx5_flow_rss_desc *rss_desc,
+			  uint32_t nrssq_num)
+{
+	if (likely(nrssq_num <= wks->rssq_num))
+		return 0;
+	rss_desc->queue = realloc(rss_desc->queue,
+			  sizeof(*rss_desc->queue) * RTE_ALIGN(nrssq_num, 2));
+	if (!rss_desc->queue) {
+		rte_errno = ENOMEM;
+		return -1;
+	}
+	wks->rssq_num = RTE_ALIGN(nrssq_num, 2);
+	return 0;
 }
 
 /**
@@ -7352,23 +5233,23 @@ flow_tunnel_from_rule(const struct mlx5_flow *flow)
  * @return
  *   A flow index on success, 0 otherwise and rte_errno is set.
  */
-uintptr_t
-flow_legacy_list_create(struct rte_eth_dev *dev, enum mlx5_flow_type type,
-		    const struct rte_flow_attr *attr,
-		    const struct rte_flow_item items[],
-		    const struct rte_flow_action original_actions[],
-		    bool external, struct rte_flow_error *error)
+static uint32_t
+flow_list_create(struct rte_eth_dev *dev, uint32_t *list,
+		 const struct rte_flow_attr *attr,
+		 const struct rte_flow_item items[],
+		 const struct rte_flow_action original_actions[],
+		 bool external, struct rte_flow_error *error)
 {
 	struct mlx5_priv *priv = dev->data->dev_private;
 	struct rte_flow *flow = NULL;
 	struct mlx5_flow *dev_flow;
-	const struct rte_flow_action_rss *rss = NULL;
-	struct mlx5_translated_action_handle
-		indir_actions[MLX5_MAX_INDIRECT_ACTIONS];
-	int indir_actions_n = MLX5_MAX_INDIRECT_ACTIONS;
+	const struct rte_flow_action_rss *rss;
+	struct mlx5_translated_shared_action
+		shared_actions[MLX5_MAX_SHARED_ACTIONS];
+	int shared_actions_n = MLX5_MAX_SHARED_ACTIONS;
 	union {
 		struct mlx5_flow_expand_rss buf;
-		uint8_t buffer[8192];
+		uint8_t buffer[2048];
 	} expand_buffer;
 	union {
 		struct rte_flow_action actions[MLX5_MAX_SPLIT_ACTIONS];
@@ -7382,7 +5263,6 @@ flow_legacy_list_create(struct rte_eth_dev *dev, enum mlx5_flow_type type,
 		struct rte_flow_item items[MLX5_MAX_SPLIT_ITEMS];
 		uint8_t buffer[2048];
 	} items_tx;
-	struct mlx5_rte_flow_item_sq sq_specs[RTE_MAX_QUEUES_PER_PORT];
 	struct mlx5_flow_expand_rss *buf = &expand_buffer.buf;
 	struct mlx5_flow_rss_desc *rss_desc;
 	const struct rte_flow_action *p_actions_rx;
@@ -7400,22 +5280,15 @@ flow_legacy_list_create(struct rte_eth_dev *dev, enum mlx5_flow_type type,
 		.skip_scale = 0,
 		.flow_idx = 0,
 		.prefix_mark = 0,
-		.prefix_layers = 0,
-		.table_id = 0
+		.prefix_layers = 0
 	};
 	int ret;
-	struct mlx5_shared_action_rss *shared_rss_action;
 
-	if (!wks)
-		return rte_flow_error_set(error, ENOMEM,
-					  RTE_FLOW_ERROR_TYPE_UNSPECIFIED,
-					  NULL,
-					  "failed to push flow workspace");
-	memset(indir_actions, 0, sizeof(indir_actions));
+	MLX5_ASSERT(wks);
 	rss_desc = &wks->rss_desc;
-	ret = flow_action_handles_translate(dev, original_actions,
-					    indir_actions,
-					    &indir_actions_n,
+	ret = flow_shared_actions_translate(dev, original_actions,
+					    shared_actions,
+					    &shared_actions_n,
 					    &translated_actions, error);
 	if (ret < 0) {
 		MLX5_ASSERT(translated_actions == NULL);
@@ -7428,7 +5301,7 @@ flow_legacy_list_create(struct rte_eth_dev *dev, enum mlx5_flow_type type,
 				external, hairpin_flow, error);
 	if (ret < 0)
 		goto error_before_hairpin_split;
-	flow = mlx5_ipool_zmalloc(priv->flows[type], &idx);
+	flow = mlx5_ipool_zmalloc(priv->sh->ipool[MLX5_IPOOL_RTE_FLOW], &idx);
 	if (!flow) {
 		rte_errno = ENOMEM;
 		goto error_before_hairpin_split;
@@ -7448,50 +5321,34 @@ flow_legacy_list_create(struct rte_eth_dev *dev, enum mlx5_flow_type type,
 	MLX5_ASSERT(flow->drv_type > MLX5_FLOW_TYPE_MIN &&
 		    flow->drv_type < MLX5_FLOW_TYPE_MAX);
 	memset(rss_desc, 0, offsetof(struct mlx5_flow_rss_desc, queue));
-	/* RSS Action only works on NIC RX domain */
-	if (attr->ingress)
-		rss = flow_get_rss_action(dev, p_actions_rx);
+	rss = flow_get_rss_action(p_actions_rx);
 	if (rss) {
-		MLX5_ASSERT(rss->queue_num <= RTE_ETH_RSS_RETA_SIZE_512);
-		rss_desc->symmetric_hash_function = MLX5_RSS_IS_SYMM(rss->func);
+		if (flow_rss_workspace_adjust(wks, rss_desc, rss->queue_num))
+			return 0;
 		/*
 		 * The following information is required by
 		 * mlx5_flow_hashfields_adjust() in advance.
 		 */
 		rss_desc->level = rss->level;
-		/* RSS type 0 indicates default RSS type (RTE_ETH_RSS_IP). */
-		rss_desc->types = !rss->types ? RTE_ETH_RSS_IP : rss->types;
+		/* RSS type 0 indicates default RSS type (ETH_RSS_IP). */
+		rss_desc->types = !rss->types ? ETH_RSS_IP : rss->types;
 	}
 	flow->dev_handles = 0;
 	if (rss && rss->types) {
 		unsigned int graph_root;
 
-		graph_root = find_graph_root(rss->level);
+		graph_root = find_graph_root(items, rss->level);
 		ret = mlx5_flow_expand_rss(buf, sizeof(expand_buffer.buffer),
 					   items, rss->types,
 					   mlx5_support_expansion, graph_root);
 		MLX5_ASSERT(ret > 0 &&
 		       (unsigned int)ret < sizeof(expand_buffer.buffer));
-		if (rte_log_can_log(mlx5_logtype, RTE_LOG_DEBUG)) {
-			for (i = 0; i < buf->entries; ++i)
-				mlx5_dbg__print_pattern(buf->entry[i].pattern);
-		}
 	} else {
-		ret = mlx5_flow_expand_sqn((struct mlx5_flow_expand_sqn *)buf,
-					   sizeof(expand_buffer.buffer),
-					   items, sq_specs);
-		if (ret) {
-			rte_flow_error_set(error, ENOMEM, RTE_FLOW_ERROR_TYPE_HANDLE,
-					   NULL, "not enough memory for rte_flow");
-			goto error;
-		}
-		if (buf->entries == 0) {
-			buf->entries = 1;
-			buf->entry[0].pattern = (void *)(uintptr_t)items;
-		}
+		buf->entries = 1;
+		buf->entry[0].pattern = (void *)(uintptr_t)items;
 	}
-	rss_desc->shared_rss = flow_get_shared_rss_action(dev, indir_actions,
-						      indir_actions_n);
+	rss_desc->shared_rss = flow_get_shared_rss_action(dev, shared_actions,
+						      shared_actions_n);
 	for (i = 0; i < buf->entries; ++i) {
 		/* Initialize flow split data. */
 		flow_split_info.prefix_layers = 0;
@@ -7508,11 +5365,12 @@ flow_legacy_list_create(struct rte_eth_dev *dev, enum mlx5_flow_type type,
 					      error);
 		if (ret < 0)
 			goto error;
-		if (is_flow_tunnel_steer_rule(wks->flows[0].tof_type)) {
+		if (is_flow_tunnel_steer_rule(dev, attr,
+					      buf->entry[i].pattern,
+					      p_actions_rx)) {
 			ret = flow_tunnel_add_default_miss(dev, flow, attr,
 							   p_actions_rx,
 							   idx,
-							   wks->flows[0].tunnel,
 							   &default_miss_ctx,
 							   error);
 			if (ret < 0) {
@@ -7547,11 +5405,11 @@ flow_legacy_list_create(struct rte_eth_dev *dev, enum mlx5_flow_type type,
 	 * we might create the extra rte_flow for each unique
 	 * MARK/FLAG action ID.
 	 *
-	 * The table is updated for ingress and transfer flows only, because
+	 * The table is updated for ingress Flows only, because
 	 * the egress Flows belong to the different device and
 	 * copy table should be updated in peer NIC Rx domain.
 	 */
-	if ((attr->ingress || attr->transfer) &&
+	if (attr->ingress &&
 	    (external || attr->group != MLX5_FLOW_MREG_CP_TABLE_GROUP)) {
 		ret = flow_mreg_update_copy_table(dev, flow, actions, error);
 		if (ret)
@@ -7563,19 +5421,24 @@ flow_legacy_list_create(struct rte_eth_dev *dev, enum mlx5_flow_type type,
 	 */
 	if (external || dev->data->dev_started ||
 	    (attr->group == MLX5_FLOW_MREG_CP_TABLE_GROUP &&
-	     attr->priority == MLX5_FLOW_LOWEST_PRIO_INDICATOR)) {
+	     attr->priority == MLX5_FLOW_PRIO_RSVD)) {
 		ret = flow_drv_apply(dev, flow, error);
 		if (ret < 0)
 			goto error;
 	}
-	flow->type = type;
+	if (list) {
+		rte_spinlock_lock(&priv->flow_list_lock);
+		ILIST_INSERT(priv->sh->ipool[MLX5_IPOOL_RTE_FLOW], list, idx,
+			     flow, next);
+		rte_spinlock_unlock(&priv->flow_list_lock);
+	}
 	flow_rxq_flags_set(dev, flow);
 	rte_free(translated_actions);
-	tunnel = flow_tunnel_from_rule(wks->flows);
+	tunnel = flow_tunnel_from_rule(dev, attr, items, actions);
 	if (tunnel) {
 		flow->tunnel = 1;
 		flow->tunnel_id = tunnel->tunnel_id;
-		rte_atomic_fetch_add_explicit(&tunnel->refctn, 1, rte_memory_order_relaxed);
+		__atomic_add_fetch(&tunnel->refctn, 1, __ATOMIC_RELAXED);
 		mlx5_free(default_miss_ctx.queue);
 	}
 	mlx5_flow_pop_thread_workspace();
@@ -7585,22 +5448,17 @@ error:
 	ret = rte_errno; /* Save rte_errno before cleanup. */
 	flow_mreg_del_copy_action(dev, flow);
 	flow_drv_destroy(dev, flow);
-
-	if (rss_desc->shared_rss) {
-		shared_rss_action = (struct mlx5_shared_action_rss *)
+	if (rss_desc->shared_rss)
+		__atomic_sub_fetch(&((struct mlx5_shared_action_rss *)
 			mlx5_ipool_get
 			(priv->sh->ipool[MLX5_IPOOL_RSS_SHARED_ACTIONS],
-			rss_desc->shared_rss);
-		if (shared_rss_action)
-			rte_atomic_fetch_sub_explicit(&(shared_rss_action)->refcnt, 1,
-						      rte_memory_order_relaxed);
-	}
-	mlx5_ipool_free(priv->flows[type], idx);
+			rss_desc->shared_rss))->refcnt, 1, __ATOMIC_RELAXED);
+	mlx5_ipool_free(priv->sh->ipool[MLX5_IPOOL_RTE_FLOW], idx);
 	rte_errno = ret; /* Restore rte_errno. */
 	ret = rte_errno;
 	rte_errno = ret;
-error_before_hairpin_split:
 	mlx5_flow_pop_thread_workspace();
+error_before_hairpin_split:
 	rte_free(translated_actions);
 	return 0;
 }
@@ -7628,7 +5486,7 @@ mlx5_flow_create_esw_table_zero_flow(struct rte_eth_dev *dev)
 	const struct rte_flow_attr attr = {
 		.group = 0,
 		.priority = 0,
-		.ingress = 0,
+		.ingress = 1,
 		.egress = 0,
 		.transfer = 1,
 	};
@@ -7647,85 +5505,12 @@ mlx5_flow_create_esw_table_zero_flow(struct rte_eth_dev *dev)
 			.type = RTE_FLOW_ACTION_TYPE_END,
 		},
 	};
+	struct mlx5_priv *priv = dev->data->dev_private;
 	struct rte_flow_error error;
 
-	return (void *)(uintptr_t)mlx5_flow_list_create(dev, MLX5_FLOW_TYPE_CTL,
+	return (void *)(uintptr_t)flow_list_create(dev, &priv->ctrl_flows,
 						   &attr, &pattern,
 						   actions, false, &error);
-}
-
-/**
- * Create a dedicated flow rule on e-switch table 1, matches ESW manager
- * and sq number, directs all packets to peer vport.
- *
- * @param dev
- *   Pointer to Ethernet device.
- * @param sq_num
- *   SQ number.
- *
- * @return
- *   Flow ID on success, 0 otherwise and rte_errno is set.
- */
-uint32_t
-mlx5_flow_create_devx_sq_miss_flow(struct rte_eth_dev *dev, uint32_t sq_num)
-{
-	struct rte_flow_attr attr = {
-		.group = 0,
-		.priority = MLX5_FLOW_LOWEST_PRIO_INDICATOR,
-		.ingress = 0,
-		.egress = 0,
-		.transfer = 1,
-	};
-	struct rte_flow_item_port_id port_spec = {
-		.id = MLX5_PORT_ESW_MGR,
-	};
-	struct mlx5_rte_flow_item_sq sq_spec = {
-		.queue = sq_num,
-	};
-	struct rte_flow_item pattern[] = {
-		{
-			.type = RTE_FLOW_ITEM_TYPE_PORT_ID,
-			.spec = &port_spec,
-		},
-		{
-			.type = (enum rte_flow_item_type)
-				MLX5_RTE_FLOW_ITEM_TYPE_SQ,
-			.spec = &sq_spec,
-		},
-		{
-			.type = RTE_FLOW_ITEM_TYPE_END,
-		},
-	};
-	struct rte_flow_action_jump jump = {
-		.group = 1,
-	};
-	struct rte_flow_action_port_id port = {
-		.id = dev->data->port_id,
-	};
-	struct rte_flow_action actions[] = {
-		{
-			.type = RTE_FLOW_ACTION_TYPE_JUMP,
-			.conf = &jump,
-		},
-		{
-			.type = RTE_FLOW_ACTION_TYPE_END,
-		},
-	};
-	struct rte_flow_error error;
-
-	/*
-	 * Creates group 0, highest priority jump flow.
-	 * Matches txq to bypass kernel packets.
-	 */
-	if (mlx5_flow_list_create(dev, MLX5_FLOW_TYPE_CTL, &attr, pattern, actions,
-			     false, &error) == 0)
-		return 0;
-	/* Create group 1, lowest priority redirect flow for txq. */
-	attr.group = 1;
-	actions[0].conf = &port;
-	actions[0].type = RTE_FLOW_ACTION_TYPE_PORT_ID;
-	return mlx5_flow_list_create(dev, MLX5_FLOW_TYPE_CTL, &attr, pattern,
-				actions, false, &error);
 }
 
 /**
@@ -7742,14 +5527,14 @@ mlx5_flow_validate(struct rte_eth_dev *dev,
 		   struct rte_flow_error *error)
 {
 	int hairpin_flow;
-	struct mlx5_translated_action_handle
-		indir_actions[MLX5_MAX_INDIRECT_ACTIONS];
-	int indir_actions_n = MLX5_MAX_INDIRECT_ACTIONS;
+	struct mlx5_translated_shared_action
+		shared_actions[MLX5_MAX_SHARED_ACTIONS];
+	int shared_actions_n = MLX5_MAX_SHARED_ACTIONS;
 	const struct rte_flow_action *actions;
 	struct rte_flow_action *translated_actions = NULL;
-	int ret = flow_action_handles_translate(dev, original_actions,
-						indir_actions,
-						&indir_actions_n,
+	int ret = flow_shared_actions_translate(dev, original_actions,
+						shared_actions,
+						&shared_actions_n,
 						&translated_actions, error);
 
 	if (ret)
@@ -7762,255 +5547,6 @@ mlx5_flow_validate(struct rte_eth_dev *dev,
 	return ret;
 }
 
-static int
-mlx5_flow_cache_flow_info(struct rte_eth_dev *dev,
-			  const struct rte_flow_attr *attr,
-			  const uint32_t orig_prio,
-			  const struct rte_flow_item *items,
-			  const struct rte_flow_action *actions,
-			  uint32_t flow_idx)
-{
-	struct mlx5_priv *priv = dev->data->dev_private;
-	struct rte_pmd_mlx5_flow_engine_mode_info *mode_info = &priv->mode_info;
-	struct mlx5_dv_flow_info *flow_info, *tmp_info;
-	struct rte_flow_error error;
-	int len, ret;
-
-	flow_info = mlx5_malloc(MLX5_MEM_ZERO, sizeof(*flow_info), 0, SOCKET_ID_ANY);
-	if (!flow_info) {
-		DRV_LOG(ERR, "No enough memory for flow_info caching.");
-		return -1;
-	}
-	flow_info->orig_prio = orig_prio;
-	flow_info->attr = *attr;
-	/* Standby mode rule awlays saves it in low priority entry. */
-	flow_info->flow_idx_low_prio = flow_idx;
-
-	/* Store matching items. */
-	ret = rte_flow_conv(RTE_FLOW_CONV_OP_PATTERN, NULL, 0, items, &error);
-	if (ret <= 0) {
-		DRV_LOG(ERR, "Can't get items length.");
-		goto end;
-	}
-	len = RTE_ALIGN(ret, 16);
-	flow_info->items = mlx5_malloc(MLX5_MEM_ZERO, len, 0, SOCKET_ID_ANY);
-	if (!flow_info->items) {
-		DRV_LOG(ERR, "No enough memory for items caching.");
-		goto end;
-	}
-	ret = rte_flow_conv(RTE_FLOW_CONV_OP_PATTERN, flow_info->items, ret, items, &error);
-	if (ret <= 0) {
-		DRV_LOG(ERR, "Can't duplicate items.");
-		goto end;
-	}
-
-	/* Store flow actions. */
-	ret = rte_flow_conv(RTE_FLOW_CONV_OP_ACTIONS, NULL, 0, actions, &error);
-	if (ret <= 0) {
-		DRV_LOG(ERR, "Can't get actions length.");
-		goto end;
-	}
-	len = RTE_ALIGN(ret, 16);
-	flow_info->actions = mlx5_malloc(MLX5_MEM_ZERO, len, 0, SOCKET_ID_ANY);
-	if (!flow_info->actions) {
-		DRV_LOG(ERR, "No enough memory for actions caching.");
-		goto end;
-	}
-	ret = rte_flow_conv(RTE_FLOW_CONV_OP_ACTIONS, flow_info->actions, ret, actions, &error);
-	if (ret <= 0) {
-		DRV_LOG(ERR, "Can't duplicate actions.");
-		goto end;
-	}
-
-	/* Insert to the list end. */
-	if (LIST_EMPTY(&mode_info->hot_upgrade)) {
-		LIST_INSERT_HEAD(&mode_info->hot_upgrade, flow_info,  next);
-	} else {
-		tmp_info = LIST_FIRST(&mode_info->hot_upgrade);
-		while (LIST_NEXT(tmp_info, next))
-			tmp_info = LIST_NEXT(tmp_info, next);
-		LIST_INSERT_AFTER(tmp_info, flow_info, next);
-	}
-	return 0;
-end:
-	if (flow_info->items)
-		mlx5_free(flow_info->items);
-	if (flow_info->actions)
-		mlx5_free(flow_info->actions);
-	mlx5_free(flow_info);
-	return -1;
-}
-
-static int
-mlx5_flow_cache_flow_toggle(struct rte_eth_dev *dev, bool orig_prio)
-{
-	struct mlx5_priv *priv = dev->data->dev_private;
-	struct rte_pmd_mlx5_flow_engine_mode_info *mode_info = &priv->mode_info;
-	struct mlx5_dv_flow_info *flow_info;
-	struct rte_flow_attr attr;
-	struct rte_flow_error error;
-	struct rte_flow *high, *low;
-
-	flow_info = LIST_FIRST(&mode_info->hot_upgrade);
-	while (flow_info) {
-		/* DUP flow may have the same priority. */
-		if (flow_info->orig_prio != flow_info->attr.priority) {
-			attr = flow_info->attr;
-			if (orig_prio)
-				attr.priority = flow_info->orig_prio;
-			flow_info->flow_idx_high_prio = mlx5_flow_list_create(dev,
-					MLX5_FLOW_TYPE_GEN, &attr,
-					flow_info->items, flow_info->actions,
-					true, &error);
-			if (!flow_info->flow_idx_high_prio) {
-				DRV_LOG(ERR, "Priority toggle failed internally.");
-				goto err;
-			}
-		}
-		flow_info = LIST_NEXT(flow_info, next);
-	}
-	/* Delete the low priority rules and swap the flow handle. */
-	flow_info = LIST_FIRST(&mode_info->hot_upgrade);
-	while (flow_info) {
-		MLX5_ASSERT(flow_info->flow_idx_low_prio);
-		if (flow_info->orig_prio != flow_info->attr.priority) {
-			high = mlx5_ipool_get(priv->flows[MLX5_FLOW_TYPE_GEN],
-					flow_info->flow_idx_high_prio);
-			low = mlx5_ipool_get(priv->flows[MLX5_FLOW_TYPE_GEN],
-					flow_info->flow_idx_low_prio);
-			if (high && low) {
-				RTE_SWAP(*low, *high);
-				mlx5_flow_list_destroy(dev, MLX5_FLOW_TYPE_GEN,
-						  flow_info->flow_idx_low_prio);
-				flow_info->flow_idx_high_prio = 0;
-			}
-		}
-		flow_info = LIST_NEXT(flow_info, next);
-	}
-	return 0;
-err:
-	/* Destroy preceding successful high priority rules. */
-	flow_info = LIST_FIRST(&mode_info->hot_upgrade);
-	while (flow_info) {
-		if (flow_info->orig_prio != flow_info->attr.priority) {
-			if (flow_info->flow_idx_high_prio)
-				mlx5_flow_list_destroy(dev, MLX5_FLOW_TYPE_GEN,
-						  flow_info->flow_idx_high_prio);
-			else
-				break;
-			flow_info->flow_idx_high_prio = 0;
-		}
-		flow_info = LIST_NEXT(flow_info, next);
-	}
-	return -1;
-}
-
-/**
- * Set the mode of the flow engine of a process to active or standby during live migration.
- *
- * @param[in] mode
- *   MLX5 flow engine mode, @see `enum rte_pmd_mlx5_flow_engine_mode`.
- * @param[in] flags
- *   Flow engine mode specific flags.
- *
- * @return
- *   Negative value on error, positive on success.
- */
-int
-rte_pmd_mlx5_flow_engine_set_mode(enum rte_pmd_mlx5_flow_engine_mode mode, uint32_t flags)
-{
-	struct mlx5_priv *priv;
-	struct rte_pmd_mlx5_flow_engine_mode_info *mode_info;
-	struct mlx5_dv_flow_info *flow_info, *tmp_info;
-	uint16_t port, port_id;
-	uint16_t toggle_num = 0;
-	struct rte_eth_dev *dev;
-	enum rte_pmd_mlx5_flow_engine_mode orig_mode;
-	uint32_t orig_flags;
-	bool need_toggle = false;
-
-	/* Check if flags combinations are supported. */
-	if (flags && flags != RTE_PMD_MLX5_FLOW_ENGINE_FLAG_STANDBY_DUP_INGRESS) {
-		DRV_LOG(ERR, "Doesn't support such flags %u", flags);
-		return -1;
-	}
-	MLX5_ETH_FOREACH_DEV(port, NULL) {
-		dev = &rte_eth_devices[port];
-		priv = dev->data->dev_private;
-		mode_info = &priv->mode_info;
-		/* No mode change. Assume all devices hold the same mode. */
-		if (mode_info->mode == mode) {
-			DRV_LOG(INFO, "Process flow engine has been in mode %u", mode);
-			if (mode_info->mode_flag != flags && !LIST_EMPTY(&mode_info->hot_upgrade)) {
-				DRV_LOG(ERR, "Port %u has rule cache with different flag %u\n",
-						port, mode_info->mode_flag);
-				orig_mode = mode_info->mode;
-				orig_flags = mode_info->mode_flag;
-				goto err;
-			}
-			mode_info->mode_flag = flags;
-			toggle_num++;
-			continue;
-		}
-		/* Active -> standby. */
-		if (mode == RTE_PMD_MLX5_FLOW_ENGINE_MODE_STANDBY) {
-			if (!LIST_EMPTY(&mode_info->hot_upgrade)) {
-				DRV_LOG(ERR, "Cached rule existed");
-				orig_mode = mode_info->mode;
-				orig_flags = mode_info->mode_flag;
-				goto err;
-			}
-			mode_info->mode_flag = flags;
-			mode_info->mode = mode;
-			toggle_num++;
-		/* Standby -> active. */
-		} else if (mode == RTE_PMD_MLX5_FLOW_ENGINE_MODE_ACTIVE) {
-			if (LIST_EMPTY(&mode_info->hot_upgrade)) {
-				DRV_LOG(INFO, "No cached rule existed");
-			} else {
-				if (mlx5_flow_cache_flow_toggle(dev, true)) {
-					orig_mode = mode_info->mode;
-					orig_flags = mode_info->mode_flag;
-					need_toggle = true;
-					goto err;
-				}
-			}
-			toggle_num++;
-		}
-	}
-	if (mode == RTE_PMD_MLX5_FLOW_ENGINE_MODE_ACTIVE) {
-		/* Clear cache flow rules. */
-		MLX5_ETH_FOREACH_DEV(port, NULL) {
-			priv = rte_eth_devices[port].data->dev_private;
-			mode_info = &priv->mode_info;
-			flow_info = LIST_FIRST(&mode_info->hot_upgrade);
-			while (flow_info) {
-				tmp_info = LIST_NEXT(flow_info, next);
-				LIST_REMOVE(flow_info, next);
-				mlx5_free(flow_info->actions);
-				mlx5_free(flow_info->items);
-				mlx5_free(flow_info);
-				flow_info = tmp_info;
-			}
-			MLX5_ASSERT(LIST_EMPTY(&mode_info->hot_upgrade));
-		}
-	}
-	return toggle_num;
-err:
-	/* Rollback all preceding successful ports. */
-	MLX5_ETH_FOREACH_DEV(port_id, NULL) {
-		if (port_id == port)
-			break;
-		priv = rte_eth_devices[port_id].data->dev_private;
-		mode_info = &priv->mode_info;
-		if (need_toggle && !LIST_EMPTY(&mode_info->hot_upgrade) &&
-		    mlx5_flow_cache_flow_toggle(dev, false))
-			return -EPERM;
-		mode_info->mode = orig_mode;
-		mode_info->mode_flag = orig_flags;
-	}
-	return -EINVAL;
-}
 /**
  * Create a flow.
  *
@@ -8025,9 +5561,6 @@ mlx5_flow_create(struct rte_eth_dev *dev,
 		 struct rte_flow_error *error)
 {
 	struct mlx5_priv *priv = dev->data->dev_private;
-	struct rte_flow_attr *new_attr = (void *)(uintptr_t)attr;
-	uint32_t prio = attr->priority;
-	uintptr_t flow_idx;
 
 	/*
 	 * If the device is not started yet, it is not allowed to created a
@@ -8043,38 +5576,9 @@ mlx5_flow_create(struct rte_eth_dev *dev,
 				   "port not started");
 		return NULL;
 	}
-	if (unlikely(mlx5_need_cache_flow(priv, attr))) {
-		if (attr->transfer ||
-				(attr->ingress && !(priv->mode_info.mode_flag &
-				RTE_PMD_MLX5_FLOW_ENGINE_FLAG_STANDBY_DUP_INGRESS)))
-			new_attr->priority += 1;
-	}
-	flow_idx = mlx5_flow_list_create(dev, MLX5_FLOW_TYPE_GEN, attr, items, actions,
-		true, error);
-	if (!flow_idx)
-		return NULL;
-	if (unlikely(mlx5_need_cache_flow(priv, attr))) {
-		if (mlx5_flow_cache_flow_info(dev, attr, prio, items, actions, flow_idx)) {
-			mlx5_flow_list_destroy(dev, MLX5_FLOW_TYPE_GEN, flow_idx);
-			flow_idx = 0;
-		}
-	}
-	return (void *)(uintptr_t)flow_idx;
-}
 
-uintptr_t
-mlx5_flow_list_create(struct rte_eth_dev *dev, enum mlx5_flow_type type,
-		      const struct rte_flow_attr *attr,
-		      const struct rte_flow_item items[],
-		      const struct rte_flow_action actions[],
-		      bool external, struct rte_flow_error *error)
-{
-	const struct mlx5_flow_driver_ops *fops;
-	enum mlx5_flow_drv_type drv_type = flow_get_drv_type(dev, attr);
-
-	fops = flow_get_drv_ops(drv_type);
-	return fops->list_create(dev, type, attr, items, actions, external,
-		error);
+	return (void *)(uintptr_t)flow_list_create(dev, &priv->flows,
+				  attr, items, actions, true, error);
 }
 
 /**
@@ -8082,20 +5586,24 @@ mlx5_flow_list_create(struct rte_eth_dev *dev, enum mlx5_flow_type type,
  *
  * @param dev
  *   Pointer to Ethernet device.
+ * @param list
+ *   Pointer to the Indexed flow list. If this parameter NULL,
+ *   there is no flow removal from the list. Be noted that as
+ *   flow is add to the indexed list, memory of the indexed
+ *   list points to maybe changed as flow destroyed.
  * @param[in] flow_idx
  *   Index of flow to destroy.
  */
-void
-flow_legacy_list_destroy(struct rte_eth_dev *dev, enum mlx5_flow_type type,
-		     uintptr_t flow_idx)
+static void
+flow_list_destroy(struct rte_eth_dev *dev, uint32_t *list,
+		  uint32_t flow_idx)
 {
 	struct mlx5_priv *priv = dev->data->dev_private;
-	struct rte_flow *flow = mlx5_ipool_get(priv->flows[type], (uint32_t)flow_idx);
+	struct rte_flow *flow = mlx5_ipool_get(priv->sh->ipool
+					       [MLX5_IPOOL_RTE_FLOW], flow_idx);
 
 	if (!flow)
 		return;
-	MLX5_ASSERT((type >= MLX5_FLOW_TYPE_CTL) && (type < MLX5_FLOW_TYPE_MAXI));
-	MLX5_ASSERT(flow->type == type);
 	/*
 	 * Update RX queue flags only if port is started, otherwise it is
 	 * already clean.
@@ -8103,29 +5611,22 @@ flow_legacy_list_destroy(struct rte_eth_dev *dev, enum mlx5_flow_type type,
 	if (dev->data->dev_started)
 		flow_rxq_flags_trim(dev, flow);
 	flow_drv_destroy(dev, flow);
+	if (list) {
+		rte_spinlock_lock(&priv->flow_list_lock);
+		ILIST_REMOVE(priv->sh->ipool[MLX5_IPOOL_RTE_FLOW], list,
+			     flow_idx, flow, next);
+		rte_spinlock_unlock(&priv->flow_list_lock);
+	}
 	if (flow->tunnel) {
 		struct mlx5_flow_tunnel *tunnel;
 
 		tunnel = mlx5_find_tunnel_id(dev, flow->tunnel_id);
 		RTE_VERIFY(tunnel);
-		if (!(rte_atomic_fetch_sub_explicit(&tunnel->refctn, 1,
-				rte_memory_order_relaxed) - 1))
+		if (!__atomic_sub_fetch(&tunnel->refctn, 1, __ATOMIC_RELAXED))
 			mlx5_flow_tunnel_free(dev, tunnel);
 	}
 	flow_mreg_del_copy_action(dev, flow);
-	mlx5_ipool_free(priv->flows[type], flow_idx);
-}
-
-void
-mlx5_flow_list_destroy(struct rte_eth_dev *dev, enum mlx5_flow_type type,
-		       uintptr_t flow_idx)
-{
-	const struct mlx5_flow_driver_ops *fops;
-	struct rte_flow_attr attr = { .transfer = 0 };
-	enum mlx5_flow_drv_type drv_type = flow_get_drv_type(dev, &attr);
-
-	fops = flow_get_drv_ops(drv_type);
-	fops->list_destroy(dev, type, flow_idx);
+	mlx5_ipool_free(priv->sh->ipool[MLX5_IPOOL_RTE_FLOW], flow_idx);
 }
 
 /**
@@ -8133,50 +5634,18 @@ mlx5_flow_list_destroy(struct rte_eth_dev *dev, enum mlx5_flow_type type,
  *
  * @param dev
  *   Pointer to Ethernet device.
- * @param type
- *   Flow type to be flushed.
+ * @param list
+ *   Pointer to the Indexed flow list.
  * @param active
- *   If flushing is called actively.
+ *   If flushing is called avtively.
  */
 void
-mlx5_flow_list_flush(struct rte_eth_dev *dev, enum mlx5_flow_type type,
-		     bool active)
+mlx5_flow_list_flush(struct rte_eth_dev *dev, uint32_t *list, bool active)
 {
-	struct mlx5_priv *priv = dev->data->dev_private;
-	uint32_t num_flushed = 0, fidx = 1;
-	struct rte_flow *flow;
-	struct rte_pmd_mlx5_flow_engine_mode_info *mode_info = &priv->mode_info;
-	struct mlx5_dv_flow_info *flow_info;
+	uint32_t num_flushed = 0;
 
-#ifdef HAVE_IBV_FLOW_DV_SUPPORT
-	if (priv->sh->config.dv_flow_en == 2 &&
-	    type == MLX5_FLOW_TYPE_GEN) {
-		priv->hws_rule_flushing = true;
-		flow_hw_q_flow_flush(dev, NULL);
-		priv->hws_rule_flushing = false;
-	}
-#endif
-	MLX5_IPOOL_FOREACH(priv->flows[type], fidx, flow) {
-		if (priv->sh->config.dv_flow_en == 2) {
-			mlx5_flow_list_destroy(dev, type, (uintptr_t)flow);
-		} else {
-			mlx5_flow_list_destroy(dev, type, fidx);
-		}
-		if (unlikely(mlx5_need_cache_flow(priv, NULL) && type == MLX5_FLOW_TYPE_GEN)) {
-			flow_info = LIST_FIRST(&mode_info->hot_upgrade);
-			while (flow_info) {
-				/* Romove the cache flow info. */
-				if (flow_info->flow_idx_low_prio == (uint32_t)(uintptr_t)fidx) {
-					MLX5_ASSERT(!flow_info->flow_idx_high_prio);
-					LIST_REMOVE(flow_info, next);
-					mlx5_free(flow_info->items);
-					mlx5_free(flow_info->actions);
-					mlx5_free(flow_info);
-					break;
-				}
-				flow_info = LIST_NEXT(flow_info, next);
-			}
-		}
+	while (*list) {
+		flow_list_destroy(dev, list, *list);
 		num_flushed++;
 	}
 	if (active) {
@@ -8194,47 +5663,8 @@ mlx5_flow_list_flush(struct rte_eth_dev *dev, enum mlx5_flow_type type,
 void
 mlx5_flow_stop_default(struct rte_eth_dev *dev)
 {
-#ifdef HAVE_MLX5_HWS_SUPPORT
-	struct mlx5_priv *priv = dev->data->dev_private;
-
-	if (priv->sh->config.dv_flow_en == 2) {
-		mlx5_flow_nta_del_default_copy_action(dev);
-		if (!rte_atomic_load_explicit(&priv->hws_mark_refcnt,
-					      rte_memory_order_relaxed))
-			flow_hw_rxq_flag_set(dev, false);
-		return;
-	}
-#endif
 	flow_mreg_del_default_copy_action(dev);
 	flow_rxq_flags_clear(dev);
-}
-
-/**
- * Set rxq flag.
- *
- * @param[in] dev
- *   Pointer to the rte_eth_dev structure.
- * @param[in] enable
- *   Flag to enable or not.
- */
-void
-flow_hw_rxq_flag_set(struct rte_eth_dev *dev, bool enable)
-{
-	struct mlx5_priv *priv = dev->data->dev_private;
-	unsigned int i;
-
-	if ((!priv->mark_enabled && !enable) ||
-	    (priv->mark_enabled && enable))
-		return;
-	for (i = 0; i < priv->rxqs_n; ++i) {
-		struct mlx5_rxq_ctrl *rxq_ctrl = mlx5_rxq_ctrl_get(dev, i);
-
-		/* With RXQ start/stop feature, RXQ might be stopped. */
-		if (!rxq_ctrl)
-			continue;
-		rxq_ctrl->rxq.mark = enable;
-	}
-	priv->mark_enabled = enable;
 }
 
 /**
@@ -8249,22 +5679,7 @@ int
 mlx5_flow_start_default(struct rte_eth_dev *dev)
 {
 	struct rte_flow_error error;
-#ifdef HAVE_MLX5_HWS_SUPPORT
-	struct mlx5_priv *priv = dev->data->dev_private;
 
-	if (priv->sh->config.dv_flow_en == 2) {
-		/*
-		 * Ignore this failure, if the proxy port is not started, other
-		 * default jump actions are not created and this rule will not
-		 * be hit.
-		 */
-		if (mlx5_flow_nta_add_default_copy_action(dev, &error)) {
-			DRV_LOG(DEBUG, "port %u failed to start default copy action: %s",
-				dev->data->port_id, strerror(rte_errno));
-			return 0;
-		}
-	}
-#endif
 	/* Make sure default copy action (reg_c[0] -> reg_b) is created. */
 	return flow_mreg_add_default_copy_action(dev, &error);
 }
@@ -8272,7 +5687,7 @@ mlx5_flow_start_default(struct rte_eth_dev *dev)
 /**
  * Release key of thread specific flow workspace data.
  */
-void
+static void
 flow_release_workspace(void *data)
 {
 	struct mlx5_flow_workspace *wks = data;
@@ -8280,9 +5695,20 @@ flow_release_workspace(void *data)
 
 	while (wks) {
 		next = wks->next;
+		free(wks->rss_desc.queue);
 		free(wks);
 		wks = next;
 	}
+}
+
+/**
+ * Initialize key of thread specific flow workspace data.
+ */
+static void
+flow_alloc_workspace(void)
+{
+	if (pthread_key_create(&key_workspace, flow_release_workspace))
+		DRV_LOG(ERR, "Can't create flow workspace data thread key.");
 }
 
 /**
@@ -8295,7 +5721,7 @@ mlx5_flow_get_thread_workspace(void)
 {
 	struct mlx5_flow_workspace *data;
 
-	data = mlx5_flow_os_get_specific_workspace();
+	data = pthread_getspecific(key_workspace);
 	MLX5_ASSERT(data && data->inuse);
 	if (!data || !data->inuse)
 		DRV_LOG(ERR, "flow workspace not initialized.");
@@ -8310,24 +5736,24 @@ mlx5_flow_get_thread_workspace(void)
 static struct mlx5_flow_workspace*
 flow_alloc_thread_workspace(void)
 {
-	size_t data_size = RTE_ALIGN(sizeof(struct mlx5_flow_workspace), sizeof(long));
-	size_t rss_queue_array_size = sizeof(uint16_t) * RTE_ETH_RSS_RETA_SIZE_512;
-	size_t alloc_size = data_size + rss_queue_array_size;
-#ifdef HAVE_MLX5_HWS_SUPPORT
-	/* Dummy table size for the non-template API. */
-	alloc_size += sizeof(struct rte_flow_template_table);
-#endif
-	struct mlx5_flow_workspace *data = calloc(1, alloc_size);
+	struct mlx5_flow_workspace *data = calloc(1, sizeof(*data));
 
 	if (!data) {
-		DRV_LOG(ERR, "Failed to allocate flow workspace memory.");
+		DRV_LOG(ERR, "Failed to allocate flow workspace "
+			"memory.");
 		return NULL;
 	}
-	data->rss_desc.queue = RTE_PTR_ADD(data, data_size);
-#ifdef HAVE_MLX5_HWS_SUPPORT
-	data->table = RTE_PTR_ADD(data->rss_desc.queue, rss_queue_array_size);
-#endif
+	data->rss_desc.queue = calloc(1,
+			sizeof(uint16_t) * MLX5_RSSQ_DEFAULT_NUM);
+	if (!data->rss_desc.queue)
+		goto err;
+	data->rssq_num = MLX5_RSSQ_DEFAULT_NUM;
 	return data;
+err:
+	if (data->rss_desc.queue)
+		free(data->rss_desc.queue);
+	free(data);
+	return NULL;
 }
 
 /**
@@ -8337,18 +5763,21 @@ flow_alloc_thread_workspace(void)
  *
  * @return pointer to thread specific flow workspace data, NULL on error.
  */
-struct mlx5_flow_workspace*
+static struct mlx5_flow_workspace*
 mlx5_flow_push_thread_workspace(void)
 {
 	struct mlx5_flow_workspace *curr;
 	struct mlx5_flow_workspace *data;
 
-	curr = mlx5_flow_os_get_specific_workspace();
+	if (pthread_once(&key_workspace_init, flow_alloc_workspace)) {
+		DRV_LOG(ERR, "Failed to init flow workspace data thread key.");
+		return NULL;
+	}
+	curr = pthread_getspecific(key_workspace);
 	if (!curr) {
 		data = flow_alloc_thread_workspace();
 		if (!data)
 			return NULL;
-		mlx5_flow_os_workspace_gc_add(data);
 	} else if (!curr->inuse) {
 		data = curr;
 	} else if (curr->next) {
@@ -8363,7 +5792,7 @@ mlx5_flow_push_thread_workspace(void)
 	data->inuse = 1;
 	data->flow_idx = 0;
 	/* Set as current workspace */
-	if (mlx5_flow_os_set_specific_workspace(data))
+	if (pthread_setspecific(key_workspace, data))
 		DRV_LOG(ERR, "Failed to set flow workspace to thread.");
 	return data;
 }
@@ -8375,7 +5804,7 @@ mlx5_flow_push_thread_workspace(void)
  *
  * @return pointer to thread specific flow workspace data, NULL on error.
  */
-void
+static void
 mlx5_flow_pop_thread_workspace(void)
 {
 	struct mlx5_flow_workspace *data = mlx5_flow_get_thread_workspace();
@@ -8389,7 +5818,7 @@ mlx5_flow_pop_thread_workspace(void)
 	data->inuse = 0;
 	if (!data->prev)
 		return;
-	if (mlx5_flow_os_set_specific_workspace(data->prev))
+	if (pthread_setspecific(key_workspace, data->prev))
 		DRV_LOG(ERR, "Failed to set flow workspace to thread.");
 }
 
@@ -8402,19 +5831,18 @@ mlx5_flow_pop_thread_workspace(void)
  * @return the number of flows not released.
  */
 int
-mlx5_flow_verify(struct rte_eth_dev *dev __rte_unused)
+mlx5_flow_verify(struct rte_eth_dev *dev)
 {
 	struct mlx5_priv *priv = dev->data->dev_private;
 	struct rte_flow *flow;
-	uint32_t idx = 0;
-	int ret = 0, i;
+	uint32_t idx;
+	int ret = 0;
 
-	for (i = 0; i < MLX5_FLOW_TYPE_MAXI; i++) {
-		MLX5_IPOOL_FOREACH(priv->flows[i], idx, flow) {
-			DRV_LOG(DEBUG, "port %u flow %p still referenced",
-				dev->data->port_id, (void *)flow);
-			ret++;
-		}
+	ILIST_FOREACH(priv->sh->ipool[MLX5_IPOOL_RTE_FLOW], priv->flows, idx,
+		      flow, next) {
+		DRV_LOG(DEBUG, "port %u flow %p still referenced",
+			dev->data->port_id, (void *)flow);
+		++ret;
 	}
 	return ret;
 }
@@ -8424,30 +5852,31 @@ mlx5_flow_verify(struct rte_eth_dev *dev __rte_unused)
  *
  * @param dev
  *   Pointer to Ethernet device.
- * @param sq_num
- *   The SQ hw number.
+ * @param queue
+ *   The queue index.
  *
  * @return
  *   0 on success, a negative errno value otherwise and rte_errno is set.
  */
 int
 mlx5_ctrl_flow_source_queue(struct rte_eth_dev *dev,
-			    uint32_t sq_num)
+			    uint32_t queue)
 {
+	struct mlx5_priv *priv = dev->data->dev_private;
 	const struct rte_flow_attr attr = {
 		.egress = 1,
 		.priority = 0,
 	};
-	struct mlx5_rte_flow_item_sq queue_spec = {
-		.queue = sq_num,
+	struct mlx5_rte_flow_item_tx_queue queue_spec = {
+		.queue = queue,
 	};
-	struct mlx5_rte_flow_item_sq queue_mask = {
+	struct mlx5_rte_flow_item_tx_queue queue_mask = {
 		.queue = UINT32_MAX,
 	};
 	struct rte_flow_item items[] = {
 		{
 			.type = (enum rte_flow_item_type)
-				MLX5_RTE_FLOW_ITEM_TYPE_SQ,
+				MLX5_RTE_FLOW_ITEM_TYPE_TX_QUEUE,
 			.spec = &queue_spec,
 			.last = NULL,
 			.mask = &queue_mask,
@@ -8466,8 +5895,8 @@ mlx5_ctrl_flow_source_queue(struct rte_eth_dev *dev,
 	actions[0].type = RTE_FLOW_ACTION_TYPE_JUMP;
 	actions[0].conf = &jump;
 	actions[1].type = RTE_FLOW_ACTION_TYPE_END;
-	flow_idx = mlx5_flow_list_create(dev, MLX5_FLOW_TYPE_CTL,
-				    &attr, items, actions, false, &error);
+	flow_idx = flow_list_create(dev, &priv->ctrl_flows,
+				&attr, items, actions, false, &error);
 	if (!flow_idx) {
 		DRV_LOG(DEBUG,
 			"Failed to create ctrl flow: rte_errno(%d),"
@@ -8506,7 +5935,7 @@ mlx5_ctrl_flow_vlan(struct rte_eth_dev *dev,
 	struct mlx5_priv *priv = dev->data->dev_private;
 	const struct rte_flow_attr attr = {
 		.ingress = 1,
-		.priority = MLX5_FLOW_LOWEST_PRIO_INDICATOR,
+		.priority = MLX5_FLOW_PRIO_RSVD,
 	};
 	struct rte_flow_item items[] = {
 		{
@@ -8545,48 +5974,22 @@ mlx5_ctrl_flow_vlan(struct rte_eth_dev *dev,
 			.type = RTE_FLOW_ACTION_TYPE_END,
 		},
 	};
-	uintptr_t flow_idx;
+	uint32_t flow_idx;
 	struct rte_flow_error error;
-	struct mlx5_ctrl_flow_entry *entry;
 	unsigned int i;
 
 	if (!priv->reta_idx_n || !priv->rxqs_n) {
 		return 0;
 	}
-	if (!(dev->data->dev_conf.rxmode.mq_mode & RTE_ETH_MQ_RX_RSS_FLAG))
+	if (!(dev->data->dev_conf.rxmode.mq_mode & ETH_MQ_RX_RSS_FLAG))
 		action_rss.types = 0;
 	for (i = 0; i != priv->reta_idx_n; ++i)
 		queue[i] = (*priv->reta_idx)[i];
-
-	entry = mlx5_malloc(MLX5_MEM_ZERO, sizeof(*entry), alignof(typeof(*entry)), SOCKET_ID_ANY);
-	if (entry == NULL) {
-		rte_errno = ENOMEM;
-		goto err;
-	}
-
-	entry->owner_dev = dev;
-	if (vlan_spec == NULL) {
-		entry->info.type = MLX5_CTRL_FLOW_TYPE_DEFAULT_RX_RSS_UNICAST_DMAC;
-	} else {
-		entry->info.type = MLX5_CTRL_FLOW_TYPE_DEFAULT_RX_RSS_UNICAST_DMAC_VLAN;
-		entry->info.uc.vlan = rte_be_to_cpu_16(vlan_spec->hdr.vlan_tci);
-	}
-	entry->info.uc.dmac = eth_spec->hdr.dst_addr;
-
-	flow_idx = mlx5_flow_list_create(dev, MLX5_FLOW_TYPE_CTL,
-				    &attr, items, actions, false, &error);
-	if (!flow_idx) {
-		mlx5_free(entry);
-		goto err;
-	}
-
-	entry->flow = (struct rte_flow *)flow_idx;
-	LIST_INSERT_HEAD(&priv->hw_ctrl_flows, entry, next);
-
+	flow_idx = flow_list_create(dev, &priv->ctrl_flows,
+				&attr, items, actions, false, &error);
+	if (!flow_idx)
+		return -rte_errno;
 	return 0;
-
-err:
-	return -rte_errno;
 }
 
 /**
@@ -8610,86 +6013,6 @@ mlx5_ctrl_flow(struct rte_eth_dev *dev,
 	return mlx5_ctrl_flow_vlan(dev, eth_spec, eth_mask, NULL, NULL);
 }
 
-int
-mlx5_legacy_dmac_flow_create(struct rte_eth_dev *dev, const struct rte_ether_addr *addr)
-{
-	struct rte_flow_item_eth unicast = {
-		.hdr.dst_addr = *addr,
-	};
-	struct rte_flow_item_eth unicast_mask = {
-		.hdr.dst_addr.addr_bytes = { 0xff, 0xff, 0xff, 0xff, 0xff, 0xff },
-	};
-
-	return mlx5_ctrl_flow(dev, &unicast, &unicast_mask);
-}
-
-int
-mlx5_legacy_dmac_vlan_flow_create(struct rte_eth_dev *dev,
-				  const struct rte_ether_addr *addr,
-				  const uint16_t vid)
-{
-	struct rte_flow_item_eth unicast_spec = {
-		.hdr.dst_addr = *addr,
-	};
-	struct rte_flow_item_eth unicast_mask = {
-		.hdr.dst_addr.addr_bytes = { 0xff, 0xff, 0xff, 0xff, 0xff, 0xff },
-	};
-	struct rte_flow_item_vlan vlan_spec = {
-		.hdr.vlan_tci = rte_cpu_to_be_16(vid),
-	};
-	struct rte_flow_item_vlan vlan_mask = rte_flow_item_vlan_mask;
-
-	return mlx5_ctrl_flow_vlan(dev, &unicast_spec, &unicast_mask, &vlan_spec, &vlan_mask);
-}
-
-void
-mlx5_legacy_ctrl_flow_destroy(struct rte_eth_dev *dev, struct mlx5_ctrl_flow_entry *entry)
-{
-	uintptr_t flow_idx;
-
-	flow_idx = (uintptr_t)entry->flow;
-	mlx5_flow_list_destroy(dev, MLX5_FLOW_TYPE_CTL, flow_idx);
-	LIST_REMOVE(entry, next);
-	mlx5_free(entry);
-}
-
-int
-mlx5_legacy_dmac_flow_destroy(struct rte_eth_dev *dev, const struct rte_ether_addr *addr)
-{
-	struct mlx5_priv *priv = dev->data->dev_private;
-	struct mlx5_ctrl_flow_entry *entry;
-
-	LIST_FOREACH(entry, &priv->hw_ctrl_flows, next) {
-		if (entry->info.type != MLX5_CTRL_FLOW_TYPE_DEFAULT_RX_RSS_UNICAST_DMAC ||
-		    !rte_is_same_ether_addr(addr, &entry->info.uc.dmac))
-			continue;
-
-		mlx5_legacy_ctrl_flow_destroy(dev, entry);
-		return 0;
-	}
-	return 0;
-}
-
-int
-mlx5_legacy_dmac_vlan_flow_destroy(struct rte_eth_dev *dev,
-				   const struct rte_ether_addr *addr,
-				   const uint16_t vid)
-{
-	struct mlx5_priv *priv = dev->data->dev_private;
-	struct mlx5_ctrl_flow_entry *entry;
-
-	LIST_FOREACH(entry, &priv->hw_ctrl_flows, next) {
-		if (entry->info.type != MLX5_CTRL_FLOW_TYPE_DEFAULT_RX_RSS_UNICAST_DMAC_VLAN ||
-		    !rte_is_same_ether_addr(addr, &entry->info.uc.dmac) ||
-		    vid != entry->info.uc.vlan)
-			continue;
-
-		mlx5_legacy_ctrl_flow_destroy(dev, entry);
-		return 0;
-	}
-	return 0;
-}
-
 /**
  * Create default miss flow rule matching lacp traffic
  *
@@ -8704,15 +6027,16 @@ mlx5_legacy_dmac_vlan_flow_destroy(struct rte_eth_dev *dev,
 int
 mlx5_flow_lacp_miss(struct rte_eth_dev *dev)
 {
+	struct mlx5_priv *priv = dev->data->dev_private;
 	/*
 	 * The LACP matching is done by only using ether type since using
 	 * a multicast dst mac causes kernel to give low priority to this flow.
 	 */
 	static const struct rte_flow_item_eth lacp_spec = {
-		.hdr.ether_type = RTE_BE16(0x8809),
+		.type = RTE_BE16(0x8809),
 	};
 	static const struct rte_flow_item_eth lacp_mask = {
-		.hdr.ether_type = 0xffff,
+		.type = 0xffff,
 	};
 	const struct rte_flow_attr attr = {
 		.ingress = 1,
@@ -8737,9 +6061,8 @@ mlx5_flow_lacp_miss(struct rte_eth_dev *dev)
 		},
 	};
 	struct rte_flow_error error;
-	uint32_t flow_idx = mlx5_flow_list_create(dev, MLX5_FLOW_TYPE_CTL,
-					&attr, items, actions,
-					false, &error);
+	uint32_t flow_idx = flow_list_create(dev, &priv->ctrl_flows,
+				&attr, items, actions, false, &error);
 
 	if (!flow_idx)
 		return -rte_errno;
@@ -8758,26 +6081,8 @@ mlx5_flow_destroy(struct rte_eth_dev *dev,
 		  struct rte_flow_error *error __rte_unused)
 {
 	struct mlx5_priv *priv = dev->data->dev_private;
-	struct rte_pmd_mlx5_flow_engine_mode_info *mode_info = &priv->mode_info;
-	struct mlx5_dv_flow_info *flow_info;
 
-	mlx5_flow_list_destroy(dev, MLX5_FLOW_TYPE_GEN,
-				(uintptr_t)(void *)flow);
-	if (unlikely(mlx5_need_cache_flow(priv, NULL))) {
-		flow_info = LIST_FIRST(&mode_info->hot_upgrade);
-		while (flow_info) {
-			/* Romove the cache flow info. */
-			if (flow_info->flow_idx_low_prio == (uint32_t)(uintptr_t)flow) {
-				MLX5_ASSERT(!flow_info->flow_idx_high_prio);
-				LIST_REMOVE(flow_info, next);
-				mlx5_free(flow_info->items);
-				mlx5_free(flow_info->actions);
-				mlx5_free(flow_info);
-				break;
-			}
-			flow_info = LIST_NEXT(flow_info, next);
-		}
-	}
+	flow_list_destroy(dev, &priv->flows, (uintptr_t)(void *)flow);
 	return 0;
 }
 
@@ -8791,7 +6096,9 @@ int
 mlx5_flow_flush(struct rte_eth_dev *dev,
 		struct rte_flow_error *error __rte_unused)
 {
-	mlx5_flow_list_flush(dev, MLX5_FLOW_TYPE_GEN, false);
+	struct mlx5_priv *priv = dev->data->dev_private;
+
+	mlx5_flow_list_flush(dev, &priv->flows, false);
 	return 0;
 }
 
@@ -8815,15 +6122,11 @@ mlx5_flow_isolate(struct rte_eth_dev *dev,
 				   "port must be stopped first");
 		return -rte_errno;
 	}
-	if (!enable && !priv->sh->config.repr_matching)
-		return rte_flow_error_set(error, ENOTSUP, RTE_FLOW_ERROR_TYPE_UNSPECIFIED, NULL,
-					  "isolated mode cannot be disabled when "
-					  "representor matching is disabled");
 	priv->isolated = !!enable;
 	if (enable)
-		dev->dev_ops = &mlx5_dev_ops_isolate;
+		dev->dev_ops = &mlx5_os_dev_ops_isolate;
 	else
-		dev->dev_ops = &mlx5_dev_ops;
+		dev->dev_ops = &mlx5_os_dev_ops;
 
 	dev->rx_descriptor_status = mlx5_rx_descriptor_status;
 	dev->tx_descriptor_status = mlx5_tx_descriptor_status;
@@ -8839,33 +6142,25 @@ mlx5_flow_isolate(struct rte_eth_dev *dev,
  */
 static int
 flow_drv_query(struct rte_eth_dev *dev,
-	       struct rte_flow *eflow,
+	       uint32_t flow_idx,
 	       const struct rte_flow_action *actions,
 	       void *data,
 	       struct rte_flow_error *error)
 {
 	struct mlx5_priv *priv = dev->data->dev_private;
 	const struct mlx5_flow_driver_ops *fops;
-	struct rte_flow *flow = NULL;
-	enum mlx5_flow_drv_type ftype = MLX5_FLOW_TYPE_MIN;
+	struct rte_flow *flow = mlx5_ipool_get(priv->sh->ipool
+					       [MLX5_IPOOL_RTE_FLOW],
+					       flow_idx);
+	enum mlx5_flow_drv_type ftype;
 
-	if (priv->sh->config.dv_flow_en == 2) {
-#ifdef HAVE_MLX5_HWS_SUPPORT
-		flow = eflow;
-		ftype = MLX5_FLOW_TYPE_HW;
-#endif
-	} else {
-		flow = (struct rte_flow *)mlx5_ipool_get(priv->flows[MLX5_FLOW_TYPE_GEN],
-				(uintptr_t)(void *)eflow);
-	}
 	if (!flow) {
 		return rte_flow_error_set(error, ENOENT,
 			  RTE_FLOW_ERROR_TYPE_UNSPECIFIED,
 			  NULL,
 			  "invalid flow handle");
 	}
-	if (ftype == MLX5_FLOW_TYPE_MIN)
-		ftype = flow->drv_type;
+	ftype = flow->drv_type;
 	MLX5_ASSERT(ftype > MLX5_FLOW_TYPE_MIN && ftype < MLX5_FLOW_TYPE_MAX);
 	fops = flow_get_drv_ops(ftype);
 
@@ -8887,7 +6182,7 @@ mlx5_flow_query(struct rte_eth_dev *dev,
 {
 	int ret;
 
-	ret = flow_drv_query(dev, flow, actions, data,
+	ret = flow_drv_query(dev, (uintptr_t)(void *)flow, actions, data,
 			     error);
 	if (ret < 0)
 		return ret;
@@ -8895,187 +6190,41 @@ mlx5_flow_query(struct rte_eth_dev *dev,
 }
 
 /**
- * Get rte_flow callbacks.
+ * Manage filter operations.
  *
  * @param dev
  *   Pointer to Ethernet device structure.
- * @param ops
+ * @param filter_type
+ *   Filter type.
+ * @param filter_op
+ *   Operation to perform.
+ * @param arg
  *   Pointer to operation-specific structure.
  *
- * @return 0
+ * @return
+ *   0 on success, a negative errno value otherwise and rte_errno is set.
  */
 int
-mlx5_flow_ops_get(struct rte_eth_dev *dev __rte_unused,
-		  const struct rte_flow_ops **ops)
+mlx5_dev_filter_ctrl(struct rte_eth_dev *dev,
+		     enum rte_filter_type filter_type,
+		     enum rte_filter_op filter_op,
+		     void *arg)
 {
-	*ops = &mlx5_flow_ops;
+	switch (filter_type) {
+	case RTE_ETH_FILTER_GENERIC:
+		if (filter_op != RTE_ETH_FILTER_GET) {
+			rte_errno = EINVAL;
+			return -rte_errno;
+		}
+		*(const void **)arg = &mlx5_flow_ops;
+		return 0;
+	default:
+		DRV_LOG(ERR, "port %u filter type (%d) not supported",
+			dev->data->port_id, filter_type);
+		rte_errno = ENOTSUP;
+		return -rte_errno;
+	}
 	return 0;
-}
-
-/**
- * Validate meter policy actions.
- * Dispatcher for action type specific validation.
- *
- * @param[in] dev
- *   Pointer to the Ethernet device structure.
- * @param[in] action
- *   The meter policy action object to validate.
- * @param[in] attr
- *   Attributes of flow to determine steering domain.
- * @param[out] is_rss
- *   Is RSS or not.
- * @param[out] domain_bitmap
- *   Domain bitmap.
- * @param[out] is_def_policy
- *   Is default policy or not.
- * @param[out] error
- *   Perform verbose error reporting if not NULL. Initialized in case of
- *   error only.
- *
- * @return
- *   0 on success, otherwise negative errno value.
- */
-int
-mlx5_flow_validate_mtr_acts(struct rte_eth_dev *dev,
-			const struct rte_flow_action *actions[RTE_COLORS],
-			struct rte_flow_attr *attr,
-			bool *is_rss,
-			uint8_t *domain_bitmap,
-			uint8_t *policy_mode,
-			struct rte_mtr_error *error)
-{
-	const struct mlx5_flow_driver_ops *fops;
-
-	fops = flow_get_drv_ops(MLX5_FLOW_TYPE_DV);
-	return fops->validate_mtr_acts(dev, actions, attr, is_rss,
-				       domain_bitmap, policy_mode, error);
-}
-
-/**
- * Destroy the meter table set.
- *
- * @param[in] dev
- *   Pointer to Ethernet device.
- * @param[in] mtr_policy
- *   Meter policy struct.
- */
-void
-mlx5_flow_destroy_mtr_acts(struct rte_eth_dev *dev,
-		      struct mlx5_flow_meter_policy *mtr_policy)
-{
-	const struct mlx5_flow_driver_ops *fops;
-
-	fops = flow_get_drv_ops(MLX5_FLOW_TYPE_DV);
-	fops->destroy_mtr_acts(dev, mtr_policy);
-}
-
-/**
- * Create policy action, lock free,
- * (mutex should be acquired by caller).
- * Dispatcher for action type specific call.
- *
- * @param[in] dev
- *   Pointer to the Ethernet device structure.
- * @param[in] mtr_policy
- *   Meter policy struct.
- * @param[in] action
- *   Action specification used to create meter actions.
- * @param[in] attr
- *   Flow rule attributes.
- * @param[out] error
- *   Perform verbose error reporting if not NULL. Initialized in case of
- *   error only.
- *
- * @return
- *   0 on success, otherwise negative errno value.
- */
-int
-mlx5_flow_create_mtr_acts(struct rte_eth_dev *dev,
-		      struct mlx5_flow_meter_policy *mtr_policy,
-		      const struct rte_flow_action *actions[RTE_COLORS],
-		      struct rte_flow_attr *attr,
-		      struct rte_mtr_error *error)
-{
-	const struct mlx5_flow_driver_ops *fops;
-
-	fops = flow_get_drv_ops(MLX5_FLOW_TYPE_DV);
-	return fops->create_mtr_acts(dev, mtr_policy, actions, attr, error);
-}
-
-/**
- * Create policy rules, lock free,
- * (mutex should be acquired by caller).
- * Dispatcher for action type specific call.
- *
- * @param[in] dev
- *   Pointer to the Ethernet device structure.
- * @param[in] mtr_policy
- *   Meter policy struct.
- *
- * @return
- *   0 on success, -1 otherwise.
- */
-int
-mlx5_flow_create_policy_rules(struct rte_eth_dev *dev,
-			     struct mlx5_flow_meter_policy *mtr_policy)
-{
-	const struct mlx5_flow_driver_ops *fops;
-
-	fops = flow_get_drv_ops(MLX5_FLOW_TYPE_DV);
-	return fops->create_policy_rules(dev, mtr_policy);
-}
-
-/**
- * Destroy policy rules, lock free,
- * (mutex should be acquired by caller).
- * Dispatcher for action type specific call.
- *
- * @param[in] dev
- *   Pointer to the Ethernet device structure.
- * @param[in] mtr_policy
- *   Meter policy struct.
- */
-void
-mlx5_flow_destroy_policy_rules(struct rte_eth_dev *dev,
-			     struct mlx5_flow_meter_policy *mtr_policy)
-{
-	const struct mlx5_flow_driver_ops *fops;
-
-	fops = flow_get_drv_ops(MLX5_FLOW_TYPE_DV);
-	fops->destroy_policy_rules(dev, mtr_policy);
-}
-
-/**
- * Destroy the default policy table set.
- *
- * @param[in] dev
- *   Pointer to Ethernet device.
- */
-void
-mlx5_flow_destroy_def_policy(struct rte_eth_dev *dev)
-{
-	const struct mlx5_flow_driver_ops *fops;
-
-	fops = flow_get_drv_ops(MLX5_FLOW_TYPE_DV);
-	fops->destroy_def_policy(dev);
-}
-
-/**
- * Destroy the default policy table set.
- *
- * @param[in] dev
- *   Pointer to Ethernet device.
- *
- * @return
- *   0 on success, -1 otherwise.
- */
-int
-mlx5_flow_create_def_policy(struct rte_eth_dev *dev)
-{
-	const struct mlx5_flow_driver_ops *fops;
-
-	fops = flow_get_drv_ops(MLX5_FLOW_TYPE_DV);
-	return fops->create_def_policy(dev);
 }
 
 /**
@@ -9083,20 +6232,20 @@ mlx5_flow_create_def_policy(struct rte_eth_dev *dev)
  *
  * @param[in] dev
  *   Pointer to Ethernet device.
+ * @param[in] fm
+ *   Pointer to the flow meter.
  *
  * @return
- *   0 on success, -1 otherwise.
+ *   Pointer to table set on success, NULL otherwise.
  */
-int
+struct mlx5_meter_domains_infos *
 mlx5_flow_create_mtr_tbls(struct rte_eth_dev *dev,
-			struct mlx5_flow_meter_info *fm,
-			uint32_t mtr_idx,
-			uint8_t domain_bitmap)
+			  const struct mlx5_flow_meter *fm)
 {
 	const struct mlx5_flow_driver_ops *fops;
 
 	fops = flow_get_drv_ops(MLX5_FLOW_TYPE_DV);
-	return fops->create_mtr_tbls(dev, fm, mtr_idx, domain_bitmap);
+	return fops->create_mtr_tbls(dev, fm);
 }
 
 /**
@@ -9106,86 +6255,64 @@ mlx5_flow_create_mtr_tbls(struct rte_eth_dev *dev,
  *   Pointer to Ethernet device.
  * @param[in] tbl
  *   Pointer to the meter table set.
- */
-void
-mlx5_flow_destroy_mtr_tbls(struct rte_eth_dev *dev,
-			   struct mlx5_flow_meter_info *fm)
-{
-	const struct mlx5_flow_driver_ops *fops;
-
-	fops = flow_get_drv_ops(MLX5_FLOW_TYPE_DV);
-	fops->destroy_mtr_tbls(dev, fm);
-}
-
-/**
- * Destroy the global meter drop table.
- *
- * @param[in] dev
- *   Pointer to Ethernet device.
- */
-void
-mlx5_flow_destroy_mtr_drop_tbls(struct rte_eth_dev *dev)
-{
-	const struct mlx5_flow_driver_ops *fops;
-
-	fops = flow_get_drv_ops(MLX5_FLOW_TYPE_DV);
-	fops->destroy_mtr_drop_tbls(dev);
-}
-
-/**
- * Destroy the sub policy table with RX queue.
- *
- * @param[in] dev
- *   Pointer to Ethernet device.
- * @param[in] mtr_policy
- *   Pointer to meter policy table.
- */
-void
-mlx5_flow_destroy_sub_policy_with_rxq(struct rte_eth_dev *dev,
-		struct mlx5_flow_meter_policy *mtr_policy)
-{
-	const struct mlx5_flow_driver_ops *fops;
-
-	fops = flow_get_drv_ops(MLX5_FLOW_TYPE_DV);
-	fops->destroy_sub_policy_with_rxq(dev, mtr_policy);
-}
-
-/**
- * Allocate the needed aso flow meter id.
- *
- * @param[in] dev
- *   Pointer to Ethernet device.
- *
- * @return
- *   Index to aso flow meter on success, NULL otherwise.
- */
-uint32_t
-mlx5_flow_mtr_alloc(struct rte_eth_dev *dev)
-{
-	const struct mlx5_flow_driver_ops *fops;
-
-	fops = flow_get_drv_ops(MLX5_FLOW_TYPE_DV);
-	return fops->create_meter(dev);
-}
-
-/**
- * Free the aso flow meter id.
- *
- * @param[in] dev
- *   Pointer to Ethernet device.
- * @param[in] mtr_idx
- *  Index to aso flow meter to be free.
  *
  * @return
  *   0 on success.
  */
-void
-mlx5_flow_mtr_free(struct rte_eth_dev *dev, uint32_t mtr_idx)
+int
+mlx5_flow_destroy_mtr_tbls(struct rte_eth_dev *dev,
+			   struct mlx5_meter_domains_infos *tbls)
 {
 	const struct mlx5_flow_driver_ops *fops;
 
 	fops = flow_get_drv_ops(MLX5_FLOW_TYPE_DV);
-	fops->free_meter(dev, mtr_idx);
+	return fops->destroy_mtr_tbls(dev, tbls);
+}
+
+/**
+ * Create policer rules.
+ *
+ * @param[in] dev
+ *   Pointer to Ethernet device.
+ * @param[in] fm
+ *   Pointer to flow meter structure.
+ * @param[in] attr
+ *   Pointer to flow attributes.
+ *
+ * @return
+ *   0 on success, -1 otherwise.
+ */
+int
+mlx5_flow_create_policer_rules(struct rte_eth_dev *dev,
+			       struct mlx5_flow_meter *fm,
+			       const struct rte_flow_attr *attr)
+{
+	const struct mlx5_flow_driver_ops *fops;
+
+	fops = flow_get_drv_ops(MLX5_FLOW_TYPE_DV);
+	return fops->create_policer_rules(dev, fm, attr);
+}
+
+/**
+ * Destroy policer rules.
+ *
+ * @param[in] fm
+ *   Pointer to flow meter structure.
+ * @param[in] attr
+ *   Pointer to flow attributes.
+ *
+ * @return
+ *   0 on success, -1 otherwise.
+ */
+int
+mlx5_flow_destroy_policer_rules(struct rte_eth_dev *dev,
+				struct mlx5_flow_meter *fm,
+				const struct rte_flow_attr *attr)
+{
+	const struct mlx5_flow_driver_ops *fops;
+
+	fops = flow_get_drv_ops(MLX5_FLOW_TYPE_DV);
+	return fops->destroy_policer_rules(dev, fm, attr);
 }
 
 /**
@@ -9200,10 +6327,17 @@ mlx5_flow_mtr_free(struct rte_eth_dev *dev, uint32_t mtr_idx)
 uint32_t
 mlx5_counter_alloc(struct rte_eth_dev *dev)
 {
+	const struct mlx5_flow_driver_ops *fops;
 	struct rte_flow_attr attr = { .transfer = 0 };
 
-	return flow_get_drv_ops(flow_get_drv_type(dev, &attr))->counter_alloc
-		(dev);
+	if (flow_get_drv_type(dev, &attr) == MLX5_FLOW_TYPE_DV) {
+		fops = flow_get_drv_ops(MLX5_FLOW_TYPE_DV);
+		return fops->counter_alloc(dev);
+	}
+	DRV_LOG(ERR,
+		"port %u counter allocate is not supported.",
+		 dev->data->port_id);
+	return 0;
 }
 
 /**
@@ -9217,9 +6351,17 @@ mlx5_counter_alloc(struct rte_eth_dev *dev)
 void
 mlx5_counter_free(struct rte_eth_dev *dev, uint32_t cnt)
 {
+	const struct mlx5_flow_driver_ops *fops;
 	struct rte_flow_attr attr = { .transfer = 0 };
 
-	flow_get_drv_ops(flow_get_drv_type(dev, &attr))->counter_free(dev, cnt);
+	if (flow_get_drv_type(dev, &attr) == MLX5_FLOW_TYPE_DV) {
+		fops = flow_get_drv_ops(MLX5_FLOW_TYPE_DV);
+		fops->counter_free(dev, cnt);
+		return;
+	}
+	DRV_LOG(ERR,
+		"port %u counter free is not supported.",
+		 dev->data->port_id);
 }
 
 /**
@@ -9241,400 +6383,19 @@ mlx5_counter_free(struct rte_eth_dev *dev, uint32_t cnt)
  */
 int
 mlx5_counter_query(struct rte_eth_dev *dev, uint32_t cnt,
-		   bool clear, uint64_t *pkts, uint64_t *bytes, void **action)
+		   bool clear, uint64_t *pkts, uint64_t *bytes)
 {
+	const struct mlx5_flow_driver_ops *fops;
 	struct rte_flow_attr attr = { .transfer = 0 };
 
-	return flow_get_drv_ops(flow_get_drv_type(dev, &attr))->counter_query
-		(dev, cnt, clear, pkts, bytes, action);
-}
-
-/**
- * Get information about HWS pre-configurable resources.
- *
- * @param[in] dev
- *   Pointer to the rte_eth_dev structure.
- * @param[out] port_info
- *   Pointer to port information.
- * @param[out] queue_info
- *   Pointer to queue information.
- * @param[out] error
- *   Pointer to error structure.
- *
- * @return
- *   0 on success, a negative errno value otherwise and rte_errno is set.
- */
-static int
-mlx5_flow_info_get(struct rte_eth_dev *dev,
-		   struct rte_flow_port_info *port_info,
-		   struct rte_flow_queue_info *queue_info,
-		   struct rte_flow_error *error)
-{
-	const struct mlx5_flow_driver_ops *fops;
-	struct rte_flow_attr attr = {0};
-
-	if (flow_get_drv_type(dev, &attr) != MLX5_FLOW_TYPE_HW)
-		return rte_flow_error_set(error, ENOTSUP,
-				RTE_FLOW_ERROR_TYPE_UNSPECIFIED,
-				NULL,
-				"info get with incorrect steering mode");
-	fops = flow_get_drv_ops(MLX5_FLOW_TYPE_HW);
-	return fops->info_get(dev, port_info, queue_info, error);
-}
-
-/**
- * Configure port HWS resources.
- *
- * @param[in] dev
- *   Pointer to the rte_eth_dev structure.
- * @param[in] port_attr
- *   Port configuration attributes.
- * @param[in] nb_queue
- *   Number of queue.
- * @param[in] queue_attr
- *   Array that holds attributes for each flow queue.
- * @param[out] error
- *   Pointer to error structure.
- *
- * @return
- *   0 on success, a negative errno value otherwise and rte_errno is set.
- */
-static int
-mlx5_flow_port_configure(struct rte_eth_dev *dev,
-			 const struct rte_flow_port_attr *port_attr,
-			 uint16_t nb_queue,
-			 const struct rte_flow_queue_attr *queue_attr[],
-			 struct rte_flow_error *error)
-{
-	const struct mlx5_flow_driver_ops *fops;
-	struct rte_flow_attr attr = {0};
-
-	if (flow_get_drv_type(dev, &attr) != MLX5_FLOW_TYPE_HW)
-		return rte_flow_error_set(error, ENOTSUP,
-				RTE_FLOW_ERROR_TYPE_UNSPECIFIED,
-				NULL,
-				"port configure with incorrect steering mode");
-	fops = flow_get_drv_ops(MLX5_FLOW_TYPE_HW);
-	return fops->configure(dev, port_attr, nb_queue, queue_attr, error);
-}
-
-/**
- * Validate item template.
- *
- * @param[in] dev
- *   Pointer to the rte_eth_dev structure.
- * @param[in] attr
- *   Pointer to the item template attributes.
- * @param[in] items
- *   The template item pattern.
- * @param[out] error
- *   Pointer to error structure.
- *
- * @return
- *   0 on success, a negative errno value otherwise and rte_errno is set.
- */
-int
-mlx5_flow_pattern_validate(struct rte_eth_dev *dev,
-		const struct rte_flow_pattern_template_attr *attr,
-		const struct rte_flow_item items[],
-		struct rte_flow_error *error)
-{
-	const struct mlx5_flow_driver_ops *fops;
-	struct rte_flow_attr fattr = {0};
-	uint64_t item_flags = 0;
-
-	if (flow_get_drv_type(dev, &fattr) != MLX5_FLOW_TYPE_HW) {
-		rte_flow_error_set(error, ENOTSUP,
-			RTE_FLOW_ERROR_TYPE_UNSPECIFIED, NULL,
-			"pattern validate with incorrect steering mode");
-		return -ENOTSUP;
+	if (flow_get_drv_type(dev, &attr) == MLX5_FLOW_TYPE_DV) {
+		fops = flow_get_drv_ops(MLX5_FLOW_TYPE_DV);
+		return fops->counter_query(dev, cnt, clear, pkts, bytes);
 	}
-	fops = flow_get_drv_ops(MLX5_FLOW_TYPE_HW);
-	return fops->pattern_validate(dev, attr, items, &item_flags, error);
-}
-
-/**
- * Create flow item template.
- *
- * @param[in] dev
- *   Pointer to the rte_eth_dev structure.
- * @param[in] attr
- *   Pointer to the item template attributes.
- * @param[in] items
- *   The template item pattern.
- * @param[out] error
- *   Pointer to error structure.
- *
- * @return
- *   0 on success, a negative errno value otherwise and rte_errno is set.
- */
-static struct rte_flow_pattern_template *
-mlx5_flow_pattern_template_create(struct rte_eth_dev *dev,
-		const struct rte_flow_pattern_template_attr *attr,
-		const struct rte_flow_item items[],
-		struct rte_flow_error *error)
-{
-	const struct mlx5_flow_driver_ops *fops;
-	struct rte_flow_attr fattr = {0};
-
-	if (flow_get_drv_type(dev, &fattr) != MLX5_FLOW_TYPE_HW) {
-		rte_flow_error_set(error, ENOTSUP,
-				RTE_FLOW_ERROR_TYPE_UNSPECIFIED,
-				NULL,
-				"pattern create with incorrect steering mode");
-		return NULL;
-	}
-	fops = flow_get_drv_ops(MLX5_FLOW_TYPE_HW);
-	return fops->pattern_template_create(dev, attr, items, error);
-}
-
-/**
- * Destroy flow item template.
- *
- * @param[in] dev
- *   Pointer to the rte_eth_dev structure.
- * @param[in] template
- *   Pointer to the item template to be destroyed.
- * @param[out] error
- *   Pointer to error structure.
- *
- * @return
- *   0 on success, a negative errno value otherwise and rte_errno is set.
- */
-static int
-mlx5_flow_pattern_template_destroy(struct rte_eth_dev *dev,
-				   struct rte_flow_pattern_template *template,
-				   struct rte_flow_error *error)
-{
-	const struct mlx5_flow_driver_ops *fops;
-	struct rte_flow_attr attr = {0};
-
-	if (flow_get_drv_type(dev, &attr) != MLX5_FLOW_TYPE_HW)
-		return rte_flow_error_set(error, ENOTSUP,
-				RTE_FLOW_ERROR_TYPE_UNSPECIFIED,
-				NULL,
-				"pattern destroy with incorrect steering mode");
-	fops = flow_get_drv_ops(MLX5_FLOW_TYPE_HW);
-	return fops->pattern_template_destroy(dev, template, error);
-}
-
-/**
- * Validate flow actions template.
- *
- * @param[in] dev
- *   Pointer to the rte_eth_dev structure.
- * @param[in] attr
- *   Pointer to the action template attributes.
- * @param[in] actions
- *   Associated actions (list terminated by the END action).
- * @param[in] masks
- *   List of actions that marks which of the action's member is constant.
- * @param[out] error
- *   Pointer to error structure.
- *
- * @return
- *   0 on success, a negative errno value otherwise and rte_errno is set.
- */
-int
-mlx5_flow_actions_validate(struct rte_eth_dev *dev,
-			const struct rte_flow_actions_template_attr *attr,
-			const struct rte_flow_action actions[],
-			const struct rte_flow_action masks[],
-			struct rte_flow_error *error)
-{
-	const struct mlx5_flow_driver_ops *fops;
-	struct rte_flow_attr fattr = {0};
-
-	if (flow_get_drv_type(dev, &fattr) != MLX5_FLOW_TYPE_HW) {
-		rte_flow_error_set(error, ENOTSUP,
-			RTE_FLOW_ERROR_TYPE_UNSPECIFIED, NULL,
-			"actions validate with incorrect steering mode");
-		return -ENOTSUP;
-	}
-	fops = flow_get_drv_ops(MLX5_FLOW_TYPE_HW);
-	return fops->actions_validate(dev, attr, actions, masks, error);
-}
-
-/**
- * Create flow item template.
- *
- * @param[in] dev
- *   Pointer to the rte_eth_dev structure.
- * @param[in] attr
- *   Pointer to the action template attributes.
- * @param[in] actions
- *   Associated actions (list terminated by the END action).
- * @param[in] masks
- *   List of actions that marks which of the action's member is constant.
- * @param[out] error
- *   Pointer to error structure.
- *
- * @return
- *   0 on success, a negative errno value otherwise and rte_errno is set.
- */
-static struct rte_flow_actions_template *
-mlx5_flow_actions_template_create(struct rte_eth_dev *dev,
-			const struct rte_flow_actions_template_attr *attr,
-			const struct rte_flow_action actions[],
-			const struct rte_flow_action masks[],
-			struct rte_flow_error *error)
-{
-	const struct mlx5_flow_driver_ops *fops;
-	struct rte_flow_attr fattr = {0};
-
-	if (flow_get_drv_type(dev, &fattr) != MLX5_FLOW_TYPE_HW) {
-		rte_flow_error_set(error, ENOTSUP,
-				RTE_FLOW_ERROR_TYPE_UNSPECIFIED,
-				NULL,
-				"action create with incorrect steering mode");
-		return NULL;
-	}
-	fops = flow_get_drv_ops(MLX5_FLOW_TYPE_HW);
-	return fops->actions_template_create(dev, attr, actions, masks, error);
-}
-
-/**
- * Destroy flow action template.
- *
- * @param[in] dev
- *   Pointer to the rte_eth_dev structure.
- * @param[in] template
- *   Pointer to the action template to be destroyed.
- * @param[out] error
- *   Pointer to error structure.
- *
- * @return
- *   0 on success, a negative errno value otherwise and rte_errno is set.
- */
-static int
-mlx5_flow_actions_template_destroy(struct rte_eth_dev *dev,
-				   struct rte_flow_actions_template *template,
-				   struct rte_flow_error *error)
-{
-	const struct mlx5_flow_driver_ops *fops;
-	struct rte_flow_attr attr = {0};
-
-	if (flow_get_drv_type(dev, &attr) != MLX5_FLOW_TYPE_HW)
-		return rte_flow_error_set(error, ENOTSUP,
-				RTE_FLOW_ERROR_TYPE_UNSPECIFIED,
-				NULL,
-				"action destroy with incorrect steering mode");
-	fops = flow_get_drv_ops(MLX5_FLOW_TYPE_HW);
-	return fops->actions_template_destroy(dev, template, error);
-}
-
-/**
- * Create flow table.
- *
- * @param[in] dev
- *   Pointer to the rte_eth_dev structure.
- * @param[in] attr
- *   Pointer to the table attributes.
- * @param[in] item_templates
- *   Item template array to be binded to the table.
- * @param[in] nb_item_templates
- *   Number of item template.
- * @param[in] action_templates
- *   Action template array to be binded to the table.
- * @param[in] nb_action_templates
- *   Number of action template.
- * @param[out] error
- *   Pointer to error structure.
- *
- * @return
- *    Table on success, NULL otherwise and rte_errno is set.
- */
-static struct rte_flow_template_table *
-mlx5_flow_table_create(struct rte_eth_dev *dev,
-		       const struct rte_flow_template_table_attr *attr,
-		       struct rte_flow_pattern_template *item_templates[],
-		       uint8_t nb_item_templates,
-		       struct rte_flow_actions_template *action_templates[],
-		       uint8_t nb_action_templates,
-		       struct rte_flow_error *error)
-{
-	const struct mlx5_flow_driver_ops *fops;
-	struct rte_flow_attr fattr = {0};
-
-	if (flow_get_drv_type(dev, &fattr) != MLX5_FLOW_TYPE_HW) {
-		rte_flow_error_set(error, ENOTSUP,
-				RTE_FLOW_ERROR_TYPE_UNSPECIFIED,
-				NULL,
-				"table create with incorrect steering mode");
-		return NULL;
-	}
-	fops = flow_get_drv_ops(MLX5_FLOW_TYPE_HW);
-	return fops->template_table_create(dev,
-					   attr,
-					   item_templates,
-					   nb_item_templates,
-					   action_templates,
-					   nb_action_templates,
-					   error);
-}
-
-/**
- * PMD destroy flow table.
- *
- * @param[in] dev
- *   Pointer to the rte_eth_dev structure.
- * @param[in] table
- *   Pointer to the table to be destroyed.
- * @param[out] error
- *   Pointer to error structure.
- *
- * @return
- *   0 on success, a negative errno value otherwise and rte_errno is set.
- */
-static int
-mlx5_flow_table_destroy(struct rte_eth_dev *dev,
-			struct rte_flow_template_table *table,
-			struct rte_flow_error *error)
-{
-	const struct mlx5_flow_driver_ops *fops;
-	struct rte_flow_attr attr = {0};
-
-	if (flow_get_drv_type(dev, &attr) != MLX5_FLOW_TYPE_HW)
-		return rte_flow_error_set(error, ENOTSUP,
-				RTE_FLOW_ERROR_TYPE_UNSPECIFIED,
-				NULL,
-				"table destroy with incorrect steering mode");
-	fops = flow_get_drv_ops(MLX5_FLOW_TYPE_HW);
-	return fops->template_table_destroy(dev, table, error);
-}
-
-/**
- * PMD group set miss actions.
- *
- * @param[in] dev
- *   Pointer to the rte_eth_dev structure.
- * @param[in] attr
- *   Pointer to group attributes
- * @param[in] actions
- *   Array of actions
- * @param[out] error
- *   Pointer to error structure.
- *
- * @return
- *   0 on success, a negative errno value otherwise and rte_errno is set.
- */
-static int
-mlx5_flow_group_set_miss_actions(struct rte_eth_dev *dev,
-				 uint32_t group_id,
-				 const struct rte_flow_group_attr *attr,
-				 const struct rte_flow_action actions[],
-				 struct rte_flow_error *error)
-{
-	const struct mlx5_flow_driver_ops *fops;
-	struct rte_flow_attr fattr = {0};
-
-	if (flow_get_drv_type(dev, &fattr) != MLX5_FLOW_TYPE_HW)
-		return rte_flow_error_set(error, ENOTSUP,
-				RTE_FLOW_ERROR_TYPE_UNSPECIFIED,
-				NULL,
-				"group set miss actions with incorrect steering mode");
-	fops = flow_get_drv_ops(MLX5_FLOW_TYPE_HW);
-	return fops->group_set_miss_actions(dev, group_id, attr, actions, error);
+	DRV_LOG(ERR,
+		"port %u counter query is not supported.",
+		 dev->data->port_id);
+	return -ENOTSUP;
 }
 
 /**
@@ -9650,16 +6411,16 @@ mlx5_flow_group_set_miss_actions(struct rte_eth_dev *dev,
 static int
 mlx5_flow_create_counter_stat_mem_mng(struct mlx5_dev_ctx_shared *sh)
 {
+	struct mlx5_devx_mkey_attr mkey_attr;
 	struct mlx5_counter_stats_mem_mng *mem_mng;
 	volatile struct flow_counter_stats *raw_data;
-	int raws_n = MLX5_CNT_MR_ALLOC_BULK + MLX5_MAX_PENDING_QUERIES;
+	int raws_n = MLX5_CNT_CONTAINER_RESIZE + MLX5_MAX_PENDING_QUERIES;
 	int size = (sizeof(struct flow_counter_stats) *
 			MLX5_COUNTERS_PER_POOL +
 			sizeof(struct mlx5_counter_stats_raw)) * raws_n +
 			sizeof(struct mlx5_counter_stats_mem_mng);
 	size_t pgsize = rte_mem_page_size();
 	uint8_t *mem;
-	int ret;
 	int i;
 
 	if (pgsize == (size_t)-1) {
@@ -9674,10 +6435,26 @@ mlx5_flow_create_counter_stat_mem_mng(struct mlx5_dev_ctx_shared *sh)
 	}
 	mem_mng = (struct mlx5_counter_stats_mem_mng *)(mem + size) - 1;
 	size = sizeof(*raw_data) * MLX5_COUNTERS_PER_POOL * raws_n;
-	ret = mlx5_os_wrapped_mkey_create(sh->cdev->ctx, sh->cdev->pd,
-					  sh->cdev->pdn, mem, size,
-					  &mem_mng->wm);
-	if (ret) {
+	mem_mng->umem = mlx5_glue->devx_umem_reg(sh->ctx, mem, size,
+						 IBV_ACCESS_LOCAL_WRITE);
+	if (!mem_mng->umem) {
+		rte_errno = errno;
+		mlx5_free(mem);
+		return -rte_errno;
+	}
+	mkey_attr.addr = (uintptr_t)mem;
+	mkey_attr.size = size;
+	mkey_attr.umem_id = mlx5_os_get_umem_id(mem_mng->umem);
+	mkey_attr.pd = sh->pdn;
+	mkey_attr.log_entity_size = 0;
+	mkey_attr.pg_access = 0;
+	mkey_attr.klm_array = NULL;
+	mkey_attr.klm_num = 0;
+	mkey_attr.relaxed_ordering_write = sh->cmng.relaxed_ordering_write;
+	mkey_attr.relaxed_ordering_read = sh->cmng.relaxed_ordering_read;
+	mem_mng->dm = mlx5_devx_cmd_mkey_create(sh->ctx, &mkey_attr);
+	if (!mem_mng->dm) {
+		mlx5_glue->devx_umem_dereg(mem_mng->umem);
 		rte_errno = errno;
 		mlx5_free(mem);
 		return -rte_errno;
@@ -9689,11 +6466,11 @@ mlx5_flow_create_counter_stat_mem_mng(struct mlx5_dev_ctx_shared *sh)
 		mem_mng->raws[i].data = raw_data + i * MLX5_COUNTERS_PER_POOL;
 	}
 	for (i = 0; i < MLX5_MAX_PENDING_QUERIES; ++i)
-		LIST_INSERT_HEAD(&sh->sws_cmng.free_stat_raws,
-				 mem_mng->raws + MLX5_CNT_MR_ALLOC_BULK + i,
+		LIST_INSERT_HEAD(&sh->cmng.free_stat_raws,
+				 mem_mng->raws + MLX5_CNT_CONTAINER_RESIZE + i,
 				 next);
-	LIST_INSERT_HEAD(&sh->sws_cmng.mem_mngs, mem_mng, next);
-	sh->sws_cmng.mem_mng = mem_mng;
+	LIST_INSERT_HEAD(&sh->cmng.mem_mngs, mem_mng, next);
+	sh->cmng.mem_mng = mem_mng;
 	return 0;
 }
 
@@ -9712,15 +6489,16 @@ static int
 mlx5_flow_set_counter_stat_mem(struct mlx5_dev_ctx_shared *sh,
 			       struct mlx5_flow_counter_pool *pool)
 {
-	struct mlx5_flow_counter_mng *cmng = &sh->sws_cmng;
+	struct mlx5_flow_counter_mng *cmng = &sh->cmng;
 	/* Resize statistic memory once used out. */
-	if (!(pool->index % MLX5_CNT_MR_ALLOC_BULK) &&
+	if (!(pool->index % MLX5_CNT_CONTAINER_RESIZE) &&
 	    mlx5_flow_create_counter_stat_mem_mng(sh)) {
 		DRV_LOG(ERR, "Cannot resize counter stat mem.");
 		return -1;
 	}
 	rte_spinlock_lock(&pool->sl);
-	pool->raw = cmng->mem_mng->raws + pool->index % MLX5_CNT_MR_ALLOC_BULK;
+	pool->raw = cmng->mem_mng->raws + pool->index %
+		    MLX5_CNT_CONTAINER_RESIZE;
 	rte_spinlock_unlock(&pool->sl);
 	pool->raw_hw = NULL;
 	return 0;
@@ -9740,14 +6518,14 @@ mlx5_set_query_alarm(struct mlx5_dev_ctx_shared *sh)
 {
 	uint32_t pools_n, us;
 
-	pools_n = rte_atomic_load_explicit(&sh->sws_cmng.n_valid, rte_memory_order_relaxed);
+	pools_n = __atomic_load_n(&sh->cmng.n_valid, __ATOMIC_RELAXED);
 	us = MLX5_POOL_QUERY_FREQ_US / pools_n;
 	DRV_LOG(DEBUG, "Set alarm for %u pools each %u us", pools_n, us);
 	if (rte_eal_alarm_set(us, mlx5_flow_query_alarm, sh)) {
-		sh->sws_cmng.query_thread_on = 0;
+		sh->cmng.query_thread_on = 0;
 		DRV_LOG(ERR, "Cannot reinitialize query alarm");
 	} else {
-		sh->sws_cmng.query_thread_on = 1;
+		sh->cmng.query_thread_on = 1;
 	}
 }
 
@@ -9762,13 +6540,13 @@ void
 mlx5_flow_query_alarm(void *arg)
 {
 	struct mlx5_dev_ctx_shared *sh = arg;
-	struct mlx5_flow_counter_mng *cmng = &sh->sws_cmng;
-	uint16_t pool_index = cmng->pool_index;
+	int ret;
+	uint16_t pool_index = sh->cmng.pool_index;
+	struct mlx5_flow_counter_mng *cmng = &sh->cmng;
 	struct mlx5_flow_counter_pool *pool;
 	uint16_t n_valid;
-	int ret;
 
-	if (cmng->pending_queries >= MLX5_MAX_PENDING_QUERIES)
+	if (sh->cmng.pending_queries >= MLX5_MAX_PENDING_QUERIES)
 		goto set_alarm;
 	rte_spinlock_lock(&cmng->pool_update_sl);
 	pool = cmng->pools[pool_index];
@@ -9780,7 +6558,8 @@ mlx5_flow_query_alarm(void *arg)
 	if (pool->raw_hw)
 		/* There is a pool query in progress. */
 		goto set_alarm;
-	pool->raw_hw = LIST_FIRST(&cmng->free_stat_raws);
+	pool->raw_hw =
+		LIST_FIRST(&sh->cmng.free_stat_raws);
 	if (!pool->raw_hw)
 		/* No free counter statistics raw memory. */
 		goto set_alarm;
@@ -9794,7 +6573,7 @@ mlx5_flow_query_alarm(void *arg)
 	ret = mlx5_devx_cmd_flow_counter_query(pool->min_dcs, 0,
 					       MLX5_COUNTERS_PER_POOL,
 					       NULL, NULL,
-					       pool->raw_hw->mem_mng->wm.lkey,
+					       pool->raw_hw->mem_mng->dm->id,
 					       (void *)(uintptr_t)
 					       pool->raw_hw->data,
 					       sh->devx_comp,
@@ -9806,12 +6585,12 @@ mlx5_flow_query_alarm(void *arg)
 		goto set_alarm;
 	}
 	LIST_REMOVE(pool->raw_hw, next);
-	cmng->pending_queries++;
+	sh->cmng.pending_queries++;
 	pool_index++;
 	if (pool_index >= n_valid)
 		pool_index = 0;
 set_alarm:
-	cmng->pool_index = pool_index;
+	sh->cmng.pool_index = pool_index;
 	mlx5_set_query_alarm(sh);
 }
 
@@ -9842,17 +6621,17 @@ mlx5_flow_aging_check(struct mlx5_dev_ctx_shared *sh,
 	for (i = 0; i < MLX5_COUNTERS_PER_POOL; ++i) {
 		cnt = MLX5_POOL_GET_CNT(pool, i);
 		age_param = MLX5_CNT_TO_AGE(cnt);
-		if (rte_atomic_load_explicit(&age_param->state,
-				    rte_memory_order_relaxed) != AGE_CANDIDATE)
+		if (__atomic_load_n(&age_param->state,
+				    __ATOMIC_RELAXED) != AGE_CANDIDATE)
 			continue;
 		if (cur->data[i].hits != prev->data[i].hits) {
-			rte_atomic_store_explicit(&age_param->sec_since_last_hit, 0,
-					 rte_memory_order_relaxed);
+			__atomic_store_n(&age_param->sec_since_last_hit, 0,
+					 __ATOMIC_RELAXED);
 			continue;
 		}
-		if (rte_atomic_fetch_add_explicit(&age_param->sec_since_last_hit,
+		if (__atomic_add_fetch(&age_param->sec_since_last_hit,
 				       time_delta,
-				       rte_memory_order_relaxed) + time_delta <= age_param->timeout)
+				       __ATOMIC_RELAXED) <= age_param->timeout)
 			continue;
 		/**
 		 * Hold the lock first, or if between the
@@ -9863,10 +6642,10 @@ mlx5_flow_aging_check(struct mlx5_dev_ctx_shared *sh,
 		priv = rte_eth_devices[age_param->port_id].data->dev_private;
 		age_info = GET_PORT_AGE_INFO(priv);
 		rte_spinlock_lock(&age_info->aged_sl);
-		if (rte_atomic_compare_exchange_strong_explicit(&age_param->state, &expected,
-						AGE_TMOUT,
-						rte_memory_order_relaxed,
-						rte_memory_order_relaxed)) {
+		if (__atomic_compare_exchange_n(&age_param->state, &expected,
+						AGE_TMOUT, false,
+						__ATOMIC_RELAXED,
+						__ATOMIC_RELAXED)) {
 			TAILQ_INSERT_TAIL(&age_info->aged_counters, cnt, next);
 			MLX5_AGE_SET(age_info, MLX5_AGE_EVENT_NEW);
 		}
@@ -9890,39 +6669,17 @@ void
 mlx5_flow_async_pool_query_handle(struct mlx5_dev_ctx_shared *sh,
 				  uint64_t async_id, int status)
 {
-	/*
-	 * Handle async counter pool query completion.
-	 * query_gen is flipped each round: freed counters go into [query_gen],
-	 * while this callback moves [query_gen ^ 1] to the global free list.
-	 * pool->csl must be held when operating on pool->counters[] to serialize
-	 * with concurrent free-path insertions.
-	 */
 	struct mlx5_flow_counter_pool *pool =
 		(struct mlx5_flow_counter_pool *)(uintptr_t)async_id;
 	struct mlx5_counter_stats_raw *raw_to_free;
 	uint8_t query_gen = pool->query_gen ^ 1;
-	struct mlx5_flow_counter_mng *cmng = &sh->sws_cmng;
+	struct mlx5_flow_counter_mng *cmng = &sh->cmng;
 	enum mlx5_counter_type cnt_type =
 		pool->is_aged ? MLX5_COUNTER_TYPE_AGE :
 				MLX5_COUNTER_TYPE_ORIGIN;
 
 	if (unlikely(status)) {
 		raw_to_free = pool->raw_hw;
-		/*
-		 * The query failed, so the freed counters accumulated
-		 * in the old-gen list would otherwise be stranded.
-		 * Move them back to the global free list. This is safe
-		 * for both transient and persistent failures: the
-		 * counters are still valid and can be reused.
-		 */
-		if (!TAILQ_EMPTY(&pool->counters[query_gen])) {
-			rte_spinlock_lock(&pool->csl);
-			rte_spinlock_lock(&cmng->csl[cnt_type]);
-			TAILQ_CONCAT(&cmng->counters[cnt_type],
-				     &pool->counters[query_gen], next);
-			rte_spinlock_unlock(&cmng->csl[cnt_type]);
-			rte_spinlock_unlock(&pool->csl);
-		}
 	} else {
 		raw_to_free = pool->raw;
 		if (pool->is_aged)
@@ -9932,25 +6689,16 @@ mlx5_flow_async_pool_query_handle(struct mlx5_dev_ctx_shared *sh,
 		rte_spinlock_unlock(&pool->sl);
 		/* Be sure the new raw counters data is updated in memory. */
 		rte_io_wmb();
-		/*
-		 * A counter free thread may have read a stale query_gen
-		 * before the generation was flipped and could still be
-		 * inserting into this same old-gen list. Hold pool->csl to
-		 * serialize TAILQ_CONCAT with that TAILQ_INSERT_TAIL and
-		 * avoid corrupting the list.
-		 */
 		if (!TAILQ_EMPTY(&pool->counters[query_gen])) {
-			rte_spinlock_lock(&pool->csl);
 			rte_spinlock_lock(&cmng->csl[cnt_type]);
 			TAILQ_CONCAT(&cmng->counters[cnt_type],
 				     &pool->counters[query_gen], next);
 			rte_spinlock_unlock(&cmng->csl[cnt_type]);
-			rte_spinlock_unlock(&pool->csl);
 		}
 	}
-	LIST_INSERT_HEAD(&sh->sws_cmng.free_stat_raws, raw_to_free, next);
+	LIST_INSERT_HEAD(&sh->cmng.free_stat_raws, raw_to_free, next);
 	pool->raw_hw = NULL;
-	sh->sws_cmng.pending_queries--;
+	sh->cmng.pending_queries--;
 }
 
 static int
@@ -10061,17 +6809,18 @@ int
 mlx5_flow_discover_mreg_c(struct rte_eth_dev *dev)
 {
 	struct mlx5_priv *priv = dev->data->dev_private;
+	struct mlx5_dev_config *config = &priv->config;
 	enum modify_reg idx;
 	int n = 0;
 
 	/* reg_c[0] and reg_c[1] are reserved. */
-	priv->sh->flow_mreg_c[n++] = REG_C_0;
-	priv->sh->flow_mreg_c[n++] = REG_C_1;
+	config->flow_mreg_c[n++] = REG_C_0;
+	config->flow_mreg_c[n++] = REG_C_1;
 	/* Discover availability of other reg_c's. */
 	for (idx = REG_C_2; idx <= REG_C_7; ++idx) {
 		struct rte_flow_attr attr = {
 			.group = MLX5_FLOW_MREG_CP_TABLE_GROUP,
-			.priority = MLX5_FLOW_LOWEST_PRIO_INDICATOR,
+			.priority = MLX5_FLOW_PRIO_RSVD,
 			.ingress = 1,
 		};
 		struct rte_flow_item items[] = {
@@ -10102,316 +6851,22 @@ mlx5_flow_discover_mreg_c(struct rte_eth_dev *dev)
 		struct rte_flow *flow;
 		struct rte_flow_error error;
 
-		if (!priv->sh->config.dv_flow_en)
+		if (!config->dv_flow_en)
 			break;
 		/* Create internal flow, validation skips copy action. */
-		flow_idx = mlx5_flow_list_create(dev, MLX5_FLOW_TYPE_GEN, &attr,
-					items, actions, false, &error);
-		flow = mlx5_ipool_get(priv->flows[MLX5_FLOW_TYPE_GEN],
+		flow_idx = flow_list_create(dev, NULL, &attr, items,
+					    actions, false, &error);
+		flow = mlx5_ipool_get(priv->sh->ipool[MLX5_IPOOL_RTE_FLOW],
 				      flow_idx);
 		if (!flow)
 			continue;
-		priv->sh->flow_mreg_c[n++] = idx;
-		mlx5_flow_list_destroy(dev, MLX5_FLOW_TYPE_GEN, flow_idx);
+		config->flow_mreg_c[n++] = idx;
+		flow_list_destroy(dev, NULL, flow_idx);
 	}
 	for (; n < MLX5_MREG_C_NUM; ++n)
-		priv->sh->flow_mreg_c[n] = REG_NON;
-	priv->sh->metadata_regc_check_flag = 1;
+		config->flow_mreg_c[n] = REG_NON;
 	return 0;
 }
-
-int
-save_dump_file(const uint8_t *data, uint32_t size,
-	uint32_t type, uint64_t id, void *arg, FILE *file)
-{
-	char line[BUF_SIZE];
-	uint32_t out = 0;
-	uint32_t k;
-	uint32_t actions_num;
-	struct rte_flow_query_count *count;
-
-	memset(line, 0, BUF_SIZE);
-	switch (type) {
-	case DR_DUMP_REC_TYPE_PMD_MODIFY_HDR:
-		actions_num = *(uint32_t *)(arg);
-		out += snprintf(line + out, BUF_SIZE - out, "%d,0x%" PRIx64 ",%d,",
-				type, id, actions_num);
-		break;
-	case DR_DUMP_REC_TYPE_PMD_PKT_REFORMAT:
-		out += snprintf(line + out, BUF_SIZE - out, "%d,0x%" PRIx64 ",",
-				type, id);
-		break;
-	case DR_DUMP_REC_TYPE_PMD_COUNTER:
-		count = (struct rte_flow_query_count *)arg;
-		fprintf(file,
-			"%d,0x%" PRIx64 ",%" PRIu64 ",%" PRIu64 "\n",
-			type, id, count->hits, count->bytes);
-		return 0;
-	default:
-		return -1;
-	}
-
-	for (k = 0; k < size; k++) {
-		/* Make sure we do not overrun the line buffer length. */
-		if (out >= BUF_SIZE - 4) {
-			line[out] = '\0';
-			break;
-		}
-		out += snprintf(line + out, BUF_SIZE - out, "%02x",
-				(data[k]) & 0xff);
-	}
-	fprintf(file, "%s\n", line);
-	return 0;
-}
-
-int
-mlx5_flow_query_counter(struct rte_eth_dev *dev, struct rte_flow *flow,
-	struct rte_flow_query_count *count, struct rte_flow_error *error)
-{
-	struct rte_flow_action action[2];
-	enum mlx5_flow_drv_type ftype;
-	const struct mlx5_flow_driver_ops *fops;
-
-	if (!flow) {
-		return rte_flow_error_set(error, ENOENT,
-				RTE_FLOW_ERROR_TYPE_UNSPECIFIED,
-				NULL,
-				"invalid flow handle");
-	}
-	action[0].type = RTE_FLOW_ACTION_TYPE_COUNT;
-	action[1].type = RTE_FLOW_ACTION_TYPE_END;
-	if (flow->counter) {
-		memset(count, 0, sizeof(struct rte_flow_query_count));
-		ftype = (enum mlx5_flow_drv_type)(flow->drv_type);
-		MLX5_ASSERT(ftype > MLX5_FLOW_TYPE_MIN &&
-						ftype < MLX5_FLOW_TYPE_MAX);
-		fops = flow_get_drv_ops(ftype);
-		return fops->query(dev, flow, action, count, error);
-	}
-	return -1;
-}
-
-#ifdef HAVE_IBV_FLOW_DV_SUPPORT
-/**
- * Dump flow ipool data to file
- *
- * @param[in] dev
- *   The pointer to Ethernet device.
- * @param[in] file
- *   A pointer to a file for output.
- * @param[out] error
- *   Perform verbose error reporting if not NULL. PMDs initialize this
- *   structure in case of error only.
- * @return
- *   0 on success, a negative value otherwise.
- */
-int
-mlx5_flow_dev_dump_ipool(struct rte_eth_dev *dev,
-	struct rte_flow *flow, FILE *file,
-	struct rte_flow_error *error)
-{
-	struct mlx5_priv *priv = dev->data->dev_private;
-	struct mlx5_flow_dv_modify_hdr_resource  *modify_hdr;
-	struct mlx5_flow_dv_encap_decap_resource *encap_decap;
-	uint32_t handle_idx;
-	struct mlx5_flow_handle *dh;
-	struct rte_flow_query_count count;
-	uint32_t actions_num;
-	const uint8_t *data;
-	size_t size;
-	uint64_t id;
-	uint32_t type;
-	void *action = NULL;
-
-	if (!flow) {
-		return rte_flow_error_set(error, ENOENT,
-				RTE_FLOW_ERROR_TYPE_UNSPECIFIED,
-				NULL,
-				"invalid flow handle");
-	}
-	handle_idx = flow->dev_handles;
-	/* query counter */
-	if (flow->counter &&
-	(!mlx5_counter_query(dev, flow->counter, false,
-	&count.hits, &count.bytes, &action)) && action) {
-		id = (uint64_t)(uintptr_t)action;
-		type = DR_DUMP_REC_TYPE_PMD_COUNTER;
-		save_dump_file(NULL, 0, type,
-			id, (void *)&count, file);
-	}
-
-	while (handle_idx) {
-		dh = mlx5_ipool_get(priv->sh->ipool
-				[MLX5_IPOOL_MLX5_FLOW], handle_idx);
-		if (!dh)
-			continue;
-		handle_idx = dh->next.next;
-
-		/* Get modify_hdr and encap_decap buf from ipools. */
-		encap_decap = NULL;
-		modify_hdr = dh->dvh.modify_hdr;
-
-		if (dh->dvh.rix_encap_decap) {
-			encap_decap = mlx5_ipool_get(priv->sh->ipool
-						[MLX5_IPOOL_DECAP_ENCAP],
-						dh->dvh.rix_encap_decap);
-		}
-		if (modify_hdr) {
-			data = (const uint8_t *)modify_hdr->actions;
-			size = (size_t)(modify_hdr->actions_num) * 8;
-			id = (uint64_t)(uintptr_t)modify_hdr->action;
-			actions_num = modify_hdr->actions_num;
-			type = DR_DUMP_REC_TYPE_PMD_MODIFY_HDR;
-			save_dump_file(data, size, type, id,
-						(void *)(&actions_num), file);
-		}
-		if (encap_decap) {
-			data = encap_decap->buf;
-			size = encap_decap->size;
-			id = (uint64_t)(uintptr_t)encap_decap->action;
-			type = DR_DUMP_REC_TYPE_PMD_PKT_REFORMAT;
-			save_dump_file(data, size, type,
-						id, NULL, file);
-		}
-	}
-	return 0;
-}
-
-/**
- * Dump all flow's encap_decap/modify_hdr/counter data to file
- *
- * @param[in] dev
- *   The pointer to Ethernet device.
- * @param[in] file
- *   A pointer to a file for output.
- * @param[out] error
- *   Perform verbose error reporting if not NULL. PMDs initialize this
- *   structure in case of error only.
- * @return
- *   0 on success, a negative value otherwise.
- */
-static int
-mlx5_flow_dev_dump_sh_all(struct rte_eth_dev *dev,
-	FILE *file, struct rte_flow_error *error __rte_unused)
-{
-	struct mlx5_priv *priv = dev->data->dev_private;
-	struct mlx5_dev_ctx_shared *sh = priv->sh;
-	struct mlx5_hlist *h;
-	struct mlx5_flow_dv_modify_hdr_resource  *modify_hdr;
-	struct mlx5_flow_dv_encap_decap_resource *encap_decap;
-	struct rte_flow_query_count count;
-	uint32_t actions_num;
-	const uint8_t *data;
-	size_t size;
-	uint64_t id;
-	uint32_t type;
-	uint32_t i;
-	uint32_t j;
-	struct mlx5_list_inconst *l_inconst;
-	struct mlx5_list_entry *e;
-	int lcore_index;
-	struct mlx5_flow_counter_mng *cmng = &priv->sh->sws_cmng;
-	uint32_t max;
-	void *action;
-
-	/* encap_decap hlist is lcore_share, get global core cache. */
-	i = MLX5_LIST_GLOBAL;
-	h = sh->encaps_decaps;
-	if (h) {
-		for (j = 0; j <= h->mask; j++) {
-			l_inconst = &h->buckets[j].l;
-			if (!l_inconst || !l_inconst->cache[i])
-				continue;
-
-			e = LIST_FIRST(&l_inconst->cache[i]->h);
-			while (e) {
-				encap_decap =
-				(struct mlx5_flow_dv_encap_decap_resource *)e;
-				data = encap_decap->buf;
-				size = encap_decap->size;
-				id = (uint64_t)(uintptr_t)encap_decap->action;
-				type = DR_DUMP_REC_TYPE_PMD_PKT_REFORMAT;
-				save_dump_file(data, size, type,
-					id, NULL, file);
-				e = LIST_NEXT(e, next);
-			}
-		}
-	}
-
-	/* get modify_hdr */
-	h = sh->modify_cmds;
-	if (h) {
-		lcore_index = rte_lcore_index(rte_lcore_id());
-		if (unlikely(lcore_index == -1)) {
-			lcore_index = MLX5_LIST_NLCORE;
-			rte_spinlock_lock(&h->l_const.lcore_lock);
-		}
-		i = lcore_index;
-
-		if (lcore_index == MLX5_LIST_NLCORE) {
-			for (i = 0; i <= (uint32_t)lcore_index; i++) {
-				for (j = 0; j <= h->mask; j++) {
-					l_inconst = &h->buckets[j].l;
-					if (!l_inconst || !l_inconst->cache[i])
-						continue;
-
-					e = LIST_FIRST(&l_inconst->cache[i]->h);
-					while (e) {
-						modify_hdr =
-						(struct mlx5_flow_dv_modify_hdr_resource *)e;
-						data = (const uint8_t *)modify_hdr->actions;
-						size = (size_t)(modify_hdr->actions_num) * 8;
-						actions_num = modify_hdr->actions_num;
-						id = (uint64_t)(uintptr_t)modify_hdr->action;
-						type = DR_DUMP_REC_TYPE_PMD_MODIFY_HDR;
-						save_dump_file(data, size, type, id,
-								(void *)(&actions_num), file);
-						e = LIST_NEXT(e, next);
-					}
-				}
-			}
-		} else {
-			for (j = 0; j <= h->mask; j++) {
-				l_inconst = &h->buckets[j].l;
-				if (!l_inconst || !l_inconst->cache[i])
-					continue;
-
-				e = LIST_FIRST(&l_inconst->cache[i]->h);
-				while (e) {
-					modify_hdr =
-					(struct mlx5_flow_dv_modify_hdr_resource *)e;
-					data = (const uint8_t *)modify_hdr->actions;
-					size = (size_t)(modify_hdr->actions_num) * 8;
-					actions_num = modify_hdr->actions_num;
-					id = (uint64_t)(uintptr_t)modify_hdr->action;
-					type = DR_DUMP_REC_TYPE_PMD_MODIFY_HDR;
-					save_dump_file(data, size, type, id,
-							(void *)(&actions_num), file);
-					e = LIST_NEXT(e, next);
-				}
-			}
-		}
-
-		if (unlikely(lcore_index == MLX5_LIST_NLCORE))
-			rte_spinlock_unlock(&h->l_const.lcore_lock);
-	}
-
-	/* get counter */
-	MLX5_ASSERT(cmng->n_valid <= MLX5_COUNTER_POOLS_MAX_NUM);
-	max = MLX5_COUNTERS_PER_POOL * cmng->n_valid;
-	for (j = 1; j <= max; j++) {
-		action = NULL;
-		if ((!mlx5_counter_query(dev, j, false, &count.hits,
-		&count.bytes, &action)) && action) {
-			id = (uint64_t)(uintptr_t)action;
-			type = DR_DUMP_REC_TYPE_PMD_COUNTER;
-			save_dump_file(NULL, 0, type,
-					id, (void *)&count, file);
-		}
-	}
-	return 0;
-}
-#endif
 
 /**
  * Dump flow raw hw data to file
@@ -10424,66 +6879,23 @@ mlx5_flow_dev_dump_sh_all(struct rte_eth_dev *dev,
  *   Perform verbose error reporting if not NULL. PMDs initialize this
  *   structure in case of error only.
  * @return
- *   0 on success, a negative value otherwise.
+ *   0 on success, a nagative value otherwise.
  */
 int
-mlx5_flow_dev_dump(struct rte_eth_dev *dev, struct rte_flow *flow_idx,
+mlx5_flow_dev_dump(struct rte_eth_dev *dev,
 		   FILE *file,
 		   struct rte_flow_error *error __rte_unused)
 {
 	struct mlx5_priv *priv = dev->data->dev_private;
 	struct mlx5_dev_ctx_shared *sh = priv->sh;
-	uint32_t handle_idx;
-	int ret;
-	struct mlx5_flow_handle *dh;
-	struct rte_flow *flow;
 
-	if (!sh->config.dv_flow_en) {
+	if (!priv->config.dv_flow_en) {
 		if (fputs("device dv flow disabled\n", file) <= 0)
 			return -errno;
 		return -ENOTSUP;
 	}
-
-	/* dump all */
-	if (!flow_idx) {
-#ifdef HAVE_IBV_FLOW_DV_SUPPORT
-		if (mlx5_flow_dev_dump_sh_all(dev, file, error))
-			return -EINVAL;
-
-		if (sh->config.dv_flow_en == 2)
-			return mlx5dr_debug_dump(priv->dr_ctx, file);
-#endif
-		return mlx5_devx_cmd_flow_dump(sh->fdb_domain,
-					       sh->rx_domain,
-					       sh->tx_domain, file);
-	}
-	/* dump one */
-	flow = mlx5_ipool_get(priv->flows[MLX5_FLOW_TYPE_GEN],
-			(uintptr_t)(void *)flow_idx);
-	if (!flow)
-		return -EINVAL;
-
-#ifdef HAVE_IBV_FLOW_DV_SUPPORT
-	mlx5_flow_dev_dump_ipool(dev, flow, file, error);
-#endif
-	handle_idx = flow->dev_handles;
-	while (handle_idx) {
-		dh = mlx5_ipool_get(priv->sh->ipool[MLX5_IPOOL_MLX5_FLOW],
-				handle_idx);
-		if (!dh)
-			return -ENOENT;
-		if (dh->drv_flow) {
-			if (sh->config.dv_flow_en == 2)
-				return -ENOTSUP;
-
-			ret = mlx5_devx_cmd_flow_single_dump(dh->drv_flow,
-							     file);
-			if (ret)
-				return -ENOENT;
-		}
-		handle_idx = dh->next.next;
-	}
-	return 0;
+	return mlx5_devx_cmd_flow_dump(sh->fdb_domain, sh->rx_domain,
+				       sh->tx_domain, file);
 }
 
 /**
@@ -10509,62 +6921,29 @@ int
 mlx5_flow_get_aged_flows(struct rte_eth_dev *dev, void **contexts,
 			uint32_t nb_contexts, struct rte_flow_error *error)
 {
+	const struct mlx5_flow_driver_ops *fops;
 	struct rte_flow_attr attr = { .transfer = 0 };
 
-	return flow_get_drv_ops(flow_get_drv_type(dev, &attr))->get_aged_flows
-		(dev, contexts, nb_contexts, error);
-}
-
-/**
- * Get aged-out flows per HWS queue.
- *
- * @param[in] dev
- *   Pointer to the Ethernet device structure.
- * @param[in] queue_id
- *   Flow queue to query.
- * @param[in] context
- *   The address of an array of pointers to the aged-out flows contexts.
- * @param[in] nb_countexts
- *   The length of context array pointers.
- * @param[out] error
- *   Perform verbose error reporting if not NULL. Initialized in case of
- *   error only.
- *
- * @return
- *   how many contexts get in success, otherwise negative errno value.
- *   if nb_contexts is 0, return the amount of all aged contexts.
- *   if nb_contexts is not 0 , return the amount of aged flows reported
- *   in the context array.
- */
-int
-mlx5_flow_get_q_aged_flows(struct rte_eth_dev *dev, uint32_t queue_id,
-			   void **contexts, uint32_t nb_contexts,
-			   struct rte_flow_error *error)
-{
-	const struct mlx5_flow_driver_ops *fops;
-	struct rte_flow_attr attr = { 0 };
-
-	if (flow_get_drv_type(dev, &attr) == MLX5_FLOW_TYPE_HW) {
-		fops = flow_get_drv_ops(MLX5_FLOW_TYPE_HW);
-		return fops->get_q_aged_flows(dev, queue_id, contexts,
-					      nb_contexts, error);
+	if (flow_get_drv_type(dev, &attr) == MLX5_FLOW_TYPE_DV) {
+		fops = flow_get_drv_ops(MLX5_FLOW_TYPE_DV);
+		return fops->get_aged_flows(dev, contexts, nb_contexts,
+						    error);
 	}
-	DRV_LOG(ERR, "port %u queue %u get aged flows is not supported.",
-		dev->data->port_id, queue_id);
-	return rte_flow_error_set(error, ENOTSUP,
-				  RTE_FLOW_ERROR_TYPE_UNSPECIFIED, NULL,
-				  "get Q aged flows with incorrect steering mode");
+	DRV_LOG(ERR,
+		"port %u get aged flows is not supported.",
+		 dev->data->port_id);
+	return -ENOTSUP;
 }
 
 /* Wrapper for driver action_validate op callback */
 static int
 flow_drv_action_validate(struct rte_eth_dev *dev,
-			 const struct rte_flow_indir_action_conf *conf,
+			 const struct rte_flow_shared_action_conf *conf,
 			 const struct rte_flow_action *action,
 			 const struct mlx5_flow_driver_ops *fops,
 			 struct rte_flow_error *error)
 {
-	static const char err_msg[] = "indirect action validation unsupported";
+	static const char err_msg[] = "shared action validation unsupported";
 
 	if (!fops->action_validate) {
 		DRV_LOG(ERR, "port %u %s.", dev->data->port_id, err_msg);
@@ -10580,8 +6959,8 @@ flow_drv_action_validate(struct rte_eth_dev *dev,
  *
  * @param dev
  *   Pointer to Ethernet device structure.
- * @param[in] handle
- *   Handle for the indirect action object to be destroyed.
+ * @param[in] action
+ *   Handle for the shared action to be destroyed.
  * @param[out] error
  *   Perform verbose error reporting if not NULL. PMDs initialize this
  *   structure in case of error only.
@@ -10592,11 +6971,11 @@ flow_drv_action_validate(struct rte_eth_dev *dev,
  * @note: wrapper for driver action_create op callback.
  */
 static int
-mlx5_action_handle_destroy(struct rte_eth_dev *dev,
-			   struct rte_flow_action_handle *handle,
+mlx5_shared_action_destroy(struct rte_eth_dev *dev,
+			   struct rte_flow_shared_action *action,
 			   struct rte_flow_error *error)
 {
-	static const char err_msg[] = "indirect action destruction unsupported";
+	static const char err_msg[] = "shared action destruction unsupported";
 	struct rte_flow_attr attr = { .transfer = 0 };
 	const struct mlx5_flow_driver_ops *fops =
 			flow_get_drv_ops(flow_get_drv_type(dev, &attr));
@@ -10607,18 +6986,18 @@ mlx5_action_handle_destroy(struct rte_eth_dev *dev,
 				   NULL, err_msg);
 		return -rte_errno;
 	}
-	return fops->action_destroy(dev, handle, error);
+	return fops->action_destroy(dev, action, error);
 }
 
 /* Wrapper for driver action_destroy op callback */
 static int
 flow_drv_action_update(struct rte_eth_dev *dev,
-		       struct rte_flow_action_handle *handle,
-		       const void *update,
+		       struct rte_flow_shared_action *action,
+		       const void *action_conf,
 		       const struct mlx5_flow_driver_ops *fops,
 		       struct rte_flow_error *error)
 {
-	static const char err_msg[] = "indirect action update unsupported";
+	static const char err_msg[] = "shared action update unsupported";
 
 	if (!fops->action_update) {
 		DRV_LOG(ERR, "port %u %s.", dev->data->port_id, err_msg);
@@ -10626,18 +7005,18 @@ flow_drv_action_update(struct rte_eth_dev *dev,
 				   NULL, err_msg);
 		return -rte_errno;
 	}
-	return fops->action_update(dev, handle, update, error);
+	return fops->action_update(dev, action, action_conf, error);
 }
 
 /* Wrapper for driver action_destroy op callback */
 static int
 flow_drv_action_query(struct rte_eth_dev *dev,
-		      const struct rte_flow_action_handle *handle,
+		      const struct rte_flow_shared_action *action,
 		      void *data,
 		      const struct mlx5_flow_driver_ops *fops,
 		      struct rte_flow_error *error)
 {
-	static const char err_msg[] = "indirect action query unsupported";
+	static const char err_msg[] = "shared action query unsupported";
 
 	if (!fops->action_query) {
 		DRV_LOG(ERR, "port %u %s.", dev->data->port_id, err_msg);
@@ -10645,31 +7024,29 @@ flow_drv_action_query(struct rte_eth_dev *dev,
 				   NULL, err_msg);
 		return -rte_errno;
 	}
-	return fops->action_query(dev, handle, data, error);
+	return fops->action_query(dev, action, data, error);
 }
 
 /**
- * Create indirect action for reuse in multiple flow rules.
+ * Create shared action for reuse in multiple flow rules.
  *
  * @param dev
  *   Pointer to Ethernet device structure.
- * @param conf
- *   Pointer to indirect action object configuration.
  * @param[in] action
- *   Action configuration for indirect action object creation.
+ *   Action configuration for shared action creation.
  * @param[out] error
  *   Perform verbose error reporting if not NULL. PMDs initialize this
  *   structure in case of error only.
  * @return
  *   A valid handle in case of success, NULL otherwise and rte_errno is set.
  */
-static struct rte_flow_action_handle *
-mlx5_action_handle_create(struct rte_eth_dev *dev,
-			  const struct rte_flow_indir_action_conf *conf,
+static struct rte_flow_shared_action *
+mlx5_shared_action_create(struct rte_eth_dev *dev,
+			  const struct rte_flow_shared_action_conf *conf,
 			  const struct rte_flow_action *action,
 			  struct rte_flow_error *error)
 {
-	static const char err_msg[] = "indirect action creation unsupported";
+	static const char err_msg[] = "shared action creation unsupported";
 	struct rte_flow_attr attr = { .transfer = 0 };
 	const struct mlx5_flow_driver_ops *fops =
 			flow_get_drv_ops(flow_get_drv_type(dev, &attr));
@@ -10686,20 +7063,19 @@ mlx5_action_handle_create(struct rte_eth_dev *dev,
 }
 
 /**
- * Updates inplace the indirect action configuration pointed by *handle*
- * with the configuration provided as *update* argument.
- * The update of the indirect action configuration effects all flow rules
- * reusing the action via handle.
+ * Updates inplace the shared action configuration pointed by *action* handle
+ * with the configuration provided as *action* argument.
+ * The update of the shared action configuration effects all flow rules reusing
+ * the action via handle.
  *
  * @param dev
  *   Pointer to Ethernet device structure.
- * @param[in] handle
- *   Handle for the indirect action to be updated.
- * @param[in] update
+ * @param[in] shared_action
+ *   Handle for the shared action to be updated.
+ * @param[in] action
  *   Action specification used to modify the action pointed by handle.
- *   *update* could be of same type with the action pointed by the *handle*
- *   handle argument, or some other structures like a wrapper, depending on
- *   the indirect action type.
+ *   *action* should be of same type with the action pointed by the *action*
+ *   handle argument, otherwise considered as invalid.
  * @param[out] error
  *   Perform verbose error reporting if not NULL. PMDs initialize this
  *   structure in case of error only.
@@ -10708,47 +7084,36 @@ mlx5_action_handle_create(struct rte_eth_dev *dev,
  *   0 on success, a negative errno value otherwise and rte_errno is set.
  */
 static int
-mlx5_action_handle_update(struct rte_eth_dev *dev,
-		struct rte_flow_action_handle *handle,
-		const void *update,
+mlx5_shared_action_update(struct rte_eth_dev *dev,
+		struct rte_flow_shared_action *shared_action,
+		const struct rte_flow_action *action,
 		struct rte_flow_error *error)
 {
 	struct rte_flow_attr attr = { .transfer = 0 };
 	const struct mlx5_flow_driver_ops *fops =
 			flow_get_drv_ops(flow_get_drv_type(dev, &attr));
 	int ret;
-	uint32_t act_idx = (uint32_t)(uintptr_t)handle;
-	uint32_t type = act_idx >> MLX5_INDIRECT_ACTION_TYPE_OFFSET;
 
-	switch (type) {
-	case MLX5_INDIRECT_ACTION_TYPE_CT:
-	case MLX5_INDIRECT_ACTION_TYPE_METER_MARK:
-		ret = 0;
-		break;
-	default:
-		ret = flow_drv_action_validate(dev, NULL,
-				(const struct rte_flow_action *)update,
-				fops, error);
-	}
+	ret = flow_drv_action_validate(dev, NULL, action, fops, error);
 	if (ret)
 		return ret;
-	return flow_drv_action_update(dev, handle, update, fops,
+	return flow_drv_action_update(dev, shared_action, action->conf, fops,
 				      error);
 }
 
 /**
- * Query the indirect action by handle.
+ * Query the shared action by handle.
  *
  * This function allows retrieving action-specific data such as counters.
  * Data is gathered by special action which may be present/referenced in
  * more than one flow rule definition.
  *
- * see @RTE_FLOW_ACTION_TYPE_COUNT
+ * \see RTE_FLOW_ACTION_TYPE_COUNT
  *
  * @param dev
  *   Pointer to Ethernet device structure.
- * @param[in] handle
- *   Handle for the indirect action to query.
+ * @param[in] action
+ *   Handle for the shared action to query.
  * @param[in, out] data
  *   Pointer to storage for the associated query data type.
  * @param[out] error
@@ -10759,8 +7124,8 @@ mlx5_action_handle_update(struct rte_eth_dev *dev,
  *   0 on success, a negative errno value otherwise and rte_errno is set.
  */
 static int
-mlx5_action_handle_query(struct rte_eth_dev *dev,
-			 const struct rte_flow_action_handle *handle,
+mlx5_shared_action_query(struct rte_eth_dev *dev,
+			 const struct rte_flow_shared_action *action,
 			 void *data,
 			 struct rte_flow_error *error)
 {
@@ -10768,173 +7133,11 @@ mlx5_action_handle_query(struct rte_eth_dev *dev,
 	const struct mlx5_flow_driver_ops *fops =
 			flow_get_drv_ops(flow_get_drv_type(dev, &attr));
 
-	return flow_drv_action_query(dev, handle, data, fops, error);
-}
-
-static int
-mlx5_action_handle_query_update(struct rte_eth_dev *dev,
-				struct rte_flow_action_handle *handle,
-				const void *update, void *query,
-				enum rte_flow_query_update_mode qu_mode,
-				struct rte_flow_error *error)
-{
-	struct rte_flow_attr attr = { .transfer = 0 };
-	enum mlx5_flow_drv_type drv_type = flow_get_drv_type(dev, &attr);
-	const struct mlx5_flow_driver_ops *fops;
-
-	if (drv_type == MLX5_FLOW_TYPE_MIN || drv_type == MLX5_FLOW_TYPE_MAX)
-		return rte_flow_error_set(error, ENOTSUP,
-					  RTE_FLOW_ERROR_TYPE_ACTION,
-					  NULL, "invalid driver type");
-	fops = flow_get_drv_ops(drv_type);
-	if (!fops || !fops->action_query_update)
-		return rte_flow_error_set(error, ENOTSUP,
-					  RTE_FLOW_ERROR_TYPE_ACTION,
-					  NULL, "no query_update handler");
-	return fops->action_query_update(dev, handle, update,
-					 query, qu_mode, error);
-}
-
-
-#define MLX5_DRV_FOPS_OR_ERR(dev, fops, drv_cb, ret)                           \
-{                                                                              \
-	struct rte_flow_attr attr = { .transfer = 0 };                         \
-	enum mlx5_flow_drv_type drv_type = flow_get_drv_type((dev), &attr);    \
-	if (drv_type == MLX5_FLOW_TYPE_MIN ||                                  \
-	    drv_type == MLX5_FLOW_TYPE_MAX) {                                  \
-		rte_flow_error_set(error, ENOTSUP,                             \
-				   RTE_FLOW_ERROR_TYPE_ACTION,                 \
-				   NULL, "invalid driver type");               \
-		return ret;                                                    \
-	}                                                                      \
-	(fops) = flow_get_drv_ops(drv_type);                                   \
-	if (!(fops) || !(fops)->drv_cb) {                                      \
-		rte_flow_error_set(error, ENOTSUP, RTE_FLOW_ERROR_TYPE_ACTION, \
-				   NULL, "no action_list handler");            \
-		return ret;                                                    \
-	}                                                                      \
-}
-
-static struct rte_flow_action_list_handle *
-mlx5_action_list_handle_create(struct rte_eth_dev *dev,
-			       const struct rte_flow_indir_action_conf *conf,
-			       const struct rte_flow_action *actions,
-			       struct rte_flow_error *error)
-{
-	const struct mlx5_flow_driver_ops *fops;
-
-	MLX5_DRV_FOPS_OR_ERR(dev, fops, action_list_handle_create, NULL);
-	return fops->action_list_handle_create(dev, conf, actions, error);
-}
-
-static int
-mlx5_action_list_handle_destroy(struct rte_eth_dev *dev,
-				struct rte_flow_action_list_handle *handle,
-				struct rte_flow_error *error)
-{
-	const struct mlx5_flow_driver_ops *fops;
-
-	MLX5_DRV_FOPS_OR_ERR(dev, fops, action_list_handle_destroy, ENOTSUP);
-	return fops->action_list_handle_destroy(dev, handle, error);
-}
-
-static int
-mlx5_flow_action_list_handle_query_update(struct rte_eth_dev *dev,
-					  const
-					  struct rte_flow_action_list_handle *handle,
-					  const void **update, void **query,
-					  enum rte_flow_query_update_mode mode,
-					  struct rte_flow_error *error)
-{
-	const struct mlx5_flow_driver_ops *fops;
-
-	MLX5_DRV_FOPS_OR_ERR(dev, fops,
-			     action_list_handle_query_update, ENOTSUP);
-	return fops->action_list_handle_query_update(dev, handle, update, query,
-						     mode, error);
-}
-static int
-mlx5_flow_calc_table_hash(struct rte_eth_dev *dev,
-			  const struct rte_flow_template_table *table,
-			  const struct rte_flow_item pattern[],
-			  uint8_t pattern_template_index,
-			  uint32_t *hash, struct rte_flow_error *error)
-{
-	struct rte_flow_attr attr = { .transfer = 0 };
-	enum mlx5_flow_drv_type drv_type = flow_get_drv_type(dev, &attr);
-	const struct mlx5_flow_driver_ops *fops;
-
-	if (drv_type == MLX5_FLOW_TYPE_MIN || drv_type == MLX5_FLOW_TYPE_MAX)
-		return rte_flow_error_set(error, ENOTSUP,
-					  RTE_FLOW_ERROR_TYPE_ACTION,
-					  NULL, "invalid driver type");
-	fops = flow_get_drv_ops(drv_type);
-	if (!fops || !fops->action_query_update)
-		return rte_flow_error_set(error, ENOTSUP,
-					  RTE_FLOW_ERROR_TYPE_ACTION,
-					  NULL, "no query_update handler");
-	return fops->flow_calc_table_hash(dev, table, pattern, pattern_template_index,
-					  hash, error);
-}
-
-static int
-mlx5_flow_calc_encap_hash(struct rte_eth_dev *dev,
-			  const struct rte_flow_item pattern[],
-			  enum rte_flow_encap_hash_field dest_field,
-			  uint8_t *hash,
-			  struct rte_flow_error *error)
-{
-	enum mlx5_flow_drv_type drv_type = flow_get_drv_type(dev, NULL);
-	const struct mlx5_flow_driver_ops *fops;
-
-	if (drv_type == MLX5_FLOW_TYPE_MIN || drv_type == MLX5_FLOW_TYPE_MAX)
-		return rte_flow_error_set(error, ENOTSUP,
-					  RTE_FLOW_ERROR_TYPE_ACTION,
-					  NULL, "invalid driver type");
-	fops = flow_get_drv_ops(drv_type);
-	if (!fops || !fops->flow_calc_encap_hash)
-		return rte_flow_error_set(error, ENOTSUP,
-					  RTE_FLOW_ERROR_TYPE_ACTION,
-					  NULL, "no calc encap hash handler");
-	return fops->flow_calc_encap_hash(dev, pattern, dest_field, hash, error);
-}
-
-static int
-mlx5_template_table_resize(struct rte_eth_dev *dev,
-			   struct rte_flow_template_table *table,
-			   uint32_t nb_rules, struct rte_flow_error *error)
-{
-	const struct mlx5_flow_driver_ops *fops;
-
-	MLX5_DRV_FOPS_OR_ERR(dev, fops, table_resize, ENOTSUP);
-	return fops->table_resize(dev, table, nb_rules, error);
-}
-
-static int
-mlx5_table_resize_complete(struct rte_eth_dev *dev,
-			   struct rte_flow_template_table *table,
-			   struct rte_flow_error *error)
-{
-	const struct mlx5_flow_driver_ops *fops;
-
-	MLX5_DRV_FOPS_OR_ERR(dev, fops, table_resize_complete, ENOTSUP);
-	return fops->table_resize_complete(dev, table, error);
-}
-
-static int
-mlx5_flow_async_update_resized(struct rte_eth_dev *dev, uint32_t queue,
-			       const struct rte_flow_op_attr *op_attr,
-			       struct rte_flow *rule, void *user_data,
-			       struct rte_flow_error *error)
-{
-	const struct mlx5_flow_driver_ops *fops;
-
-	MLX5_DRV_FOPS_OR_ERR(dev, fops, flow_update_resized, ENOTSUP);
-	return fops->flow_update_resized(dev, queue, op_attr, rule, user_data, error);
+	return flow_drv_action_query(dev, action, data, fops, error);
 }
 
 /**
- * Destroy all indirect actions (shared RSS).
+ * Destroy all shared actions.
  *
  * @param dev
  *   Pointer to Ethernet device.
@@ -10943,114 +7146,18 @@ mlx5_flow_async_update_resized(struct rte_eth_dev *dev, uint32_t queue,
  *   0 on success, a negative errno value otherwise and rte_errno is set.
  */
 int
-mlx5_action_handle_flush(struct rte_eth_dev *dev)
+mlx5_shared_action_flush(struct rte_eth_dev *dev)
 {
 	struct rte_flow_error error;
 	struct mlx5_priv *priv = dev->data->dev_private;
-	struct mlx5_shared_action_rss *shared_rss;
+	struct mlx5_shared_action_rss *action;
 	int ret = 0;
 	uint32_t idx;
 
 	ILIST_FOREACH(priv->sh->ipool[MLX5_IPOOL_RSS_SHARED_ACTIONS],
-		      priv->rss_shared_actions, idx, shared_rss, next) {
-		ret |= mlx5_action_handle_destroy(dev,
-		       (struct rte_flow_action_handle *)(uintptr_t)idx, &error);
-	}
-	return ret;
-}
-
-/**
- * Validate existing indirect actions against current device configuration
- * and attach them to device resources.
- *
- * @param dev
- *   Pointer to Ethernet device.
- *
- * @return
- *   0 on success, a negative errno value otherwise and rte_errno is set.
- */
-int
-mlx5_action_handle_attach(struct rte_eth_dev *dev)
-{
-	struct mlx5_priv *priv = dev->data->dev_private;
-	int ret = 0;
-	struct mlx5_ind_table_obj *ind_tbl, *ind_tbl_last;
-
-	LIST_FOREACH(ind_tbl, &priv->standalone_ind_tbls, next) {
-		const char *message;
-		uint32_t queue_idx;
-
-		ret = mlx5_validate_rss_queues(dev, ind_tbl->queues,
-					       ind_tbl->queues_n,
-					       &message, &queue_idx);
-		if (ret != 0) {
-			DRV_LOG(ERR, "Port %u cannot use queue %u in RSS: %s",
-				dev->data->port_id, ind_tbl->queues[queue_idx],
-				message);
-			break;
-		}
-	}
-	if (ret != 0)
-		return ret;
-	LIST_FOREACH(ind_tbl, &priv->standalone_ind_tbls, next) {
-		ret = mlx5_ind_table_obj_attach(dev, ind_tbl);
-		if (ret != 0) {
-			DRV_LOG(ERR, "Port %u could not attach "
-				"indirection table obj %p",
-				dev->data->port_id, (void *)ind_tbl);
-			goto error;
-		}
-	}
-
-	return 0;
-error:
-	ind_tbl_last = ind_tbl;
-	LIST_FOREACH(ind_tbl, &priv->standalone_ind_tbls, next) {
-		if (ind_tbl == ind_tbl_last)
-			break;
-		if (mlx5_ind_table_obj_detach(dev, ind_tbl) != 0)
-			DRV_LOG(CRIT, "Port %u could not detach "
-				"indirection table obj %p on rollback",
-				dev->data->port_id, (void *)ind_tbl);
-	}
-	return ret;
-}
-
-/**
- * Detach indirect actions of the device from its resources.
- *
- * @param dev
- *   Pointer to Ethernet device.
- *
- * @return
- *   0 on success, a negative errno value otherwise and rte_errno is set.
- */
-int
-mlx5_action_handle_detach(struct rte_eth_dev *dev)
-{
-	struct mlx5_priv *priv = dev->data->dev_private;
-	int ret = 0;
-	struct mlx5_ind_table_obj *ind_tbl, *ind_tbl_last;
-
-	LIST_FOREACH(ind_tbl, &priv->standalone_ind_tbls, next) {
-		ret = mlx5_ind_table_obj_detach(dev, ind_tbl);
-		if (ret != 0) {
-			DRV_LOG(ERR, "Port %u could not detach "
-				"indirection table obj %p",
-				dev->data->port_id, (void *)ind_tbl);
-			goto error;
-		}
-	}
-	return 0;
-error:
-	ind_tbl_last = ind_tbl;
-	LIST_FOREACH(ind_tbl, &priv->standalone_ind_tbls, next) {
-		if (ind_tbl == ind_tbl_last)
-			break;
-		if (mlx5_ind_table_obj_attach(dev, ind_tbl) != 0)
-			DRV_LOG(CRIT, "Port %u could not attach "
-				"indirection table obj %p on rollback",
-				dev->data->port_id, (void *)ind_tbl);
+		      priv->rss_shared_actions, idx, action, next) {
+		ret |= mlx5_shared_action_destroy(dev,
+		       (struct rte_flow_shared_action *)(uintptr_t)idx, &error);
 	}
 	return ret;
 }
@@ -11076,30 +7183,8 @@ int rte_pmd_mlx5_sync_flow(uint16_t port_id, uint32_t domains)
 	return ret;
 }
 
-const struct mlx5_flow_tunnel *
-mlx5_get_tof(const struct rte_flow_item *item,
-	     const struct rte_flow_action *action,
-	     enum mlx5_tof_rule_type *rule_type)
-{
-	for (; item->type != RTE_FLOW_ITEM_TYPE_END; item++) {
-		if (item->type == (typeof(item->type))
-				  MLX5_RTE_FLOW_ITEM_TYPE_TUNNEL) {
-			*rule_type = MLX5_TUNNEL_OFFLOAD_MATCH_RULE;
-			return flow_items_to_tunnel(item);
-		}
-	}
-	for (; action->conf != RTE_FLOW_ACTION_TYPE_END; action++) {
-		if (action->type == (typeof(action->type))
-				    MLX5_RTE_FLOW_ACTION_TYPE_TUNNEL_SET) {
-			*rule_type = MLX5_TUNNEL_OFFLOAD_SET_RULE;
-			return flow_actions_to_tunnel(action);
-		}
-	}
-	return NULL;
-}
-
 /**
- * tunnel offload functionality is defined for DV environment only
+ * tunnel offload functionalilty is defined for DV environment only
  */
 #ifdef HAVE_IBV_FLOW_DV_SUPPORT
 __extension__
@@ -11128,13 +7213,13 @@ flow_tunnel_add_default_miss(struct rte_eth_dev *dev,
 			     const struct rte_flow_attr *attr,
 			     const struct rte_flow_action *app_actions,
 			     uint32_t flow_idx,
-			     const struct mlx5_flow_tunnel *tunnel,
 			     struct tunnel_default_miss_ctx *ctx,
 			     struct rte_flow_error *error)
 {
 	struct mlx5_priv *priv = dev->data->dev_private;
 	struct mlx5_flow *dev_flow;
 	struct rte_flow_attr miss_attr = *attr;
+	const struct mlx5_flow_tunnel *tunnel = app_actions[0].conf;
 	const struct rte_flow_item miss_items[2] = {
 		{
 			.type = RTE_FLOW_ITEM_TYPE_ETH,
@@ -11177,19 +7262,19 @@ flow_tunnel_add_default_miss(struct rte_eth_dev *dev,
 				(error, ENOMEM,
 				RTE_FLOW_ERROR_TYPE_ACTION_CONF,
 				NULL, "invalid default miss RSS");
-		ctx->action_rss.func = RTE_ETH_HASH_FUNCTION_DEFAULT;
-		ctx->action_rss.level = 0;
-		ctx->action_rss.types = priv->rss_conf.rss_hf;
-		ctx->action_rss.key_len = priv->rss_conf.rss_key_len;
-		ctx->action_rss.queue_num = priv->reta_idx_n;
-		ctx->action_rss.key = priv->rss_conf.rss_key;
+		ctx->action_rss.func = RTE_ETH_HASH_FUNCTION_DEFAULT,
+		ctx->action_rss.level = 0,
+		ctx->action_rss.types = priv->rss_conf.rss_hf,
+		ctx->action_rss.key_len = priv->rss_conf.rss_key_len,
+		ctx->action_rss.queue_num = priv->reta_idx_n,
+		ctx->action_rss.key = priv->rss_conf.rss_key,
 		ctx->action_rss.queue = ctx->queue;
 		if (!priv->reta_idx_n || !priv->rxqs_n)
 			return rte_flow_error_set
 				(error, EINVAL,
 				RTE_FLOW_ERROR_TYPE_ACTION_CONF,
 				NULL, "invalid port configuration");
-		if (!(dev->data->dev_conf.rxmode.mq_mode & RTE_ETH_MQ_RX_RSS_FLAG))
+		if (!(dev->data->dev_conf.rxmode.mq_mode & ETH_MQ_RX_RSS_FLAG))
 			ctx->action_rss.types = 0;
 		for (i = 0; i != priv->reta_idx_n; ++i)
 			ctx->queue[i] = (*priv->reta_idx)[i];
@@ -11220,7 +7305,6 @@ flow_tunnel_add_default_miss(struct rte_eth_dev *dev,
 	dev_flow->flow = flow;
 	dev_flow->external = true;
 	dev_flow->tunnel = tunnel;
-	dev_flow->tof_type = MLX5_TUNNEL_OFFLOAD_MISS_RULE;
 	/* Subflow object was created, we must include one in the list. */
 	SILIST_INSERT(&flow->dev_handles, dev_flow->handle_idx,
 		      dev_flow->handle, next);
@@ -11242,32 +7326,26 @@ tunnel_mark_decode(struct rte_eth_dev *dev, uint32_t mark)
 {
 	struct mlx5_priv *priv = dev->data->dev_private;
 	struct mlx5_dev_ctx_shared *sh = priv->sh;
-	struct mlx5_list_entry *he;
+	struct mlx5_hlist_entry *he;
 	union tunnel_offload_mark mbits = { .val = mark };
 	union mlx5_flow_tbl_key table_key = {
 		{
-			.level = tunnel_id_to_flow_tbl(mbits.table_id),
-			.id = 0,
-			.reserved = 0,
+			.table_id = tunnel_id_to_flow_tbl(mbits.table_id),
 			.dummy = 0,
-			.is_fdb = !!mbits.transfer,
-			.is_egress = 0,
+			.domain = !!mbits.transfer,
+			.direction = 0,
 		}
 	};
-	struct mlx5_flow_cb_ctx ctx = {
-		.data = &table_key.v64,
-	};
-
-	he = mlx5_hlist_lookup(sh->flow_tbls, table_key.v64, &ctx);
+	he = mlx5_hlist_lookup(sh->flow_tbls, table_key.v64, NULL);
 	return he ?
 	       container_of(he, struct mlx5_flow_tbl_data_entry, entry) : NULL;
 }
 
 static void
-mlx5_flow_tunnel_grp2tbl_remove_cb(void *tool_ctx,
-				   struct mlx5_list_entry *entry)
+mlx5_flow_tunnel_grp2tbl_remove_cb(struct mlx5_hlist *list,
+				   struct mlx5_hlist_entry *entry)
 {
-	struct mlx5_dev_ctx_shared *sh = tool_ctx;
+	struct mlx5_dev_ctx_shared *sh = list->ctx;
 	struct tunnel_tbl_entry *tte = container_of(entry, typeof(*tte), hash);
 
 	mlx5_ipool_free(sh->ipool[MLX5_IPOOL_TNL_TBL_ID],
@@ -11275,28 +7353,13 @@ mlx5_flow_tunnel_grp2tbl_remove_cb(void *tool_ctx,
 	mlx5_free(tte);
 }
 
-static int
-mlx5_flow_tunnel_grp2tbl_match_cb(void *tool_ctx __rte_unused,
-				  struct mlx5_list_entry *entry, void *cb_ctx)
+static struct mlx5_hlist_entry *
+mlx5_flow_tunnel_grp2tbl_create_cb(struct mlx5_hlist *list,
+				   uint64_t key __rte_unused,
+				   void *ctx __rte_unused)
 {
-	struct mlx5_flow_cb_ctx *ctx = cb_ctx;
-	union tunnel_tbl_key tbl = {
-		.val = *(uint64_t *)(ctx->data),
-	};
-	struct tunnel_tbl_entry *tte = container_of(entry, typeof(*tte), hash);
-
-	return tbl.tunnel_id != tte->tunnel_id || tbl.group != tte->group;
-}
-
-static struct mlx5_list_entry *
-mlx5_flow_tunnel_grp2tbl_create_cb(void *tool_ctx, void *cb_ctx)
-{
-	struct mlx5_dev_ctx_shared *sh = tool_ctx;
-	struct mlx5_flow_cb_ctx *ctx = cb_ctx;
+	struct mlx5_dev_ctx_shared *sh = list->ctx;
 	struct tunnel_tbl_entry *tte;
-	union tunnel_tbl_key tbl = {
-		.val = *(uint64_t *)(ctx->data),
-	};
 
 	tte = mlx5_malloc(MLX5_MEM_SYS | MLX5_MEM_ZERO,
 			  sizeof(*tte), 0,
@@ -11315,36 +7378,11 @@ mlx5_flow_tunnel_grp2tbl_create_cb(void *tool_ctx, void *cb_ctx)
 		goto err;
 	}
 	tte->flow_table = tunnel_id_to_flow_tbl(tte->flow_table);
-	tte->tunnel_id = tbl.tunnel_id;
-	tte->group = tbl.group;
 	return &tte->hash;
 err:
 	if (tte)
 		mlx5_free(tte);
 	return NULL;
-}
-
-static struct mlx5_list_entry *
-mlx5_flow_tunnel_grp2tbl_clone_cb(void *tool_ctx __rte_unused,
-				  struct mlx5_list_entry *oentry,
-				  void *cb_ctx __rte_unused)
-{
-	struct tunnel_tbl_entry *tte = mlx5_malloc(MLX5_MEM_SYS, sizeof(*tte),
-						   0, SOCKET_ID_ANY);
-
-	if (!tte)
-		return NULL;
-	memcpy(tte, oentry, sizeof(*tte));
-	return &tte->hash;
-}
-
-static void
-mlx5_flow_tunnel_grp2tbl_clone_free_cb(void *tool_ctx __rte_unused,
-				       struct mlx5_list_entry *entry)
-{
-	struct tunnel_tbl_entry *tte = container_of(entry, typeof(*tte), hash);
-
-	mlx5_free(tte);
 }
 
 static uint32_t
@@ -11353,7 +7391,7 @@ tunnel_flow_group_to_flow_table(struct rte_eth_dev *dev,
 				uint32_t group, uint32_t *table,
 				struct rte_flow_error *error)
 {
-	struct mlx5_list_entry *he;
+	struct mlx5_hlist_entry *he;
 	struct tunnel_tbl_entry *tte;
 	union tunnel_tbl_key key = {
 		.tunnel_id = tunnel ? tunnel->tunnel_id : 0,
@@ -11361,12 +7399,9 @@ tunnel_flow_group_to_flow_table(struct rte_eth_dev *dev,
 	};
 	struct mlx5_flow_tunnel_hub *thub = mlx5_tunnel_hub(dev);
 	struct mlx5_hlist *group_hash;
-	struct mlx5_flow_cb_ctx ctx = {
-		.data = &key.val,
-	};
 
 	group_hash = tunnel ? tunnel->groups : thub->groups;
-	he = mlx5_hlist_register(group_hash, key.val, &ctx);
+	he = mlx5_hlist_register(group_hash, key.val, NULL);
 	if (!he)
 		return rte_flow_error_set(error, EINVAL,
 					  RTE_FLOW_ERROR_TYPE_ATTR_GROUP,
@@ -11480,17 +7515,15 @@ mlx5_flow_tunnel_allocate(struct rte_eth_dev *dev,
 		DRV_LOG(ERR, "Tunnel ID %d exceed max limit.", id);
 		return NULL;
 	}
-	tunnel->groups = mlx5_hlist_create("tunnel groups", 64, false, true,
-					   priv->sh,
+	tunnel->groups = mlx5_hlist_create("tunnel groups", 1024, 0, 0,
 					   mlx5_flow_tunnel_grp2tbl_create_cb,
-					   mlx5_flow_tunnel_grp2tbl_match_cb,
-					   mlx5_flow_tunnel_grp2tbl_remove_cb,
-					   mlx5_flow_tunnel_grp2tbl_clone_cb,
-					mlx5_flow_tunnel_grp2tbl_clone_free_cb);
+					   NULL,
+					   mlx5_flow_tunnel_grp2tbl_remove_cb);
 	if (!tunnel->groups) {
 		mlx5_ipool_free(ipool, id);
 		return NULL;
 	}
+	tunnel->groups->ctx = priv->sh;
 	/* initiate new PMD tunnel */
 	memcpy(&tunnel->app_tunnel, app_tunnel, sizeof(*app_tunnel));
 	tunnel->tunnel_id = id;
@@ -11543,11 +7576,10 @@ static void get_tunnel_miss(struct rte_eth_dev *dev, void *x)
 
 	rte_spinlock_unlock(&thub->sl);
 	ctx->tunnel = mlx5_flow_tunnel_allocate(dev, ctx->app_tunnel);
+	ctx->tunnel->refctn = 1;
 	rte_spinlock_lock(&thub->sl);
-	if (ctx->tunnel) {
-		ctx->tunnel->refctn = 1;
+	if (ctx->tunnel)
 		LIST_INSERT_HEAD(&thub->tunnels, ctx->tunnel, chain);
-	}
 }
 
 
@@ -11573,7 +7605,7 @@ void mlx5_release_tunnel_hub(struct mlx5_dev_ctx_shared *sh, uint16_t port_id)
 	if (!thub)
 		return;
 	if (!LIST_EMPTY(&thub->tunnels))
-		DRV_LOG(WARNING, "port %u tunnels present", port_id);
+		DRV_LOG(WARNING, "port %u tunnels present\n", port_id);
 	mlx5_hlist_destroy(thub->groups);
 	mlx5_free(thub);
 }
@@ -11589,17 +7621,15 @@ int mlx5_alloc_tunnel_hub(struct mlx5_dev_ctx_shared *sh)
 		return -ENOMEM;
 	LIST_INIT(&thub->tunnels);
 	rte_spinlock_init(&thub->sl);
-	thub->groups = mlx5_hlist_create("flow groups", 64,
-					 false, true, sh,
-					 mlx5_flow_tunnel_grp2tbl_create_cb,
-					 mlx5_flow_tunnel_grp2tbl_match_cb,
-					 mlx5_flow_tunnel_grp2tbl_remove_cb,
-					 mlx5_flow_tunnel_grp2tbl_clone_cb,
-					mlx5_flow_tunnel_grp2tbl_clone_free_cb);
+	thub->groups = mlx5_hlist_create("flow groups", MLX5_MAX_TABLES, 0,
+					 0, mlx5_flow_tunnel_grp2tbl_create_cb,
+					 NULL,
+					 mlx5_flow_tunnel_grp2tbl_remove_cb);
 	if (!thub->groups) {
 		err = -rte_errno;
 		goto err;
 	}
+	thub->groups->ctx = sh;
 	sh->tunnel_hub = thub;
 
 	return 0;
@@ -11612,37 +7642,30 @@ err:
 	return err;
 }
 
-static inline int
+static inline bool
 mlx5_flow_tunnel_validate(struct rte_eth_dev *dev,
 			  struct rte_flow_tunnel *tunnel,
-			  struct rte_flow_error *error)
+			  const char *err_msg)
 {
-	struct mlx5_priv *priv = dev->data->dev_private;
+	err_msg = NULL;
+	if (!is_tunnel_offload_active(dev)) {
+		err_msg = "tunnel offload was not activated";
+		goto out;
+	} else if (!tunnel) {
+		err_msg = "no application tunnel";
+		goto out;
+	}
 
-	if (!priv->sh->config.dv_flow_en)
-		return rte_flow_error_set(error, ENOTSUP,
-					  RTE_FLOW_ERROR_TYPE_ACTION_CONF, NULL,
-					  "flow DV interface is off");
-	if (!is_tunnel_offload_active(dev))
-		return rte_flow_error_set(error, ENOTSUP,
-					  RTE_FLOW_ERROR_TYPE_ACTION_CONF, NULL,
-					  "tunnel offload was not activated, consider setting dv_xmeta_en=3");
-	if (!tunnel)
-		return rte_flow_error_set(error, EINVAL,
-					  RTE_FLOW_ERROR_TYPE_ACTION_CONF, NULL,
-					  "no application tunnel");
 	switch (tunnel->type) {
 	default:
-		return rte_flow_error_set(error, EINVAL,
-					  RTE_FLOW_ERROR_TYPE_ACTION_CONF, NULL,
-					  "unsupported tunnel type");
+		err_msg = "unsupported tunnel type";
+		goto out;
 	case RTE_FLOW_ITEM_TYPE_VXLAN:
-	case RTE_FLOW_ITEM_TYPE_GRE:
-	case RTE_FLOW_ITEM_TYPE_NVGRE:
-	case RTE_FLOW_ITEM_TYPE_GENEVE:
 		break;
 	}
-	return 0;
+
+out:
+	return !err_msg;
 }
 
 static int
@@ -11652,11 +7675,15 @@ mlx5_flow_tunnel_decap_set(struct rte_eth_dev *dev,
 		    uint32_t *num_of_actions,
 		    struct rte_flow_error *error)
 {
+	int ret;
 	struct mlx5_flow_tunnel *tunnel;
-	int ret = mlx5_flow_tunnel_validate(dev, app_tunnel, error);
+	const char *err_msg = NULL;
+	bool verdict = mlx5_flow_tunnel_validate(dev, app_tunnel, err_msg);
 
-	if (ret)
-		return ret;
+	if (!verdict)
+		return rte_flow_error_set(error, EINVAL,
+					  RTE_FLOW_ERROR_TYPE_ACTION_CONF, NULL,
+					  err_msg);
 	ret = mlx5_get_flow_tunnel(dev, app_tunnel, &tunnel);
 	if (ret < 0) {
 		return rte_flow_error_set(error, ret,
@@ -11675,11 +7702,15 @@ mlx5_flow_tunnel_match(struct rte_eth_dev *dev,
 		       uint32_t *num_of_items,
 		       struct rte_flow_error *error)
 {
+	int ret;
 	struct mlx5_flow_tunnel *tunnel;
-	int ret = mlx5_flow_tunnel_validate(dev, app_tunnel, error);
+	const char *err_msg = NULL;
+	bool verdict = mlx5_flow_tunnel_validate(dev, app_tunnel, err_msg);
 
-	if (ret)
-		return ret;
+	if (!verdict)
+		return rte_flow_error_set(error, EINVAL,
+					  RTE_FLOW_ERROR_TYPE_HANDLE, NULL,
+					  err_msg);
 	ret = mlx5_get_flow_tunnel(dev, app_tunnel, &tunnel);
 	if (ret < 0) {
 		return rte_flow_error_set(error, ret,
@@ -11722,7 +7753,7 @@ tunnel_element_release_hit(struct rte_eth_dev *dev,
 {
 	struct tunnel_db_element_release_ctx *ctx = x;
 	ctx->ret = 0;
-	if (!(rte_atomic_fetch_sub_explicit(&tunnel->refctn, 1, rte_memory_order_relaxed) - 1))
+	if (!__atomic_sub_fetch(&tunnel->refctn, 1, __ATOMIC_RELAXED))
 		mlx5_flow_tunnel_free(dev, tunnel);
 }
 
@@ -11782,11 +7813,13 @@ mlx5_flow_tunnel_get_restore_info(struct rte_eth_dev *dev,
 {
 	uint64_t ol_flags = m->ol_flags;
 	const struct mlx5_flow_tbl_data_entry *tble;
-	const uint64_t mask = RTE_MBUF_F_RX_FDIR | RTE_MBUF_F_RX_FDIR_ID;
-	struct mlx5_priv *priv = dev->data->dev_private;
+	const uint64_t mask = PKT_RX_FDIR | PKT_RX_FDIR_ID;
 
-	if (priv->tunnel_enabled == 0)
-		goto err;
+	if (!is_tunnel_offload_active(dev)) {
+		info->flags = 0;
+		return 0;
+	}
+
 	if ((ol_flags & mask) != mask)
 		goto err;
 	tble = tunnel_mark_decode(dev, m->hash.fdir.hi);
@@ -11864,7 +7897,6 @@ flow_tunnel_add_default_miss(__rte_unused struct rte_eth_dev *dev,
 			     __rte_unused const struct rte_flow_attr *attr,
 			     __rte_unused const struct rte_flow_action *actions,
 			     __rte_unused uint32_t flow_idx,
-			     __rte_unused const struct mlx5_flow_tunnel *tunnel,
 			     __rte_unused struct tunnel_default_miss_ctx *ctx,
 			     __rte_unused struct rte_flow_error *error)
 {
@@ -11903,510 +7935,3 @@ mlx5_release_tunnel_hub(__rte_unused struct mlx5_dev_ctx_shared *sh,
 }
 #endif /* HAVE_IBV_FLOW_DV_SUPPORT */
 
-/* Flex flow item API */
-static struct rte_flow_item_flex_handle *
-mlx5_flow_flex_item_create(struct rte_eth_dev *dev,
-			   const struct rte_flow_item_flex_conf *conf,
-			   struct rte_flow_error *error)
-{
-	static const char err_msg[] = "flex item creation unsupported";
-	struct mlx5_priv *priv = dev->data->dev_private;
-	struct rte_flow_attr attr = { .transfer = 0 };
-	const struct mlx5_flow_driver_ops *fops =
-			flow_get_drv_ops(flow_get_drv_type(dev, &attr));
-
-	if (!priv->pci_dev) {
-		rte_flow_error_set(error, ENOTSUP,
-				   RTE_FLOW_ERROR_TYPE_UNSPECIFIED, NULL,
-				   "create flex item on PF only");
-		return NULL;
-	}
-	switch (priv->pci_dev->id.device_id) {
-	case PCI_DEVICE_ID_MELLANOX_BLUEFIELD2:
-	case PCI_DEVICE_ID_MELLANOX_BLUEFIELD3:
-		break;
-	default:
-		rte_flow_error_set(error, ENOTSUP,
-				   RTE_FLOW_ERROR_TYPE_UNSPECIFIED, NULL,
-				   "flex item available on BlueField ports only");
-		return NULL;
-	}
-	if (!priv->sh->cdev->config.hca_attr.parse_graph_flex_node) {
-		rte_flow_error_set(error, ENOTSUP,
-				   RTE_FLOW_ERROR_TYPE_UNSPECIFIED, NULL,
-				   "flex item not supported on current FW");
-		return NULL;
-	}
-	if (!fops->item_create) {
-		DRV_LOG(ERR, "port %u %s.", dev->data->port_id, err_msg);
-		rte_flow_error_set(error, ENOTSUP, RTE_FLOW_ERROR_TYPE_ACTION,
-				   NULL, err_msg);
-		return NULL;
-	}
-	return fops->item_create(dev, conf, error);
-}
-
-static int
-mlx5_flow_flex_item_release(struct rte_eth_dev *dev,
-			    const struct rte_flow_item_flex_handle *handle,
-			    struct rte_flow_error *error)
-{
-	static const char err_msg[] = "flex item release unsupported";
-	struct rte_flow_attr attr = { .transfer = 0 };
-	const struct mlx5_flow_driver_ops *fops =
-			flow_get_drv_ops(flow_get_drv_type(dev, &attr));
-
-	if (!fops->item_release) {
-		DRV_LOG(ERR, "port %u %s.", dev->data->port_id, err_msg);
-		rte_flow_error_set(error, ENOTSUP, RTE_FLOW_ERROR_TYPE_ACTION,
-				   NULL, err_msg);
-		return -rte_errno;
-	}
-	return fops->item_release(dev, handle, error);
-}
-
-static void
-mlx5_dbg__print_pattern(const struct rte_flow_item *item)
-{
-	int ret;
-	struct rte_flow_error error;
-
-	for (; item->type != RTE_FLOW_ITEM_TYPE_END; item++) {
-		char *item_name;
-		ret = rte_flow_conv(RTE_FLOW_CONV_OP_ITEM_NAME_PTR, &item_name,
-				    sizeof(item_name),
-				    (void *)(uintptr_t)item->type, &error);
-		if (ret > 0)
-			printf("%s ", item_name);
-		else
-			printf("%d\n", (int)item->type);
-	}
-	printf("END\n");
-}
-
-static int
-mlx5_flow_is_std_vxlan_port(const struct rte_flow_item *udp_item)
-{
-	const struct rte_flow_item_udp *spec = udp_item->spec;
-	const struct rte_flow_item_udp *mask = udp_item->mask;
-	uint16_t udp_dport = 0;
-
-	if (spec != NULL) {
-		if (!mask)
-			mask = &rte_flow_item_udp_mask;
-		udp_dport = rte_be_to_cpu_16(spec->hdr.dst_port &
-				mask->hdr.dst_port);
-	}
-	return (!udp_dport || udp_dport == MLX5_UDP_PORT_VXLAN);
-}
-
-static const struct mlx5_flow_expand_node *
-mlx5_flow_expand_rss_adjust_node(const struct rte_flow_item *pattern,
-		unsigned int item_idx,
-		const struct mlx5_flow_expand_node graph[],
-		const struct mlx5_flow_expand_node *node)
-{
-	const struct rte_flow_item *item = pattern + item_idx, *prev_item;
-
-	if (item->type == RTE_FLOW_ITEM_TYPE_VXLAN &&
-			node != NULL &&
-			node->type == RTE_FLOW_ITEM_TYPE_VXLAN) {
-		/*
-		 * The expansion node is VXLAN and it is also the last
-		 * expandable item in the pattern, so need to continue
-		 * expansion of the inner tunnel.
-		 */
-		MLX5_ASSERT(item_idx > 0);
-		prev_item = pattern + item_idx - 1;
-		MLX5_ASSERT(prev_item->type == RTE_FLOW_ITEM_TYPE_UDP);
-		if (mlx5_flow_is_std_vxlan_port(prev_item))
-			return &graph[MLX5_EXPANSION_STD_VXLAN];
-		return &graph[MLX5_EXPANSION_L3_VXLAN];
-	}
-	return node;
-}
-
-/* Map of Verbs to Flow priority with 8 Verbs priorities. */
-static const uint32_t priority_map_3[][MLX5_PRIORITY_MAP_MAX] = {
-	{ 0, 1, 2 }, { 2, 3, 4 }, { 5, 6, 7 },
-};
-
-/* Map of Verbs to Flow priority with 16 Verbs priorities. */
-static const uint32_t priority_map_5[][MLX5_PRIORITY_MAP_MAX] = {
-	{ 0, 1, 2 }, { 3, 4, 5 }, { 6, 7, 8 },
-	{ 9, 10, 11 }, { 12, 13, 14 },
-};
-
-/**
- * Discover the number of available flow priorities.
- *
- * @param dev
- *   Ethernet device.
- *
- * @return
- *   On success, number of available flow priorities.
- *   On failure, a negative errno-style code and rte_errno is set.
- */
-int
-mlx5_flow_discover_priorities(struct rte_eth_dev *dev)
-{
-	static const uint16_t vprio[] = {8, 16};
-	const struct mlx5_priv *priv = dev->data->dev_private;
-	const struct mlx5_flow_driver_ops *fops;
-	enum mlx5_flow_drv_type type;
-	int ret;
-
-	type = mlx5_flow_os_get_type();
-	if (type == MLX5_FLOW_TYPE_MAX) {
-		type = MLX5_FLOW_TYPE_VERBS;
-		if (priv->sh->cdev->config.devx && priv->sh->config.dv_flow_en)
-			type = MLX5_FLOW_TYPE_DV;
-	}
-	fops = flow_get_drv_ops(type);
-	if (fops->discover_priorities == NULL) {
-		DRV_LOG(ERR, "Priority discovery not supported");
-		rte_errno = ENOTSUP;
-		return -rte_errno;
-	}
-	ret = fops->discover_priorities(dev, vprio, RTE_DIM(vprio));
-	if (ret < 0)
-		return ret;
-	switch (ret) {
-	case 8:
-		ret = RTE_DIM(priority_map_3);
-		break;
-	case 16:
-		ret = RTE_DIM(priority_map_5);
-		break;
-	default:
-		rte_errno = ENOTSUP;
-		DRV_LOG(ERR,
-			"port %u maximum priority: %d expected 8/16",
-			dev->data->port_id, ret);
-		return -rte_errno;
-	}
-	DRV_LOG(INFO, "port %u supported flow priorities:"
-		" 0-%d for ingress or egress root table,"
-		" 0-%d for non-root table or transfer root table.",
-		dev->data->port_id, ret - 2,
-		MLX5_NON_ROOT_FLOW_MAX_PRIO - 1);
-	return ret;
-}
-
-/**
- * Adjust flow priority based on the highest layer and the request priority.
- *
- * @param[in] dev
- *   Pointer to the Ethernet device structure.
- * @param[in] priority
- *   The rule base priority.
- * @param[in] subpriority
- *   The priority based on the items.
- *
- * @return
- *   The new priority.
- */
-uint32_t
-mlx5_flow_adjust_priority(struct rte_eth_dev *dev, int32_t priority,
-			  uint32_t subpriority)
-{
-	uint32_t res = 0;
-	struct mlx5_priv *priv = dev->data->dev_private;
-
-	switch (priv->sh->flow_max_priority) {
-	case RTE_DIM(priority_map_3):
-		res = priority_map_3[priority][subpriority];
-		break;
-	case RTE_DIM(priority_map_5):
-		res = priority_map_5[priority][subpriority];
-		break;
-	}
-	return  res;
-}
-
-/**
- * Get the priority for sending traffic to kernel table.
- *
- * @param[in] dev
- *   Pointer to the Ethernet device structure.
- *
- * @return
- *   On success: the value of priority for sending traffic to kernel table
- *   On failure: -1
- */
-uint32_t
-mlx5_get_send_to_kernel_priority(struct rte_eth_dev *dev)
-{
-	struct mlx5_priv *priv = dev->data->dev_private;
-	uint32_t res;
-
-	switch (priv->sh->flow_max_priority) {
-	case RTE_DIM(priority_map_5):
-		res = 15;
-		break;
-	case RTE_DIM(priority_map_3):
-		res = 7;
-		break;
-	default:
-		DRV_LOG(ERR,
-			"port %u maximum priority: %d expected 8/16",
-			dev->data->port_id, priv->sh->flow_max_priority);
-		res = (uint32_t)-1;
-	}
-	return res;
-}
-
-/**
- * Get the E-Switch Manager vport id.
- *
- * @param[in] dev
- *   Pointer to the Ethernet device structure.
- *
- * @return
- *   The vport id.
- */
-int16_t mlx5_flow_get_esw_manager_vport_id(struct rte_eth_dev *dev)
-{
-	struct mlx5_priv *priv = dev->data->dev_private;
-	struct mlx5_common_device *cdev = priv->sh->cdev;
-
-	/* New FW exposes E-Switch Manager vport ID, can use it directly. */
-	if (cdev->config.hca_attr.esw_mgr_vport_id_valid)
-		return (int16_t)cdev->config.hca_attr.esw_mgr_vport_id;
-
-	if (priv->pci_dev == NULL)
-		return 0;
-	switch (priv->pci_dev->id.device_id) {
-	case PCI_DEVICE_ID_MELLANOX_BLUEFIELD:
-	case PCI_DEVICE_ID_MELLANOX_BLUEFIELD2:
-	case PCI_DEVICE_ID_MELLANOX_BLUEFIELD3:
-	/*
-	 * In old FW which doesn't expose the E-Switch Manager vport ID in the capability,
-	 * only the BF embedded CPUs control the E-Switch Manager port. Hence,
-	 * ECPF vport ID is selected and not the host port (0) in any BF case.
-	 */
-		return (int16_t)MLX5_ECPF_VPORT_ID;
-	default:
-		return MLX5_PF_VPORT_ID;
-	}
-}
-
-/**
- * Parse item to get the vport id.
- *
- * @param[in] dev
- *   Pointer to the Ethernet device structure.
- * @param[in] item
- *   The src port id match item.
- * @param[out] vport_id
- *   Pointer to put the vport id.
- * @param[out] all_ports
- *   Indicate if the item matches all ports.
- * @param[out] error
- *   Pointer to error structure.
- *
- * @return
- *   0 on success, a negative errno value otherwise and rte_errno is set.
- */
-int mlx5_flow_get_item_vport_id(struct rte_eth_dev *dev,
-				const struct rte_flow_item *item,
-				uint16_t *vport_id,
-				bool *all_ports,
-				struct rte_flow_error *error)
-{
-	struct mlx5_priv *port_priv;
-	const struct rte_flow_item_port_id *pid_v = NULL;
-	const struct rte_flow_item_ethdev *dev_v = NULL;
-	uint32_t esw_mgr_port;
-	uint32_t src_port;
-
-	if (all_ports)
-		*all_ports = false;
-	switch (item->type) {
-	case RTE_FLOW_ITEM_TYPE_PORT_ID:
-		pid_v = item->spec;
-		if (!pid_v)
-			return 0;
-		src_port = pid_v->id;
-		esw_mgr_port = MLX5_PORT_ESW_MGR;
-		break;
-	case RTE_FLOW_ITEM_TYPE_REPRESENTED_PORT:
-		dev_v = item->spec;
-		if (!dev_v) {
-			if (all_ports)
-				*all_ports = true;
-			return 0;
-		}
-		src_port = dev_v->port_id;
-		esw_mgr_port = MLX5_REPRESENTED_PORT_ESW_MGR;
-		break;
-	case RTE_FLOW_ITEM_TYPE_PORT_REPRESENTOR:
-		src_port = MLX5_REPRESENTED_PORT_ESW_MGR;
-		esw_mgr_port = MLX5_REPRESENTED_PORT_ESW_MGR;
-		break;
-	default:
-		return rte_flow_error_set(error, EINVAL, RTE_FLOW_ERROR_TYPE_ITEM_SPEC,
-					  NULL, "Incorrect item type.");
-	}
-	if (src_port == esw_mgr_port) {
-		*vport_id = mlx5_flow_get_esw_manager_vport_id(dev);
-	} else {
-		port_priv = mlx5_port_to_eswitch_info(src_port, false);
-		if (!port_priv)
-			return rte_flow_error_set(error, EINVAL, RTE_FLOW_ERROR_TYPE_ITEM_SPEC,
-						  NULL, "Failed to get port info.");
-		*vport_id = port_priv->representor_id;
-	}
-
-	return 0;
-}
-
-int
-mlx5_flow_pick_transfer_proxy(struct rte_eth_dev *dev,
-			      uint16_t *proxy_port_id,
-			      struct rte_flow_error *error)
-{
-	const struct mlx5_priv *priv = dev->data->dev_private;
-	uint16_t port_id;
-
-	if (!priv->sh->config.dv_esw_en)
-		return rte_flow_error_set(error, EINVAL,
-					  RTE_FLOW_ERROR_TYPE_UNSPECIFIED,
-					  NULL,
-					  "unable to provide a proxy port"
-					  " without E-Switch configured");
-	if (!priv->master && !priv->representor)
-		return rte_flow_error_set(error, EINVAL,
-					  RTE_FLOW_ERROR_TYPE_UNSPECIFIED,
-					  NULL,
-					  "unable to provide a proxy port"
-					  " for port which is not a master"
-					  " or a representor port");
-	if (priv->master) {
-		*proxy_port_id = dev->data->port_id;
-		return 0;
-	}
-	MLX5_ETH_FOREACH_DEV(port_id, dev->device) {
-		const struct rte_eth_dev *port_dev = &rte_eth_devices[port_id];
-		const struct mlx5_priv *port_priv = port_dev->data->dev_private;
-
-		if (port_priv->master &&
-		    port_priv->domain_id == priv->domain_id) {
-			*proxy_port_id = port_id;
-			return 0;
-		}
-	}
-	return rte_flow_error_set(error, ENODEV,
-				  RTE_FLOW_ERROR_TYPE_UNSPECIFIED,
-				  NULL, "unable to find a proxy port");
-}
-
-/**
- * Discover IPv6 traffic class ID support in rdma-core and firmware.
- *
- * @param dev
- *   Ethernet device.
- *
- * @return
- *   0, rdma-core is good to work with firmware.
- *   -EOPNOTSUPP, rdma-core could not work with new IPv6 TC ID.
- */
-int
-mlx5_flow_discover_ipv6_tc_support(struct rte_eth_dev *dev)
-{
-	struct rte_flow_action_set_dscp set_dscp;
-	struct rte_flow_attr attr;
-	struct rte_flow_action actions[2];
-	struct rte_flow_item items[3];
-	struct rte_flow_error error;
-	uint32_t flow_idx;
-
-	memset(&attr, 0, sizeof(attr));
-	memset(actions, 0, sizeof(actions));
-	memset(items, 0, sizeof(items));
-	attr.group = 1;
-	attr.egress = 1;
-	items[0].type = RTE_FLOW_ITEM_TYPE_ETH;
-	items[1].type = RTE_FLOW_ITEM_TYPE_IPV6;
-	items[2].type = RTE_FLOW_ITEM_TYPE_END;
-	/* Random value */
-	set_dscp.dscp = 9;
-	actions[0].type = RTE_FLOW_ACTION_TYPE_SET_IPV6_DSCP;
-	actions[0].conf = &set_dscp;
-	actions[1].type = RTE_FLOW_ACTION_TYPE_END;
-
-	flow_idx = mlx5_flow_list_create(dev, MLX5_FLOW_TYPE_GEN, &attr, items,
-					 actions, true, &error);
-	if (!flow_idx)
-		return -EOPNOTSUPP;
-
-	mlx5_flow_list_destroy(dev, MLX5_FLOW_TYPE_GEN, flow_idx);
-	return 0;
-}
-
-void *
-rte_pmd_mlx5_create_geneve_tlv_parser(uint16_t port_id,
-				      const struct rte_pmd_mlx5_geneve_tlv tlv_list[],
-				      uint8_t nb_options)
-{
-#ifdef HAVE_MLX5_HWS_SUPPORT
-	return mlx5_geneve_tlv_parser_create(port_id, tlv_list, nb_options);
-#else
-	(void)port_id;
-	(void)tlv_list;
-	(void)nb_options;
-	DRV_LOG(ERR, "%s is not supported.", __func__);
-	rte_errno = ENOTSUP;
-	return NULL;
-#endif
-}
-
-int
-rte_pmd_mlx5_destroy_geneve_tlv_parser(void *handle)
-{
-#ifdef HAVE_MLX5_HWS_SUPPORT
-	return mlx5_geneve_tlv_parser_destroy(handle);
-#else
-	(void)handle;
-	DRV_LOG(ERR, "%s is not supported.", __func__);
-	rte_errno = ENOTSUP;
-	return -rte_errno;
-#endif
-}
-
-bool
-mlx5_ctrl_flow_uc_dmac_exists(struct rte_eth_dev *dev, const struct rte_ether_addr *addr)
-{
-	struct mlx5_priv *priv = dev->data->dev_private;
-	struct mlx5_ctrl_flow_entry *entry;
-	bool exists = false;
-
-	LIST_FOREACH(entry, &priv->hw_ctrl_flows, next) {
-		if (entry->info.type == MLX5_CTRL_FLOW_TYPE_DEFAULT_RX_RSS_UNICAST_DMAC &&
-		    rte_is_same_ether_addr(addr, &entry->info.uc.dmac)) {
-			exists = true;
-			break;
-		}
-	}
-	return exists;
-}
-
-bool
-mlx5_ctrl_flow_uc_dmac_vlan_exists(struct rte_eth_dev *dev,
-				   const struct rte_ether_addr *addr,
-				   const uint16_t vid)
-{
-	struct mlx5_priv *priv = dev->data->dev_private;
-	struct mlx5_ctrl_flow_entry *entry;
-	bool exists = false;
-
-	LIST_FOREACH(entry, &priv->hw_ctrl_flows, next) {
-		if (entry->info.type == MLX5_CTRL_FLOW_TYPE_DEFAULT_RX_RSS_UNICAST_DMAC_VLAN &&
-		    rte_is_same_ether_addr(addr, &entry->info.uc.dmac) &&
-		    vid == entry->info.uc.vlan) {
-			exists = true;
-			break;
-		}
-	}
-	return exists;
-}

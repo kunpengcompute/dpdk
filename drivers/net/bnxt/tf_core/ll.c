@@ -1,5 +1,5 @@
 /* SPDX-License-Identifier: BSD-3-Clause
- * Copyright(c) 2019-2023 Broadcom
+ * Copyright(c) 2019-2020 Broadcom
  * All rights reserved.
  */
 
@@ -13,7 +13,6 @@ void ll_init(struct ll *ll)
 {
 	ll->head = NULL;
 	ll->tail = NULL;
-	ll->cnt = 0;
 }
 
 /* insert entry in linked list */
@@ -31,7 +30,6 @@ void ll_insert(struct ll *ll,
 		entry->next->prev = entry;
 		ll->head = entry->next->prev;
 	}
-	ll->cnt++;
 }
 
 /* delete entry from linked list */
@@ -51,5 +49,4 @@ void ll_delete(struct ll *ll,
 		entry->prev->next = entry->next;
 		entry->next->prev = entry->prev;
 	}
-	ll->cnt--;
 }

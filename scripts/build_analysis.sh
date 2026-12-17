@@ -22,4 +22,4 @@ export DEMO_BUILD_DIR="${DEMO_BUILD_DIR:-$SRC_DIR/demo2/build-analysis}"
 export DEMO3_BUILD_DIR="${DEMO3_BUILD_DIR:-$SRC_DIR/demo3/build-analysis}"
 export DEMO4_BUILD_DIR="${DEMO4_BUILD_DIR:-$SRC_DIR/demo4/build-analysis}"
 
-exec "$SRC_DIR/scripts/build_release.sh"
+exec bash "$SRC_DIR/scripts/build_release.sh"

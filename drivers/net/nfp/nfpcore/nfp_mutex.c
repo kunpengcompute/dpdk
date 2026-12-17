@@ -3,12 +3,21 @@
  * All rights reserved.
  */
 
-#include "nfp_mutex.h"
+#include <errno.h>
 
+#include <malloc.h>
+#include <time.h>
 #include <sched.h>
 
-#include "nfp_logs.h"
-#include "nfp_target.h"
+#include "nfp_cpp.h"
+#include "nfp6000/nfp6000.h"
+
+#define MUTEX_LOCKED(interface)  ((((uint32_t)(interface)) << 16) | 0x000f)
+#define MUTEX_UNLOCK(interface)  (0                               | 0x0000)
+
+#define MUTEX_IS_LOCKED(value)   (((value) & 0xffff) == 0x000f)
+#define MUTEX_IS_UNLOCKED(value) (((value) & 0xffff) == 0x0000)
+#define MUTEX_INTERFACE(value)   (((value) >> 16) & 0xffff)
 
 /*
  * If you need more than 65536 recursive locks, please
@@ -20,62 +29,30 @@ struct nfp_cpp_mutex {
 	struct nfp_cpp *cpp;
 	uint8_t target;
 	uint16_t depth;
-	uint64_t address;
+	unsigned long long address;
 	uint32_t key;
-	uint32_t usage;
+	unsigned int usage;
 	struct nfp_cpp_mutex *prev, *next;
 };
 
-static inline uint32_t
-nfp_mutex_locked(uint16_t interface)
-{
-	return (uint32_t)interface << 16 | 0x000f;
-}
-
-static inline uint32_t
-nfp_mutex_unlocked(uint16_t interface)
-{
-	return (uint32_t)interface << 16 | 0x0000;
-}
-
-static inline uint16_t
-nfp_mutex_owner(uint32_t val)
-{
-	return (val >> 16) & 0xffff;
-}
-
-static inline bool
-nfp_mutex_is_locked(uint32_t val)
-{
-	return (val & 0xffff) == 0x000f;
-}
-
-static inline bool
-nfp_mutex_is_unlocked(uint32_t val)
-{
-	return (val & 0xffff) == 0;
-}
-
 static int
-nfp_cpp_mutex_validate(uint16_t interface,
-		int *target,
-		uint64_t address)
+_nfp_cpp_mutex_validate(uint32_t model, int *target, unsigned long long address)
 {
-	/* Not permitted on invalid interfaces */
-	if (NFP_CPP_INTERFACE_TYPE_of(interface) == NFP_CPP_INTERFACE_TYPE_INVALID)
-		return -EINVAL;
-
 	/* Address must be 64-bit aligned */
-	if ((address & 7) != 0)
-		return -EINVAL;
+	if (address & 7)
+		return NFP_ERRNO(EINVAL);
 
-	if (*target != NFP_CPP_TARGET_MU)
-		return -EINVAL;
+	if (NFP_CPP_MODEL_IS_6000(model)) {
+		if (*target != NFP_CPP_TARGET_MU)
+			return NFP_ERRNO(EINVAL);
+	} else {
+		return NFP_ERRNO(EINVAL);
+	}
 
 	return 0;
 }
 
-/**
+/*
  * Initialize a mutex location
  *
  * The CPP target:address must point to a 64-bit aligned location, and
@@ -87,29 +64,23 @@ nfp_cpp_mutex_validate(uint16_t interface,
  * This function should only be called when setting up
  * the initial lock state upon boot-up of the system.
  *
- * @param cpp
- *   NFP CPP handle
- * @param target
- *   NFP CPP target ID (ie NFP_CPP_TARGET_CLS or NFP_CPP_TARGET_MU)
- * @param address
- *   Offset into the address space of the NFP CPP target ID
- * @param key
- *   Unique 32-bit value for this mutex
+ * @param mutex     NFP CPP Mutex handle
+ * @param target    NFP CPP target ID (ie NFP_CPP_TARGET_CLS or
+ *		    NFP_CPP_TARGET_MU)
+ * @param address   Offset into the address space of the NFP CPP target ID
+ * @param key       Unique 32-bit value for this mutex
  *
- * @return
- *   0 on success, or negative value on failure
+ * @return 0 on success, or -1 on failure (and set errno accordingly).
  */
 int
-nfp_cpp_mutex_init(struct nfp_cpp *cpp,
-		int target,
-		uint64_t address,
-		uint32_t key)
+nfp_cpp_mutex_init(struct nfp_cpp *cpp, int target, unsigned long long address,
+		   uint32_t key)
 {
+	uint32_t model = nfp_cpp_model(cpp);
+	uint32_t muw = NFP_CPP_ID(target, 4, 0);	/* atomic_write */
 	int err;
-	uint32_t muw = NFP_CPP_ID(target, 4, 0);    /* atomic_write */
-	uint16_t interface = nfp_cpp_interface(cpp);
 
-	err = nfp_cpp_mutex_validate(interface, &target, address);
+	err = _nfp_cpp_mutex_validate(model, &target, address);
 	if (err < 0)
 		return err;
 
@@ -117,14 +88,16 @@ nfp_cpp_mutex_init(struct nfp_cpp *cpp,
 	if (err < 0)
 		return err;
 
-	err = nfp_cpp_writel(cpp, muw, address, nfp_mutex_locked(interface));
+	err =
+	    nfp_cpp_writel(cpp, muw, address + 0,
+			   MUTEX_LOCKED(nfp_cpp_interface(cpp)));
 	if (err < 0)
 		return err;
 
 	return 0;
 }
 
-/**
+/*
  * Create a mutex handle from an address controlled by a MU Atomic engine
  *
  * The CPP target:address must point to a 64-bit aligned location, and
@@ -133,31 +106,41 @@ nfp_cpp_mutex_init(struct nfp_cpp *cpp,
  * Only target/address pairs that point to entities that support the
  * MU Atomic Engine are supported.
  *
- * @param cpp
- *   NFP CPP handle
- * @param target
- *   NFP CPP target ID (ie NFP_CPP_TARGET_CLS or NFP_CPP_TARGET_MU)
- * @param address
- *   Offset into the address space of the NFP CPP target ID
- * @param key
- *   32-bit unique key (must match the key at this location)
+ * @param cpp       NFP CPP handle
+ * @param target    NFP CPP target ID (ie NFP_CPP_TARGET_CLS or
+ *		    NFP_CPP_TARGET_MU)
+ * @param address   Offset into the address space of the NFP CPP target ID
+ * @param key       32-bit unique key (must match the key at this location)
  *
- * @return
- *   A non-NULL struct nfp_cpp_mutex * on success, NULL on failure.
+ * @return      A non-NULL struct nfp_cpp_mutex * on success, NULL on failure.
  */
 struct nfp_cpp_mutex *
-nfp_cpp_mutex_alloc(struct nfp_cpp *cpp,
-		int target,
-		uint64_t address,
-		uint32_t key)
+nfp_cpp_mutex_alloc(struct nfp_cpp *cpp, int target,
+		     unsigned long long address, uint32_t key)
 {
+	uint32_t model = nfp_cpp_model(cpp);
+	struct nfp_cpp_mutex *mutex;
+	uint32_t mur = NFP_CPP_ID(target, 3, 0);	/* atomic_read */
 	int err;
 	uint32_t tmp;
-	struct nfp_cpp_mutex *mutex;
-	uint32_t mur = NFP_CPP_ID(target, 3, 0);    /* atomic_read */
-	uint16_t interface = nfp_cpp_interface(cpp);
 
-	err = nfp_cpp_mutex_validate(interface, &target, address);
+	/* Look for cached mutex */
+	for (mutex = cpp->mutex_cache; mutex; mutex = mutex->next) {
+		if (mutex->target == target && mutex->address == address)
+			break;
+	}
+
+	if (mutex) {
+		if (mutex->key == key) {
+			mutex->usage++;
+			return mutex;
+		}
+
+		/* If the key doesn't match... */
+		return NFP_ERRPTR(EEXIST);
+	}
+
+	err = _nfp_cpp_mutex_validate(model, &target, address);
 	if (err < 0)
 		return NULL;
 
@@ -166,41 +149,110 @@ nfp_cpp_mutex_alloc(struct nfp_cpp *cpp,
 		return NULL;
 
 	if (tmp != key)
-		return NULL;
+		return NFP_ERRPTR(EEXIST);
 
-	mutex = calloc(1, sizeof(*mutex));
-	if (mutex == NULL)
-		return NULL;
+	mutex = calloc(sizeof(*mutex), 1);
+	if (!mutex)
+		return NFP_ERRPTR(ENOMEM);
 
 	mutex->cpp = cpp;
 	mutex->target = target;
 	mutex->address = address;
 	mutex->key = key;
 	mutex->depth = 0;
+	mutex->usage = 1;
+
+	/* Add mutex to the cache */
+	if (cpp->mutex_cache) {
+		cpp->mutex_cache->prev = mutex;
+		mutex->next = cpp->mutex_cache;
+		cpp->mutex_cache = mutex;
+	} else {
+		cpp->mutex_cache = mutex;
+	}
 
 	return mutex;
 }
 
-/**
+struct nfp_cpp *
+nfp_cpp_mutex_cpp(struct nfp_cpp_mutex *mutex)
+{
+	return mutex->cpp;
+}
+
+uint32_t
+nfp_cpp_mutex_key(struct nfp_cpp_mutex *mutex)
+{
+	return mutex->key;
+}
+
+uint16_t
+nfp_cpp_mutex_owner(struct nfp_cpp_mutex *mutex)
+{
+	uint32_t mur = NFP_CPP_ID(mutex->target, 3, 0);	/* atomic_read */
+	uint32_t value, key;
+	int err;
+
+	err = nfp_cpp_readl(mutex->cpp, mur, mutex->address, &value);
+	if (err < 0)
+		return err;
+
+	err = nfp_cpp_readl(mutex->cpp, mur, mutex->address + 4, &key);
+	if (err < 0)
+		return err;
+
+	if (key != mutex->key)
+		return NFP_ERRNO(EPERM);
+
+	if (!MUTEX_IS_LOCKED(value))
+		return 0;
+
+	return MUTEX_INTERFACE(value);
+}
+
+int
+nfp_cpp_mutex_target(struct nfp_cpp_mutex *mutex)
+{
+	return mutex->target;
+}
+
+uint64_t
+nfp_cpp_mutex_address(struct nfp_cpp_mutex *mutex)
+{
+	return mutex->address;
+}
+
+/*
  * Free a mutex handle - does not alter the lock state
  *
- * @param mutex
- *   NFP CPP Mutex handle
+ * @param mutex     NFP CPP Mutex handle
  */
 void
 nfp_cpp_mutex_free(struct nfp_cpp_mutex *mutex)
 {
+	mutex->usage--;
+	if (mutex->usage > 0)
+		return;
+
+	/* Remove mutex from the cache */
+	if (mutex->next)
+		mutex->next->prev = mutex->prev;
+	if (mutex->prev)
+		mutex->prev->next = mutex->next;
+
+	/* If mutex->cpp == NULL, something broke */
+	if (mutex->cpp && mutex == mutex->cpp->mutex_cache)
+		mutex->cpp->mutex_cache = mutex->next;
+
 	free(mutex);
 }
 
-/**
+/*
  * Lock a mutex handle, using the NFP MU Atomic Engine
  *
- * @param mutex
- *   NFP CPP Mutex handle
+ * @param mutex     NFP CPP Mutex handle
  *
- * @return
- *   0 on success, or negative value on failure.
+ * @return 0 on success, or -1 on failure (and set errno accordingly).
  */
 int
 nfp_cpp_mutex_lock(struct nfp_cpp_mutex *mutex)
@@ -209,98 +261,98 @@ nfp_cpp_mutex_lock(struct nfp_cpp_mutex *mutex)
 	time_t warn_at = time(NULL) + 15;
 
 	while ((err = nfp_cpp_mutex_trylock(mutex)) != 0) {
-		/* If err != -EBUSY, then the lock was damaged */
-		if (err < 0 && err != -EBUSY)
+		/* If errno != EBUSY, then the lock was damaged */
+		if (err < 0 && errno != EBUSY)
 			return err;
-
 		if (time(NULL) >= warn_at) {
-			PMD_DRV_LOG(WARNING, "Waiting for NFP mutex...");
+			printf("Warning: waiting for NFP mutex\n");
+			printf("\tusage:%u\n", mutex->usage);
+			printf("\tdepth:%hd]\n", mutex->depth);
+			printf("\ttarget:%d\n", mutex->target);
+			printf("\taddr:%llx\n", mutex->address);
+			printf("\tkey:%08x]\n", mutex->key);
 			warn_at = time(NULL) + 60;
 		}
-
 		sched_yield();
 	}
-
 	return 0;
 }
 
-/**
+/*
  * Unlock a mutex handle, using the NFP MU Atomic Engine
  *
- * @param mutex
- *   NFP CPP Mutex handle
+ * @param mutex     NFP CPP Mutex handle
  *
- * @return
- *   0 on success, or negative value on failure
+ * @return 0 on success, or -1 on failure (and set errno accordingly).
  */
 int
 nfp_cpp_mutex_unlock(struct nfp_cpp_mutex *mutex)
 {
-	int err;
-	uint32_t key;
-	uint32_t value;
+	uint32_t muw = NFP_CPP_ID(mutex->target, 4, 0);	/* atomic_write */
+	uint32_t mur = NFP_CPP_ID(mutex->target, 3, 0);	/* atomic_read */
 	struct nfp_cpp *cpp = mutex->cpp;
+	uint32_t key, value;
 	uint16_t interface = nfp_cpp_interface(cpp);
-	uint32_t muw = NFP_CPP_ID(mutex->target, 4, 0);    /* atomic_write */
-	uint32_t mur = NFP_CPP_ID(mutex->target, 3, 0);    /* atomic_read */
+	int err;
 
 	if (mutex->depth > 1) {
 		mutex->depth--;
 		return 0;
 	}
 
-	err = nfp_cpp_readl(mutex->cpp, mur, mutex->address + 4, &key);
-	if (err < 0)
-		return err;
-
-	if (key != mutex->key)
-		return -EPERM;
-
 	err = nfp_cpp_readl(mutex->cpp, mur, mutex->address, &value);
 	if (err < 0)
-		return err;
+		goto exit;
 
-	if (value != nfp_mutex_locked(interface))
-		return -EACCES;
-
-	err = nfp_cpp_writel(cpp, muw, mutex->address,
-			nfp_mutex_unlocked(interface));
+	err = nfp_cpp_readl(mutex->cpp, mur, mutex->address + 4, &key);
 	if (err < 0)
-		return err;
+		goto exit;
+
+	if (key != mutex->key) {
+		err = NFP_ERRNO(EPERM);
+		goto exit;
+	}
+
+	if (value != MUTEX_LOCKED(interface)) {
+		err = NFP_ERRNO(EACCES);
+		goto exit;
+	}
+
+	err = nfp_cpp_writel(cpp, muw, mutex->address, MUTEX_UNLOCK(interface));
+	if (err < 0)
+		goto exit;
 
 	mutex->depth = 0;
 
-	return 0;
+exit:
+	return err;
 }
 
-/**
+/*
  * Attempt to lock a mutex handle, using the NFP MU Atomic Engine
  *
  * Valid lock states:
+ *
  *      0x....0000      - Unlocked
  *      0x....000f      - Locked
  *
- * @param mutex
- *   NFP CPP Mutex handle
- *
- * @return
- *   0 if the lock succeeded, negative value on failure.
+ * @param mutex     NFP CPP Mutex handle
+ * @return      0 if the lock succeeded, -1 on failure (and errno set
+ *		appropriately).
  */
 int
 nfp_cpp_mutex_trylock(struct nfp_cpp_mutex *mutex)
 {
-	int err;
-	uint32_t key;
-	uint32_t tmp;
-	uint32_t value;
+	uint32_t mur = NFP_CPP_ID(mutex->target, 3, 0);	/* atomic_read */
+	uint32_t muw = NFP_CPP_ID(mutex->target, 4, 0);	/* atomic_write */
+	uint32_t mus = NFP_CPP_ID(mutex->target, 5, 3);	/* test_set_imm */
+	uint32_t key, value, tmp;
 	struct nfp_cpp *cpp = mutex->cpp;
-	uint32_t mur = NFP_CPP_ID(mutex->target, 3, 0);    /* atomic_read */
-	uint32_t muw = NFP_CPP_ID(mutex->target, 4, 0);    /* atomic_write */
-	uint32_t mus = NFP_CPP_ID(mutex->target, 5, 3);    /* test_set_imm */
+	int err;
 
 	if (mutex->depth > 0) {
 		if (mutex->depth == MUTEX_DEPTH_MAX)
-			return -E2BIG;
+			return NFP_ERRNO(E2BIG);
 
 		mutex->depth++;
 		return 0;
@@ -308,15 +360,12 @@ nfp_cpp_mutex_trylock(struct nfp_cpp_mutex *mutex)
 
 	/* Verify that the lock marker is not damaged */
 	err = nfp_cpp_readl(cpp, mur, mutex->address + 4, &key);
-	if (err < 0) {
-		PMD_DRV_LOG(ERR, "Failed to read key.");
-		return err;
-	}
+	if (err < 0)
+		goto exit;
 
 	if (key != mutex->key) {
-		PMD_DRV_LOG(ERR, "Key: %x is not same with the mutex: %x.",
-				key, mutex->key);
-		return -EPERM;
+		err = NFP_ERRNO(EPERM);
+		goto exit;
 	}
 
 	/*
@@ -324,7 +373,7 @@ nfp_cpp_mutex_trylock(struct nfp_cpp_mutex *mutex)
 	 * write the interface id into the top 16 bits, and
 	 * mark as locked.
 	 */
-	value = nfp_mutex_locked(nfp_cpp_interface(cpp));
+	value = MUTEX_LOCKED(nfp_cpp_interface(cpp));
 
 	/*
 	 * We use test_set_imm here, as it implies a read
@@ -340,84 +389,36 @@ nfp_cpp_mutex_trylock(struct nfp_cpp_mutex *mutex)
 	 * atomic, which returns the original value.
 	 */
 	err = nfp_cpp_readl(cpp, mus, mutex->address, &tmp);
-	if (err < 0) {
-		PMD_DRV_LOG(ERR, "Failed to read tmp.");
-		return err;
-	}
+	if (err < 0)
+		goto exit;
 
 	/* Was it unlocked? */
-	if (nfp_mutex_is_unlocked(tmp)) {
+	if (MUTEX_IS_UNLOCKED(tmp)) {
 		/*
 		 * The read value can only be 0x....0000 in the unlocked state.
 		 * If there was another contending for this lock, then
 		 * the lock state would be 0x....000f
 		 *
-		 * Write our owner ID into the lock.
+		 * Write our owner ID into the lock
 		 * While not strictly necessary, this helps with
 		 * debug and bookkeeping.
 		 */
 		err = nfp_cpp_writel(cpp, muw, mutex->address, value);
-		if (err < 0) {
-			PMD_DRV_LOG(ERR, "Failed to write value.");
-			return err;
-		}
+		if (err < 0)
+			goto exit;
 
 		mutex->depth = 1;
-		return 0;
+		goto exit;
 	}
 
 	/* Already locked by us? Success! */
 	if (tmp == value) {
 		mutex->depth = 1;
-		return 0;
+		goto exit;
 	}
 
-	return nfp_mutex_is_locked(tmp) ? -EBUSY : -EINVAL;
-}
+	err = NFP_ERRNO(MUTEX_IS_LOCKED(tmp) ? EBUSY : EINVAL);
 
-/**
- * Release lock if held by local system.
- * Extreme care is advised, call only when no local lock users can exist.
- *
- * @param cpp
- *   NFP CPP handle
- * @param target
- *   NFP CPP target ID (ie NFP_CPP_TARGET_CLS or NFP_CPP_TARGET_MU)
- * @param address
- *   Offset into the address space of the NFP CPP target ID
- *
- * @return
- *   - (0) if the lock was OK
- *   - (1) if locked by us
- *   - (-errno) on invalid mutex
- */
-int
-nfp_cpp_mutex_reclaim(struct nfp_cpp *cpp,
-		int target,
-		uint64_t address)
-{
-	int err;
-	uint32_t tmp;
-	uint16_t interface = nfp_cpp_interface(cpp);
-	const uint32_t mur = NFP_CPP_ID(target, 3, 0);    /* atomic_read */
-	const uint32_t muw = NFP_CPP_ID(target, 4, 0);    /* atomic_write */
-
-	err = nfp_cpp_mutex_validate(interface, &target, address);
-	if (err != 0)
-		return err;
-
-	/* Check lock */
-	err = nfp_cpp_readl(cpp, mur, address, &tmp);
-	if (err < 0)
-		return err;
-
-	if (nfp_mutex_is_unlocked(tmp) || nfp_mutex_owner(tmp) != interface)
-		return 0;
-
-	/* Bust the lock */
-	err = nfp_cpp_writel(cpp, muw, address, nfp_mutex_unlocked(interface));
-	if (err < 0)
-		return err;
-
-	return 1;
+exit:
+	return err;
 }

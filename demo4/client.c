@@ -57,6 +57,7 @@
 #include <rte_launch.h>
 #include <rte_cycles.h>
 #include <rte_pause.h>
+#include <rte_spinlock.h>
 #include <rte_errno.h>
 #include <rte_mbuf.h>
 #include <rte_mempool.h>
@@ -586,6 +587,7 @@ static int collect_worker(void *arg)
 }
 
 struct sarg { int pid; uint32_t q0, nq_own;
+	rte_spinlock_t *tx_lock; /* Only for a queue shared by PCAP senders. */
 	struct rte_mempool *mp; const struct pcap_store *pcap;
 	uint64_t bw_bytes;	/* per-sender target, bytes/s; 0 = unlimited */
 	struct rte_mbuf **packets; /* prepared before the ready memory snapshot */
@@ -667,7 +669,13 @@ static int sender(void *a)
 				}
 			}
 
+			/* The shadow ring is MP, but allocation uses a queue-local
+			 * single-consumer ring and caches. Keep pacing outside. */
+			if (sa->tx_lock)
+				rte_spinlock_lock(sa->tx_lock);
 			s = rte_eth_tx_burst(sa->pid, q, &burst[pos], nsend);
+			if (sa->tx_lock)
+				rte_spinlock_unlock(sa->tx_lock);
 			if (s < nsend) {
 				uint64_t d = nsend - s;
 
@@ -824,7 +832,8 @@ int main(int argc, char **argv)
 	const char *region[1], *prefix[1];
 	app_opt_strs(&argc, argv, "--region", region, 1, "region1");
 	app_opt_strs(&argc, argv, "--prefix", prefix, 1, "ubring");
-	rte_eal_init(argc, argv);
+	if (rte_eal_init(argc, argv) < 0)
+		return 1;
 	install_signal_handlers();
 
 	struct pcap_store pcap;
@@ -838,7 +847,7 @@ int main(int argc, char **argv)
 	for (unsigned int l = 0; l < RTE_MAX_LCORE; l++)
 		if (rte_lcore_is_enabled(l) && l != ml) lc[nl++] = l;
 	/* worker lcores = f flush + 1 collect + senders */
-	if (nl < ns + nf + 1) {
+	if (ns > nl || nf > nl || nl < ns + nf + 1) {
 		fprintf(stderr,
 			"need %u worker lcores (%u flush + 1 collect + %u senders)\n",
 			ns + nf + 1, nf, ns);
@@ -964,10 +973,14 @@ int main(int argc, char **argv)
 			sa[s].nq_own = base + (s < rem);
 		}
 	} else {
-		/* more senders than queues: sender s shares queue s % tq */
+		/* More senders than queues: serialize allocation per queue. */
+		static rte_spinlock_t locks[UB_RING_MAX_QUEUES];
+		for (uint32_t q = 0; q < tq; q++)
+			rte_spinlock_init(&locks[q]);
 		for (uint32_t s = 0; s < ns; s++) {
 			sa[s].pid = pid;
 			sa[s].q0 = s % tq;
+			sa[s].tx_lock = &locks[sa[s].q0];
 			sa[s].nq_own = 1;
 		}
 	}

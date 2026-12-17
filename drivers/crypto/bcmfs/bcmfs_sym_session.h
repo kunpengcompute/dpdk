@@ -8,7 +8,7 @@
 
 #include <stdbool.h>
 #include <rte_crypto.h>
-#include <cryptodev_pmd.h>
+#include <rte_cryptodev_pmd.h>
 
 #include "bcmfs_sym_defs.h"
 #include "bcmfs_sym_req.h"
@@ -24,7 +24,7 @@ enum bcmfs_sym_chain_order {
 };
 
 /* BCMFS_SYM crypto private session structure */
-struct __rte_cache_aligned bcmfs_sym_session {
+struct bcmfs_sym_session {
 	enum bcmfs_sym_chain_order chain_order;
 
 	/* Cipher Parameters */
@@ -83,7 +83,7 @@ struct __rte_cache_aligned bcmfs_sym_session {
 	} aead;
 
 	bool cipher_first;
-};
+} __rte_cache_aligned;
 
 int
 bcmfs_process_crypto_op(struct rte_crypto_op *op,
@@ -93,7 +93,8 @@ bcmfs_process_crypto_op(struct rte_crypto_op *op,
 int
 bcmfs_sym_session_configure(struct rte_cryptodev *dev,
 			    struct rte_crypto_sym_xform *xform,
-			    struct rte_cryptodev_sym_session *sess);
+			    struct rte_cryptodev_sym_session *sess,
+			    struct rte_mempool *mempool);
 
 void
 bcmfs_sym_session_clear(struct rte_cryptodev *dev,

@@ -1,8 +1,8 @@
-DPDK_25 {
+DPDK_21 {
 	local: *;
 };
 
-INTERNAL {
+EXPERIMENTAL {
 	global:
 
 	ipn3ke_bridge_func;

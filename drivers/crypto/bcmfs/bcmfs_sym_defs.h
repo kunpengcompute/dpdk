@@ -20,11 +20,11 @@ struct bcmfs_sym_request;
 
 /** Crypto Request processing successful. */
 #define BCMFS_SYM_RESPONSE_SUCCESS               (0)
-/** Crypto Request processing protocol failure. */
+/** Crypot Request processing protocol failure. */
 #define BCMFS_SYM_RESPONSE_PROTO_FAILURE         (1)
-/** Crypto Request processing completion failure. */
+/** Crypot Request processing completion failure. */
 #define BCMFS_SYM_RESPONSE_COMPL_ERROR           (2)
-/** Crypto Request processing hash tag check error. */
+/** Crypot Request processing hash tag check error. */
 #define BCMFS_SYM_RESPONSE_HASH_TAG_ERROR        (3)
 
 /** Maximum threshold length to adjust AAD in continuation

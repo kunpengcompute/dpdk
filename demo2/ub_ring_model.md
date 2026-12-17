@@ -1,9 +1,97 @@
-# ub_ring 通信模型（demo2，当前实现）
+# DPDK 20.11 的 UB 内存语义分发
 
-> 适用代码：`lib/ub_dsm/`、`lib/ub_ring/`、`drivers/net/ub_ring/`、`demo2/`
+本实现从 `upstream_poc_replace_mem` 的 `e50f3fb5a6`（DPDK 24.11.7）移植到
+DPDK 20.11.0。库放在 `lib/librte_ub_dsm`、`lib/librte_ub_ring`，网卡驱动放在
+`drivers/net/ub_ring`。三个库使用 20.11 的 `DPDK_21` 符号版本。
+所有参与进程应使用同一套 20.11 构建产物。共享内存直接保存 `rte_ring`
+和报文头，未验证与 24.11 进程混跑。
+
+## 编译
+
+在 64 位 Linux 的项目根目录运行。需要 GCC、Meson、Ninja、CMake 3.16 以上、
+pkg-config、Python 3 和 pyelftools。离线部署可使用 `scripts/fetch_deps.sh`
+及 `scripts/install_deps.sh` 准备 Meson、Ninja 和 pyelftools，下载脚本默认面向
+AArch64 Linux。另需安装 ubs-mem SDK 的 `ubs_mem.h`、`ubs_mem_def.h`
+和 `libubsm_sdk.so`。编译脚本检查 SDK，找不到时会报错。
+
+```bash
+# 系统已安装 SDK 时可省略。自定义目录需包含 include 和 lib 或 lib64
+export UBSMEM_PREFIX=/opt/ubs_mem
+
+# 三种构建方式任选其一
+bash scripts/build_release.sh
+UB_RING_SUMMARY_LOG=1 bash scripts/build_analysis.sh
+UB_RING_ANALYSIS=1 UB_RING_SUMMARY_LOG=1 bash scripts/build_debug.sh
+```
+
+- release 和 debug 默认安装到 `install`，analysis 默认安装到 `install-analysis`。
+  可用 `PREFIX` 改为独立的绝对路径。DPDK 20.11 会拒绝从任何上级目录可被
+  所有人写入的路径加载 PMD，安装目录应避开 `/tmp` 和 `/var/tmp`。
+- 每个 demo 的 `build-release`、`build-analysis` 或 `build-debug` 目录包含
+  `client` 和 `server`。构建脚本会检查动态库解析结果。
+- 直接使用 Meson 时，`-Dub_ring=auto` 默认按 SDK 可用性选择是否构建 UB。
+  需要 UB 时指定 `-Dub_ring=enabled`，自定义 SDK 使用
+  `-Dubsmem_prefix=/opt/ubs_mem`。只构建原生功能可指定 `-Dub_ring=disabled`。
+- 三级缓冲区分配在普通 release 中也生效。`build_analysis.sh` 额外开启
+  `-Dub_ring_analysis=true`，按队列观察分配速率和压力，记录
+  `[elephant] start`、`no-buffer`、`end` 和 `drained` 事件。
+  `UB_RING_SUMMARY_LOG=1` 还开启周期统计。该选项要求同时启用分析模式。
+
+## 真机运行示例
+
+在启用 UB 内存服务的两个节点上分别启动下列程序。把 `provider01` 和
+`user01` 替换为对应节点的实际 hostname。各端保持 `--pn`、`--un`、
+`--region`、`--prefix` 一致。不同实验使用独立的前缀，避免与已有端点冲突。
+示例为 1 个 provider、1 个 user、2 个队列，使用 analysis 构建。
+
+```bash
+# provider01
+demo2/build-analysis/server --no-huge -m 1024 -l 1-4 --nq=2 \
+    --pn=provider01 --un=user01 --region=region1 --prefix=ubdemo20 \
+    --shared=25 --share-level=super --time=40
+
+# user01
+demo2/build-analysis/client --no-huge -m 2048 -l 1-5 --ns=2 --f=1 \
+    --pn=provider01 --un=user01 --region=region1 --prefix=ubdemo20 \
+    --pktlen=500 --time=30 </dev/null
+```
+
+`-m` 以 MiB 设置本地 EAL 内存。20.11 的 `--no-huge` 默认只有 64 MiB，
+不足以容纳 demo2 和 demo4 的默认大环。上述数值为起点，多 provider、多队列
+或大 PCAP 需增配。UB 内存另行计算。demo2 和 demo4 默认每个 provider 有
+16,777,216 个 chunk，在 64 / 128 字节缓存行配置下，仅数据区就需要
+37 / 38 GiB，另外还要预留共享环和元数据。demo3 的数据区约为 4 GiB。
+
+- demo2 发送合成报文。使用多个 provider 时，指定例如
+  `--pn=provider01,provider02`，所有 provider 启动各自的 server。
+  `--share-level=node` 只借用目标节点的共享区，`super` 允许跨节点借用。
+- demo3 只传递 ring 元素。将两端目录换为 `demo3`，客户端省略 `--pktlen`。
+- demo4 回放经典 PCAP。发送线程多于队列时，共用队列的线程通过队列锁串行分配和发送。
+  将两端目录换为 `demo4`，客户端将 `--pktlen`
+  换为 `--pcap=traffic.pcap --bw=1000`，带宽单位为每个 sender 的 Mbps。
+- 多进程同机运行时还需使用不同的 EAL `--file-prefix`，并为各进程分配独立
+  的逻辑核。UB 的 `--prefix` 在同一组内仍需一致。
+
+## 无 UB 设备的回归测试
+
+```bash
+python3 tests/test_memory_analysis.py
+python3 tests/test_ub_datapath.py ../ub-service-core/ubs-mem/src/app_lib/include
+```
+
+第一个测试检查内存统计、大象流状态和构建开关。第二个只需要 SDK 头文件和
+Linux 编译工具，在用户目录下临时构建 DPDK、UB 库与 PMD。测试以文件映射
+模拟 SDK，运行两个 provider 和一个 user，检查双阶段握手、node/super
+分配边界、跨节点借用、两段报文、headroom、原地解码、远端复制、回收和退出清理。
+测试库只在该测试内编译，不随产品安装。真实设备上的映射属性、跨机一致性与
+吞吐量仍需使用 UB 环境验证。
+
+## 通信模型
+
+> 适用代码：`lib/librte_ub_dsm/`、`lib/librte_ub_ring/`、`drivers/net/ub_ring/`、`demo2/`
 > 分层：`ub_ring` -> `ub_dsm` -> `ubsmem`
 
-本文描述当前（`ub-dsm-refactor`）实现，旧版的 `tx_ring/rx_ring` 双环、
+以下说明适用于 20.11 的移植版本，旧版的 `tx_ring/rx_ring` 双环、
 `return ring`、`collect_fetch/collect_dispatch` 两阶段 collect、`shadow_rx`、
 `--nf` 参数均已删除。
 
@@ -67,7 +155,7 @@ provider 的 chunk 区域按 `chunk_stride` 切分：
 
 ```text
 chunk_elt_size : 应用可见的 buffer 大小（ub_ring 不解释其内容）
-chunk_stride   : UB_DSM_CHUNK_HDR_SIZE + ALIGN(chunk_elt_size, 64)
+chunk_stride   : ALIGN(UB_DSM_CHUNK_HDR_SIZE + chunk_elt_size, RTE_CACHE_LINE_SIZE)
 ```
 
 每个 chunk 的前 64B 是 dsm/ub_ring 共用的 ownership header，应用 buffer
@@ -203,7 +291,7 @@ PMD 对 user handle 的 `rte_eth_rx_queue_setup()` 直接返回 `-EINVAL`，
 2. **phase 1：META_READY + generation 握手**
    - 每个 endpoint 按 `{prefix}_e{i}` 查找并映射所有 peer shm；
    - 校验 `endpoint_index`、`nb_endpoints`、provider/user 数量、ring 几何、
-     chunk 几何、`chunk_stride == 64 + ALIGN(chunk_elt_size, 64)`，并按
+     chunk 几何、`chunk_stride == ALIGN(64 + chunk_elt_size, RTE_CACHE_LINE_SIZE)`，并按
      metadata 重算 region offset；
    - metadata 里带一个每次进程启动都重新生成的 `generation`，以及
      `peer_generation[i]`（本端接受的 peer i 的 generation）；
@@ -244,7 +332,7 @@ server（provider）需要 `nq + 1` 个 lcore：
 
 队列分配：
 
-- sender：必须 `ns <= tq`，连续分块，每 queue 恰好一个 sender。
+- demo2 和 demo3 的 sender 必须满足 `ns <= tq`，连续分块，每 queue 恰好一个 sender。
   `data_e<pi,q>` 是 MP/SC（`RING_F_SC_DEQ`），多个 sender 共用 queue
   会违反单消费者契约，因此 demo2/demo3 直接拒绝 `ns > tq`。**每个 queue
   一个 sender 时，queue 的 exclusive 份额才等价于该 sender 的私有内存。**
@@ -326,7 +414,7 @@ buffer 所有权：
 - `nb_users == 1`（ub_ring）；
 - `nb_chunks >= 2`、2 的幂、且不超过 DPDK ring 上限的一半（`shadow_tx`
   深度是 2×chunk count）；
-- `chunk_elt_size > 0`，`chunk_stride == 64 + ALIGN(chunk_elt_size, 64)`；
+- `chunk_elt_size > 0`，`chunk_stride == ALIGN(64 + chunk_elt_size, RTE_CACHE_LINE_SIZE)`；
 - 所有 provider 的 `chunk_elt_size` / `chunk_stride` 必须一致（`user_init`
   校验；跨 provider 借用依赖这一点）；
 - `data_shared_ratio` 在 `[0,100]`（ub_ring 参数，不经过 ub_dsm）；

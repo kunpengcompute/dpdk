@@ -1,5 +1,5 @@
 /* SPDX-License-Identifier: BSD-3-Clause
- * Copyright(c) 2020-2023 Broadcom
+ * Copyright(c) 2020 Broadcom
  * All rights reserved.
  */
 
@@ -50,7 +50,6 @@ bnxt_rxq_vec_setup_common(struct bnxt_rx_queue *rxq)
 	rxq->mbuf_initializer = *(uint64_t *)p;
 	rxq->rxrearm_nb = 0;
 	rxq->rxrearm_start = 0;
-	rxq->epoch = 1;
 	return 0;
 }
 
@@ -89,92 +88,69 @@ bnxt_rxq_rearm(struct bnxt_rx_queue *rxq, struct bnxt_rx_ring_info *rxr)
 	}
 
 	rxq->rxrearm_start += nb;
-	bnxt_db_epoch_write(&rxr->rx_db, rxq->rxrearm_start - 1, rxq->epoch);
-	if (rxq->rxrearm_start >= rxq->nb_rx_desc) {
+	bnxt_db_write(&rxr->rx_db, rxq->rxrearm_start - 1);
+	if (rxq->rxrearm_start >= rxq->nb_rx_desc)
 		rxq->rxrearm_start = 0;
-		rxq->epoch = rxq->epoch == 0 ? 1 : 0;
-	}
 
 	rxq->rxrearm_nb -= nb;
 }
 
 /*
- * Transmit completion function for use when RTE_ETH_TX_OFFLOAD_MBUF_FAST_FREE
+ * Transmit completion function for use when DEV_TX_OFFLOAD_MBUF_FAST_FREE
  * is enabled.
  */
 static inline void
-bnxt_tx_cmp_vec_fast(struct bnxt_tx_queue *txq, uint32_t nr_pkts)
+bnxt_tx_cmp_vec_fast(struct bnxt_tx_queue *txq, int nr_pkts)
 {
 	struct bnxt_tx_ring_info *txr = txq->tx_ring;
-	uint16_t cons, raw_cons = txr->tx_raw_cons;
-	uint32_t ring_mask, ring_size, num;
-	struct rte_mempool *pool;
+	uint32_t ring_mask = txr->tx_ring_struct->ring_mask;
+	struct rte_mbuf **free = txq->free;
+	uint16_t cons = txr->tx_cons;
+	unsigned int blk = 0;
 
-	ring_mask = txr->tx_ring_struct->ring_mask;
-	ring_size = txr->tx_ring_struct->ring_size;
+	while (nr_pkts--) {
+		struct bnxt_sw_tx_bd *tx_buf;
 
-	cons = raw_cons & ring_mask;
-	num = RTE_MIN(nr_pkts, ring_size - cons);
-	pool = txr->tx_buf_ring[cons]->pool;
-
-	rte_mempool_put_bulk(pool, (void **)&txr->tx_buf_ring[cons], num);
-	memset(&txr->tx_buf_ring[cons], 0, num * sizeof(struct rte_mbuf *));
-	raw_cons += num;
-	num = nr_pkts - num;
-	if (num) {
-		cons = raw_cons & ring_mask;
-		rte_mempool_put_bulk(pool, (void **)&txr->tx_buf_ring[cons],
-				     num);
-		memset(&txr->tx_buf_ring[cons], 0,
-		       num * sizeof(struct rte_mbuf *));
-		raw_cons += num;
+		tx_buf = &txr->tx_buf_ring[cons];
+		cons = (cons + 1) & ring_mask;
+		free[blk++] = tx_buf->mbuf;
+		tx_buf->mbuf = NULL;
 	}
+	if (blk)
+		rte_mempool_put_bulk(free[0]->pool, (void **)free, blk);
 
-	txr->tx_raw_cons = raw_cons;
+	txr->tx_cons = cons;
 }
 
 static inline void
-bnxt_tx_cmp_vec(struct bnxt_tx_queue *txq, uint32_t nr_pkts)
+bnxt_tx_cmp_vec(struct bnxt_tx_queue *txq, int nr_pkts)
 {
 	struct bnxt_tx_ring_info *txr = txq->tx_ring;
-	uint16_t cons, raw_cons = txr->tx_raw_cons;
-	uint32_t ring_mask, ring_size, num, blk;
-	struct rte_mempool *pool;
+	struct rte_mbuf **free = txq->free;
+	uint16_t cons = txr->tx_cons;
+	unsigned int blk = 0;
+	uint32_t ring_mask = txr->tx_ring_struct->ring_mask;
 
-	ring_mask = txr->tx_ring_struct->ring_mask;
-	ring_size = txr->tx_ring_struct->ring_size;
-
-	while (nr_pkts) {
+	while (nr_pkts--) {
+		struct bnxt_sw_tx_bd *tx_buf;
 		struct rte_mbuf *mbuf;
 
-		cons = raw_cons & ring_mask;
-		num = RTE_MIN(nr_pkts, ring_size - cons);
-		pool = txr->tx_buf_ring[cons]->pool;
+		tx_buf = &txr->tx_buf_ring[cons];
+		cons = (cons + 1) & ring_mask;
+		mbuf = rte_pktmbuf_prefree_seg(tx_buf->mbuf);
+		if (unlikely(mbuf == NULL))
+			continue;
+		tx_buf->mbuf = NULL;
 
-		blk = 0;
-		do {
-			mbuf = txr->tx_buf_ring[cons + blk];
-			mbuf = rte_pktmbuf_prefree_seg(mbuf);
-			if (!mbuf || mbuf->pool != pool)
-				break;
-			blk++;
-		} while (blk < num);
-
-		if (blk) {
-			rte_mempool_put_bulk(pool,
-					     (void **)&txr->tx_buf_ring[cons],
-					     blk);
-			memset(&txr->tx_buf_ring[cons], 0,
-			       blk * sizeof(struct rte_mbuf *));
-			raw_cons += blk;
-			nr_pkts -= blk;
+		if (blk && mbuf->pool != free[0]->pool) {
+			rte_mempool_put_bulk(free[0]->pool, (void **)free, blk);
+			blk = 0;
 		}
-		if (!mbuf) {
-			/* Skip freeing mbufs with non-zero reference count. */
-			raw_cons++;
-			nr_pkts--;
-		}
+		free[blk++] = mbuf;
 	}
-	txr->tx_raw_cons = raw_cons;
+	if (blk)
+		rte_mempool_put_bulk(free[0]->pool, (void **)free, blk);
+
+	txr->tx_cons = cons;
 }
 #endif /* _BNXT_RXTX_VEC_COMMON_H_ */

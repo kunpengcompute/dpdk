@@ -1,13 +1,16 @@
 /* SPDX-License-Identifier: BSD-3-Clause
  *
  * Copyright (c) 2008-2016 Freescale Semiconductor, Inc.
- * Copyright 2017,2021 NXP
+ * Copyright 2017 NXP
  *
  */
 
 #ifndef HEADER_COMPAT_H
 #define HEADER_COMPAT_H
 
+#ifndef _GNU_SOURCE
+#define _GNU_SOURCE
+#endif
 #include <stdio.h>
 #include <stdint.h>
 #include <stdlib.h>
@@ -16,15 +19,17 @@
 #include <malloc.h>
 #include <unistd.h>
 #include <linux/types.h>
-
 #include <rte_atomic.h>
-#include <rte_branch_prediction.h>
 
 /* The following definitions are primarily to allow the single-source driver
  * interfaces to be included by arbitrary program code. Ie. for interfaces that
  * are also available in kernel-space, these definitions provide compatibility
  * with certain attributes and types used in those interfaces.
  */
+
+/* Required compiler attributes */
+#define likely(x)	__builtin_expect(!!(x), 1)
+#define unlikely(x)	__builtin_expect(!!(x), 0)
 
 /* Required types */
 typedef uint64_t	dma_addr_t;
@@ -79,7 +84,7 @@ do { \
 #define __raw_readl(p)	(*(const volatile unsigned int *)(p))
 #define __raw_writel(v, p) {*(volatile unsigned int *)(p) = (v); }
 
-#define dma_wmb()		rte_io_wmb()
+#define dma_wmb()		rte_smp_mb()
 
 #define atomic_t                rte_atomic32_t
 #define atomic_read(v)          rte_atomic32_read(v)

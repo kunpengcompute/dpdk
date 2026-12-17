@@ -2,8 +2,6 @@
  * Copyright(c) 2010-2016 Intel Corporation
  */
 
-#ifndef RTE_EXEC_ENV_WINDOWS
-
 #include <string.h>
 #include "test_table_combined.h"
 #include "test_table.h"
@@ -362,7 +360,7 @@ test_table_lpm_ipv6_combined(void)
 	struct rte_table_lpm_ipv6_key lpm_ipv6_key = {
 		.depth = 16,
 	};
-	memset(&lpm_ipv6_key.ip, 0xad, 16);
+	memset(lpm_ipv6_key.ip, 0xad, 16);
 
 	struct table_packets table_packets;
 
@@ -842,5 +840,3 @@ test_table_hash_cuckoo_combined(void)
 
 	return 0;
 }
-
-#endif /* !RTE_EXEC_ENV_WINDOWS */

@@ -9,7 +9,7 @@
 #include <stdint.h>
 #include <string.h>
 #include <stdlib.h>
-#include <rte_vect.h>
+#include <smmintrin.h>
 
 #include <rte_mbuf.h>
 #include <rte_mempool.h>
@@ -65,19 +65,16 @@ rxq_copy_mbuf_v(struct rte_mbuf **elts, struct rte_mbuf **pkts, uint16_t n)
  * @param elts
  *   Pointer to SW ring to be filled. The first mbuf has to be pre-built from
  *   the title completion descriptor to be copied to the rest of mbufs.
- * @param keep
- *   Keep unzipping if the next CQE is the miniCQE array.
  *
  * @return
  *   Number of mini-CQEs successfully decompressed.
  */
 static inline uint16_t
 rxq_cq_decompress_v(struct mlx5_rxq_data *rxq, volatile struct mlx5_cqe *cq,
-		    struct rte_mbuf **elts, bool keep)
+		    struct rte_mbuf **elts)
 {
-	volatile struct mlx5_mini_cqe8 *mcq = (void *)(cq + !rxq->cqe_comp_layout);
-	/* Title packet is pre-built. */
-	struct rte_mbuf *t_pkt = rxq->cqe_comp_layout ? &rxq->title_pkt : elts[0];
+	volatile struct mlx5_mini_cqe8 *mcq = (void *)(cq + 1);
+	struct rte_mbuf *t_pkt = elts[0]; /* Title packet is pre-built. */
 	unsigned int pos;
 	unsigned int i;
 	unsigned int inv = 0;
@@ -95,9 +92,8 @@ rxq_cq_decompress_v(struct mlx5_rxq_data *rxq, volatile struct mlx5_cqe *cq,
 			    -1, -1, 14, 15, /* pkt_len, bswap16 */
 			    -1, -1, -1, -1  /* skip packet_type */);
 	/* Restore the compressed count. Must be 16 bits. */
-	uint16_t mcqe_n = (rxq->cqe_comp_layout) ?
-		(MLX5_CQE_NUM_MINIS(cq->op_own) + 1U) : rte_be_to_cpu_32(cq->byte_cnt);
-	uint16_t pkts_n = mcqe_n;
+	const uint16_t mcqe_n = t_pkt->data_len +
+				(rxq->crc_present * RTE_ETHER_CRC_LEN);
 	const __m128i rearm =
 		_mm_loadu_si128((__m128i *)&t_pkt->rearm_data);
 	const __m128i rxdf =
@@ -128,9 +124,6 @@ rxq_cq_decompress_v(struct mlx5_rxq_data *rxq, volatile struct mlx5_cqe *cq,
 	 * D. store rx_descriptor_fields1.
 	 * E. store flow tag (rte_flow mark).
 	 */
-cycle:
-	if (rxq->cqe_comp_layout)
-		rte_prefetch0((void *)(cq + mcqe_n));
 	for (pos = 0; pos < mcqe_n; ) {
 		__m128i mcqe1, mcqe2;
 		__m128i rxdf1, rxdf2;
@@ -138,10 +131,9 @@ cycle:
 		__m128i byte_cnt, invalid_mask;
 #endif
 
-		if (!rxq->cqe_comp_layout)
-			for (i = 0; i < MLX5_VPMD_DESCS_PER_LOOP; ++i)
-				if (likely(pos + i < mcqe_n))
-					rte_prefetch0((void *)(cq + pos + i));
+		for (i = 0; i < MLX5_VPMD_DESCS_PER_LOOP; ++i)
+			if (likely(pos + i < mcqe_n))
+				rte_prefetch0((void *)(cq + pos + i));
 		/* A.1 load mCQEs into a 128bit register. */
 		mcqe1 = _mm_loadu_si128((__m128i *)&mcq[pos % 8]);
 		mcqe2 = _mm_loadu_si128((__m128i *)&mcq[pos % 8 + 2]);
@@ -205,19 +197,19 @@ cycle:
 				const __m128i flow_mark_adj =
 					_mm_set_epi32(-1, -1, -1, -1);
 				const __m128i flow_mark_shuf =
-					_mm_set_epi8(-1,  9,  8, 12,
-						     -1,  1,  0,  4,
+					_mm_set_epi8(-1,  1,  0,  4,
+						     -1,  9,  8, 12,
 						     -1, -1, -1, -1,
 						     -1, -1, -1, -1);
 				const __m128i ft_mask =
 					_mm_set1_epi32(0xffffff00);
 				const __m128i fdir_flags =
-					_mm_set1_epi32(RTE_MBUF_F_RX_FDIR);
+					_mm_set1_epi32(PKT_RX_FDIR);
 				const __m128i fdir_all_flags =
-					_mm_set1_epi32(RTE_MBUF_F_RX_FDIR |
-						       rxq->mark_flag);
+					_mm_set1_epi32(PKT_RX_FDIR |
+						       PKT_RX_FDIR_ID);
 				__m128i fdir_id_flags =
-					_mm_set1_epi32(rxq->mark_flag);
+					_mm_set1_epi32(PKT_RX_FDIR_ID);
 
 				/* Extract flow_tag field. */
 				__m128i ftag0 =
@@ -231,7 +223,7 @@ cycle:
 
 				ol_flags_mask = _mm_or_si128(ol_flags_mask,
 							     fdir_all_flags);
-				/* Set RTE_MBUF_F_RX_FDIR if flow tag is non-zero. */
+				/* Set PKT_RX_FDIR if flow tag is non-zero. */
 				ol_flags = _mm_or_si128(ol_flags,
 					_mm_andnot_si128(invalid_mask,
 							 fdir_flags));
@@ -268,8 +260,8 @@ cycle:
 				const uint8_t pkt_hdr3 =
 					_mm_extract_epi8(mcqe2, 8);
 				const __m128i vlan_mask =
-					_mm_set1_epi32(RTE_MBUF_F_RX_VLAN |
-						       RTE_MBUF_F_RX_VLAN_STRIPPED);
+					_mm_set1_epi32(PKT_RX_VLAN |
+						       PKT_RX_VLAN_STRIPPED);
 				const __m128i cv_mask =
 					_mm_set1_epi32(MLX5_CQE_VLAN_STRIPPED);
 				const __m128i pkt_cv =
@@ -311,7 +303,7 @@ cycle:
 				}
 			}
 			const __m128i hash_flags =
-				_mm_set1_epi32(RTE_MBUF_F_RX_RSS_HASH);
+				_mm_set1_epi32(PKT_RX_RSS_HASH);
 			const __m128i rearm_flags =
 				_mm_set1_epi32((uint32_t)t_pkt->ol_flags);
 
@@ -352,40 +344,22 @@ cycle:
 		}
 		pos += MLX5_VPMD_DESCS_PER_LOOP;
 		/* Move to next CQE and invalidate consumed CQEs. */
-		if (!rxq->cqe_comp_layout) {
-			if (!(pos & 0x7) && pos < mcqe_n) {
-				if (pos + 8 < mcqe_n)
-					rte_prefetch0((void *)(cq + pos + 8));
-				mcq = (void *)(cq + pos);
-				for (i = 0; i < 8; ++i)
-					cq[inv++].op_own = MLX5_CQE_INVALIDATE;
-			}
+		if (!(pos & 0x7) && pos < mcqe_n) {
+			if (pos + 8 < mcqe_n)
+				rte_prefetch0((void *)(cq + pos + 8));
+			mcq = (void *)(cq + pos);
+			for (i = 0; i < 8; ++i)
+				cq[inv++].op_own = MLX5_CQE_INVALIDATE;
 		}
 	}
-	if (rxq->cqe_comp_layout && keep) {
-		int ret;
-		/* Keep unzipping if the next CQE is the miniCQE array. */
-		cq = &cq[mcqe_n];
-		ret = check_cqe_iteration(cq, rxq->cqe_n, rxq->cq_ci + pkts_n);
-		if (ret == MLX5_CQE_STATUS_SW_OWN &&
-		    MLX5_CQE_FORMAT(cq->op_own) == MLX5_COMPRESSED) {
-			pos = 0;
-			elts = &elts[mcqe_n];
-			mcq = (void *)cq;
-			mcqe_n = MLX5_CQE_NUM_MINIS(cq->op_own) + 1;
-			pkts_n += mcqe_n;
-			goto cycle;
-		}
-	} else {
-		/* Invalidate the rest of CQEs. */
-		for (; inv < pkts_n; ++inv)
-			cq[inv].op_own = MLX5_CQE_INVALIDATE;
-	}
+	/* Invalidate the rest of CQEs. */
+	for (; inv < mcqe_n; ++inv)
+		cq[inv].op_own = MLX5_CQE_INVALIDATE;
 #ifdef MLX5_PMD_SOFT_COUNTERS
-	rxq->stats.ipackets += pkts_n;
+	rxq->stats.ipackets += mcqe_n;
 	rxq->stats.ibytes += rcvd_byte;
 #endif
-	return pkts_n;
+	return mcqe_n;
 }
 
 /**
@@ -407,7 +381,7 @@ rxq_cq_to_ptype_oflags_v(struct mlx5_rxq_data *rxq, __m128i cqes[4],
 {
 	__m128i pinfo0, pinfo1;
 	__m128i pinfo, ptype;
-	__m128i ol_flags = _mm_set1_epi32(rxq->rss_hash * RTE_MBUF_F_RX_RSS_HASH |
+	__m128i ol_flags = _mm_set1_epi32(rxq->rss_hash * PKT_RX_RSS_HASH |
 					  rxq->hw_timestamp * rxq->timestamp_rx_flag);
 	__m128i cv_flags;
 	const __m128i zero = _mm_setzero_si128();
@@ -416,17 +390,17 @@ rxq_cq_to_ptype_oflags_v(struct mlx5_rxq_data *rxq, __m128i cqes[4],
 	const __m128i pinfo_mask = _mm_set1_epi32(0x3);
 	const __m128i cv_flag_sel =
 		_mm_set_epi8(0, 0, 0, 0, 0, 0, 0, 0, 0,
-			     (uint8_t)((RTE_MBUF_F_RX_IP_CKSUM_GOOD |
-					RTE_MBUF_F_RX_L4_CKSUM_GOOD) >> 1),
+			     (uint8_t)((PKT_RX_IP_CKSUM_GOOD |
+					PKT_RX_L4_CKSUM_GOOD) >> 1),
 			     0,
-			     (uint8_t)(RTE_MBUF_F_RX_L4_CKSUM_GOOD >> 1),
+			     (uint8_t)(PKT_RX_L4_CKSUM_GOOD >> 1),
 			     0,
-			     (uint8_t)(RTE_MBUF_F_RX_IP_CKSUM_GOOD >> 1),
-			     (uint8_t)(RTE_MBUF_F_RX_VLAN | RTE_MBUF_F_RX_VLAN_STRIPPED),
+			     (uint8_t)(PKT_RX_IP_CKSUM_GOOD >> 1),
+			     (uint8_t)(PKT_RX_VLAN | PKT_RX_VLAN_STRIPPED),
 			     0);
 	const __m128i cv_mask =
-		_mm_set1_epi32(RTE_MBUF_F_RX_IP_CKSUM_GOOD | RTE_MBUF_F_RX_L4_CKSUM_GOOD |
-			       RTE_MBUF_F_RX_VLAN | RTE_MBUF_F_RX_VLAN_STRIPPED);
+		_mm_set1_epi32(PKT_RX_IP_CKSUM_GOOD | PKT_RX_L4_CKSUM_GOOD |
+			      PKT_RX_VLAN | PKT_RX_VLAN_STRIPPED);
 	const __m128i mbuf_init =
 		_mm_load_si128((__m128i *)&rxq->mbuf_initializer);
 	__m128i rearm0, rearm1, rearm2, rearm3;
@@ -442,12 +416,12 @@ rxq_cq_to_ptype_oflags_v(struct mlx5_rxq_data *rxq, __m128i cqes[4],
 	ptype = _mm_unpacklo_epi64(pinfo0, pinfo1);
 	if (rxq->mark) {
 		const __m128i pinfo_ft_mask = _mm_set1_epi32(0xffffff00);
-		const __m128i fdir_flags = _mm_set1_epi32(RTE_MBUF_F_RX_FDIR);
-		__m128i fdir_id_flags = _mm_set1_epi32(rxq->mark_flag);
+		const __m128i fdir_flags = _mm_set1_epi32(PKT_RX_FDIR);
+		__m128i fdir_id_flags = _mm_set1_epi32(PKT_RX_FDIR_ID);
 		__m128i flow_tag, invalid_mask;
 
 		flow_tag = _mm_and_si128(pinfo, pinfo_ft_mask);
-		/* Check if flow tag is non-zero then set RTE_MBUF_F_RX_FDIR. */
+		/* Check if flow tag is non-zero then set PKT_RX_FDIR. */
 		invalid_mask = _mm_cmpeq_epi32(flow_tag, zero);
 		ol_flags = _mm_or_si128(ol_flags,
 					_mm_andnot_si128(invalid_mask,
@@ -549,13 +523,11 @@ rxq_cq_process_v(struct mlx5_rxq_data *rxq, volatile struct mlx5_cqe *cq,
 {
 	const uint16_t q_n = 1 << rxq->cqe_n;
 	const uint16_t q_mask = q_n - 1;
-	unsigned int pos, adj;
+	unsigned int pos;
 	uint64_t n = 0;
 	uint64_t comp_idx = MLX5_VPMD_DESCS_PER_LOOP;
 	uint16_t nocmp_n = 0;
-	const uint8_t vic = rxq->cq_ci >> rxq->cqe_n;
-	const uint8_t own = !(rxq->cq_ci & (q_mask + 1));
-	const __m128i vic_check = _mm_set1_epi64x(0x00ff000000ff0000LL);
+	unsigned int ownership = !!(rxq->cq_ci & (q_mask + 1));
 	const __m128i owner_check =	_mm_set1_epi64x(0x0100000001000000LL);
 	const __m128i opcode_check = _mm_set1_epi64x(0xf0000000f0000000LL);
 	const __m128i format_check = _mm_set1_epi64x(0x0c0000000c000000LL);
@@ -569,16 +541,6 @@ rxq_cq_process_v(struct mlx5_rxq_data *rxq, volatile struct mlx5_cqe *cq,
 			     12, 13,  8,  9,
 			      4,  5,  0,  1);
 #endif
-	const __m128i validity =
-		_mm_set_epi8(0, vic, 0, 0,
-			     0, vic, 0, 0,
-			     0, vic, 0, 0,
-			     0, vic, 0, 0);
-	const __m128i ownership =
-		_mm_set_epi8(own, 0, 0, 0,
-			     own, 0, 0, 0,
-			     own, 0, 0, 0,
-			     own, 0, 0, 0);
 	/* Mask to shuffle from extracted CQE to mbuf. */
 	const __m128i shuf_mask =
 		_mm_set_epi8(-1,  3,  2,  1, /* fdir.hi */
@@ -603,7 +565,7 @@ rxq_cq_process_v(struct mlx5_rxq_data *rxq, volatile struct mlx5_cqe *cq,
 	const __m128i flow_mark_adj = _mm_set_epi32(rxq->mark * (-1), 0, 0, 0);
 	/*
 	 * A. load first Qword (8bytes) in one loop.
-	 * B. copy 4 mbuf pointers from elts ring to returning pkts.
+	 * B. copy 4 mbuf pointers from elts ring to returing pkts.
 	 * C. load remained CQE data and extract necessary fields.
 	 *    Final 16bytes cqes[] extracted from original 64bytes CQE has the
 	 *    following structure:
@@ -611,7 +573,7 @@ rxq_cq_process_v(struct mlx5_rxq_data *rxq, volatile struct mlx5_cqe *cq,
 	 *          uint8_t  pkt_info;
 	 *          uint8_t  flow_tag[3];
 	 *          uint16_t byte_cnt;
-	 *          uint8_t  validity_iteration_count;
+	 *          uint8_t  rsvd4;
 	 *          uint8_t  op_own;
 	 *          uint16_t hdr_type_etc;
 	 *          uint16_t vlan_info;
@@ -629,7 +591,7 @@ rxq_cq_process_v(struct mlx5_rxq_data *rxq, volatile struct mlx5_cqe *cq,
 		__m128i pkt_mb0, pkt_mb1, pkt_mb2, pkt_mb3;
 		__m128i op_own, op_own_tmp1, op_own_tmp2;
 		__m128i opcode, owner_mask, invalid_mask;
-		__m128i comp_mask, mini_mask;
+		__m128i comp_mask;
 		__m128i mask;
 #ifdef MLX5_PMD_SOFT_COUNTERS
 		__m128i byte_cnt;
@@ -727,15 +689,11 @@ rxq_cq_process_v(struct mlx5_rxq_data *rxq, volatile struct mlx5_cqe *cq,
 		/* D.1 fill in mbuf - rx_descriptor_fields1. */
 		_mm_storeu_si128((void *)&pkts[pos + 1]->pkt_len, pkt_mb1);
 		_mm_storeu_si128((void *)&pkts[pos]->pkt_len, pkt_mb0);
-		/* E.2 mask out CQEs belonging to HW. */
-		if (rxq->cqe_comp_layout) {
-			owner_mask = _mm_and_si128(op_own, vic_check);
-			owner_mask = _mm_cmpeq_epi32(owner_mask, validity);
-			owner_mask = _mm_xor_si128(owner_mask, ones);
-		} else {
-			owner_mask = _mm_and_si128(op_own, owner_check);
-			owner_mask = _mm_cmpeq_epi32(owner_mask, ownership);
-		}
+		/* E.2 flip owner bit to mark CQEs from last round. */
+		owner_mask = _mm_and_si128(op_own, owner_check);
+		if (ownership)
+			owner_mask = _mm_xor_si128(owner_mask, owner_check);
+		owner_mask = _mm_cmpeq_epi32(owner_mask, owner_check);
 		owner_mask = _mm_packs_epi32(owner_mask, zero);
 		/* E.3 get mask for invalidated CQEs. */
 		opcode = _mm_and_si128(op_own, opcode_check);
@@ -754,7 +712,7 @@ rxq_cq_process_v(struct mlx5_rxq_data *rxq, volatile struct mlx5_cqe *cq,
 		comp_idx = _mm_cvtsi128_si64(comp_mask);
 		/* F.3 get the first compressed CQE. */
 		comp_idx = comp_idx ?
-				rte_ctz64(comp_idx) /
+				__builtin_ctzll(comp_idx) /
 					(sizeof(uint16_t) * 8) :
 				MLX5_VPMD_DESCS_PER_LOOP;
 		/* E.6 mask out entries after the compressed CQE. */
@@ -763,7 +721,7 @@ rxq_cq_process_v(struct mlx5_rxq_data *rxq, volatile struct mlx5_cqe *cq,
 		invalid_mask = _mm_or_si128(invalid_mask, mask);
 		/* E.7 count non-compressed valid CQEs. */
 		n = _mm_cvtsi128_si64(invalid_mask);
-		n = n ? rte_ctz64(n) / (sizeof(uint16_t) * 8) :
+		n = n ? __builtin_ctzll(n) / (sizeof(uint16_t) * 8) :
 			MLX5_VPMD_DESCS_PER_LOOP;
 		nocmp_n += n;
 		/* D.2 get the final invalid mask. */
@@ -771,24 +729,14 @@ rxq_cq_process_v(struct mlx5_rxq_data *rxq, volatile struct mlx5_cqe *cq,
 		mask = _mm_sll_epi64(ones, mask);
 		invalid_mask = _mm_or_si128(invalid_mask, mask);
 		/* D.3 check error in opcode. */
-		adj = (!rxq->cqe_comp_layout &&
-		       comp_idx != MLX5_VPMD_DESCS_PER_LOOP && comp_idx == n);
-		mask = _mm_set_epi64x(0, adj * sizeof(uint16_t) * 8);
-		mini_mask = _mm_sll_epi64(invalid_mask, mask);
 		opcode = _mm_cmpeq_epi32(resp_err_check, opcode);
 		opcode = _mm_packs_epi32(opcode, zero);
-		opcode = _mm_andnot_si128(mini_mask, opcode);
+		opcode = _mm_andnot_si128(invalid_mask, opcode);
 		/* D.4 mark if any error is set */
 		*err |= _mm_cvtsi128_si64(opcode);
 		/* D.5 fill in mbuf - rearm_data and packet_type. */
 		rxq_cq_to_ptype_oflags_v(rxq, cqes, opcode, &pkts[pos]);
-		if (unlikely(rxq->shared)) {
-			pkts[pos]->port = cq[pos].user_index_low;
-			pkts[pos + 1]->port = cq[pos + p1].user_index_low;
-			pkts[pos + 2]->port = cq[pos + p2].user_index_low;
-			pkts[pos + 3]->port = cq[pos + p3].user_index_low;
-		}
-		if (unlikely(rxq->hw_timestamp)) {
+		if (rxq->hw_timestamp) {
 			int offset = rxq->timestamp_offset;
 			if (rxq->rt_timestamp) {
 				struct mlx5_dev_ctx_shared *sh = rxq->sh;
@@ -818,22 +766,17 @@ rxq_cq_process_v(struct mlx5_rxq_data *rxq, volatile struct mlx5_cqe *cq,
 			}
 		}
 		if (rxq->dynf_meta) {
-			/* This code is subject for further optimization. */
+			/* This code is subject for futher optimization. */
 			int32_t offs = rxq->flow_meta_offset;
-			uint32_t mask = rxq->flow_meta_port_mask;
 
 			*RTE_MBUF_DYNFIELD(pkts[pos], offs, uint32_t *) =
-				rte_be_to_cpu_32
-				(cq[pos].flow_table_metadata) &	mask;
+				cq[pos].flow_table_metadata;
 			*RTE_MBUF_DYNFIELD(pkts[pos + 1], offs, uint32_t *) =
-				rte_be_to_cpu_32
-				(cq[pos + p1].flow_table_metadata) & mask;
+				cq[pos + p1].flow_table_metadata;
 			*RTE_MBUF_DYNFIELD(pkts[pos + 2], offs, uint32_t *) =
-				rte_be_to_cpu_32
-				(cq[pos + p2].flow_table_metadata) & mask;
+				cq[pos + p2].flow_table_metadata;
 			*RTE_MBUF_DYNFIELD(pkts[pos + 3], offs, uint32_t *) =
-				rte_be_to_cpu_32
-				(cq[pos + p3].flow_table_metadata) & mask;
+				cq[pos + p3].flow_table_metadata;
 			if (*RTE_MBUF_DYNFIELD(pkts[pos], offs, uint32_t *))
 				pkts[pos]->ol_flags |= rxq->flow_meta_mask;
 			if (*RTE_MBUF_DYNFIELD(pkts[pos + 1], offs, uint32_t *))

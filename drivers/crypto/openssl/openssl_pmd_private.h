@@ -6,27 +6,21 @@
 #define _OPENSSL_PMD_PRIVATE_H_
 
 #include <openssl/evp.h>
-#include <openssl/cmac.h>
 #include <openssl/hmac.h>
 #include <openssl/des.h>
 #include <openssl/rsa.h>
 #include <openssl/dh.h>
 #include <openssl/dsa.h>
-#include <openssl/ec.h>
-#if (OPENSSL_VERSION_NUMBER >= 0x30000000L)
-#include <openssl/provider.h>
-#include <openssl/core_names.h>
-#endif
 
 #define CRYPTODEV_NAME_OPENSSL_PMD	crypto_openssl
 /**< Open SSL Crypto PMD device name */
 
 /** OPENSSL PMD LOGTYPE DRIVER */
 extern int openssl_logtype_driver;
-#define RTE_LOGTYPE_OPENSSL_DRIVER openssl_logtype_driver
-#define OPENSSL_LOG(level, ...)  \
-	RTE_LOG_LINE_PREFIX(level, OPENSSL_DRIVER, "%s() line %u: ", \
-		__func__ RTE_LOG_COMMA __LINE__, __VA_ARGS__)
+#define OPENSSL_LOG(level, fmt, ...)  \
+	rte_log(RTE_LOG_ ## level, openssl_logtype_driver,  \
+			"%s() line %u: " fmt "\n", __func__, __LINE__,  \
+					## __VA_ARGS__)
 
 /* Maximum length for digest (SHA-512 needs 64 bytes) */
 #define DIGEST_LENGTH_MAX 64
@@ -52,7 +46,6 @@ enum openssl_cipher_mode {
 enum openssl_auth_mode {
 	OPENSSL_AUTH_AS_AUTH,
 	OPENSSL_AUTH_AS_HMAC,
-	OPENSSL_AUTH_AS_CMAC,
 };
 
 /** private data structure for each OPENSSL crypto device */
@@ -62,7 +55,7 @@ struct openssl_private {
 };
 
 /** OPENSSL crypto queue pair */
-struct __rte_cache_aligned openssl_qp {
+struct openssl_qp {
 	uint16_t id;
 	/**< Queue Pair Identifier */
 	char name[RTE_CRYPTODEV_NAME_MAX_LEN];
@@ -71,6 +64,8 @@ struct __rte_cache_aligned openssl_qp {
 	/**< Ring for placing process packets */
 	struct rte_mempool *sess_mp;
 	/**< Session Mempool */
+	struct rte_mempool *sess_mp_priv;
+	/**< Session Private Data Mempool */
 	struct rte_cryptodev_stats stats;
 	/**< Queue pair statistics */
 	uint8_t temp_digest[DIGEST_LENGTH_MAX];
@@ -78,24 +73,10 @@ struct __rte_cache_aligned openssl_qp {
 	 * by the driver when verifying a digest provided
 	 * by the user (using authentication verify operation)
 	 */
-};
-
-struct evp_ctx_pair {
-	EVP_CIPHER_CTX *cipher;
-	union {
-		EVP_MD_CTX *auth;
-#if OPENSSL_VERSION_NUMBER >= 0x30000000L
-		EVP_MAC_CTX *hmac;
-		EVP_MAC_CTX *cmac;
-#else
-		HMAC_CTX *hmac;
-		CMAC_CTX *cmac;
-#endif
-	};
-};
+} __rte_cache_aligned;
 
 /** OPENSSL crypto private session structure */
-struct __rte_cache_aligned openssl_session {
+struct openssl_session {
 	enum openssl_chain_order chain_order;
 	/**< chain order mode */
 
@@ -153,25 +134,9 @@ struct __rte_cache_aligned openssl_session {
 				/**< pointer to EVP key */
 				const EVP_MD *evp_algo;
 				/**< pointer to EVP algorithm function */
-# if OPENSSL_VERSION_NUMBER >= 0x30000000L
-				EVP_MAC_CTX * ctx;
-# else
 				HMAC_CTX *ctx;
-# endif
 				/**< pointer to EVP context structure */
 			} hmac;
-
-			struct {
-# if OPENSSL_VERSION_NUMBER >= 0x30000000L
-				EVP_MAC_CTX * ctx;
-				/**< pointer to EVP context structure */
-# else
-				const EVP_CIPHER * evp_algo;
-				/**< pointer to EVP algorithm function */
-				CMAC_CTX *ctx;
-				/**< pointer to EVP context structure */
-# endif
-			} cmac;
 		};
 
 		uint16_t aad_length;
@@ -180,27 +145,14 @@ struct __rte_cache_aligned openssl_session {
 		/**< digest length */
 	} auth;
 
-	uint16_t ctx_copies_len;
-	/* < number of entries in ctx_copies */
-	struct evp_ctx_pair qp_ctx[];
-	/**< Flexible array member of per-queue-pair structures, each containing
-	 * pointers to copies of the cipher and auth EVP contexts. Cipher
-	 * contexts are not safe to use from multiple cores simultaneously, so
-	 * maintaining these copies allows avoiding per-buffer copying into a
-	 * temporary context.
-	 */
-};
+} __rte_cache_aligned;
 
 /** OPENSSL crypto private asymmetric session structure */
-struct __rte_cache_aligned openssl_asym_session {
+struct openssl_asym_session {
 	enum rte_crypto_asym_xform_type xfrm_type;
 	union {
 		struct rsa {
 			RSA *rsa;
-			uint32_t pad;
-#if (OPENSSL_VERSION_NUMBER >= 0x30000000L)
-			EVP_PKEY_CTX * ctx;
-#endif
 		} r;
 		struct exp {
 			BIGNUM *exp;
@@ -214,48 +166,16 @@ struct __rte_cache_aligned openssl_asym_session {
 		struct dh {
 			DH *dh_key;
 			uint32_t key_op;
-			BIGNUM *p;
-			BIGNUM *g;
-#if (OPENSSL_VERSION_NUMBER >= 0x30000000L)
-			OSSL_PARAM_BLD * param_bld;
-			OSSL_PARAM_BLD *param_bld_peer;
-#endif
 		} dh;
 		struct {
 			DSA *dsa;
-#if (OPENSSL_VERSION_NUMBER >= 0x30000000L)
-			OSSL_PARAM_BLD * param_bld;
-			BIGNUM *p;
-			BIGNUM *g;
-			BIGNUM *q;
-			BIGNUM *priv_key;
-#endif
 		} s;
-		struct {
-			uint8_t curve_id;
-#if (OPENSSL_VERSION_NUMBER >= 0x30000000L)
-			EC_GROUP * group;
-			BIGNUM *priv_key;
-#endif
-		} ec;
-		struct {
-#if (OPENSSL_VERSION_NUMBER >= 0x30000000L)
-			OSSL_PARAM * params;
-#endif
-		} sm2;
-		struct {
-			uint8_t curve_id;
-#if (OPENSSL_VERSION_NUMBER >= 0x30000000L)
-			OSSL_PARAM * params;
-#endif
-		} eddsa;
 	} u;
-};
+} __rte_cache_aligned;
 /** Set and validate OPENSSL crypto session parameters */
 extern int
 openssl_set_session_parameters(struct openssl_session *sess,
-		const struct rte_crypto_sym_xform *xform,
-		uint16_t nb_queue_pairs);
+		const struct rte_crypto_sym_xform *xform);
 
 /** Reset OPENSSL crypto session parameters */
 extern void

@@ -51,6 +51,10 @@ The EAL options are as follows:
   Blocklisting of ports; prevent EAL from using specified PCI device
   (multiple ``-b`` options are allowed).
 
+* ``--use-device``:
+  use the specified Ethernet device(s) only. Use comma-separate
+  ``[domain:]bus:devid.func`` values. Cannot be used with ``-b`` option.
+
 * ``--socket-mem``:
   Memory to allocate from hugepages on specific sockets. In dynamic memory mode,
   this memory will also be pinned (i.e. not released back to the system until
@@ -62,7 +66,7 @@ The EAL options are as follows:
 
 * ``-d``:
   Add a driver or driver directory to be loaded.
-  The application should use this option to load the PMDs
+  The application should use this option to load the pmd drivers
   that are built as shared libraries.
 
 * ``-m MB``:
@@ -78,7 +82,7 @@ The EAL options are as follows:
 * ``--huge-dir``:
   The directory where hugetlbfs is mounted.
 
-* ``--mbuf-pool-ops-name``:
+* ``mbuf-pool-ops-name``:
   Pool ops name for mbuf to use.
 
 * ``--file-prefix``:
@@ -134,16 +138,11 @@ This can be useful when using other processors to understand the mapping of the 
 
 .. note::
 
-   A more graphical view of the logical core layout
-   may be obtained using the ``lstopo`` Linux utility.
-   On Fedora, this may be installed and run using the following commands::
+    A more graphical view of the logical core layout may be obtained using the ``lstopo`` Linux utility.
+    On Fedora Linux, this may be installed and run using the following command::
 
-      sudo yum install hwloc
-      lstopo
-
-   This command produces a quite short textual output::
-
-      lstopo-no-graphics --merge
+        sudo yum install hwloc
+        ./lstopo
 
 .. warning::
 
@@ -175,25 +174,6 @@ for example, supply ``--socket-mem=0,512`` to try and reserve 512 MB for socket 
 Similarly, on a four socket system, to allocate 1 GB memory on each of sockets 0 and 2 only, the parameter ``--socket-mem=1024,0,1024`` can be used.
 No memory will be reserved on any CPU socket that is not explicitly referenced, for example, socket 3 in this case.
 If the DPDK cannot allocate enough memory on each socket, the EAL initialization fails.
-
-Whether hugepages are included in core dump is controlled by ``/proc/<pid>/coredump_filter``.
-It is ``33`` (hexadecimal) by default, which means that hugepages are excluded from core dump.
-This setting is per-process and is inherited.
-Refer to ``core(5)`` for details.
-To include mapped hugepages in core dump, set bit 6 (``0x40``) in the parent process
-or shell before running a DPDK application:
-
-.. code-block:: shell
-
-   echo 0x73 > /proc/self/coredump_filter
-   ./dpdk-application ...
-
-.. note::
-
-   Including hugepages in core dump file increases its size,
-   which may fill the storage or overload the transport.
-   Hugepages typically hold data processed by the application,
-   like network packets, which may contain sensitive information.
 
 Additional Sample Applications
 ------------------------------

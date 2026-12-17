@@ -38,7 +38,7 @@ of the L2 forwarding application.
 Compiling the Application
 -------------------------
 
-To compile the sample application, see :doc:`compiling`.
+To compile the sample application see :doc:`compiling`.
 
 The application is located in the ``l2fwd_keep_alive`` sub-directory.
 
@@ -56,7 +56,7 @@ where,
 
 * ``p PORTMASK``: A hexadecimal bitmask of the ports to configure
 
-* ``q NQ``: Maximum number of queues per lcore (default is 1)
+* ``q NQ``: A number of queues (=ports) per lcore (default is 1)
 
 * ``K PERIOD``: Heartbeat check period in ms(5ms default; 86400 max)
 
@@ -78,7 +78,7 @@ options.
 Explanation
 -----------
 
-The following sections provide explanation of the
+The following sections provide some explanation of the The
 Keep-Alive/'Liveliness' conceptual scheme. As mentioned in the
 overview section, the initialization and run-time paths are very
 similar to those of the :doc:`l2_forward_real_virtual`.
@@ -89,41 +89,49 @@ The Keep-Alive/'Liveliness' conceptual scheme:
 
 * DPDK Cores respond to the keep-alive agent.
 
-* If a keep-alive agent detects time-outs, it notifies the
+* If keep-alive agent detects time-outs, it notifies the
   fault management entity through a callback function.
 
-The following sections provide explanation of the code aspects
+The following sections provide some explanation of the code aspects
 that are specific to the Keep Alive sample application.
 
 The keepalive functionality is initialized with a struct
 rte_keepalive and the callback function to invoke in the
 case of a timeout.
 
-.. literalinclude:: ../../../examples/l2fwd-keepalive/main.c
-    :language: c
-    :start-after: Initialize keepalive functionality. 8<
-    :end-before: >8 End of initializing keepalive functionality.
-    :dedent: 2
+.. code-block:: c
+
+    rte_global_keepalive_info = rte_keepalive_create(&dead_core, NULL);
+    if (rte_global_keepalive_info == NULL)
+        rte_exit(EXIT_FAILURE, "keepalive_create() failed");
 
 The function that issues the pings keepalive_dispatch_pings()
 is configured to run every check_period milliseconds.
 
-.. literalinclude:: ../../../examples/l2fwd-keepalive/main.c
-    :language: c
-    :start-after: Issues the pings keepalive_dispatch_pings(). 8<
-    :end-before: >8 End of issuing the pings keepalive_dispatch_pings().
-    :dedent: 2
+.. code-block:: c
 
-The rest of the initialization and run-time paths follow
+    if (rte_timer_reset(&hb_timer,
+            (check_period * rte_get_timer_hz()) / 1000,
+            PERIODICAL,
+            rte_lcore_id(),
+            &rte_keepalive_dispatch_pings,
+            rte_global_keepalive_info
+            ) != 0 )
+        rte_exit(EXIT_FAILURE, "Keepalive setup failure.\n");
+
+The rest of the initialization and run-time path follows
 the same paths as the L2 forwarding application. The only
 addition to the main processing loop is the mark alive
 functionality and the example random failures.
 
-.. literalinclude:: ../../../examples/l2fwd-keepalive/main.c
-    :language: c
-    :start-after: Keepalive heartbeat. 8<
-    :end-before: >8 End of keepalive heartbeat.
-    :dedent: 2
+.. code-block:: c
+
+    rte_keepalive_mark_alive(&rte_global_keepalive_info);
+    cur_tsc = rte_rdtsc();
+
+    /* Die randomly within 7 secs for demo purposes.. */
+    if (cur_tsc - tsc_initial > tsc_lifetime)
+    break;
 
 The rte_keepalive_mark_alive function simply sets the core state to alive.
 

@@ -4,9 +4,7 @@
 #ifdef RTE_EXEC_ENV_FREEBSD
 	#define _WITH_GETLINE
 #endif
-#include <ctype.h>
 #include <stdio.h>
-#include <stdlib.h>
 
 #include <rte_malloc.h>
 
@@ -30,7 +28,6 @@ free_test_vector(struct cperf_test_vector *vector, struct cperf_options *opts)
 		rte_free(vector->cipher_key.data);
 		rte_free(vector->auth_key.data);
 		rte_free(vector->ciphertext.data);
-		free(opts->test_file);
 	}
 
 	rte_free(vector);
@@ -308,19 +305,12 @@ parse_entry(char *entry, struct cperf_test_vector *vector,
 	if (strstr(key_token, "plaintext")) {
 		rte_free(vector->plaintext.data);
 		vector->plaintext.data = data;
-
-		if (opts->test == CPERF_TEST_TYPE_VERIFY && data_length > opts->max_buffer_size) {
-			printf("Global plaintext (%u) larger than buffer_sz (%u)\n",
-				data_length, opts->max_buffer_size);
-			return -1;
-		}
-
 		if (tc_found)
 			vector->plaintext.length = data_length;
 		else {
 			if (opts->max_buffer_size > data_length) {
-				printf("Global plaintext (%u) shorter than "
-					"buffer_sz (%u)\n", data_length, opts->max_buffer_size);
+				printf("Global plaintext shorter than "
+					"buffer_sz\n");
 				return -1;
 			}
 			vector->plaintext.length = opts->max_buffer_size;
@@ -333,8 +323,8 @@ parse_entry(char *entry, struct cperf_test_vector *vector,
 			vector->cipher_key.length = data_length;
 		else {
 			if (opts->cipher_key_sz > data_length) {
-				printf("Global cipher_key (%u) shorter than "
-					"cipher_key_sz (%u)\n", data_length, opts->cipher_key_sz);
+				printf("Global cipher_key shorter than "
+					"cipher_key_sz\n");
 				return -1;
 			}
 			vector->cipher_key.length = opts->cipher_key_sz;
@@ -347,8 +337,8 @@ parse_entry(char *entry, struct cperf_test_vector *vector,
 			vector->auth_key.length = data_length;
 		else {
 			if (opts->auth_key_sz > data_length) {
-				printf("Global auth_key (%u) shorter than "
-					"auth_key_sz (%u)\n", data_length, opts->auth_key_sz);
+				printf("Global auth_key shorter than "
+					"auth_key_sz\n");
 				return -1;
 			}
 			vector->auth_key.length = opts->auth_key_sz;
@@ -361,8 +351,8 @@ parse_entry(char *entry, struct cperf_test_vector *vector,
 			vector->aead_key.length = data_length;
 		else {
 			if (opts->aead_key_sz > data_length) {
-				printf("Global aead_key (%u) shorter than "
-					"aead_key_sz (%u)\n", data_length, opts->aead_key_sz);
+				printf("Global aead_key shorter than "
+					"aead_key_sz\n");
 				return -1;
 			}
 			vector->aead_key.length = opts->aead_key_sz;
@@ -375,8 +365,8 @@ parse_entry(char *entry, struct cperf_test_vector *vector,
 			vector->cipher_iv.length = data_length;
 		else {
 			if (opts->cipher_iv_sz > data_length) {
-				printf("Global cipher iv (%u) shorter than "
-					"cipher_iv_sz (%u)\n", data_length, opts->cipher_iv_sz);
+				printf("Global cipher iv shorter than "
+					"cipher_iv_sz\n");
 				return -1;
 			}
 			vector->cipher_iv.length = opts->cipher_iv_sz;
@@ -389,8 +379,8 @@ parse_entry(char *entry, struct cperf_test_vector *vector,
 			vector->auth_iv.length = data_length;
 		else {
 			if (opts->auth_iv_sz > data_length) {
-				printf("Global auth iv (%u) shorter than "
-					"auth_iv_sz (%u)\n", data_length, opts->auth_iv_sz);
+				printf("Global auth iv shorter than "
+					"auth_iv_sz\n");
 				return -1;
 			}
 			vector->auth_iv.length = opts->auth_iv_sz;
@@ -403,8 +393,8 @@ parse_entry(char *entry, struct cperf_test_vector *vector,
 			vector->aead_iv.length = data_length;
 		else {
 			if (opts->aead_iv_sz > data_length) {
-				printf("Global aead iv (%u) shorter than "
-					"aead_iv_sz (%u)\n", data_length, opts->aead_iv_sz);
+				printf("Global aead iv shorter than "
+					"aead_iv_sz\n");
 				return -1;
 			}
 			vector->aead_iv.length = opts->aead_iv_sz;
@@ -417,8 +407,8 @@ parse_entry(char *entry, struct cperf_test_vector *vector,
 			vector->ciphertext.length = data_length;
 		else {
 			if (opts->max_buffer_size > data_length) {
-				printf("Global ciphertext (%u) shorter than "
-					"buffer_sz (%u)\n", data_length, opts->max_buffer_size);
+				printf("Global ciphertext shorter than "
+					"buffer_sz\n");
 				return -1;
 			}
 			vector->ciphertext.length = opts->max_buffer_size;
@@ -432,8 +422,8 @@ parse_entry(char *entry, struct cperf_test_vector *vector,
 			vector->aad.length = data_length;
 		else {
 			if (opts->aead_aad_sz > data_length) {
-				printf("Global aad (%u) shorter than "
-					"aead_aad_sz (%u)\n", data_length, opts->aead_aad_sz);
+				printf("Global aad shorter than "
+					"aead_aad_sz\n");
 				return -1;
 			}
 			vector->aad.length = opts->aead_aad_sz;
@@ -448,8 +438,8 @@ parse_entry(char *entry, struct cperf_test_vector *vector,
 			vector->digest.length = data_length;
 		else {
 			if (opts->digest_sz > data_length) {
-				printf("Global digest (%u) shorter than "
-					"digest_sz (%u)\n", data_length, opts->digest_sz);
+				printf("Global digest shorter than "
+					"digest_sz\n");
 				return -1;
 			}
 			vector->digest.length = opts->digest_sz;
@@ -561,8 +551,10 @@ parse_file(struct cperf_test_vector *vector, struct cperf_options *opts)
 err:
 	if (fp)
 		fclose(fp);
-	free(line);
-	rte_free(entry);
+	if (line)
+		free(line);
+	if (entry)
+		rte_free(entry);
 
 	return -1;
 }

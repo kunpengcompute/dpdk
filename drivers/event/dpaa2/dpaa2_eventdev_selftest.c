@@ -17,9 +17,9 @@
 #include <rte_lcore.h>
 #include <rte_per_lcore.h>
 #include <rte_random.h>
-#include <bus_vdev_driver.h>
+#include <rte_bus_vdev.h>
 #include <rte_test.h>
-#include <bus_fslmc_driver.h>
+#include <rte_fslmc.h>
 
 #include "dpaa2_eventdev.h"
 #include "dpaa2_eventdev_logs.h"
@@ -118,7 +118,7 @@ _eventdev_setup(int mode)
 	struct rte_event_dev_info info;
 	const char *pool_name = "evdev_dpaa2_test_pool";
 
-	/* Create and destroy pool for each test case to make it standalone */
+	/* Create and destrory pool for each test case to make it standalone */
 	eventdev_test_mempool = rte_pktmbuf_pool_create(pool_name,
 					MAX_EVENTS,
 					0 /*MBUF_CACHE_SIZE*/,
@@ -468,7 +468,7 @@ wait_workers_to_join(int lcore, const rte_atomic32_t *count)
 	RTE_SET_USED(count);
 
 	print_cycles = cycles = rte_get_timer_cycles();
-	while (rte_eal_get_lcore_state(lcore) != WAIT) {
+	while (rte_eal_get_lcore_state(lcore) != FINISHED) {
 		uint64_t new_cycles = rte_get_timer_cycles();
 
 		if (new_cycles - print_cycles > rte_get_timer_hz()) {
@@ -774,15 +774,15 @@ static void dpaa2_test_run(int (*setup)(void), void (*tdown)(void),
 		int (*test)(void), const char *name)
 {
 	if (setup() < 0) {
-		DPAA2_EVENTDEV_INFO("Error setting up test %s", name);
+		RTE_LOG(INFO, PMD, "Error setting up test %s", name);
 		unsupported++;
 	} else {
 		if (test() < 0) {
 			failed++;
-			DPAA2_EVENTDEV_INFO("%s Failed", name);
+			RTE_LOG(INFO, PMD, "%s Failed\n", name);
 		} else {
 			passed++;
-			DPAA2_EVENTDEV_INFO("%s Passed", name);
+			RTE_LOG(INFO, PMD, "%s Passed", name);
 		}
 	}
 

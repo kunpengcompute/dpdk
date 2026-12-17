@@ -106,11 +106,19 @@ static int g_uio_jr_num;
 static bool
 file_name_match_extract(const char filename[], const char match[], int *number)
 {
+	char *substr = NULL;
+
+	substr = strstr(filename, match);
+	if (substr == NULL)
+		return false;
+
 	/* substring <match> was found in <filename>
 	 * read number following <match> substring in <filename>
 	 */
-	return strstr(filename, match) != NULL &&
-		sscanf(filename + strlen(match), "%d", number) > 0;
+	if (sscanf(filename + strlen(match), "%d", number) <= 0)
+		return false;
+
+	return true;
 }
 
 /** @brief Reads first line from a file.
@@ -219,7 +227,7 @@ caam_jr_enable_irqs(int uio_fd)
  *  value that indicates an IRQ disable action into UIO file descriptor
  *  of this job ring.
  *
- * @param [in]  uio_fd    UIO File descriptor
+ * @param [in]  uio_fd    UIO File descripto
  * @retval 0 for success
  * @retval -1 value for error
  *
@@ -330,7 +338,7 @@ free_job_ring(int uio_fd)
 	}
 
 	if (job_ring == NULL) {
-		CAAM_JR_ERR("JR not available for fd = %x", uio_fd);
+		CAAM_JR_ERR("JR not available for fd = %x\n", uio_fd);
 		return;
 	}
 
@@ -370,7 +378,7 @@ uio_job_ring *config_job_ring(void)
 	}
 
 	if (job_ring == NULL) {
-		CAAM_JR_ERR("No free job ring");
+		CAAM_JR_ERR("No free job ring\n");
 		return NULL;
 	}
 
@@ -410,7 +418,7 @@ sec_configure(void)
 
 	d = opendir(SEC_UIO_DEVICE_SYS_ATTR_PATH);
 	if (d == NULL) {
-		CAAM_JR_ERR("Error opening directory '%s': %s",
+		printf("\nError opening directory '%s': %s\n",
 			SEC_UIO_DEVICE_SYS_ATTR_PATH, strerror(errno));
 		return -1;
 	}
@@ -433,7 +441,7 @@ sec_configure(void)
 					dir->d_name, "name", uio_name);
 			CAAM_JR_INFO("sec device uio name: %s", uio_name);
 			if (ret != 0) {
-				CAAM_JR_ERR("file_read_first_line failed");
+				CAAM_JR_ERR("file_read_first_line failed\n");
 				closedir(d);
 				return -1;
 			}

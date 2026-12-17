@@ -14,5 +14,3 @@ which can be used from an application through vhost API.
     features_overview
     ifc
     mlx5
-    nfp
-    sfc

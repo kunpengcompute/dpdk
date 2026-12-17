@@ -1,5 +1,5 @@
 /* SPDX-License-Identifier: BSD-3-Clause
- * Copyright(c) 2018-2021 HiSilicon Limited.
+ * Copyright(c) 2018-2019 Hisilicon Limited.
  */
 
 #include <rte_io.h>
@@ -25,7 +25,7 @@
  * IR(Mbps) = -------------------------  *  CLOCK(1000Mbps)
  *		Tick * (2 ^ IR_s)
  *
- * @return: 0: calculate successful, negative: fail
+ * @return: 0: calculate sucessful, negative: fail
  */
 static int
 hns3_shaper_para_calc(struct hns3_hw *hw, uint32_t ir, uint8_t shaper_level,
@@ -36,8 +36,8 @@ hns3_shaper_para_calc(struct hns3_hw *hw, uint32_t ir, uint8_t shaper_level,
 #define DIVISOR_IR_B_126	(126 * DIVISOR_CLK)
 
 	const uint16_t tick_array[HNS3_SHAPER_LVL_CNT] = {
-		6 * 256,    /* Priority level */
-		6 * 32,     /* Priority group level */
+		6 * 256,    /* Prioriy level */
+		6 * 32,     /* Prioriy group level */
 		6 * 8,      /* Port level */
 		6 * 256     /* Qset level */
 	};
@@ -76,13 +76,16 @@ hns3_shaper_para_calc(struct hns3_hw *hw, uint32_t ir, uint8_t shaper_level,
 		shaper_para->ir_b = SHAPER_DEFAULT_IR_B;
 	} else if (ir_calc > ir) {
 		/* Increasing the denominator to select ir_s value */
-		while (ir_calc >= ir && ir) {
+		do {
 			ir_s_calc++;
 			ir_calc = DIVISOR_IR_B_126 / (tick * (1 << ir_s_calc));
-		}
+		} while (ir_calc > ir);
 
-		shaper_para->ir_b = (ir * tick * (1 << ir_s_calc) +
-				    (DIVISOR_CLK >> 1)) / DIVISOR_CLK;
+		if (ir_calc == ir)
+			shaper_para->ir_b = SHAPER_DEFAULT_IR_B;
+		else
+			shaper_para->ir_b = (ir * tick * (1 << ir_s_calc) +
+				 (DIVISOR_CLK >> 1)) / DIVISOR_CLK;
 	} else {
 		/*
 		 * Increasing the numerator to select ir_u value. ir_u_calc will
@@ -237,9 +240,9 @@ hns3_dcb_qs_weight_cfg(struct hns3_hw *hw, uint16_t qs_id, uint8_t dwrr)
 static int
 hns3_dcb_ets_tc_dwrr_cfg(struct hns3_hw *hw)
 {
+#define DEFAULT_TC_WEIGHT	1
 #define DEFAULT_TC_OFFSET	14
 	struct hns3_ets_tc_weight_cmd *ets_weight;
-	struct hns3_pg_info *pg_info;
 	struct hns3_cmd_desc desc;
 	uint8_t i;
 
@@ -247,6 +250,13 @@ hns3_dcb_ets_tc_dwrr_cfg(struct hns3_hw *hw)
 	ets_weight = (struct hns3_ets_tc_weight_cmd *)desc.data;
 
 	for (i = 0; i < HNS3_MAX_TC_NUM; i++) {
+		struct hns3_pg_info *pg_info;
+
+		ets_weight->tc_weight[i] = DEFAULT_TC_WEIGHT;
+
+		if (!(hw->hw_tc_map & BIT(i)))
+			continue;
+
 		pg_info = &hw->dcb_info.pg_info[hw->dcb_info.tc_info[i].pgid];
 		ets_weight->tc_weight[i] = pg_info->tc_dwrr[i];
 	}
@@ -310,10 +320,6 @@ hns3_dcb_get_shapping_para(uint8_t ir_b, uint8_t ir_u, uint8_t ir_s,
 {
 	uint32_t shapping_para = 0;
 
-	/* If ir_b is zero it means IR is 0Mbps, return zero of shapping_para */
-	if (ir_b == 0)
-		return shapping_para;
-
 	hns3_dcb_set_field(shapping_para, IR_B, ir_b);
 	hns3_dcb_set_field(shapping_para, IR_U, ir_u);
 	hns3_dcb_set_field(shapping_para, IR_S, ir_s);
@@ -323,8 +329,8 @@ hns3_dcb_get_shapping_para(uint8_t ir_b, uint8_t ir_u, uint8_t ir_s,
 	return shapping_para;
 }
 
-static int
-hns3_dcb_port_shaper_cfg(struct hns3_hw *hw, uint32_t speed)
+int
+hns3_dcb_port_shaper_cfg(struct hns3_hw *hw)
 {
 	struct hns3_port_shapping_cmd *shap_cfg_cmd;
 	struct hns3_shaper_parameter shaper_parameter;
@@ -333,7 +339,7 @@ hns3_dcb_port_shaper_cfg(struct hns3_hw *hw, uint32_t speed)
 	struct hns3_cmd_desc desc;
 	int ret;
 
-	ret = hns3_shaper_para_calc(hw, speed,
+	ret = hns3_shaper_para_calc(hw, hw->mac.link_speed,
 				    HNS3_SHAPER_LVL_PORT, &shaper_parameter);
 	if (ret) {
 		hns3_err(hw, "calculate shaper parameter failed: %d", ret);
@@ -359,22 +365,10 @@ hns3_dcb_port_shaper_cfg(struct hns3_hw *hw, uint32_t speed)
 	 * depends on the firmware version. But driver still needs to
 	 * calculate it and configure to firmware for better compatibility.
 	 */
-	shap_cfg_cmd->port_rate = rte_cpu_to_le_32(speed);
+	shap_cfg_cmd->port_rate = rte_cpu_to_le_32(hw->mac.link_speed);
 	hns3_set_bit(shap_cfg_cmd->flag, HNS3_TM_RATE_VLD_B, 1);
 
 	return hns3_cmd_send(hw, &desc, 1);
-}
-
-int
-hns3_port_shaper_update(struct hns3_hw *hw, uint32_t speed)
-{
-	int ret;
-
-	ret = hns3_dcb_port_shaper_cfg(hw, speed);
-	if (ret)
-		hns3_err(hw, "configure port shappering failed: ret = %d", ret);
-
-	return ret;
 }
 
 static int
@@ -409,56 +403,13 @@ hns3_dcb_pg_shapping_cfg(struct hns3_hw *hw, enum hns3_shap_bucket bucket,
 }
 
 static int
-hns3_pg_shaper_rate_cfg(struct hns3_hw *hw, uint8_t pg_id, uint32_t rate)
-{
-	struct hns3_shaper_parameter shaper_parameter;
-	uint32_t ir_u, ir_b, ir_s;
-	uint32_t shaper_para;
-	int ret;
-
-	/* Calc shaper para */
-	ret = hns3_shaper_para_calc(hw, rate, HNS3_SHAPER_LVL_PG,
-				    &shaper_parameter);
-	if (ret) {
-		hns3_err(hw, "calculate shaper parameter fail, ret = %d.",
-			 ret);
-		return ret;
-	}
-
-	shaper_para = hns3_dcb_get_shapping_para(0, 0, 0,
-						 HNS3_SHAPER_BS_U_DEF,
-						 HNS3_SHAPER_BS_S_DEF);
-
-	ret = hns3_dcb_pg_shapping_cfg(hw, HNS3_DCB_SHAP_C_BUCKET, pg_id,
-				       shaper_para, rate);
-	if (ret) {
-		hns3_err(hw, "config PG CIR shaper parameter fail, ret = %d.",
-			 ret);
-		return ret;
-	}
-
-	ir_b = shaper_parameter.ir_b;
-	ir_u = shaper_parameter.ir_u;
-	ir_s = shaper_parameter.ir_s;
-	shaper_para = hns3_dcb_get_shapping_para(ir_b, ir_u, ir_s,
-						 HNS3_SHAPER_BS_U_DEF,
-						 HNS3_SHAPER_BS_S_DEF);
-
-	ret = hns3_dcb_pg_shapping_cfg(hw, HNS3_DCB_SHAP_P_BUCKET, pg_id,
-				       shaper_para, rate);
-	if (ret) {
-		hns3_err(hw, "config PG PIR shaper parameter fail, ret = %d.",
-			 ret);
-		return ret;
-	}
-
-	return 0;
-}
-
-static int
 hns3_dcb_pg_shaper_cfg(struct hns3_hw *hw)
 {
-	struct hns3_pf *pf = HNS3_DEV_HW_TO_PF(hw);
+	struct hns3_adapter *hns = HNS3_DEV_HW_TO_ADAPTER(hw);
+	struct hns3_shaper_parameter shaper_parameter;
+	struct hns3_pf *pf = &hns->pf;
+	uint32_t ir_u, ir_b, ir_s;
+	uint32_t shaper_para;
 	uint32_t rate;
 	uint8_t i;
 	int ret;
@@ -470,9 +421,44 @@ hns3_dcb_pg_shaper_cfg(struct hns3_hw *hw)
 	/* Pg to pri */
 	for (i = 0; i < hw->dcb_info.num_pg; i++) {
 		rate = hw->dcb_info.pg_info[i].bw_limit;
-		ret = hns3_pg_shaper_rate_cfg(hw, i, rate);
-		if (ret)
+
+		/* Calc shaper para */
+		ret = hns3_shaper_para_calc(hw, rate, HNS3_SHAPER_LVL_PG,
+					    &shaper_parameter);
+		if (ret) {
+			hns3_err(hw, "calculate shaper parameter failed: %d",
+				 ret);
 			return ret;
+		}
+
+		shaper_para = hns3_dcb_get_shapping_para(0, 0, 0,
+							 HNS3_SHAPER_BS_U_DEF,
+							 HNS3_SHAPER_BS_S_DEF);
+
+		ret = hns3_dcb_pg_shapping_cfg(hw, HNS3_DCB_SHAP_C_BUCKET, i,
+					       shaper_para, rate);
+		if (ret) {
+			hns3_err(hw,
+				 "config PG CIR shaper parameter failed: %d",
+				 ret);
+			return ret;
+		}
+
+		ir_b = shaper_parameter.ir_b;
+		ir_u = shaper_parameter.ir_u;
+		ir_s = shaper_parameter.ir_s;
+		shaper_para = hns3_dcb_get_shapping_para(ir_b, ir_u, ir_s,
+							 HNS3_SHAPER_BS_U_DEF,
+							 HNS3_SHAPER_BS_S_DEF);
+
+		ret = hns3_dcb_pg_shapping_cfg(hw, HNS3_DCB_SHAP_P_BUCKET, i,
+					       shaper_para, rate);
+		if (ret) {
+			hns3_err(hw,
+				 "config PG PIR shaper parameter failed: %d",
+				 ret);
+			return ret;
+		}
 	}
 
 	return 0;
@@ -545,74 +531,73 @@ hns3_dcb_pri_shapping_cfg(struct hns3_hw *hw, enum hns3_shap_bucket bucket,
 }
 
 static int
-hns3_pri_shaper_rate_cfg(struct hns3_hw *hw, uint8_t tc_no, uint32_t rate)
+hns3_dcb_pri_tc_base_shaper_cfg(struct hns3_hw *hw)
 {
 	struct hns3_shaper_parameter shaper_parameter;
 	uint32_t ir_u, ir_b, ir_s;
 	uint32_t shaper_para;
-	int ret;
-
-	ret = hns3_shaper_para_calc(hw, rate, HNS3_SHAPER_LVL_PRI,
-				    &shaper_parameter);
-	if (ret) {
-		hns3_err(hw, "calculate shaper parameter failed: %d.",
-			 ret);
-		return ret;
-	}
-
-	shaper_para = hns3_dcb_get_shapping_para(0, 0, 0,
-						 HNS3_SHAPER_BS_U_DEF,
-						 HNS3_SHAPER_BS_S_DEF);
-
-	ret = hns3_dcb_pri_shapping_cfg(hw, HNS3_DCB_SHAP_C_BUCKET, tc_no,
-					shaper_para, rate);
-	if (ret) {
-		hns3_err(hw,
-			 "config priority CIR shaper parameter failed: %d.",
-			 ret);
-		return ret;
-	}
-
-	ir_b = shaper_parameter.ir_b;
-	ir_u = shaper_parameter.ir_u;
-	ir_s = shaper_parameter.ir_s;
-	shaper_para = hns3_dcb_get_shapping_para(ir_b, ir_u, ir_s,
-						 HNS3_SHAPER_BS_U_DEF,
-						 HNS3_SHAPER_BS_S_DEF);
-
-	ret = hns3_dcb_pri_shapping_cfg(hw, HNS3_DCB_SHAP_P_BUCKET, tc_no,
-					shaper_para, rate);
-	if (ret) {
-		hns3_err(hw,
-			 "config priority PIR shaper parameter failed: %d.",
-			 ret);
-		return ret;
-	}
-
-	return 0;
-}
-
-static int
-hns3_dcb_pri_shaper_cfg(struct hns3_hw *hw)
-{
-	struct hns3_pf *pf = HNS3_DEV_HW_TO_PF(hw);
 	uint32_t rate;
-	uint8_t i;
-	int ret;
-
-	if (pf->tx_sch_mode != HNS3_FLAG_TC_BASE_SCH_MODE)
-		return -EINVAL;
+	int ret, i;
 
 	for (i = 0; i < hw->dcb_info.num_tc; i++) {
 		rate = hw->dcb_info.tc_info[i].bw_limit;
-		ret = hns3_pri_shaper_rate_cfg(hw, i, rate);
+		ret = hns3_shaper_para_calc(hw, rate, HNS3_SHAPER_LVL_PRI,
+					    &shaper_parameter);
 		if (ret) {
-			hns3_err(hw, "config pri shaper failed: %d.", ret);
+			hns3_err(hw, "calculate shaper parameter failed: %d",
+				 ret);
+			return ret;
+		}
+
+		shaper_para = hns3_dcb_get_shapping_para(0, 0, 0,
+							 HNS3_SHAPER_BS_U_DEF,
+							 HNS3_SHAPER_BS_S_DEF);
+
+		ret = hns3_dcb_pri_shapping_cfg(hw, HNS3_DCB_SHAP_C_BUCKET, i,
+						shaper_para, rate);
+		if (ret) {
+			hns3_err(hw,
+				 "config priority CIR shaper parameter failed: %d",
+				 ret);
+			return ret;
+		}
+
+		ir_b = shaper_parameter.ir_b;
+		ir_u = shaper_parameter.ir_u;
+		ir_s = shaper_parameter.ir_s;
+		shaper_para = hns3_dcb_get_shapping_para(ir_b, ir_u, ir_s,
+							 HNS3_SHAPER_BS_U_DEF,
+							 HNS3_SHAPER_BS_S_DEF);
+
+		ret = hns3_dcb_pri_shapping_cfg(hw, HNS3_DCB_SHAP_P_BUCKET, i,
+						shaper_para, rate);
+		if (ret) {
+			hns3_err(hw,
+				 "config priority PIR shaper parameter failed: %d",
+				 ret);
 			return ret;
 		}
 	}
 
 	return 0;
+}
+
+
+static int
+hns3_dcb_pri_shaper_cfg(struct hns3_hw *hw)
+{
+	struct hns3_adapter *hns = HNS3_DEV_HW_TO_ADAPTER(hw);
+	struct hns3_pf *pf = &hns->pf;
+	int ret;
+
+	if (pf->tx_sch_mode != HNS3_FLAG_TC_BASE_SCH_MODE)
+		return -EINVAL;
+
+	ret = hns3_dcb_pri_tc_base_shaper_cfg(hw);
+	if (ret)
+		hns3_err(hw, "config port shaper failed: %d", ret);
+
+	return ret;
 }
 
 static int
@@ -621,7 +606,7 @@ hns3_set_rss_size(struct hns3_hw *hw, uint16_t nb_rx_q)
 	struct hns3_rss_conf *rss_cfg = &hw->rss_info;
 	uint16_t rx_qnum_per_tc;
 	uint16_t used_rx_queues;
-	uint16_t i;
+	int i;
 
 	rx_qnum_per_tc = nb_rx_q / hw->num_tc;
 	if (rx_qnum_per_tc > hw->rss_size_max) {
@@ -648,8 +633,8 @@ hns3_set_rss_size(struct hns3_hw *hw, uint16_t nb_rx_q)
 	 * and configured directly to the hardware in the RESET_STAGE_RESTORE
 	 * stage of the reset process.
 	 */
-	if (rte_atomic_load_explicit(&hw->reset.resetting, rte_memory_order_relaxed) == 0) {
-		for (i = 0; i < hw->rss_ind_tbl_size; i++)
+	if (rte_atomic16_read(&hw->reset.resetting) == 0) {
+		for (i = 0; i < HNS3_RSS_IND_TBL_SIZE; i++)
 			rss_cfg->rss_indirection_tbl[i] =
 							i % hw->alloc_rss_size;
 	}
@@ -695,42 +680,10 @@ hns3_tc_queue_mapping_cfg(struct hns3_hw *hw, uint16_t nb_tx_q)
 	return 0;
 }
 
-uint8_t
-hns3_txq_mapped_tc_get(struct hns3_hw *hw, uint16_t txq_no)
-{
-	struct hns3_tc_queue_info *tc_queue;
-	uint8_t i;
-
-	for (i = 0; i < HNS3_MAX_TC_NUM; i++) {
-		tc_queue = &hw->tc_queue[i];
-		if (!tc_queue->enable)
-			continue;
-
-		if (txq_no >= tc_queue->tqp_offset &&
-		    txq_no < tc_queue->tqp_offset + tc_queue->tqp_count)
-			return i;
-	}
-
-	/* return TC0 in default case */
-	return 0;
-}
-
 int
 hns3_queue_to_tc_mapping(struct hns3_hw *hw, uint16_t nb_rx_q, uint16_t nb_tx_q)
 {
 	int ret;
-
-	if (nb_rx_q < hw->num_tc) {
-		hns3_err(hw, "number of Rx queues(%u) is less than number of TC(%u).",
-			 nb_rx_q, hw->num_tc);
-		return -EINVAL;
-	}
-
-	if (nb_tx_q < hw->num_tc) {
-		hns3_err(hw, "number of Tx queues(%u) is less than number of TC(%u).",
-			 nb_tx_q, hw->num_tc);
-		return -EINVAL;
-	}
 
 	ret = hns3_set_rss_size(hw, nb_rx_q);
 	if (ret)
@@ -743,9 +696,19 @@ static int
 hns3_dcb_update_tc_queue_mapping(struct hns3_hw *hw, uint16_t nb_rx_q,
 				 uint16_t nb_tx_q)
 {
-	hw->num_tc = hw->dcb_info.num_tc;
+	struct hns3_adapter *hns = HNS3_DEV_HW_TO_ADAPTER(hw);
+	struct hns3_pf *pf = &hns->pf;
+	int ret;
 
-	return hns3_queue_to_tc_mapping(hw, nb_rx_q, nb_tx_q);
+	hw->num_tc = hw->dcb_info.num_tc;
+	ret = hns3_queue_to_tc_mapping(hw, nb_rx_q, nb_tx_q);
+	if (ret)
+		return ret;
+
+	if (!hns->is_vf)
+		memcpy(pf->prio_tc, hw->dcb_info.prio_tc, HNS3_MAX_USER_PRIO);
+
+	return 0;
 }
 
 int
@@ -869,8 +832,9 @@ hns3_dcb_pri_tc_base_dwrr_cfg(struct hns3_hw *hw)
 
 		ret = hns3_dcb_pri_weight_cfg(hw, i, dwrr);
 		if (ret) {
-			hns3_err(hw, "fail to send priority weight cmd: %d, ret = %d",
-				 i, ret);
+			hns3_err(hw,
+			       "fail to send priority weight cmd: %d, ret = %d",
+			       i, ret);
 			return ret;
 		}
 
@@ -900,7 +864,7 @@ hns3_dcb_pri_dwrr_cfg(struct hns3_hw *hw)
 	if (ret)
 		return ret;
 
-	if (!hns3_dev_get_support(hw, DCB))
+	if (!hns3_dev_dcb_supported(hw))
 		return 0;
 
 	ret = hns3_dcb_ets_tc_dwrr_cfg(hw);
@@ -967,7 +931,7 @@ hns3_dcb_shaper_cfg(struct hns3_hw *hw)
 {
 	int ret;
 
-	ret = hns3_dcb_port_shaper_cfg(hw, hw->mac.link_speed);
+	ret = hns3_dcb_port_shaper_cfg(hw);
 	if (ret) {
 		hns3_err(hw, "config port shaper failed: %d", ret);
 		return ret;
@@ -1082,7 +1046,7 @@ hns3_dcb_map_cfg(struct hns3_hw *hw)
 
 	ret = hns3_pg_to_pri_map(hw);
 	if (ret) {
-		hns3_err(hw, "pg_to_pri mapping fail: %d", ret);
+		hns3_err(hw, "pri_to_pg mapping fail: %d", ret);
 		return ret;
 	}
 
@@ -1232,7 +1196,7 @@ hns3_qs_bp_cfg(struct hns3_hw *hw, uint8_t tc, uint8_t grp_id, uint32_t bit_map)
 static void
 hns3_get_rx_tx_en_status(struct hns3_hw *hw, bool *tx_en, bool *rx_en)
 {
-	switch (hw->requested_fc_mode) {
+	switch (hw->current_mode) {
 	case HNS3_FC_NONE:
 		*tx_en = false;
 		*rx_en = false;
@@ -1350,7 +1314,7 @@ hns3_dcb_pause_setup_hw(struct hns3_hw *hw)
 	}
 
 	/* Only DCB-supported dev supports qset back pressure and pfc cmd */
-	if (!hns3_dev_get_support(hw, DCB))
+	if (!hns3_dev_dcb_supported(hw))
 		return 0;
 
 	ret = hns3_pfc_setup_hw(hw);
@@ -1382,22 +1346,42 @@ hns3_dcb_undrop_tc_map(struct hns3_hw *hw, uint8_t pfc_en)
 	return pfc_map;
 }
 
-static uint8_t
-hns3_dcb_parse_num_tc(struct hns3_adapter *hns)
+static void
+hns3_dcb_cfg_validate(struct hns3_adapter *hns, uint8_t *tc, bool *changed)
 {
 	struct rte_eth_dcb_rx_conf *dcb_rx_conf;
 	struct hns3_hw *hw = &hns->hw;
-	uint8_t max_tc_id = 0;
+	uint16_t nb_rx_q = hw->data->nb_rx_queues;
+	uint16_t nb_tx_q = hw->data->nb_tx_queues;
+	uint8_t max_tc = 0;
+	uint8_t pfc_en;
 	int i;
 
 	dcb_rx_conf = &hw->data->dev_conf.rx_adv_conf.dcb_rx_conf;
 	for (i = 0; i < HNS3_MAX_USER_PRIO; i++) {
-		if (dcb_rx_conf->dcb_tc[i] > max_tc_id)
-			max_tc_id = dcb_rx_conf->dcb_tc[i];
-	}
+		if (dcb_rx_conf->dcb_tc[i] != hw->dcb_info.prio_tc[i])
+			*changed = true;
 
-	/* Number of TC is equal to max_tc_id plus 1. */
-	return max_tc_id + 1;
+		if (dcb_rx_conf->dcb_tc[i] > max_tc)
+			max_tc = dcb_rx_conf->dcb_tc[i];
+	}
+	*tc = max_tc + 1;
+	if (*tc != hw->dcb_info.num_tc)
+		*changed = true;
+
+	/*
+	 * We ensure that dcb information can be reconfigured
+	 * after the hns3_priority_flow_ctrl_set function called.
+	 */
+	if (hw->current_mode != HNS3_FC_FULL)
+		*changed = true;
+	pfc_en = RTE_LEN2MASK((uint8_t)dcb_rx_conf->nb_tcs, uint8_t);
+	if (hw->dcb_info.pfc_en != pfc_en)
+		*changed = true;
+
+	/* tx/rx queue number is reconfigured. */
+	if (nb_rx_q != hw->used_rx_queues || nb_tx_q != hw->used_tx_queues)
+		*changed = true;
 }
 
 static int
@@ -1499,13 +1483,13 @@ hns3_dcb_info_update(struct hns3_adapter *hns, uint8_t num_tc)
 static int
 hns3_dcb_hw_configure(struct hns3_adapter *hns)
 {
+	struct rte_eth_dcb_rx_conf *dcb_rx_conf;
 	struct hns3_pf *pf = &hns->pf;
 	struct hns3_hw *hw = &hns->hw;
 	enum hns3_fc_status fc_status = hw->current_fc_status;
-	enum hns3_fc_mode requested_fc_mode = hw->requested_fc_mode;
+	enum hns3_fc_mode current_mode = hw->current_mode;
 	uint8_t hw_pfc_map = hw->dcb_info.hw_pfc_map;
-	uint8_t pfc_en = hw->dcb_info.pfc_en;
-	int ret;
+	int ret, status;
 
 	if (pf->tx_sch_mode != HNS3_FLAG_TC_BASE_SCH_MODE &&
 	    pf->tx_sch_mode != HNS3_FLAG_VNET_BASE_SCH_MODE)
@@ -1513,43 +1497,53 @@ hns3_dcb_hw_configure(struct hns3_adapter *hns)
 
 	ret = hns3_dcb_schd_setup_hw(hw);
 	if (ret) {
-		hns3_err(hw, "dcb schedule configure failed! ret = %d", ret);
+		hns3_err(hw, "dcb schdule configure failed! ret = %d", ret);
 		return ret;
 	}
 
-	if (hw->data->dev_conf.dcb_capability_en & RTE_ETH_DCB_PFC_SUPPORT) {
-		hw->dcb_info.pfc_en =
-			RTE_LEN2MASK((uint8_t)HNS3_MAX_USER_PRIO, uint8_t);
+	if (hw->data->dev_conf.dcb_capability_en & ETH_DCB_PFC_SUPPORT) {
+		dcb_rx_conf = &hw->data->dev_conf.rx_adv_conf.dcb_rx_conf;
+		if (dcb_rx_conf->nb_tcs == 0)
+			hw->dcb_info.pfc_en = 1; /* tc0 only */
+		else
+			hw->dcb_info.pfc_en =
+			RTE_LEN2MASK((uint8_t)dcb_rx_conf->nb_tcs, uint8_t);
 
 		hw->dcb_info.hw_pfc_map =
 				hns3_dcb_undrop_tc_map(hw, hw->dcb_info.pfc_en);
 
+		ret = hns3_buffer_alloc(hw);
+		if (ret)
+			return ret;
+
 		hw->current_fc_status = HNS3_FC_STATUS_PFC;
-		hw->requested_fc_mode = HNS3_FC_FULL;
+		hw->current_mode = HNS3_FC_FULL;
+		ret = hns3_dcb_pause_setup_hw(hw);
+		if (ret) {
+			hns3_err(hw, "setup pfc failed! ret = %d", ret);
+			goto pfc_setup_fail;
+		}
 	} else {
-		hw->current_fc_status = HNS3_FC_STATUS_NONE;
-		hw->requested_fc_mode = HNS3_FC_NONE;
-		hw->dcb_info.pfc_en = 0;
-		hw->dcb_info.hw_pfc_map = 0;
-	}
-
-	ret = hns3_buffer_alloc(hw);
-	if (ret)
-		goto cfg_fail;
-
-	ret = hns3_dcb_pause_setup_hw(hw);
-	if (ret) {
-		hns3_err(hw, "setup pfc failed! ret = %d", ret);
-		goto cfg_fail;
+		/*
+		 * Although dcb_capability_en is lack of ETH_DCB_PFC_SUPPORT
+		 * flag, the DCB information is configured, such as tc numbers.
+		 * Therefore, refreshing the allocation of packet buffer is
+		 * necessary.
+		 */
+		ret = hns3_buffer_alloc(hw);
+		if (ret)
+			return ret;
 	}
 
 	return 0;
 
-cfg_fail:
-	hw->requested_fc_mode = requested_fc_mode;
+pfc_setup_fail:
+	hw->current_mode = current_mode;
 	hw->current_fc_status = fc_status;
-	hw->dcb_info.pfc_en = pfc_en;
 	hw->dcb_info.hw_pfc_map = hw_pfc_map;
+	status = hns3_buffer_alloc(hw);
+	if (status)
+		hns3_err(hw, "recover packet buffer fail! status = %d", status);
 
 	return ret;
 }
@@ -1563,20 +1557,23 @@ int
 hns3_dcb_configure(struct hns3_adapter *hns)
 {
 	struct hns3_hw *hw = &hns->hw;
-	uint8_t num_tc;
+	bool map_changed = false;
+	uint8_t num_tc = 0;
 	int ret;
 
-	num_tc = hns3_dcb_parse_num_tc(hns);
-	ret = hns3_dcb_info_update(hns, num_tc);
-	if (ret) {
-		hns3_err(hw, "dcb info update failed: %d", ret);
-		return ret;
-	}
+	hns3_dcb_cfg_validate(hns, &num_tc, &map_changed);
+	if (map_changed || rte_atomic16_read(&hw->reset.resetting)) {
+		ret = hns3_dcb_info_update(hns, num_tc);
+		if (ret) {
+			hns3_err(hw, "dcb info update failed: %d", ret);
+			return ret;
+		}
 
-	ret = hns3_dcb_hw_configure(hns);
-	if (ret) {
-		hns3_err(hw, "dcb sw configure failed: %d", ret);
-		return ret;
+		ret = hns3_dcb_hw_configure(hns);
+		if (ret) {
+			hns3_err(hw, "dcb sw configure failed: %d", ret);
+			return ret;
+		}
 	}
 
 	return 0;
@@ -1619,7 +1616,8 @@ hns3_dcb_init(struct hns3_hw *hw)
 	 * will be changed.
 	 */
 	if (hw->adapter_state == HNS3_NIC_UNINITIALIZED) {
-		hw->requested_fc_mode = HNS3_FC_NONE;
+		hw->requested_mode = HNS3_FC_NONE;
+		hw->current_mode = hw->requested_mode;
 		pf->pause_time = HNS3_DEFAULT_PAUSE_TRANS_TIME;
 		hw->current_fc_status = HNS3_FC_STATUS_NONE;
 
@@ -1661,17 +1659,13 @@ hns3_dcb_init(struct hns3_hw *hw)
 	return 0;
 }
 
-int
+static int
 hns3_update_queue_map_configure(struct hns3_adapter *hns)
 {
 	struct hns3_hw *hw = &hns->hw;
-	enum rte_eth_rx_mq_mode mq_mode = hw->data->dev_conf.rxmode.mq_mode;
 	uint16_t nb_rx_q = hw->data->nb_rx_queues;
 	uint16_t nb_tx_q = hw->data->nb_tx_queues;
 	int ret;
-
-	if ((uint32_t)mq_mode & RTE_ETH_MQ_RX_DCB_FLAG)
-		return 0;
 
 	ret = hns3_dcb_update_tc_queue_mapping(hw, nb_rx_q, nb_tx_q);
 	if (ret) {
@@ -1686,35 +1680,37 @@ hns3_update_queue_map_configure(struct hns3_adapter *hns)
 	return ret;
 }
 
-static void
-hns3_get_fc_mode(struct hns3_hw *hw, enum rte_eth_fc_mode mode)
+int
+hns3_dcb_cfg_update(struct hns3_adapter *hns)
 {
-	switch (mode) {
-	case RTE_ETH_FC_NONE:
-		hw->requested_fc_mode = HNS3_FC_NONE;
-		break;
-	case RTE_ETH_FC_RX_PAUSE:
-		hw->requested_fc_mode = HNS3_FC_RX_PAUSE;
-		break;
-	case RTE_ETH_FC_TX_PAUSE:
-		hw->requested_fc_mode = HNS3_FC_TX_PAUSE;
-		break;
-	case RTE_ETH_FC_FULL:
-		hw->requested_fc_mode = HNS3_FC_FULL;
-		break;
-	default:
-		hw->requested_fc_mode = HNS3_FC_NONE;
-		hns3_warn(hw, "fc_mode(%u) exceeds member scope and is "
-			  "configured to RTE_ETH_FC_NONE", mode);
-		break;
+	struct hns3_hw *hw = &hns->hw;
+	enum rte_eth_rx_mq_mode mq_mode = hw->data->dev_conf.rxmode.mq_mode;
+	int ret;
+
+	if ((uint32_t)mq_mode & ETH_MQ_RX_DCB_FLAG) {
+		ret = hns3_dcb_configure(hns);
+		if (ret)
+			hns3_err(hw, "Failed to config dcb: %d", ret);
+	} else {
+		/*
+		 * Update queue map without PFC configuration,
+		 * due to queues reconfigured by user.
+		 */
+		ret = hns3_update_queue_map_configure(hns);
+		if (ret)
+			hns3_err(hw,
+				 "Failed to update queue mapping configure: %d",
+				 ret);
 	}
+
+	return ret;
 }
 
 /*
  * hns3_dcb_pfc_enable - Enable priority flow control
  * @dev: pointer to ethernet device
  *
- * Configures the pfc settings for one priority.
+ * Configures the pfc settings for one porority.
  */
 int
 hns3_dcb_pfc_enable(struct rte_eth_dev *dev, struct rte_eth_pfc_conf *pfc_conf)
@@ -1722,32 +1718,26 @@ hns3_dcb_pfc_enable(struct rte_eth_dev *dev, struct rte_eth_pfc_conf *pfc_conf)
 	struct hns3_hw *hw = HNS3_DEV_PRIVATE_TO_HW(dev->data->dev_private);
 	struct hns3_pf *pf = HNS3_DEV_PRIVATE_TO_PF(dev->data->dev_private);
 	enum hns3_fc_status fc_status = hw->current_fc_status;
-	enum hns3_fc_mode old_fc_mode = hw->requested_fc_mode;
+	enum hns3_fc_mode current_mode = hw->current_mode;
 	uint8_t hw_pfc_map = hw->dcb_info.hw_pfc_map;
 	uint8_t pfc_en = hw->dcb_info.pfc_en;
 	uint8_t priority = pfc_conf->priority;
 	uint16_t pause_time = pf->pause_time;
-	int ret;
+	int ret, status;
 
+	pf->pause_time = pfc_conf->fc.pause_time;
+	hw->current_mode = hw->requested_mode;
+	hw->current_fc_status = HNS3_FC_STATUS_PFC;
 	hw->dcb_info.pfc_en |= BIT(priority);
 	hw->dcb_info.hw_pfc_map =
 			hns3_dcb_undrop_tc_map(hw, hw->dcb_info.pfc_en);
 	ret = hns3_buffer_alloc(hw);
-	if (ret) {
-		hns3_err(hw, "update packet buffer failed, ret = %d", ret);
-		goto buffer_alloc_fail;
-	}
-
-	pf->pause_time = pfc_conf->fc.pause_time;
-	hns3_get_fc_mode(hw, pfc_conf->fc.mode);
-	if (hw->requested_fc_mode == HNS3_FC_NONE)
-		hw->current_fc_status = HNS3_FC_STATUS_NONE;
-	else
-		hw->current_fc_status = HNS3_FC_STATUS_PFC;
+	if (ret)
+		goto pfc_setup_fail;
 
 	/*
 	 * The flow control mode of all UPs will be changed based on
-	 * requested_fc_mode coming from user.
+	 * current_mode coming from user.
 	 */
 	ret = hns3_dcb_pause_setup_hw(hw);
 	if (ret) {
@@ -1758,12 +1748,14 @@ hns3_dcb_pfc_enable(struct rte_eth_dev *dev, struct rte_eth_pfc_conf *pfc_conf)
 	return 0;
 
 pfc_setup_fail:
-	hw->requested_fc_mode = old_fc_mode;
+	hw->current_mode = current_mode;
 	hw->current_fc_status = fc_status;
 	pf->pause_time = pause_time;
-buffer_alloc_fail:
 	hw->dcb_info.pfc_en = pfc_en;
 	hw->dcb_info.hw_pfc_map = hw_pfc_map;
+	status = hns3_buffer_alloc(hw);
+	if (status)
+		hns3_err(hw, "recover packet buffer fail: %d", status);
 
 	return ret;
 }
@@ -1779,19 +1771,19 @@ hns3_fc_enable(struct rte_eth_dev *dev, struct rte_eth_fc_conf *fc_conf)
 {
 	struct hns3_hw *hw = HNS3_DEV_PRIVATE_TO_HW(dev->data->dev_private);
 	struct hns3_pf *pf = HNS3_DEV_PRIVATE_TO_PF(dev->data->dev_private);
-	enum hns3_fc_mode old_fc_mode = hw->requested_fc_mode;
 	enum hns3_fc_status fc_status = hw->current_fc_status;
+	enum hns3_fc_mode current_mode = hw->current_mode;
 	uint16_t pause_time = pf->pause_time;
 	int ret;
 
 	pf->pause_time = fc_conf->pause_time;
-	hns3_get_fc_mode(hw, fc_conf->mode);
+	hw->current_mode = hw->requested_mode;
 
 	/*
 	 * In fact, current_fc_status is HNS3_FC_STATUS_NONE when mode
 	 * of flow control is configured to be HNS3_FC_NONE.
 	 */
-	if (hw->requested_fc_mode == HNS3_FC_NONE)
+	if (hw->current_mode == HNS3_FC_NONE)
 		hw->current_fc_status = HNS3_FC_STATUS_NONE;
 	else
 		hw->current_fc_status = HNS3_FC_STATUS_MAC_PAUSE;
@@ -1805,7 +1797,7 @@ hns3_fc_enable(struct rte_eth_dev *dev, struct rte_eth_fc_conf *fc_conf)
 	return 0;
 
 setup_fc_fail:
-	hw->requested_fc_mode = old_fc_mode;
+	hw->current_mode = current_mode;
 	hw->current_fc_status = fc_status;
 	pf->pause_time = pause_time;
 

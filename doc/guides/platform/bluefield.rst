@@ -1,35 +1,34 @@
 ..  SPDX-License-Identifier: BSD-3-Clause
     Copyright 2019 Mellanox Technologies, Ltd
 
-NVIDIA BlueField Board Support Package
-======================================
+Mellanox BlueField Board Support Package
+========================================
 
-.. note::
+This document has information about steps to setup Mellanox BlueField platform
+and common offload HW drivers of **Mellanox BlueField** family SoC.
 
-   NVIDIA acquired Mellanox Technologies in 2020.
-   The DPDK documentation and code might still include instances
-   of or references to Mellanox trademarks (like BlueField and ConnectX)
-   that are now NVIDIA trademarks.
 
-This document has information about steps to setup NVIDIA BlueField platform
-and common offload HW drivers of **NVIDIA BlueField** family SoC.
+Supported BlueField family SoCs
+-------------------------------
+
+- `BlueField <https://docs.mellanox.com/category/bluefieldsnic>`_
 
 
 Supported BlueField Platforms
 -----------------------------
 
-- `BlueField-2 <https://docs.nvidia.com/networking/display/BlueField2DPUENUG/Introduction>`_
-- `BlueField-3 <https://docs.nvidia.com/networking/display/BlueField3DPU/Introduction>`_
+- `BlueField-1 <https://docs.mellanox.com/display/bluefieldsniceth/Introduction>`_
+- `BlueField-2 <https://docs.mellanox.com/display/BlueField2DPUENUG/Introduction>`_
 
 
 Common Offload HW Drivers
 -------------------------
 
-#. **NIC Driver**
+1. **NIC Driver**
 
-   See :doc:`../nics/mlx5` for NVIDIA mlx5 NIC driver information.
+   See :doc:`../nics/mlx5` for Mellanox mlx5 NIC driver information.
 
-#. **Cryptodev Driver**
+2. **Cryptodev Driver**
 
    This is based on the crypto extension support of armv8. See
    :doc:`../cryptodevs/armv8` for armv8 crypto driver information.
@@ -45,7 +44,8 @@ Steps To Setup Platform
 Toolchains, OS and drivers can be downloaded and installed individually
 from the web, but it is recommended to follow instructions at:
 
-- `NVIDIA BlueField Software Website <https://docs.nvidia.com/networking/category/dpuos>`_
+- `Mellanox BlueField-1 Software Website <https://docs.mellanox.com/display/BlueFieldSWv31011424/SmartNIC+Bring-Up+and+Driver+Installation>`_
+- `Mellanox BlueField-2 Software Website <https://docs.mellanox.com/display/NVIDIABlueField2DPUQSG#NVIDIABlueField2DPUSoftwareQuickStartGuide-Post-installationProcedurePost-installationProcedure>`_
 
 
 Compile DPDK
@@ -57,12 +57,12 @@ an x86 based platform.
 Native Compilation
 ~~~~~~~~~~~~~~~~~~
 
-Refer to :doc:`../nics/mlx5` for prerequisites. Either NVIDIA MLNX_OFED/EN or
+Refer to :doc:`../nics/mlx5` for prerequisites. Either Mellanox OFED/EN or
 rdma-core library with corresponding kernel drivers is required.
 
 .. code-block:: console
 
-        meson setup build
+        meson build
         ninja -C build
 
 Cross Compilation
@@ -77,11 +77,12 @@ required:
    - libnl-3
    - libnl-route-3
 
-Such header files and libraries can be cross-compiled and installed
-in the cross toolchain environment.
-They can also be simply copied from the filesystem of a working BlueField platform.
-The following script can be run on a BlueField platform in order to create
-a supplementary tarball for the cross toolchain.
+Such header files and libraries can be cross-compiled and installed on to the
+cross toolchain directory like depicted in
+:ref:`arm_cross_build_getting_the_prerequisite_library`, but those can also be
+simply copied from the filesystem of a working BlueField platform. The following
+script can be run on a BlueField platform in order to create a supplementary
+tarball for the cross toolchain.
 
 .. code-block:: console
 
@@ -116,5 +117,5 @@ Then, untar the tarball at the cross toolchain directory on the x86 host.
 
 .. code-block:: console
 
-        meson setup build --cross-file config/arm/arm64_bluefield_linux_gcc
+        meson build --cross-file config/arm/arm64_bluefield_linux_gcc
         ninja -C build

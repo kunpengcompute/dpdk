@@ -20,19 +20,19 @@
 #include <rte_errno.h>
 
 #include "mlx5_nl.h"
-#include "../mlx5_common_log.h"
+#include "mlx5_common_utils.h"
 #include "mlx5_malloc.h"
 #ifdef HAVE_DEVLINK
 #include <linux/devlink.h>
 #endif
 
 
+/* Size of the buffer to receive kernel messages */
+#define MLX5_NL_BUF_SIZE (32 * 1024)
 /* Send buffer size for the Netlink socket */
 #define MLX5_SEND_BUF_SIZE 32768
 /* Receive buffer size for the Netlink socket */
 #define MLX5_RECV_BUF_SIZE 32768
-/* Maximal physical port name length. */
-#define MLX5_PHYS_PORT_NAME_MAX 128
 
 /** Parameters of VLAN devices created by driver. */
 #define MLX5_VMWA_VLAN_DEVICE_PFX "evmlx"
@@ -75,9 +75,6 @@
 #endif
 #ifndef HAVE_RDMA_NLDEV_ATTR_PORT_INDEX
 #define RDMA_NLDEV_ATTR_PORT_INDEX 3
-#endif
-#ifndef HAVE_RDMA_NLDEV_ATTR_PORT_STATE
-#define RDMA_NLDEV_ATTR_PORT_STATE 12
 #endif
 #ifndef HAVE_RDMA_NLDEV_ATTR_NDEV_INDEX
 #define RDMA_NLDEV_ATTR_NDEV_INDEX 50
@@ -161,45 +158,39 @@ struct mlx5_nl_mac_addr {
 #define MLX5_NL_CMD_GET_IB_INDEX (1 << 1)
 #define MLX5_NL_CMD_GET_NET_INDEX (1 << 2)
 #define MLX5_NL_CMD_GET_PORT_INDEX (1 << 3)
-#define MLX5_NL_CMD_GET_PORT_STATE (1 << 4)
 
 /** Data structure used by mlx5_nl_cmdget_cb(). */
-struct mlx5_nl_port_info {
+struct mlx5_nl_ifindex_data {
 	const char *name; /**< IB device name (in). */
 	uint32_t flags; /**< found attribute flags (out). */
 	uint32_t ibindex; /**< IB device index (out). */
 	uint32_t ifindex; /**< Network interface index (out). */
 	uint32_t portnum; /**< IB device max port number (out). */
-	uint16_t state; /**< IB device port state (out). */
 };
 
-RTE_ATOMIC(uint32_t) atomic_sn;
+uint32_t atomic_sn;
 
 /* Generate Netlink sequence number. */
-#define MLX5_NL_SN_GENERATE (rte_atomic_fetch_add_explicit(&atomic_sn, 1, \
-	rte_memory_order_relaxed) + 1)
+#define MLX5_NL_SN_GENERATE __atomic_add_fetch(&atomic_sn, 1, __ATOMIC_RELAXED)
 
 /**
  * Opens a Netlink socket.
  *
  * @param protocol
  *   Netlink protocol (e.g. NETLINK_ROUTE, NETLINK_RDMA).
- * @param groups
- *   Groups to listen (e.g. RTMGRP_LINK), can be 0.
  *
  * @return
  *   A file descriptor on success, a negative errno value otherwise and
  *   rte_errno is set.
  */
 int
-mlx5_nl_init(int protocol, int groups)
+mlx5_nl_init(int protocol)
 {
 	int fd;
-	int buf_size;
-	socklen_t opt_size;
+	int sndbuf_size = MLX5_SEND_BUF_SIZE;
+	int rcvbuf_size = MLX5_RECV_BUF_SIZE;
 	struct sockaddr_nl local = {
 		.nl_family = AF_NETLINK,
-		.nl_groups = groups,
 	};
 	int ret;
 
@@ -208,35 +199,15 @@ mlx5_nl_init(int protocol, int groups)
 		rte_errno = errno;
 		return -rte_errno;
 	}
-	opt_size = sizeof(buf_size);
-	ret = getsockopt(fd, SOL_SOCKET, SO_SNDBUF, &buf_size, &opt_size);
+	ret = setsockopt(fd, SOL_SOCKET, SO_SNDBUF, &sndbuf_size, sizeof(int));
 	if (ret == -1) {
 		rte_errno = errno;
 		goto error;
 	}
-	DRV_LOG(DEBUG, "Netlink socket send buffer: %d", buf_size);
-	if (buf_size < MLX5_SEND_BUF_SIZE) {
-		ret = setsockopt(fd, SOL_SOCKET, SO_SNDBUF,
-				 &buf_size, sizeof(buf_size));
-		if (ret == -1) {
-			rte_errno = errno;
-			goto error;
-		}
-	}
-	opt_size = sizeof(buf_size);
-	ret = getsockopt(fd, SOL_SOCKET, SO_RCVBUF, &buf_size, &opt_size);
+	ret = setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &rcvbuf_size, sizeof(int));
 	if (ret == -1) {
 		rte_errno = errno;
 		goto error;
-	}
-	DRV_LOG(DEBUG, "Netlink socket recv buffer: %d", buf_size);
-	if (buf_size < MLX5_RECV_BUF_SIZE) {
-		ret = setsockopt(fd, SOL_SOCKET, SO_RCVBUF,
-				 &buf_size, sizeof(buf_size));
-		if (ret == -1) {
-			rte_errno = errno;
-			goto error;
-		}
 	}
 	ret = bind(fd, (struct sockaddr *)&local, sizeof(local));
 	if (ret == -1) {
@@ -359,7 +330,11 @@ mlx5_nl_recv(int nlsk_fd, uint32_t sn, int (*cb)(struct nlmsghdr *, void *arg),
 	     void *arg)
 {
 	struct sockaddr_nl sa;
-	struct iovec iov;
+	void *buf = mlx5_malloc(0, MLX5_RECV_BUF_SIZE, 0, SOCKET_ID_ANY);
+	struct iovec iov = {
+		.iov_base = buf,
+		.iov_len = MLX5_RECV_BUF_SIZE,
+	};
 	struct msghdr msg = {
 		.msg_name = &sa,
 		.msg_namelen = sizeof(sa),
@@ -367,43 +342,18 @@ mlx5_nl_recv(int nlsk_fd, uint32_t sn, int (*cb)(struct nlmsghdr *, void *arg),
 		/* One message at a time */
 		.msg_iovlen = 1,
 	};
-	void *buf = NULL;
 	int multipart = 0;
 	int ret = 0;
 
+	if (!buf) {
+		rte_errno = ENOMEM;
+		return -rte_errno;
+	}
 	do {
 		struct nlmsghdr *nh;
-		int recv_bytes;
+		int recv_bytes = 0;
 
 		do {
-			/* Query length of incoming message. */
-			iov.iov_base = NULL;
-			iov.iov_len = 0;
-			recv_bytes = recvmsg(nlsk_fd, &msg,
-					     MSG_PEEK | MSG_TRUNC);
-			if (recv_bytes < 0) {
-				rte_errno = errno;
-				ret = -rte_errno;
-				goto exit;
-			}
-			if (recv_bytes == 0) {
-				rte_errno = ENODATA;
-				ret = -rte_errno;
-				goto exit;
-			}
-			/* Allocate buffer to fetch the message. */
-			if (recv_bytes < MLX5_RECV_BUF_SIZE)
-				recv_bytes = MLX5_RECV_BUF_SIZE;
-			mlx5_free(buf);
-			buf = mlx5_malloc(0, recv_bytes, 0, SOCKET_ID_ANY);
-			if (!buf) {
-				rte_errno = ENOMEM;
-				ret = -rte_errno;
-				goto exit;
-			}
-			/* Fetch the message. */
-			iov.iov_base = buf;
-			iov.iov_len = recv_bytes;
 			recv_bytes = recvmsg(nlsk_fd, &msg, 0);
 			if (recv_bytes == -1) {
 				rte_errno = errno;
@@ -577,8 +527,8 @@ mlx5_nl_mac_addr_modify(int nlsk_fd, unsigned int iface_idx,
 	} req = {
 		.hdr = {
 			.nlmsg_len = NLMSG_LENGTH(sizeof(struct ndmsg)),
-			.nlmsg_flags = NLM_F_REQUEST | NLM_F_ACK |
-				(add ? NLM_F_CREATE | NLM_F_EXCL : 0),
+			.nlmsg_flags = NLM_F_REQUEST | NLM_F_CREATE |
+				NLM_F_EXCL | NLM_F_ACK,
 			.nlmsg_type = add ? RTM_NEWNEIGH : RTM_DELNEIGH,
 		},
 		.ndm = {
@@ -608,6 +558,7 @@ mlx5_nl_mac_addr_modify(int nlsk_fd, unsigned int iface_idx,
 		goto error;
 	return 0;
 error:
+#ifdef RTE_LIBRTE_MLX5_DEBUG
 	{
 		char m[RTE_ETHER_ADDR_FMT_SIZE];
 
@@ -617,6 +568,7 @@ error:
 			iface_idx,
 			add ? "add" : "remove", m, strerror(rte_errno));
 	}
+#endif
 	return -rte_errno;
 }
 
@@ -698,9 +650,11 @@ mlx5_nl_vf_mac_addr_modify(int nlsk_fd, unsigned int iface_idx,
 error:
 	DRV_LOG(ERR,
 		"representor %u cannot set VF MAC address "
-		RTE_ETHER_ADDR_PRT_FMT " : %s",
+		"%02X:%02X:%02X:%02X:%02X:%02X : %s",
 		vf_index,
-		RTE_ETHER_ADDR_BYTES(mac),
+		mac->addr_bytes[0], mac->addr_bytes[1],
+		mac->addr_bytes[2], mac->addr_bytes[3],
+		mac->addr_bytes[4], mac->addr_bytes[5],
 		strerror(rte_errno));
 	return -rte_errno;
 }
@@ -792,7 +746,6 @@ mlx5_nl_mac_addr_sync(int nlsk_fd, unsigned int iface_idx,
 	int i;
 	int ret;
 
-	memset(macs, 0, n * sizeof(macs[0]));
 	ret = mlx5_nl_mac_addr_list(nlsk_fd, iface_idx, &macs, &macs_n);
 	if (ret)
 		return;
@@ -805,21 +758,11 @@ mlx5_nl_mac_addr_sync(int nlsk_fd, unsigned int iface_idx,
 				break;
 		if (j != n)
 			continue;
-		if (rte_is_multicast_ether_addr(&macs[i])) {
-			/* Find the first entry available. */
-			for (j = MLX5_MAX_UC_MAC_ADDRESSES; j != n; ++j) {
-				if (rte_is_zero_ether_addr(&mac_addrs[j])) {
-					mac_addrs[j] = macs[i];
-					break;
-				}
-			}
-		} else {
-			/* Find the first entry available. */
-			for (j = 0; j != MLX5_MAX_UC_MAC_ADDRESSES; ++j) {
-				if (rte_is_zero_ether_addr(&mac_addrs[j])) {
-					mac_addrs[j] = macs[i];
-					break;
-				}
+		/* Find the first entry available. */
+		for (j = 0; j != n; ++j) {
+			if (rte_is_zero_ether_addr(&mac_addrs[j])) {
+				mac_addrs[j] = macs[i];
+				break;
 			}
 		}
 	}
@@ -971,8 +914,8 @@ mlx5_nl_allmulti(int nlsk_fd, unsigned int iface_idx, int enable)
 static int
 mlx5_nl_cmdget_cb(struct nlmsghdr *nh, void *arg)
 {
-	struct mlx5_nl_port_info *data = arg;
-	struct mlx5_nl_port_info local = {
+	struct mlx5_nl_ifindex_data *data = arg;
+	struct mlx5_nl_ifindex_data local = {
 		.flags = 0,
 	};
 	size_t off = NLMSG_HDRLEN;
@@ -1005,10 +948,6 @@ mlx5_nl_cmdget_cb(struct nlmsghdr *nh, void *arg)
 			local.portnum = *(uint32_t *)payload;
 			local.flags |= MLX5_NL_CMD_GET_PORT_INDEX;
 			break;
-		case RDMA_NLDEV_ATTR_PORT_STATE:
-			local.state = *(uint8_t *)payload;
-			local.flags |= MLX5_NL_CMD_GET_PORT_STATE;
-			break;
 		default:
 			break;
 		}
@@ -1025,89 +964,10 @@ mlx5_nl_cmdget_cb(struct nlmsghdr *nh, void *arg)
 		data->ibindex = local.ibindex;
 		data->ifindex = local.ifindex;
 		data->portnum = local.portnum;
-		data->state = local.state;
 	}
 	return 0;
 error:
 	rte_errno = EINVAL;
-	return -rte_errno;
-}
-
-/**
- * Get port info of network interface associated with some IB device.
- *
- * This is the only somewhat safe method to avoid resorting to heuristics
- * when faced with port representors. Unfortunately it requires at least
- * Linux 4.17.
- *
- * @param nl
- *   Netlink socket of the RDMA kind (NETLINK_RDMA).
- * @param[in] pindex
- *   IB device port index, starting from 1
- * @param[out] data
- *   Pointer to port info.
- * @return
- *   0 on success, negative on error and rte_errno is set.
- */
-static int
-mlx5_nl_port_info(int nl, uint32_t pindex, struct mlx5_nl_port_info *data)
-{
-	union {
-		struct nlmsghdr nh;
-		uint8_t buf[NLMSG_HDRLEN +
-			    NLA_HDRLEN + NLA_ALIGN(sizeof(data->ibindex)) +
-			    NLA_HDRLEN + NLA_ALIGN(sizeof(pindex))];
-	} req = {
-		.nh = {
-			.nlmsg_len = NLMSG_LENGTH(0),
-			.nlmsg_type = RDMA_NL_GET_TYPE(RDMA_NL_NLDEV,
-						       RDMA_NLDEV_CMD_GET),
-			.nlmsg_flags = NLM_F_REQUEST | NLM_F_ACK | NLM_F_DUMP,
-		},
-	};
-	struct nlattr *na;
-	uint32_t sn = MLX5_NL_SN_GENERATE;
-	int ret;
-
-	ret = mlx5_nl_send(nl, &req.nh, sn);
-	if (ret < 0)
-		return ret;
-	ret = mlx5_nl_recv(nl, sn, mlx5_nl_cmdget_cb, data);
-	if (ret < 0)
-		return ret;
-	if (!(data->flags & MLX5_NL_CMD_GET_IB_NAME) ||
-	    !(data->flags & MLX5_NL_CMD_GET_IB_INDEX))
-		goto error;
-	data->flags = 0;
-	sn = MLX5_NL_SN_GENERATE;
-	req.nh.nlmsg_type = RDMA_NL_GET_TYPE(RDMA_NL_NLDEV,
-					     RDMA_NLDEV_CMD_PORT_GET);
-	req.nh.nlmsg_flags = NLM_F_REQUEST | NLM_F_ACK;
-	req.nh.nlmsg_len = NLMSG_LENGTH(sizeof(req.buf) - NLMSG_HDRLEN);
-	na = (void *)((uintptr_t)req.buf + NLMSG_HDRLEN);
-	na->nla_len = NLA_HDRLEN + sizeof(data->ibindex);
-	na->nla_type = RDMA_NLDEV_ATTR_DEV_INDEX;
-	memcpy((void *)((uintptr_t)na + NLA_HDRLEN),
-	       &data->ibindex, sizeof(data->ibindex));
-	na = (void *)((uintptr_t)na + NLA_ALIGN(na->nla_len));
-	na->nla_len = NLA_HDRLEN + sizeof(pindex);
-	na->nla_type = RDMA_NLDEV_ATTR_PORT_INDEX;
-	memcpy((void *)((uintptr_t)na + NLA_HDRLEN),
-	       &pindex, sizeof(pindex));
-	ret = mlx5_nl_send(nl, &req.nh, sn);
-	if (ret < 0)
-		return ret;
-	ret = mlx5_nl_recv(nl, sn, mlx5_nl_cmdget_cb, data);
-	if (ret < 0)
-		return ret;
-	if (!(data->flags & MLX5_NL_CMD_GET_IB_NAME) ||
-	    !(data->flags & MLX5_NL_CMD_GET_IB_INDEX) ||
-	    !(data->flags & MLX5_NL_CMD_GET_NET_INDEX) ||
-	    !data->ifindex)
-		goto error;
-	return 1;
-error:
-	rte_errno = ENODEV;
 	return -rte_errno;
 }
 
@@ -1131,47 +991,69 @@ error:
 unsigned int
 mlx5_nl_ifindex(int nl, const char *name, uint32_t pindex)
 {
-	struct mlx5_nl_port_info data = {
-			.ifindex = 0,
-			.name = name,
+	struct mlx5_nl_ifindex_data data = {
+		.name = name,
+		.flags = 0,
+		.ibindex = 0, /* Determined during first pass. */
+		.ifindex = 0, /* Determined during second pass. */
 	};
+	union {
+		struct nlmsghdr nh;
+		uint8_t buf[NLMSG_HDRLEN +
+			    NLA_HDRLEN + NLA_ALIGN(sizeof(data.ibindex)) +
+			    NLA_HDRLEN + NLA_ALIGN(sizeof(pindex))];
+	} req = {
+		.nh = {
+			.nlmsg_len = NLMSG_LENGTH(0),
+			.nlmsg_type = RDMA_NL_GET_TYPE(RDMA_NL_NLDEV,
+						       RDMA_NLDEV_CMD_GET),
+			.nlmsg_flags = NLM_F_REQUEST | NLM_F_ACK | NLM_F_DUMP,
+		},
+	};
+	struct nlattr *na;
+	uint32_t sn = MLX5_NL_SN_GENERATE;
+	int ret;
 
-	if (mlx5_nl_port_info(nl, pindex, &data) < 0)
+	ret = mlx5_nl_send(nl, &req.nh, sn);
+	if (ret < 0)
 		return 0;
+	ret = mlx5_nl_recv(nl, sn, mlx5_nl_cmdget_cb, &data);
+	if (ret < 0)
+		return 0;
+	if (!(data.flags & MLX5_NL_CMD_GET_IB_NAME) ||
+	    !(data.flags & MLX5_NL_CMD_GET_IB_INDEX))
+		goto error;
+	data.flags = 0;
+	sn = MLX5_NL_SN_GENERATE;
+	req.nh.nlmsg_type = RDMA_NL_GET_TYPE(RDMA_NL_NLDEV,
+					     RDMA_NLDEV_CMD_PORT_GET);
+	req.nh.nlmsg_flags = NLM_F_REQUEST | NLM_F_ACK;
+	req.nh.nlmsg_len = NLMSG_LENGTH(sizeof(req.buf) - NLMSG_HDRLEN);
+	na = (void *)((uintptr_t)req.buf + NLMSG_HDRLEN);
+	na->nla_len = NLA_HDRLEN + sizeof(data.ibindex);
+	na->nla_type = RDMA_NLDEV_ATTR_DEV_INDEX;
+	memcpy((void *)((uintptr_t)na + NLA_HDRLEN),
+	       &data.ibindex, sizeof(data.ibindex));
+	na = (void *)((uintptr_t)na + NLA_ALIGN(na->nla_len));
+	na->nla_len = NLA_HDRLEN + sizeof(pindex);
+	na->nla_type = RDMA_NLDEV_ATTR_PORT_INDEX;
+	memcpy((void *)((uintptr_t)na + NLA_HDRLEN),
+	       &pindex, sizeof(pindex));
+	ret = mlx5_nl_send(nl, &req.nh, sn);
+	if (ret < 0)
+		return 0;
+	ret = mlx5_nl_recv(nl, sn, mlx5_nl_cmdget_cb, &data);
+	if (ret < 0)
+		return 0;
+	if (!(data.flags & MLX5_NL_CMD_GET_IB_NAME) ||
+	    !(data.flags & MLX5_NL_CMD_GET_IB_INDEX) ||
+	    !(data.flags & MLX5_NL_CMD_GET_NET_INDEX) ||
+	    !data.ifindex)
+		goto error;
 	return data.ifindex;
-}
-
-/**
- * Get IB device port state.
- *
- * This is the only somewhat safe method to get info for port number >= 255.
- * Unfortunately it requires at least Linux 4.17.
- *
- * @param nl
- *   Netlink socket of the RDMA kind (NETLINK_RDMA).
- * @param[in] name
- *   IB device name.
- * @param[in] pindex
- *   IB device port index, starting from 1
- * @return
- *   Port state (ibv_port_state) on success, negative on error
- *   and rte_errno is set.
- */
-int
-mlx5_nl_port_state(int nl, const char *name, uint32_t pindex)
-{
-	struct mlx5_nl_port_info data = {
-			.state = 0,
-			.name = name,
-	};
-
-	if (mlx5_nl_port_info(nl, pindex, &data) < 0)
-		return -rte_errno;
-	if ((data.flags & MLX5_NL_CMD_GET_PORT_STATE) == 0) {
-		rte_errno = ENOTSUP;
-		return -rte_errno;
-	}
-	return (int)data.state;
+error:
+	rte_errno = ENODEV;
+	return 0;
 }
 
 /**
@@ -1189,7 +1071,7 @@ mlx5_nl_port_state(int nl, const char *name, uint32_t pindex)
 unsigned int
 mlx5_nl_portnum(int nl, const char *name)
 {
-	struct mlx5_nl_port_info data = {
+	struct mlx5_nl_ifindex_data data = {
 		.flags = 0,
 		.name = name,
 		.ifindex = 0,
@@ -1266,8 +1148,6 @@ mlx5_nl_check_switch_info(bool num_vf_set,
 	case MLX5_PHYS_PORT_NAME_TYPE_PFHPF:
 		/* Fallthrough */
 	case MLX5_PHYS_PORT_NAME_TYPE_PFVF:
-		/* Fallthrough */
-	case MLX5_PHYS_PORT_NAME_TYPE_PFSF:
 		/* New representors naming schema. */
 		switch_info->representor = 1;
 		break;
@@ -1298,7 +1178,6 @@ mlx5_nl_switch_info_cb(struct nlmsghdr *nh, void *arg)
 	size_t off = NLMSG_LENGTH(sizeof(struct ifinfomsg));
 	bool switch_id_set = false;
 	bool num_vf_set = false;
-	int len;
 
 	if (nh->nlmsg_type != RTM_NEWLINK)
 		goto error;
@@ -1314,24 +1193,7 @@ mlx5_nl_switch_info_cb(struct nlmsghdr *nh, void *arg)
 			num_vf_set = true;
 			break;
 		case IFLA_PHYS_PORT_NAME:
-			len = RTA_PAYLOAD(ra);
-			/* Some kernels do not pad attributes with zero. */
-			if (len > 0 && len < MLX5_PHYS_PORT_NAME_MAX) {
-				char name[MLX5_PHYS_PORT_NAME_MAX];
-
-				/*
-				 * We can't just patch the message with padding
-				 * zero - it might corrupt the following items
-				 * in the message, we have to copy the string
-				 * by attribute length and pad the copied one.
-				 */
-				memcpy(name, payload, len);
-				name[len] = 0;
-				mlx5_translate_port_name(name, &info);
-			} else {
-				info.name_type =
-					MLX5_PHYS_PORT_NAME_TYPE_UNKNOWN;
-			}
+			mlx5_translate_port_name((char *)payload, &info);
 			break;
 		case IFLA_PHYS_SWITCH_ID:
 			info.switch_id = 0;
@@ -1504,7 +1366,7 @@ mlx5_nl_vlan_vmwa_create(struct mlx5_nl_vlan_vmwa_context *vmwa,
 	struct ifinfomsg *ifm;
 	char name[sizeof(MLX5_VMWA_VLAN_DEVICE_PFX) + 32];
 
-	alignas(RTE_CACHE_LINE_SIZE)
+	__rte_cache_aligned
 	uint8_t buf[NLMSG_ALIGN(sizeof(struct nlmsghdr)) +
 		    NLMSG_ALIGN(sizeof(struct ifinfomsg)) +
 		    NLMSG_ALIGN(sizeof(struct nlattr)) * 8 +
@@ -1766,7 +1628,7 @@ mlx5_nl_enable_roce_get(int nlsk_fd, int family_id, const char *pci_addr,
  * @return
  *   0 on success, a negative errno value otherwise and rte_errno is set.
  */
-static int
+int
 mlx5_nl_driver_reload(int nlsk_fd, int family_id, const char *pci_addr)
 {
 	struct nlmsghdr *nlh;
@@ -1861,279 +1723,4 @@ mlx5_nl_enable_roce_set(int nlsk_fd, int family_id, const char *pci_addr,
 		pci_addr, enable ? "en" : "dis");
 	/* Now, need to reload the driver. */
 	return mlx5_nl_driver_reload(nlsk_fd, family_id, pci_addr);
-}
-
-/**
- * Try to parse a Netlink message as a link status update.
- *
- * @param hdr
- *  Netlink message header.
- * @param[out] ifindex
- *  Index of the updated interface.
- *
- * @return
- *  0 on success, negative on failure.
- */
-int
-mlx5_nl_parse_link_status_update(struct nlmsghdr *hdr, uint32_t *ifindex)
-{
-	struct ifinfomsg *info;
-
-	switch (hdr->nlmsg_type) {
-	case RTM_NEWLINK:
-	case RTM_DELLINK:
-	case RTM_GETLINK:
-	case RTM_SETLINK:
-		info = NLMSG_DATA(hdr);
-		*ifindex = info->ifi_index;
-		return 0;
-	}
-	return -1;
-}
-
-/**
- * Read pending events from a Netlink socket.
- *
- * @param nlsk_fd
- *  Netlink socket.
- * @param cb
- *  Callback invoked for each of the events.
- * @param cb_arg
- *  User data for the callback.
- *
- * @return
- *  0 on success, including the case when there are no events.
- *  Negative on failure and rte_errno is set.
- */
-int
-mlx5_nl_read_events(int nlsk_fd, mlx5_nl_event_cb *cb, void *cb_arg)
-{
-	char buf[8192];
-	struct sockaddr_nl addr;
-	struct iovec iov = {
-		.iov_base = buf,
-		.iov_len = sizeof(buf),
-	};
-	struct msghdr msg = {
-		.msg_name = &addr,
-		.msg_namelen = sizeof(addr),
-		.msg_iov = &iov,
-		.msg_iovlen = 1,
-	};
-	struct nlmsghdr *hdr;
-	ssize_t size;
-
-	while (1) {
-		size = recvmsg(nlsk_fd, &msg, MSG_DONTWAIT);
-		if (size < 0) {
-			if (errno == EAGAIN)
-				return 0;
-			if (errno == EINTR)
-				continue;
-			DRV_LOG(DEBUG, "Failed to receive netlink message: %s",
-				strerror(errno));
-			rte_errno = errno;
-			return -rte_errno;
-		}
-		hdr = (struct nlmsghdr *)buf;
-		while (size >= (ssize_t)sizeof(*hdr)) {
-			ssize_t msg_len = hdr->nlmsg_len;
-			ssize_t data_len = msg_len - sizeof(*hdr);
-			ssize_t aligned_len;
-
-			if (data_len < 0) {
-				DRV_LOG(DEBUG, "Netlink message too short");
-				rte_errno = EINVAL;
-				return -rte_errno;
-			}
-			aligned_len = NLMSG_ALIGN(msg_len);
-			if (aligned_len > size) {
-				DRV_LOG(DEBUG, "Netlink message too long");
-				rte_errno = EINVAL;
-				return -rte_errno;
-			}
-			cb(hdr, cb_arg);
-			hdr = RTE_PTR_ADD(hdr, aligned_len);
-			size -= aligned_len;
-		}
-	}
-	return 0;
-}
-
-static int
-mlx5_nl_esw_multiport_cb(struct nlmsghdr *nh, void *arg)
-{
-
-	int ret = -EINVAL;
-	int *enable = arg;
-	struct nlattr *tail = RTE_PTR_ADD(nh, nh->nlmsg_len);
-	struct nlattr *nla = RTE_PTR_ADD(nh, NLMSG_ALIGN(sizeof(*nh)) +
-					NLMSG_ALIGN(sizeof(struct genlmsghdr)));
-
-	while (nla->nla_len && nla < tail) {
-		switch (nla->nla_type) {
-		/* Expected nested attributes case. */
-		case DEVLINK_ATTR_PARAM:
-		case DEVLINK_ATTR_PARAM_VALUES_LIST:
-		case DEVLINK_ATTR_PARAM_VALUE:
-			ret = 0;
-			nla += 1;
-			break;
-		case DEVLINK_ATTR_PARAM_VALUE_DATA:
-			*enable = 1;
-			return 0;
-		default:
-			nla = RTE_PTR_ADD(nla, NLMSG_ALIGN(nla->nla_len));
-		}
-	}
-	*enable = 0;
-	return ret;
-}
-
-#define NL_ESW_MULTIPORT_PARAM "esw_multiport"
-
-int
-mlx5_nl_devlink_esw_multiport_get(int nlsk_fd, int family_id, const char *pci_addr, int *enable)
-{
-	struct nlmsghdr *nlh;
-	struct genlmsghdr *genl;
-	uint32_t sn = MLX5_NL_SN_GENERATE;
-	int ret;
-	uint8_t buf[NLMSG_ALIGN(sizeof(struct nlmsghdr)) +
-		    NLMSG_ALIGN(sizeof(struct genlmsghdr)) +
-		    NLMSG_ALIGN(sizeof(struct nlattr)) * 4 +
-		    NLMSG_ALIGN(MLX5_NL_MAX_ATTR_SIZE) * 4];
-
-	memset(buf, 0, sizeof(buf));
-	nlh = (struct nlmsghdr *)buf;
-	nlh->nlmsg_len = sizeof(struct nlmsghdr);
-	nlh->nlmsg_type = family_id;
-	nlh->nlmsg_flags = NLM_F_REQUEST | NLM_F_ACK;
-	genl = (struct genlmsghdr *)nl_msg_tail(nlh);
-	nlh->nlmsg_len += sizeof(struct genlmsghdr);
-	genl->cmd = DEVLINK_CMD_PARAM_GET;
-	genl->version = DEVLINK_GENL_VERSION;
-	nl_attr_put(nlh, DEVLINK_ATTR_BUS_NAME, "pci", 4);
-	nl_attr_put(nlh, DEVLINK_ATTR_DEV_NAME, pci_addr, strlen(pci_addr) + 1);
-	nl_attr_put(nlh, DEVLINK_ATTR_PARAM_NAME,
-		    NL_ESW_MULTIPORT_PARAM, sizeof(NL_ESW_MULTIPORT_PARAM));
-	ret = mlx5_nl_send(nlsk_fd, nlh, sn);
-	if (ret >= 0)
-		ret = mlx5_nl_recv(nlsk_fd, sn, mlx5_nl_esw_multiport_cb, enable);
-	if (ret < 0) {
-		DRV_LOG(DEBUG, "Failed to get Multiport E-Switch enable on device %s: %d.",
-			pci_addr, ret);
-		return ret;
-	}
-	DRV_LOG(DEBUG, "Multiport E-Switch is %sabled for device \"%s\".",
-		*enable ? "en" : "dis", pci_addr);
-	return ret;
-}
-
-struct mlx5_mtu {
-	uint32_t min_mtu;
-	bool min_mtu_set;
-	uint32_t max_mtu;
-	bool max_mtu_set;
-};
-
-static int
-mlx5_nl_get_mtu_bounds_cb(struct nlmsghdr *nh, void *arg)
-{
-	size_t off = NLMSG_LENGTH(sizeof(struct ifinfomsg));
-	struct mlx5_mtu *out = arg;
-
-	while (off < nh->nlmsg_len) {
-		struct rtattr *ra = RTE_PTR_ADD(nh, off);
-		uint32_t *payload;
-
-		switch (ra->rta_type) {
-		case IFLA_MIN_MTU:
-			payload = RTA_DATA(ra);
-			out->min_mtu = *payload;
-			out->min_mtu_set = true;
-			break;
-		case IFLA_MAX_MTU:
-			payload = RTA_DATA(ra);
-			out->max_mtu = *payload;
-			out->max_mtu_set = true;
-			break;
-		default:
-			/* Nothing to do for other attributes. */
-			break;
-		}
-		off += RTA_ALIGN(ra->rta_len);
-	}
-
-	return 0;
-}
-
-/**
- * Query minimum and maximum allowed MTU values for given Linux network interface.
- *
- * This function queries the following interface attributes exposed in netlink since Linux 4.18:
- *
- * - IFLA_MIN_MTU - minimum allowed MTU
- * - IFLA_MAX_MTU - maximum allowed MTU
- *
- * @param[in] nl
- *   Netlink socket of the ROUTE kind (NETLINK_ROUTE).
- * @param[in] ifindex
- *   Linux network device index.
- * @param[out] min_mtu
- *   Pointer to minimum allowed MTU. Populated only if both minimum and maximum MTU was queried.
- * @param[out] max_mtu
- *   Pointer to maximum allowed MTU. Populated only if both minimum and maximum MTU was queried.
- *
- * @return
- *   0 on success, negative on error and rte_errno is set.
- *
- *   Known errors:
- *
- *   - (-EINVAL) - either @p min_mtu or @p max_mtu is NULL.
- *   - (-ENOENT) - either minimum or maximum allowed MTU was not found in interface attributes.
- */
-int
-mlx5_nl_get_mtu_bounds(int nl, unsigned int ifindex, uint16_t *min_mtu, uint16_t *max_mtu)
-{
-	struct mlx5_mtu out = { 0 };
-	struct {
-		struct nlmsghdr nh;
-		struct ifinfomsg info;
-	} req = {
-		.nh = {
-			.nlmsg_len = NLMSG_LENGTH(sizeof(req.info)),
-			.nlmsg_type = RTM_GETLINK,
-			.nlmsg_flags = NLM_F_REQUEST | NLM_F_ACK,
-		},
-		.info = {
-			.ifi_family = AF_UNSPEC,
-			.ifi_index = ifindex,
-		},
-	};
-	uint32_t sn = MLX5_NL_SN_GENERATE;
-	int ret;
-
-	if (min_mtu == NULL || max_mtu == NULL) {
-		rte_errno = EINVAL;
-		return -rte_errno;
-	}
-
-	ret = mlx5_nl_send(nl, &req.nh, sn);
-	if (ret < 0)
-		return ret;
-
-	ret = mlx5_nl_recv(nl, sn, mlx5_nl_get_mtu_bounds_cb, &out);
-	if (ret < 0)
-		return ret;
-
-	if (!out.min_mtu_set || !out.max_mtu_set) {
-		rte_errno = ENOENT;
-		return -rte_errno;
-	}
-
-	*min_mtu = out.min_mtu;
-	*max_mtu = out.max_mtu;
-
-	return ret;
 }

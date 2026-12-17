@@ -4,7 +4,7 @@
 
 #include "iavf_rxtx_vec_common.h"
 
-#include <rte_vect.h>
+#include <x86intrin.h>
 
 #ifndef __INTEL_COMPILER
 #pragma GCC diagnostic ignored "-Wcast-qual"
@@ -13,40 +13,140 @@
 #define IAVF_DESCS_PER_LOOP_AVX 8
 #define PKTLEN_SHIFT 10
 
-/******************************************************************************
- * If user knows a specific offload is not enabled by APP,
- * the macro can be commented to save the effort of fast path.
- * Currently below 6 features are supported in RX path,
- * 1, checksum offload
- * 2, VLAN/QINQ stripping
- * 3, RSS hash
- * 4, packet type analysis
- * 5, flow director ID report
- * 6, timestamp offload
- ******************************************************************************/
-#define IAVF_RX_CSUM_OFFLOAD
-#define IAVF_RX_VLAN_OFFLOAD
-#define IAVF_RX_RSS_OFFLOAD
-#define IAVF_RX_PTYPE_OFFLOAD
-#define IAVF_RX_FDIR_OFFLOAD
-#define IAVF_RX_TS_OFFLOAD
-
-static __rte_always_inline void
+static inline void
 iavf_rxq_rearm(struct iavf_rx_queue *rxq)
 {
-	iavf_rxq_rearm_common(rxq, true);
+	int i;
+	uint16_t rx_id;
+	volatile union iavf_rx_desc *rxdp;
+	struct rte_mempool_cache *cache =
+		rte_mempool_default_cache(rxq->mp, rte_lcore_id());
+	struct rte_mbuf **rxp = &rxq->sw_ring[rxq->rxrearm_start];
+
+	rxdp = rxq->rx_ring + rxq->rxrearm_start;
+
+	/* We need to pull 'n' more MBUFs into the software ring from mempool
+	 * We inline the mempool function here, so we can vectorize the copy
+	 * from the cache into the shadow ring.
+	 */
+
+	/* Can this be satisfied from the cache? */
+	if (cache->len < IAVF_RXQ_REARM_THRESH) {
+		/* No. Backfill the cache first, and then fill from it */
+		uint32_t req = IAVF_RXQ_REARM_THRESH + (cache->size -
+							cache->len);
+
+		/* How many do we require i.e. number to fill the cache + the request */
+		int ret = rte_mempool_ops_dequeue_bulk
+				(rxq->mp, &cache->objs[cache->len], req);
+		if (ret == 0) {
+			cache->len += req;
+		} else {
+			if (rxq->rxrearm_nb + IAVF_RXQ_REARM_THRESH >=
+			    rxq->nb_rx_desc) {
+				__m128i dma_addr0;
+
+				dma_addr0 = _mm_setzero_si128();
+				for (i = 0; i < IAVF_VPMD_DESCS_PER_LOOP; i++) {
+					rxp[i] = &rxq->fake_mbuf;
+					_mm_storeu_si128((__m128i *)&rxdp[i].read,
+							 dma_addr0);
+				}
+			}
+			rte_eth_devices[rxq->port_id].data->rx_mbuf_alloc_failed +=
+					IAVF_RXQ_REARM_THRESH;
+			return;
+		}
+	}
+
+	const __m512i iova_offsets =  _mm512_set1_epi64(offsetof
+							(struct rte_mbuf, buf_iova));
+	const __m512i headroom = _mm512_set1_epi64(RTE_PKTMBUF_HEADROOM);
+
+#ifndef RTE_LIBRTE_IAVF_16BYTE_RX_DESC
+	/* to shuffle the addresses to correct slots. Values 4-7 will contain
+	 * zeros, so use 7 for a zero-value.
+	 */
+	const __m512i permute_idx = _mm512_set_epi64(7, 7, 3, 1, 7, 7, 2, 0);
+#else
+	const __m512i permute_idx = _mm512_set_epi64(7, 3, 6, 2, 5, 1, 4, 0);
+#endif
+
+	/* Initialize the mbufs in vector, process 8 mbufs in one loop, taking
+	 * from mempool cache and populating both shadow and HW rings
+	 */
+	for (i = 0; i < IAVF_RXQ_REARM_THRESH / IAVF_DESCS_PER_LOOP_AVX; i++) {
+		const __m512i mbuf_ptrs = _mm512_loadu_si512
+			(&cache->objs[cache->len - IAVF_DESCS_PER_LOOP_AVX]);
+		_mm512_storeu_si512(rxp, mbuf_ptrs);
+
+		const __m512i iova_base_addrs = _mm512_i64gather_epi64
+				(_mm512_add_epi64(mbuf_ptrs, iova_offsets),
+				 0, /* base */
+				 1  /* scale */);
+		const __m512i iova_addrs = _mm512_add_epi64(iova_base_addrs,
+				headroom);
+#ifndef RTE_LIBRTE_IAVF_16BYTE_RX_DESC
+		const __m512i iovas0 = _mm512_castsi256_si512
+				(_mm512_extracti64x4_epi64(iova_addrs, 0));
+		const __m512i iovas1 = _mm512_castsi256_si512
+				(_mm512_extracti64x4_epi64(iova_addrs, 1));
+
+		/* permute leaves desc 2-3 addresses in header address slots 0-1
+		 * but these are ignored by driver since header split not
+		 * enabled. Similarly for desc 6 & 7.
+		 */
+		const __m512i desc0_1 = _mm512_permutexvar_epi64
+				(permute_idx,
+				 iovas0);
+		const __m512i desc2_3 = _mm512_bsrli_epi128(desc0_1, 8);
+
+		const __m512i desc4_5 = _mm512_permutexvar_epi64
+				(permute_idx,
+				 iovas1);
+		const __m512i desc6_7 = _mm512_bsrli_epi128(desc4_5, 8);
+
+		_mm512_storeu_si512((void *)rxdp, desc0_1);
+		_mm512_storeu_si512((void *)(rxdp + 2), desc2_3);
+		_mm512_storeu_si512((void *)(rxdp + 4), desc4_5);
+		_mm512_storeu_si512((void *)(rxdp + 6), desc6_7);
+#else
+		/* permute leaves desc 4-7 addresses in header address slots 0-3
+		 * but these are ignored by driver since header split not
+		 * enabled.
+		 */
+		const __m512i desc0_3 = _mm512_permutexvar_epi64(permute_idx,
+								 iova_addrs);
+		const __m512i desc4_7 = _mm512_bsrli_epi128(desc0_3, 8);
+
+		_mm512_storeu_si512((void *)rxdp, desc0_3);
+		_mm512_storeu_si512((void *)(rxdp + 4), desc4_7);
+#endif
+		rxp += IAVF_DESCS_PER_LOOP_AVX;
+		rxdp += IAVF_DESCS_PER_LOOP_AVX;
+		cache->len -= IAVF_DESCS_PER_LOOP_AVX;
+	}
+
+	rxq->rxrearm_start += IAVF_RXQ_REARM_THRESH;
+	if (rxq->rxrearm_start >= rxq->nb_rx_desc)
+		rxq->rxrearm_start = 0;
+
+	rxq->rxrearm_nb -= IAVF_RXQ_REARM_THRESH;
+
+	rx_id = (uint16_t)((rxq->rxrearm_start == 0) ?
+			   (rxq->nb_rx_desc - 1) : (rxq->rxrearm_start - 1));
+
+	/* Update the tail pointer on the NIC */
+	IAVF_PCI_REG_WRITE(rxq->qrx_tail, rx_id);
 }
 
 #define IAVF_RX_LEN_MASK 0x80808080
-static __rte_always_inline uint16_t
+static inline uint16_t
 _iavf_recv_raw_pkts_vec_avx512(struct iavf_rx_queue *rxq,
 			       struct rte_mbuf **rx_pkts,
-			       uint16_t nb_pkts, uint8_t *split_packet,
-			       bool offload)
+			       uint16_t nb_pkts, uint8_t *split_packet)
 {
-#ifdef IAVF_RX_PTYPE_OFFLOAD
 	const uint32_t *type_table = rxq->vsi->adapter->ptype_tbl;
-#endif
 
 	const __m256i mbuf_init = _mm256_set_epi64x(0, 0, 0,
 						    rxq->mbuf_initializer);
@@ -149,6 +249,71 @@ _iavf_recv_raw_pkts_vec_avx512(struct iavf_rx_queue *rxq,
 	RTE_BUILD_BUG_ON(offsetof(struct rte_mbuf, hash) !=
 			 offsetof(struct rte_mbuf, rx_descriptor_fields1) + 12);
 
+	/* Status/Error flag masks */
+	/**
+	 * mask everything except RSS, flow director and VLAN flags
+	 * bit2 is for VLAN tag, bit11 for flow director indication
+	 * bit13:12 for RSS indication. Bits 3-5 of error
+	 * field (bits 22-24) are for IP/L4 checksum errors
+	 */
+	const __m256i flags_mask =
+		_mm256_set1_epi32((1 << 2) | (1 << 11) |
+				  (3 << 12) | (7 << 22));
+	/**
+	 * data to be shuffled by result of flag mask. If VLAN bit is set,
+	 * (bit 2), then position 4 in this array will be used in the
+	 * destination
+	 */
+	const __m256i vlan_flags_shuf =
+		_mm256_set_epi32(0, 0, PKT_RX_VLAN | PKT_RX_VLAN_STRIPPED, 0,
+				 0, 0, PKT_RX_VLAN | PKT_RX_VLAN_STRIPPED, 0);
+	/**
+	 * data to be shuffled by result of flag mask, shifted down 11.
+	 * If RSS/FDIR bits are set, shuffle moves appropriate flags in
+	 * place.
+	 */
+	const __m256i rss_flags_shuf =
+		_mm256_set_epi8(0, 0, 0, 0, 0, 0, 0, 0,
+				PKT_RX_RSS_HASH | PKT_RX_FDIR, PKT_RX_RSS_HASH,
+				0, 0, 0, 0, PKT_RX_FDIR, 0,/* end up 128-bits */
+				0, 0, 0, 0, 0, 0, 0, 0,
+				PKT_RX_RSS_HASH | PKT_RX_FDIR, PKT_RX_RSS_HASH,
+				0, 0, 0, 0, PKT_RX_FDIR, 0);
+
+	/**
+	 * data to be shuffled by the result of the flags mask shifted by 22
+	 * bits.  This gives use the l3_l4 flags.
+	 */
+	const __m256i l3_l4_flags_shuf = _mm256_set_epi8(0, 0, 0, 0, 0, 0, 0, 0,
+			/* shift right 1 bit to make sure it not exceed 255 */
+			(PKT_RX_EIP_CKSUM_BAD | PKT_RX_L4_CKSUM_BAD |
+			 PKT_RX_IP_CKSUM_BAD) >> 1,
+			(PKT_RX_IP_CKSUM_GOOD | PKT_RX_EIP_CKSUM_BAD |
+			 PKT_RX_L4_CKSUM_BAD) >> 1,
+			(PKT_RX_EIP_CKSUM_BAD | PKT_RX_IP_CKSUM_BAD) >> 1,
+			(PKT_RX_IP_CKSUM_GOOD | PKT_RX_EIP_CKSUM_BAD) >> 1,
+			(PKT_RX_L4_CKSUM_BAD | PKT_RX_IP_CKSUM_BAD) >> 1,
+			(PKT_RX_IP_CKSUM_GOOD | PKT_RX_L4_CKSUM_BAD) >> 1,
+			PKT_RX_IP_CKSUM_BAD >> 1,
+			(PKT_RX_IP_CKSUM_GOOD | PKT_RX_L4_CKSUM_GOOD) >> 1,
+			/* second 128-bits */
+			0, 0, 0, 0, 0, 0, 0, 0,
+			(PKT_RX_EIP_CKSUM_BAD | PKT_RX_L4_CKSUM_BAD |
+			 PKT_RX_IP_CKSUM_BAD) >> 1,
+			(PKT_RX_IP_CKSUM_GOOD | PKT_RX_EIP_CKSUM_BAD |
+			 PKT_RX_L4_CKSUM_BAD) >> 1,
+			(PKT_RX_EIP_CKSUM_BAD | PKT_RX_IP_CKSUM_BAD) >> 1,
+			(PKT_RX_IP_CKSUM_GOOD | PKT_RX_EIP_CKSUM_BAD) >> 1,
+			(PKT_RX_L4_CKSUM_BAD | PKT_RX_IP_CKSUM_BAD) >> 1,
+			(PKT_RX_IP_CKSUM_GOOD | PKT_RX_L4_CKSUM_BAD) >> 1,
+			PKT_RX_IP_CKSUM_BAD >> 1,
+			(PKT_RX_IP_CKSUM_GOOD | PKT_RX_L4_CKSUM_GOOD) >> 1);
+
+	const __m256i cksum_mask =
+		_mm256_set1_epi32(PKT_RX_IP_CKSUM_GOOD | PKT_RX_IP_CKSUM_BAD |
+				  PKT_RX_L4_CKSUM_GOOD | PKT_RX_L4_CKSUM_BAD |
+				  PKT_RX_EIP_CKSUM_BAD);
+
 	uint16_t i, received;
 
 	for (i = 0, received = 0; i < nb_pkts;
@@ -215,8 +380,7 @@ _iavf_recv_raw_pkts_vec_avx512(struct iavf_rx_queue *rxq,
 								len4_7);
 		__m512i mb4_7 = _mm512_shuffle_epi8(desc4_7, shuf_msk);
 
-		mb4_7 = _mm512_add_epi32(mb4_7, crc_adjust);
-#ifdef IAVF_RX_PTYPE_OFFLOAD
+		mb4_7 = _mm512_add_epi16(mb4_7, crc_adjust);
 		/**
 		 * to get packet types, shift 64-bit values down 30 bits
 		 * and so ptype is in lower 8-bits in each
@@ -235,7 +399,6 @@ _iavf_recv_raw_pkts_vec_avx512(struct iavf_rx_queue *rxq,
 			 0, 0, 0, type_table[ptype5],
 			 0, 0, 0, type_table[ptype4]);
 		mb4_7 = _mm512_mask_blend_epi32(0x1111, mb4_7, ptype4_7);
-#endif
 
 		/**
 		 * convert descriptors 0-3 into mbufs, adjusting length and
@@ -248,8 +411,7 @@ _iavf_recv_raw_pkts_vec_avx512(struct iavf_rx_queue *rxq,
 								len0_3);
 		__m512i mb0_3 = _mm512_shuffle_epi8(desc0_3, shuf_msk);
 
-		mb0_3 = _mm512_add_epi32(mb0_3, crc_adjust);
-#ifdef IAVF_RX_PTYPE_OFFLOAD
+		mb0_3 = _mm512_add_epi16(mb0_3, crc_adjust);
 		/* get the packet types */
 		const __m512i ptypes0_3 = _mm512_srli_epi64(desc0_3, 30);
 		const __m256i ptypes2_3 = _mm512_extracti64x4_epi64(ptypes0_3, 1);
@@ -265,7 +427,6 @@ _iavf_recv_raw_pkts_vec_avx512(struct iavf_rx_queue *rxq,
 			 0, 0, 0, type_table[ptype1],
 			 0, 0, 0, type_table[ptype0]);
 		mb0_3 = _mm512_mask_blend_epi32(0x1111, mb0_3, ptype0_3);
-#endif
 
 		/**
 		 * use permute/extract to get status content
@@ -285,122 +446,27 @@ _iavf_recv_raw_pkts_vec_avx512(struct iavf_rx_queue *rxq,
 
 		/* now do flag manipulation */
 
+		/* get only flag/error bits we want */
+		const __m256i flag_bits =
+			_mm256_and_si256(status0_7, flags_mask);
+		/* set vlan and rss flags */
+		const __m256i vlan_flags =
+			_mm256_shuffle_epi8(vlan_flags_shuf, flag_bits);
+		const __m256i rss_flags =
+			_mm256_shuffle_epi8(rss_flags_shuf,
+					    _mm256_srli_epi32(flag_bits, 11));
+		/**
+		 * l3_l4_error flags, shuffle, then shift to correct adjustment
+		 * of flags in flags_shuf, and finally mask out extra bits
+		 */
+		__m256i l3_l4_flags = _mm256_shuffle_epi8(l3_l4_flags_shuf,
+						_mm256_srli_epi32(flag_bits, 22));
+		l3_l4_flags = _mm256_slli_epi32(l3_l4_flags, 1);
+		l3_l4_flags = _mm256_and_si256(l3_l4_flags, cksum_mask);
+
 		/* merge flags */
-		__m256i mbuf_flags = _mm256_set1_epi32(0);
-
-		if (offload) {
-#if defined(IAVF_RX_CSUM_OFFLOAD) || defined(IAVF_RX_VLAN_OFFLOAD) || defined(IAVF_RX_RSS_OFFLOAD)
-			/* Status/Error flag masks */
-			/**
-			 * mask everything except RSS, flow director and VLAN flags
-			 * bit2 is for VLAN tag, bit11 for flow director indication
-			 * bit13:12 for RSS indication. Bits 3-5 of error
-			 * field (bits 22-24) are for IP/L4 checksum errors
-			 */
-			const __m256i flags_mask =
-				_mm256_set1_epi32((1 << 2) | (1 << 11) |
-						  (3 << 12) | (7 << 22));
-#endif
-
-#ifdef IAVF_RX_VLAN_OFFLOAD
-			/**
-			 * data to be shuffled by result of flag mask. If VLAN bit is set,
-			 * (bit 2), then position 4 in this array will be used in the
-			 * destination
-			 */
-			const __m256i vlan_flags_shuf =
-				_mm256_set_epi32(0, 0, RTE_MBUF_F_RX_VLAN | RTE_MBUF_F_RX_VLAN_STRIPPED, 0,
-						 0, 0, RTE_MBUF_F_RX_VLAN | RTE_MBUF_F_RX_VLAN_STRIPPED, 0);
-#endif
-
-#ifdef IAVF_RX_RSS_OFFLOAD
-			/**
-			 * data to be shuffled by result of flag mask, shifted down 11.
-			 * If RSS/FDIR bits are set, shuffle moves appropriate flags in
-			 * place.
-			 */
-			const __m256i rss_flags_shuf =
-				_mm256_set_epi8(0, 0, 0, 0, 0, 0, 0, 0,
-						RTE_MBUF_F_RX_RSS_HASH | RTE_MBUF_F_RX_FDIR, RTE_MBUF_F_RX_RSS_HASH,
-						0, 0, 0, 0, RTE_MBUF_F_RX_FDIR, 0,/* end up 128-bits */
-						0, 0, 0, 0, 0, 0, 0, 0,
-						RTE_MBUF_F_RX_RSS_HASH | RTE_MBUF_F_RX_FDIR, RTE_MBUF_F_RX_RSS_HASH,
-						0, 0, 0, 0, RTE_MBUF_F_RX_FDIR, 0);
-#endif
-
-#ifdef IAVF_RX_CSUM_OFFLOAD
-			/**
-			 * data to be shuffled by the result of the flags mask shifted by 22
-			 * bits.  This gives use the l3_l4 flags.
-			 */
-			const __m256i l3_l4_flags_shuf = _mm256_set_epi8(0, 0, 0, 0, 0, 0, 0, 0,
-					/* shift right 1 bit to make sure it not exceed 255 */
-					(RTE_MBUF_F_RX_OUTER_IP_CKSUM_BAD | RTE_MBUF_F_RX_L4_CKSUM_BAD |
-					 RTE_MBUF_F_RX_IP_CKSUM_BAD) >> 1,
-					(RTE_MBUF_F_RX_IP_CKSUM_GOOD | RTE_MBUF_F_RX_OUTER_IP_CKSUM_BAD |
-					 RTE_MBUF_F_RX_L4_CKSUM_BAD) >> 1,
-					(RTE_MBUF_F_RX_OUTER_IP_CKSUM_BAD | RTE_MBUF_F_RX_IP_CKSUM_BAD) >> 1,
-					(RTE_MBUF_F_RX_IP_CKSUM_GOOD | RTE_MBUF_F_RX_OUTER_IP_CKSUM_BAD) >> 1,
-					(RTE_MBUF_F_RX_L4_CKSUM_BAD | RTE_MBUF_F_RX_IP_CKSUM_BAD) >> 1,
-					(RTE_MBUF_F_RX_IP_CKSUM_GOOD | RTE_MBUF_F_RX_L4_CKSUM_BAD) >> 1,
-					RTE_MBUF_F_RX_IP_CKSUM_BAD >> 1,
-					(RTE_MBUF_F_RX_IP_CKSUM_GOOD | RTE_MBUF_F_RX_L4_CKSUM_GOOD) >> 1,
-					/* second 128-bits */
-					0, 0, 0, 0, 0, 0, 0, 0,
-					(RTE_MBUF_F_RX_OUTER_IP_CKSUM_BAD | RTE_MBUF_F_RX_L4_CKSUM_BAD |
-					 RTE_MBUF_F_RX_IP_CKSUM_BAD) >> 1,
-					(RTE_MBUF_F_RX_IP_CKSUM_GOOD | RTE_MBUF_F_RX_OUTER_IP_CKSUM_BAD |
-					 RTE_MBUF_F_RX_L4_CKSUM_BAD) >> 1,
-					(RTE_MBUF_F_RX_OUTER_IP_CKSUM_BAD | RTE_MBUF_F_RX_IP_CKSUM_BAD) >> 1,
-					(RTE_MBUF_F_RX_IP_CKSUM_GOOD | RTE_MBUF_F_RX_OUTER_IP_CKSUM_BAD) >> 1,
-					(RTE_MBUF_F_RX_L4_CKSUM_BAD | RTE_MBUF_F_RX_IP_CKSUM_BAD) >> 1,
-					(RTE_MBUF_F_RX_IP_CKSUM_GOOD | RTE_MBUF_F_RX_L4_CKSUM_BAD) >> 1,
-					RTE_MBUF_F_RX_IP_CKSUM_BAD >> 1,
-					(RTE_MBUF_F_RX_IP_CKSUM_GOOD | RTE_MBUF_F_RX_L4_CKSUM_GOOD) >> 1);
-
-			const __m256i cksum_mask =
-				_mm256_set1_epi32(RTE_MBUF_F_RX_IP_CKSUM_GOOD | RTE_MBUF_F_RX_IP_CKSUM_BAD |
-						  RTE_MBUF_F_RX_L4_CKSUM_GOOD | RTE_MBUF_F_RX_L4_CKSUM_BAD |
-						  RTE_MBUF_F_RX_OUTER_IP_CKSUM_BAD);
-#endif
-
-#if defined(IAVF_RX_CSUM_OFFLOAD) || defined(IAVF_RX_VLAN_OFFLOAD) || defined(IAVF_RX_RSS_OFFLOAD)
-			/* get only flag/error bits we want */
-			const __m256i flag_bits =
-				_mm256_and_si256(status0_7, flags_mask);
-#endif
-			/* set vlan and rss flags */
-#ifdef IAVF_RX_VLAN_OFFLOAD
-			const __m256i vlan_flags =
-				_mm256_shuffle_epi8(vlan_flags_shuf, flag_bits);
-#endif
-#ifdef IAVF_RX_RSS_OFFLOAD
-			const __m256i rss_flags =
-				_mm256_shuffle_epi8(rss_flags_shuf,
-						    _mm256_srli_epi32(flag_bits, 11));
-#endif
-#ifdef IAVF_RX_CSUM_OFFLOAD
-			/**
-			 * l3_l4_error flags, shuffle, then shift to correct adjustment
-			 * of flags in flags_shuf, and finally mask out extra bits
-			 */
-			__m256i l3_l4_flags = _mm256_shuffle_epi8(l3_l4_flags_shuf,
-							_mm256_srli_epi32(flag_bits, 22));
-			l3_l4_flags = _mm256_slli_epi32(l3_l4_flags, 1);
-			l3_l4_flags = _mm256_and_si256(l3_l4_flags, cksum_mask);
-#endif
-
-#ifdef IAVF_RX_CSUM_OFFLOAD
-			mbuf_flags = _mm256_or_si256(mbuf_flags, l3_l4_flags);
-#endif
-#ifdef IAVF_RX_RSS_OFFLOAD
-			mbuf_flags = _mm256_or_si256(mbuf_flags, rss_flags);
-#endif
-#ifdef IAVF_RX_VLAN_OFFLOAD
-			mbuf_flags = _mm256_or_si256(mbuf_flags, vlan_flags);
-#endif
-		}
-
+		const __m256i mbuf_flags = _mm256_or_si256(l3_l4_flags,
+				_mm256_or_si256(rss_flags, vlan_flags));
 		/**
 		 * At this point, we have the 8 sets of flags in the low 16-bits
 		 * of each 32-bit value in vlan0.
@@ -418,7 +484,7 @@ _iavf_recv_raw_pkts_vec_avx512(struct iavf_rx_queue *rxq,
 		RTE_BUILD_BUG_ON(offsetof(struct rte_mbuf, rearm_data) !=
 				 RTE_ALIGN(offsetof(struct rte_mbuf,
 						    rearm_data),
-						    16));
+					   16));
 		/* build up data and do writes */
 		__m256i rearm0, rearm1, rearm2, rearm3, rearm4, rearm5,
 			rearm6, rearm7;
@@ -427,28 +493,21 @@ _iavf_recv_raw_pkts_vec_avx512(struct iavf_rx_queue *rxq,
 		const __m256i mb0_1 = _mm512_extracti64x4_epi64(mb0_3, 0);
 		const __m256i mb2_3 = _mm512_extracti64x4_epi64(mb0_3, 1);
 
-		if (offload) {
-			rearm6 = _mm256_blend_epi32(mbuf_init,
-						    _mm256_slli_si256(mbuf_flags, 8),
-						    0x04);
-			rearm4 = _mm256_blend_epi32(mbuf_init,
-						    _mm256_slli_si256(mbuf_flags, 4),
-						    0x04);
-			rearm2 = _mm256_blend_epi32(mbuf_init, mbuf_flags, 0x04);
-			rearm0 = _mm256_blend_epi32(mbuf_init,
-						    _mm256_srli_si256(mbuf_flags, 4),
-						    0x04);
-			/* permute to add in the rx_descriptor e.g. rss fields */
-			rearm6 = _mm256_permute2f128_si256(rearm6, mb6_7, 0x20);
-			rearm4 = _mm256_permute2f128_si256(rearm4, mb4_5, 0x20);
-			rearm2 = _mm256_permute2f128_si256(rearm2, mb2_3, 0x20);
-			rearm0 = _mm256_permute2f128_si256(rearm0, mb0_1, 0x20);
-		} else {
-			rearm6 = _mm256_permute2f128_si256(mbuf_init, mb6_7, 0x20);
-			rearm4 = _mm256_permute2f128_si256(mbuf_init, mb4_5, 0x20);
-			rearm2 = _mm256_permute2f128_si256(mbuf_init, mb2_3, 0x20);
-			rearm0 = _mm256_permute2f128_si256(mbuf_init, mb0_1, 0x20);
-		}
+		rearm6 = _mm256_blend_epi32(mbuf_init,
+					    _mm256_slli_si256(mbuf_flags, 8),
+					    0x04);
+		rearm4 = _mm256_blend_epi32(mbuf_init,
+					    _mm256_slli_si256(mbuf_flags, 4),
+					    0x04);
+		rearm2 = _mm256_blend_epi32(mbuf_init, mbuf_flags, 0x04);
+		rearm0 = _mm256_blend_epi32(mbuf_init,
+					    _mm256_srli_si256(mbuf_flags, 4),
+					    0x04);
+		/* permute to add in the rx_descriptor e.g. rss fields */
+		rearm6 = _mm256_permute2f128_si256(rearm6, mb6_7, 0x20);
+		rearm4 = _mm256_permute2f128_si256(rearm4, mb4_5, 0x20);
+		rearm2 = _mm256_permute2f128_si256(rearm2, mb2_3, 0x20);
+		rearm0 = _mm256_permute2f128_si256(rearm0, mb0_1, 0x20);
 		/* write to mbuf */
 		_mm256_storeu_si256((__m256i *)&rx_pkts[i + 6]->rearm_data,
 				    rearm6);
@@ -460,31 +519,24 @@ _iavf_recv_raw_pkts_vec_avx512(struct iavf_rx_queue *rxq,
 				    rearm0);
 
 		/* repeat for the odd mbufs */
-		if (offload) {
-			const __m256i odd_flags =
-				_mm256_castsi128_si256
-					(_mm256_extracti128_si256(mbuf_flags, 1));
-			rearm7 = _mm256_blend_epi32(mbuf_init,
-						    _mm256_slli_si256(odd_flags, 8),
-						    0x04);
-			rearm5 = _mm256_blend_epi32(mbuf_init,
-						    _mm256_slli_si256(odd_flags, 4),
-						    0x04);
-			rearm3 = _mm256_blend_epi32(mbuf_init, odd_flags, 0x04);
-			rearm1 = _mm256_blend_epi32(mbuf_init,
-						    _mm256_srli_si256(odd_flags, 4),
-						    0x04);
-			/* since odd mbufs are already in hi 128-bits use blend */
-			rearm7 = _mm256_blend_epi32(rearm7, mb6_7, 0xF0);
-			rearm5 = _mm256_blend_epi32(rearm5, mb4_5, 0xF0);
-			rearm3 = _mm256_blend_epi32(rearm3, mb2_3, 0xF0);
-			rearm1 = _mm256_blend_epi32(rearm1, mb0_1, 0xF0);
-		} else {
-			rearm7 = _mm256_blend_epi32(mbuf_init, mb6_7, 0xF0);
-			rearm5 = _mm256_blend_epi32(mbuf_init, mb4_5, 0xF0);
-			rearm3 = _mm256_blend_epi32(mbuf_init, mb2_3, 0xF0);
-			rearm1 = _mm256_blend_epi32(mbuf_init, mb0_1, 0xF0);
-		}
+		const __m256i odd_flags =
+			_mm256_castsi128_si256
+				(_mm256_extracti128_si256(mbuf_flags, 1));
+		rearm7 = _mm256_blend_epi32(mbuf_init,
+					    _mm256_slli_si256(odd_flags, 8),
+					    0x04);
+		rearm5 = _mm256_blend_epi32(mbuf_init,
+					    _mm256_slli_si256(odd_flags, 4),
+					    0x04);
+		rearm3 = _mm256_blend_epi32(mbuf_init, odd_flags, 0x04);
+		rearm1 = _mm256_blend_epi32(mbuf_init,
+					    _mm256_srli_si256(odd_flags, 4),
+					    0x04);
+		/* since odd mbufs are already in hi 128-bits use blend */
+		rearm7 = _mm256_blend_epi32(rearm7, mb6_7, 0xF0);
+		rearm5 = _mm256_blend_epi32(rearm5, mb4_5, 0xF0);
+		rearm3 = _mm256_blend_epi32(rearm3, mb2_3, 0xF0);
+		rearm1 = _mm256_blend_epi32(rearm1, mb0_1, 0xF0);
 		/* again write to mbufs */
 		_mm256_storeu_si256((__m256i *)&rx_pkts[i + 7]->rearm_data,
 				    rearm7);
@@ -539,11 +591,11 @@ _iavf_recv_raw_pkts_vec_avx512(struct iavf_rx_queue *rxq,
 		status0_7 = _mm256_packs_epi32(status0_7,
 					       _mm256_setzero_si256());
 
-		uint64_t burst = rte_popcount64
+		uint64_t burst = __builtin_popcountll
 					(_mm_cvtsi128_si64
 						(_mm256_extracti128_si256
 							(status0_7, 1)));
-		burst += rte_popcount64
+		burst += __builtin_popcountll
 				(_mm_cvtsi128_si64
 					(_mm256_castsi256_si128(status0_7)));
 		received += burst;
@@ -562,14 +614,14 @@ _iavf_recv_raw_pkts_vec_avx512(struct iavf_rx_queue *rxq,
 	return received;
 }
 
-static __rte_always_inline __m256i
+static inline __m256i
 flex_rxd_to_fdir_flags_vec_avx512(const __m256i fdir_id0_7)
 {
 #define FDID_MIS_MAGIC 0xFFFFFFFF
-	RTE_BUILD_BUG_ON(RTE_MBUF_F_RX_FDIR != (1 << 2));
-	RTE_BUILD_BUG_ON(RTE_MBUF_F_RX_FDIR_ID != (1 << 13));
-	const __m256i pkt_fdir_bit = _mm256_set1_epi32(RTE_MBUF_F_RX_FDIR |
-						       RTE_MBUF_F_RX_FDIR_ID);
+	RTE_BUILD_BUG_ON(PKT_RX_FDIR != (1 << 2));
+	RTE_BUILD_BUG_ON(PKT_RX_FDIR_ID != (1 << 13));
+	const __m256i pkt_fdir_bit = _mm256_set1_epi32(PKT_RX_FDIR |
+						       PKT_RX_FDIR_ID);
 	/* desc->flow_id field == 0xFFFFFFFF means fdir mismatch */
 	const __m256i fdir_mis_mask = _mm256_set1_epi32(FDID_MIS_MAGIC);
 	__m256i fdir_mask = _mm256_cmpeq_epi32(fdir_id0_7,
@@ -581,20 +633,12 @@ flex_rxd_to_fdir_flags_vec_avx512(const __m256i fdir_id0_7)
 	return fdir_flags;
 }
 
-static __rte_always_inline uint16_t
+static inline uint16_t
 _iavf_recv_raw_pkts_vec_avx512_flex_rxd(struct iavf_rx_queue *rxq,
 					struct rte_mbuf **rx_pkts,
-					uint16_t nb_pkts,
-					uint8_t *split_packet,
-					bool offload)
+					uint16_t nb_pkts, uint8_t *split_packet)
 {
-	struct iavf_adapter *adapter = rxq->vsi->adapter;
-#ifndef RTE_LIBRTE_IAVF_16BYTE_RX_DESC
-	uint64_t offloads = adapter->dev_data->dev_conf.rxmode.offloads;
-#endif
-#ifdef IAVF_RX_PTYPE_OFFLOAD
-	const uint32_t *type_table = adapter->ptype_tbl;
-#endif
+	const uint32_t *type_table = rxq->vsi->adapter->ptype_tbl;
 
 	const __m256i mbuf_init = _mm256_set_epi64x(0, 0, 0,
 						    rxq->mbuf_initializer);
@@ -619,17 +663,6 @@ _iavf_recv_raw_pkts_vec_avx512_flex_rxd(struct iavf_rx_queue *rxq,
 	if (!(rxdp->wb.status_error0 &
 	      rte_cpu_to_le_32(1 << IAVF_RX_FLEX_DESC_STATUS0_DD_S)))
 		return 0;
-
-#ifndef RTE_LIBRTE_IAVF_16BYTE_RX_DESC
-#ifdef IAVF_RX_TS_OFFLOAD
-	uint8_t inflection_point = 0;
-	__m256i hw_low_last = _mm256_set_epi32(0, 0, 0, 0, 0, 0, 0, (uint32_t)rxq->phc_time);
-
-	if (rxq->offloads & RTE_ETH_RX_OFFLOAD_TIMESTAMP) {
-		hw_low_last = _mm256_set_epi32(0, 0, 0, 0, 0, 0, 0, (uint32_t)rxq->phc_time);
-	}
-#endif
-#endif
 
 	/* constants used in processing loop */
 	const __m512i crc_adjust =
@@ -709,6 +742,71 @@ _iavf_recv_raw_pkts_vec_avx512_flex_rxd(struct iavf_rx_queue *rxq,
 	RTE_BUILD_BUG_ON(offsetof(struct rte_mbuf, hash) !=
 			 offsetof(struct rte_mbuf, rx_descriptor_fields1) + 12);
 
+	/* Status/Error flag masks */
+	/**
+	 * mask everything except Checksum Reports, RSS indication
+	 * and VLAN indication.
+	 * bit6:4 for IP/L4 checksum errors.
+	 * bit12 is for RSS indication.
+	 * bit13 is for VLAN indication.
+	 */
+	const __m256i flags_mask =
+		_mm256_set1_epi32((7 << 4) | (1 << 12) | (1 << 13));
+	/**
+	 * data to be shuffled by the result of the flags mask shifted by 4
+	 * bits.  This gives use the l3_l4 flags.
+	 */
+	const __m256i l3_l4_flags_shuf = _mm256_set_epi8(0, 0, 0, 0, 0, 0, 0, 0,
+			/* shift right 1 bit to make sure it not exceed 255 */
+			(PKT_RX_EIP_CKSUM_BAD | PKT_RX_L4_CKSUM_BAD |
+			 PKT_RX_IP_CKSUM_BAD) >> 1,
+			(PKT_RX_EIP_CKSUM_BAD | PKT_RX_L4_CKSUM_BAD |
+			 PKT_RX_IP_CKSUM_GOOD) >> 1,
+			(PKT_RX_EIP_CKSUM_BAD | PKT_RX_L4_CKSUM_GOOD |
+			 PKT_RX_IP_CKSUM_BAD) >> 1,
+			(PKT_RX_EIP_CKSUM_BAD | PKT_RX_L4_CKSUM_GOOD |
+			 PKT_RX_IP_CKSUM_GOOD) >> 1,
+			(PKT_RX_L4_CKSUM_BAD | PKT_RX_IP_CKSUM_BAD) >> 1,
+			(PKT_RX_L4_CKSUM_BAD | PKT_RX_IP_CKSUM_GOOD) >> 1,
+			(PKT_RX_L4_CKSUM_GOOD | PKT_RX_IP_CKSUM_BAD) >> 1,
+			(PKT_RX_L4_CKSUM_GOOD | PKT_RX_IP_CKSUM_GOOD) >> 1,
+			/* second 128-bits */
+			0, 0, 0, 0, 0, 0, 0, 0,
+			(PKT_RX_EIP_CKSUM_BAD | PKT_RX_L4_CKSUM_BAD |
+			 PKT_RX_IP_CKSUM_BAD) >> 1,
+			(PKT_RX_EIP_CKSUM_BAD | PKT_RX_L4_CKSUM_BAD |
+			 PKT_RX_IP_CKSUM_GOOD) >> 1,
+			(PKT_RX_EIP_CKSUM_BAD | PKT_RX_L4_CKSUM_GOOD |
+			 PKT_RX_IP_CKSUM_BAD) >> 1,
+			(PKT_RX_EIP_CKSUM_BAD | PKT_RX_L4_CKSUM_GOOD |
+			 PKT_RX_IP_CKSUM_GOOD) >> 1,
+			(PKT_RX_L4_CKSUM_BAD | PKT_RX_IP_CKSUM_BAD) >> 1,
+			(PKT_RX_L4_CKSUM_BAD | PKT_RX_IP_CKSUM_GOOD) >> 1,
+			(PKT_RX_L4_CKSUM_GOOD | PKT_RX_IP_CKSUM_BAD) >> 1,
+			(PKT_RX_L4_CKSUM_GOOD | PKT_RX_IP_CKSUM_GOOD) >> 1);
+	const __m256i cksum_mask =
+		_mm256_set1_epi32(PKT_RX_IP_CKSUM_GOOD | PKT_RX_IP_CKSUM_BAD |
+				  PKT_RX_L4_CKSUM_GOOD | PKT_RX_L4_CKSUM_BAD |
+				  PKT_RX_EIP_CKSUM_BAD);
+	/**
+	 * data to be shuffled by result of flag mask, shifted down 12.
+	 * If RSS(bit12)/VLAN(bit13) are set,
+	 * shuffle moves appropriate flags in place.
+	 */
+	const __m256i rss_vlan_flags_shuf = _mm256_set_epi8(0, 0, 0, 0,
+			0, 0, 0, 0,
+			0, 0, 0, 0,
+			PKT_RX_RSS_HASH | PKT_RX_VLAN | PKT_RX_VLAN_STRIPPED,
+			PKT_RX_VLAN | PKT_RX_VLAN_STRIPPED,
+			PKT_RX_RSS_HASH, 0,
+			/* end up 128-bits */
+			0, 0, 0, 0,
+			0, 0, 0, 0,
+			0, 0, 0, 0,
+			PKT_RX_RSS_HASH | PKT_RX_VLAN | PKT_RX_VLAN_STRIPPED,
+			PKT_RX_VLAN | PKT_RX_VLAN_STRIPPED,
+			PKT_RX_RSS_HASH, 0);
+
 	uint16_t i, received;
 
 	for (i = 0, received = 0; i < nb_pkts;
@@ -771,8 +869,7 @@ _iavf_recv_raw_pkts_vec_avx512_flex_rxd(struct iavf_rx_queue *rxq,
 		 */
 		__m512i mb4_7 = _mm512_shuffle_epi8(raw_desc4_7, shuf_msk);
 
-		mb4_7 = _mm512_add_epi32(mb4_7, crc_adjust);
-#ifdef IAVF_RX_PTYPE_OFFLOAD
+		mb4_7 = _mm512_add_epi16(mb4_7, crc_adjust);
 		/**
 		 * to get packet types, ptype is located in bit16-25
 		 * of each 128bits
@@ -794,7 +891,6 @@ _iavf_recv_raw_pkts_vec_avx512_flex_rxd(struct iavf_rx_queue *rxq,
 			 0, 0, 0, type_table[ptype5],
 			 0, 0, 0, type_table[ptype4]);
 		mb4_7 = _mm512_mask_blend_epi32(0x1111, mb4_7, ptype4_7);
-#endif
 
 		/**
 		 * convert descriptors 0-3 into mbufs, re-arrange fields.
@@ -802,8 +898,7 @@ _iavf_recv_raw_pkts_vec_avx512_flex_rxd(struct iavf_rx_queue *rxq,
 		 */
 		__m512i mb0_3 = _mm512_shuffle_epi8(raw_desc0_3, shuf_msk);
 
-		mb0_3 = _mm512_add_epi32(mb0_3, crc_adjust);
-#ifdef IAVF_RX_PTYPE_OFFLOAD
+		mb0_3 = _mm512_add_epi16(mb0_3, crc_adjust);
 		/**
 		 * to get packet types, ptype is located in bit16-25
 		 * of each 128bits
@@ -823,7 +918,6 @@ _iavf_recv_raw_pkts_vec_avx512_flex_rxd(struct iavf_rx_queue *rxq,
 			 0, 0, 0, type_table[ptype1],
 			 0, 0, 0, type_table[ptype0]);
 		mb0_3 = _mm512_mask_blend_epi32(0x1111, mb0_3, ptype0_3);
-#endif
 
 		/**
 		 * use permute/extract to get status content
@@ -843,207 +937,28 @@ _iavf_recv_raw_pkts_vec_avx512_flex_rxd(struct iavf_rx_queue *rxq,
 
 		/* now do flag manipulation */
 
+		/* get only flag/error bits we want */
+		const __m256i flag_bits =
+			_mm256_and_si256(status0_7, flags_mask);
+		/**
+		 * l3_l4_error flags, shuffle, then shift to correct adjustment
+		 * of flags in flags_shuf, and finally mask out extra bits
+		 */
+		__m256i l3_l4_flags = _mm256_shuffle_epi8(l3_l4_flags_shuf,
+				_mm256_srli_epi32(flag_bits, 4));
+		l3_l4_flags = _mm256_slli_epi32(l3_l4_flags, 1);
+		l3_l4_flags = _mm256_and_si256(l3_l4_flags, cksum_mask);
+		/* set rss and vlan flags */
+		const __m256i rss_vlan_flag_bits =
+			_mm256_srli_epi32(flag_bits, 12);
+		const __m256i rss_vlan_flags =
+			_mm256_shuffle_epi8(rss_vlan_flags_shuf,
+					    rss_vlan_flag_bits);
+
 		/* merge flags */
-		__m256i mbuf_flags = _mm256_set1_epi32(0);
-		__m256i vlan_flags = _mm256_setzero_si256();
+		__m256i mbuf_flags = _mm256_or_si256(l3_l4_flags,
+						     rss_vlan_flags);
 
-		if (offload) {
-#if defined(IAVF_RX_CSUM_OFFLOAD) || defined(IAVF_RX_VLAN_OFFLOAD) || defined(IAVF_RX_RSS_OFFLOAD)
-			/* Status/Error flag masks */
-			/**
-			 * mask everything except Checksum Reports, RSS indication
-			 * and VLAN indication.
-			 * bit6:4 for IP/L4 checksum errors.
-			 * bit12 is for RSS indication.
-			 * bit13 is for VLAN indication.
-			 */
-			const __m256i flags_mask =
-				 _mm256_set1_epi32((0xF << 4) | (1 << 12) | (1 << 13));
-#endif
-#ifdef IAVF_RX_CSUM_OFFLOAD
-			/**
-			 * data to be shuffled by the result of the flags mask shifted by 4
-			 * bits.  This gives use the l3_l4 flags.
-			 */
-			const __m256i l3_l4_flags_shuf =
-				_mm256_set_epi8((RTE_MBUF_F_RX_OUTER_L4_CKSUM_BAD >> 20 |
-				 RTE_MBUF_F_RX_OUTER_IP_CKSUM_BAD | RTE_MBUF_F_RX_L4_CKSUM_BAD |
-				 RTE_MBUF_F_RX_IP_CKSUM_BAD) >> 1,
-				(RTE_MBUF_F_RX_OUTER_L4_CKSUM_BAD >> 20 |
-				 RTE_MBUF_F_RX_OUTER_IP_CKSUM_BAD | RTE_MBUF_F_RX_L4_CKSUM_BAD |
-				 RTE_MBUF_F_RX_IP_CKSUM_GOOD) >> 1,
-				(RTE_MBUF_F_RX_OUTER_L4_CKSUM_BAD >> 20 |
-				 RTE_MBUF_F_RX_OUTER_IP_CKSUM_BAD | RTE_MBUF_F_RX_L4_CKSUM_GOOD |
-				 RTE_MBUF_F_RX_IP_CKSUM_BAD) >> 1,
-				(RTE_MBUF_F_RX_OUTER_L4_CKSUM_BAD >> 20 |
-				 RTE_MBUF_F_RX_OUTER_IP_CKSUM_BAD | RTE_MBUF_F_RX_L4_CKSUM_GOOD |
-				 RTE_MBUF_F_RX_IP_CKSUM_GOOD) >> 1,
-				(RTE_MBUF_F_RX_OUTER_L4_CKSUM_BAD >> 20 |
-				 RTE_MBUF_F_RX_L4_CKSUM_BAD | RTE_MBUF_F_RX_IP_CKSUM_BAD) >> 1,
-				(RTE_MBUF_F_RX_OUTER_L4_CKSUM_BAD >> 20 |
-				 RTE_MBUF_F_RX_L4_CKSUM_BAD | RTE_MBUF_F_RX_IP_CKSUM_GOOD) >> 1,
-				(RTE_MBUF_F_RX_OUTER_L4_CKSUM_BAD >> 20 |
-				 RTE_MBUF_F_RX_L4_CKSUM_GOOD | RTE_MBUF_F_RX_IP_CKSUM_BAD) >> 1,
-				(RTE_MBUF_F_RX_OUTER_L4_CKSUM_BAD >> 20 |
-				 RTE_MBUF_F_RX_L4_CKSUM_GOOD | RTE_MBUF_F_RX_IP_CKSUM_GOOD) >> 1,
-				(RTE_MBUF_F_RX_OUTER_L4_CKSUM_GOOD >> 20 |
-				 RTE_MBUF_F_RX_OUTER_IP_CKSUM_BAD | RTE_MBUF_F_RX_L4_CKSUM_BAD |
-				 RTE_MBUF_F_RX_IP_CKSUM_BAD) >> 1,
-				(RTE_MBUF_F_RX_OUTER_L4_CKSUM_GOOD >> 20 |
-				 RTE_MBUF_F_RX_OUTER_IP_CKSUM_BAD | RTE_MBUF_F_RX_L4_CKSUM_BAD |
-				 RTE_MBUF_F_RX_IP_CKSUM_GOOD) >> 1,
-				(RTE_MBUF_F_RX_OUTER_L4_CKSUM_GOOD >> 20 |
-				 RTE_MBUF_F_RX_OUTER_IP_CKSUM_BAD | RTE_MBUF_F_RX_L4_CKSUM_GOOD |
-				 RTE_MBUF_F_RX_IP_CKSUM_BAD) >> 1,
-				(RTE_MBUF_F_RX_OUTER_L4_CKSUM_GOOD >> 20 |
-				 RTE_MBUF_F_RX_OUTER_IP_CKSUM_BAD | RTE_MBUF_F_RX_L4_CKSUM_GOOD |
-				 RTE_MBUF_F_RX_IP_CKSUM_GOOD) >> 1,
-				(RTE_MBUF_F_RX_OUTER_L4_CKSUM_GOOD >> 20 |
-				 RTE_MBUF_F_RX_L4_CKSUM_BAD | RTE_MBUF_F_RX_IP_CKSUM_BAD) >> 1,
-				(RTE_MBUF_F_RX_OUTER_L4_CKSUM_GOOD >> 20 |
-				 RTE_MBUF_F_RX_L4_CKSUM_BAD | RTE_MBUF_F_RX_IP_CKSUM_GOOD) >> 1,
-				(RTE_MBUF_F_RX_OUTER_L4_CKSUM_GOOD >> 20 |
-				 RTE_MBUF_F_RX_L4_CKSUM_GOOD | RTE_MBUF_F_RX_IP_CKSUM_BAD) >> 1,
-				(RTE_MBUF_F_RX_OUTER_L4_CKSUM_GOOD >> 20 |
-				 RTE_MBUF_F_RX_L4_CKSUM_GOOD | RTE_MBUF_F_RX_IP_CKSUM_GOOD) >> 1,
-				/**
-				 * second 128-bits
-				 * shift right 20 bits to use the low two bits to indicate
-				 * outer checksum status
-				 * shift right 1 bit to make sure it not exceed 255
-				 */
-				(RTE_MBUF_F_RX_OUTER_L4_CKSUM_BAD >> 20 |
-				 RTE_MBUF_F_RX_OUTER_IP_CKSUM_BAD | RTE_MBUF_F_RX_L4_CKSUM_BAD |
-				 RTE_MBUF_F_RX_IP_CKSUM_BAD) >> 1,
-				(RTE_MBUF_F_RX_OUTER_L4_CKSUM_BAD >> 20 |
-				 RTE_MBUF_F_RX_OUTER_IP_CKSUM_BAD | RTE_MBUF_F_RX_L4_CKSUM_BAD |
-				 RTE_MBUF_F_RX_IP_CKSUM_GOOD) >> 1,
-				(RTE_MBUF_F_RX_OUTER_L4_CKSUM_BAD >> 20 |
-				 RTE_MBUF_F_RX_OUTER_IP_CKSUM_BAD | RTE_MBUF_F_RX_L4_CKSUM_GOOD |
-				 RTE_MBUF_F_RX_IP_CKSUM_BAD) >> 1,
-				(RTE_MBUF_F_RX_OUTER_L4_CKSUM_BAD >> 20 |
-				 RTE_MBUF_F_RX_OUTER_IP_CKSUM_BAD | RTE_MBUF_F_RX_L4_CKSUM_GOOD |
-				 RTE_MBUF_F_RX_IP_CKSUM_GOOD) >> 1,
-				(RTE_MBUF_F_RX_OUTER_L4_CKSUM_BAD >> 20 |
-				 RTE_MBUF_F_RX_L4_CKSUM_BAD | RTE_MBUF_F_RX_IP_CKSUM_BAD) >> 1,
-				(RTE_MBUF_F_RX_OUTER_L4_CKSUM_BAD >> 20 |
-				 RTE_MBUF_F_RX_L4_CKSUM_BAD | RTE_MBUF_F_RX_IP_CKSUM_GOOD) >> 1,
-				(RTE_MBUF_F_RX_OUTER_L4_CKSUM_BAD >> 20 |
-				 RTE_MBUF_F_RX_L4_CKSUM_GOOD | RTE_MBUF_F_RX_IP_CKSUM_BAD) >> 1,
-				(RTE_MBUF_F_RX_OUTER_L4_CKSUM_BAD >> 20 |
-				 RTE_MBUF_F_RX_L4_CKSUM_GOOD | RTE_MBUF_F_RX_IP_CKSUM_GOOD) >> 1,
-				(RTE_MBUF_F_RX_OUTER_L4_CKSUM_GOOD >> 20 |
-				 RTE_MBUF_F_RX_OUTER_IP_CKSUM_BAD | RTE_MBUF_F_RX_L4_CKSUM_BAD |
-				 RTE_MBUF_F_RX_IP_CKSUM_BAD) >> 1,
-				(RTE_MBUF_F_RX_OUTER_L4_CKSUM_GOOD >> 20 |
-				 RTE_MBUF_F_RX_OUTER_IP_CKSUM_BAD | RTE_MBUF_F_RX_L4_CKSUM_BAD |
-				 RTE_MBUF_F_RX_IP_CKSUM_GOOD) >> 1,
-				(RTE_MBUF_F_RX_OUTER_L4_CKSUM_GOOD >> 20 |
-				 RTE_MBUF_F_RX_OUTER_IP_CKSUM_BAD | RTE_MBUF_F_RX_L4_CKSUM_GOOD |
-				 RTE_MBUF_F_RX_IP_CKSUM_BAD) >> 1,
-				(RTE_MBUF_F_RX_OUTER_L4_CKSUM_GOOD >> 20 |
-				 RTE_MBUF_F_RX_OUTER_IP_CKSUM_BAD | RTE_MBUF_F_RX_L4_CKSUM_GOOD |
-				 RTE_MBUF_F_RX_IP_CKSUM_GOOD) >> 1,
-				(RTE_MBUF_F_RX_OUTER_L4_CKSUM_GOOD >> 20 |
-				 RTE_MBUF_F_RX_L4_CKSUM_BAD | RTE_MBUF_F_RX_IP_CKSUM_BAD) >> 1,
-				(RTE_MBUF_F_RX_OUTER_L4_CKSUM_GOOD >> 20 |
-				 RTE_MBUF_F_RX_L4_CKSUM_BAD | RTE_MBUF_F_RX_IP_CKSUM_GOOD) >> 1,
-				(RTE_MBUF_F_RX_OUTER_L4_CKSUM_GOOD >> 20 |
-				 RTE_MBUF_F_RX_L4_CKSUM_GOOD | RTE_MBUF_F_RX_IP_CKSUM_BAD) >> 1,
-				(RTE_MBUF_F_RX_OUTER_L4_CKSUM_GOOD >> 20 |
-				 RTE_MBUF_F_RX_L4_CKSUM_GOOD | RTE_MBUF_F_RX_IP_CKSUM_GOOD) >> 1);
-			const __m256i cksum_mask =
-				 _mm256_set1_epi32(RTE_MBUF_F_RX_IP_CKSUM_MASK |
-						   RTE_MBUF_F_RX_L4_CKSUM_MASK |
-						   RTE_MBUF_F_RX_OUTER_IP_CKSUM_BAD |
-						   RTE_MBUF_F_RX_OUTER_L4_CKSUM_MASK);
-#endif
-#if defined(IAVF_RX_VLAN_OFFLOAD) || defined(IAVF_RX_RSS_OFFLOAD)
-			/**
-			 * data to be shuffled by result of flag mask, shifted down 12.
-			 * If RSS(bit12)/VLAN(bit13) are set,
-			 * shuffle moves appropriate flags in place.
-			 */
-			const __m256i rss_flags_shuf = _mm256_set_epi8
-					(0, 0, 0, 0,
-					 0, 0, 0, 0,
-					 0, 0, 0, 0,
-					 RTE_MBUF_F_RX_RSS_HASH, 0,
-					 RTE_MBUF_F_RX_RSS_HASH, 0,
-					 /* end up 128-bits */
-					 0, 0, 0, 0,
-					 0, 0, 0, 0,
-					 0, 0, 0, 0,
-					 RTE_MBUF_F_RX_RSS_HASH, 0,
-					 RTE_MBUF_F_RX_RSS_HASH, 0);
-
-			const __m256i vlan_flags_shuf = _mm256_set_epi8
-					(0, 0, 0, 0,
-					 0, 0, 0, 0,
-					 0, 0, 0, 0,
-					 RTE_MBUF_F_RX_VLAN | RTE_MBUF_F_RX_VLAN_STRIPPED,
-					 RTE_MBUF_F_RX_VLAN | RTE_MBUF_F_RX_VLAN_STRIPPED,
-					 0, 0,
-					 /* end up 128-bits */
-					 0, 0, 0, 0,
-					 0, 0, 0, 0,
-					 0, 0, 0, 0,
-					 RTE_MBUF_F_RX_VLAN | RTE_MBUF_F_RX_VLAN_STRIPPED,
-					 RTE_MBUF_F_RX_VLAN | RTE_MBUF_F_RX_VLAN_STRIPPED,
-					 0, 0);
-#endif
-
-#if defined(IAVF_RX_CSUM_OFFLOAD) || defined(IAVF_RX_VLAN_OFFLOAD) || defined(IAVF_RX_RSS_OFFLOAD)
-			/* get only flag/error bits we want */
-			const __m256i flag_bits =
-				_mm256_and_si256(status0_7, flags_mask);
-#endif
-#ifdef IAVF_RX_CSUM_OFFLOAD
-			/**
-			 * l3_l4_error flags, shuffle, then shift to correct adjustment
-			 * of flags in flags_shuf, and finally mask out extra bits
-			 */
-			__m256i l3_l4_flags = _mm256_shuffle_epi8(l3_l4_flags_shuf,
-					_mm256_srli_epi32(flag_bits, 4));
-			l3_l4_flags = _mm256_slli_epi32(l3_l4_flags, 1);
-			__m256i l4_outer_mask = _mm256_set1_epi32(0x6);
-			__m256i l4_outer_flags =
-					_mm256_and_si256(l3_l4_flags, l4_outer_mask);
-			l4_outer_flags = _mm256_slli_epi32(l4_outer_flags, 20);
-
-			__m256i l3_l4_mask = _mm256_set1_epi32(~0x6);
-
-			l3_l4_flags = _mm256_and_si256(l3_l4_flags, l3_l4_mask);
-			l3_l4_flags = _mm256_or_si256(l3_l4_flags, l4_outer_flags);
-			l3_l4_flags = _mm256_and_si256(l3_l4_flags, cksum_mask);
-#endif
-#if defined(IAVF_RX_VLAN_OFFLOAD) || defined(IAVF_RX_RSS_OFFLOAD)
-			/* set rss and vlan flags */
-			const __m256i rss_vlan_flag_bits =
-				_mm256_srli_epi32(flag_bits, 12);
-			const __m256i rss_flags =
-				_mm256_shuffle_epi8(rss_flags_shuf,
-						    rss_vlan_flag_bits);
-
-			if (rxq->rx_flags == IAVF_RX_FLAGS_VLAN_TAG_LOC_L2TAG1)
-				vlan_flags =
-					_mm256_shuffle_epi8(vlan_flags_shuf,
-							    rss_vlan_flag_bits);
-
-			const __m256i rss_vlan_flags =
-				_mm256_or_si256(rss_flags, vlan_flags);
-
-#endif
-
-#ifdef IAVF_RX_CSUM_OFFLOAD
-			mbuf_flags = _mm256_or_si256(mbuf_flags, l3_l4_flags);
-#endif
-#if defined(IAVF_RX_VLAN_OFFLOAD) || defined(IAVF_RX_RSS_OFFLOAD)
-			mbuf_flags = _mm256_or_si256(mbuf_flags, rss_vlan_flags);
-#endif
-		}
-
-#ifdef IAVF_RX_FDIR_OFFLOAD
 		if (rxq->fdir_enabled) {
 			const __m512i fdir_permute_mask = _mm512_set_epi32
 				(0, 0, 0, 0,
@@ -1085,7 +1000,6 @@ _iavf_recv_raw_pkts_vec_avx512_flex_rxd(struct iavf_rx_queue *rxq,
 			rx_pkts[i + 7]->hash.fdir.hi =
 				_mm256_extract_epi32(fdir_id0_7, 4);
 		} /* if() on fdir_enabled */
-#endif
 
 		__m256i mb4_5 = _mm512_extracti64x4_epi64(mb4_7, 0);
 		__m256i mb6_7 = _mm512_extracti64x4_epi64(mb4_7, 1);
@@ -1093,325 +1007,93 @@ _iavf_recv_raw_pkts_vec_avx512_flex_rxd(struct iavf_rx_queue *rxq,
 		__m256i mb2_3 = _mm512_extracti64x4_epi64(mb0_3, 1);
 
 #ifndef RTE_LIBRTE_IAVF_16BYTE_RX_DESC
-		if (offload) {
-#if defined(IAVF_RX_RSS_OFFLOAD) || defined(IAVF_RX_TS_OFFLOAD)
+		/**
+		 * needs to load 2nd 16B of each desc for RSS hash parsing,
+		 * will cause performance drop to get into this context.
+		 */
+		if (rxq->vsi->adapter->eth_dev->data->dev_conf.rxmode.offloads &
+		    DEV_RX_OFFLOAD_RSS_HASH) {
+			/* load bottom half of every 32B desc */
+			const __m128i raw_desc_bh7 =
+				_mm_load_si128
+					((void *)(&rxdp[7].wb.status_error1));
+			rte_compiler_barrier();
+			const __m128i raw_desc_bh6 =
+				_mm_load_si128
+					((void *)(&rxdp[6].wb.status_error1));
+			rte_compiler_barrier();
+			const __m128i raw_desc_bh5 =
+				_mm_load_si128
+					((void *)(&rxdp[5].wb.status_error1));
+			rte_compiler_barrier();
+			const __m128i raw_desc_bh4 =
+				_mm_load_si128
+					((void *)(&rxdp[4].wb.status_error1));
+			rte_compiler_barrier();
+			const __m128i raw_desc_bh3 =
+				_mm_load_si128
+					((void *)(&rxdp[3].wb.status_error1));
+			rte_compiler_barrier();
+			const __m128i raw_desc_bh2 =
+				_mm_load_si128
+					((void *)(&rxdp[2].wb.status_error1));
+			rte_compiler_barrier();
+			const __m128i raw_desc_bh1 =
+				_mm_load_si128
+					((void *)(&rxdp[1].wb.status_error1));
+			rte_compiler_barrier();
+			const __m128i raw_desc_bh0 =
+				_mm_load_si128
+					((void *)(&rxdp[0].wb.status_error1));
+
+			__m256i raw_desc_bh6_7 =
+				_mm256_inserti128_si256
+					(_mm256_castsi128_si256(raw_desc_bh6),
+					 raw_desc_bh7, 1);
+			__m256i raw_desc_bh4_5 =
+				_mm256_inserti128_si256
+					(_mm256_castsi128_si256(raw_desc_bh4),
+					 raw_desc_bh5, 1);
+			__m256i raw_desc_bh2_3 =
+				_mm256_inserti128_si256
+					(_mm256_castsi128_si256(raw_desc_bh2),
+					 raw_desc_bh3, 1);
+			__m256i raw_desc_bh0_1 =
+				_mm256_inserti128_si256
+					(_mm256_castsi128_si256(raw_desc_bh0),
+					 raw_desc_bh1, 1);
+
 			/**
-			 * needs to load 2nd 16B of each desc for RSS hash parsing,
-			 * will cause performance drop to get into this context.
+			 * to shift the 32b RSS hash value to the
+			 * highest 32b of each 128b before mask
 			 */
-			if (offloads & RTE_ETH_RX_OFFLOAD_RSS_HASH ||
-				offloads & RTE_ETH_RX_OFFLOAD_TIMESTAMP ||
-			    rxq->rx_flags & IAVF_RX_FLAGS_VLAN_TAG_LOC_L2TAG2_2) {
-				/* load bottom half of every 32B desc */
-				const __m128i raw_desc_bh7 =
-					_mm_load_si128
-						((void *)(&rxdp[7].wb.status_error1));
-				rte_compiler_barrier();
-				const __m128i raw_desc_bh6 =
-					_mm_load_si128
-						((void *)(&rxdp[6].wb.status_error1));
-				rte_compiler_barrier();
-				const __m128i raw_desc_bh5 =
-					_mm_load_si128
-						((void *)(&rxdp[5].wb.status_error1));
-				rte_compiler_barrier();
-				const __m128i raw_desc_bh4 =
-					_mm_load_si128
-						((void *)(&rxdp[4].wb.status_error1));
-				rte_compiler_barrier();
-				const __m128i raw_desc_bh3 =
-					_mm_load_si128
-						((void *)(&rxdp[3].wb.status_error1));
-				rte_compiler_barrier();
-				const __m128i raw_desc_bh2 =
-					_mm_load_si128
-						((void *)(&rxdp[2].wb.status_error1));
-				rte_compiler_barrier();
-				const __m128i raw_desc_bh1 =
-					_mm_load_si128
-						((void *)(&rxdp[1].wb.status_error1));
-				rte_compiler_barrier();
-				const __m128i raw_desc_bh0 =
-					_mm_load_si128
-						((void *)(&rxdp[0].wb.status_error1));
+			__m256i rss_hash6_7 =
+				_mm256_slli_epi64(raw_desc_bh6_7, 32);
+			__m256i rss_hash4_5 =
+				_mm256_slli_epi64(raw_desc_bh4_5, 32);
+			__m256i rss_hash2_3 =
+				_mm256_slli_epi64(raw_desc_bh2_3, 32);
+			__m256i rss_hash0_1 =
+				_mm256_slli_epi64(raw_desc_bh0_1, 32);
 
-				__m256i raw_desc_bh6_7 =
-					_mm256_inserti128_si256
-						(_mm256_castsi128_si256(raw_desc_bh6),
-						 raw_desc_bh7, 1);
-				__m256i raw_desc_bh4_5 =
-					_mm256_inserti128_si256
-						(_mm256_castsi128_si256(raw_desc_bh4),
-						 raw_desc_bh5, 1);
-				__m256i raw_desc_bh2_3 =
-					_mm256_inserti128_si256
-						(_mm256_castsi128_si256(raw_desc_bh2),
-						 raw_desc_bh3, 1);
-				__m256i raw_desc_bh0_1 =
-					_mm256_inserti128_si256
-						(_mm256_castsi128_si256(raw_desc_bh0),
-						 raw_desc_bh1, 1);
-
-#ifdef IAVF_RX_RSS_OFFLOAD
-				if (offloads & RTE_ETH_RX_OFFLOAD_RSS_HASH) {
-					/**
-					 * to shift the 32b RSS hash value to the
-					 * highest 32b of each 128b before mask
-					 */
-					__m256i rss_hash6_7 =
-						_mm256_slli_epi64
-						(raw_desc_bh6_7, 32);
-					__m256i rss_hash4_5 =
-						_mm256_slli_epi64
-						(raw_desc_bh4_5, 32);
-					__m256i rss_hash2_3 =
-						_mm256_slli_epi64
-						(raw_desc_bh2_3, 32);
-					__m256i rss_hash0_1 =
-						_mm256_slli_epi64
-						(raw_desc_bh0_1, 32);
-
-					const __m256i rss_hash_msk =
-						_mm256_set_epi32
-						(0xFFFFFFFF, 0, 0, 0,
+			__m256i rss_hash_msk =
+				_mm256_set_epi32(0xFFFFFFFF, 0, 0, 0,
 						 0xFFFFFFFF, 0, 0, 0);
 
-					rss_hash6_7 = _mm256_and_si256
-						(rss_hash6_7, rss_hash_msk);
-					rss_hash4_5 = _mm256_and_si256
-						(rss_hash4_5, rss_hash_msk);
-					rss_hash2_3 = _mm256_and_si256
-						(rss_hash2_3, rss_hash_msk);
-					rss_hash0_1 = _mm256_and_si256
-						(rss_hash0_1, rss_hash_msk);
+			rss_hash6_7 = _mm256_and_si256
+					(rss_hash6_7, rss_hash_msk);
+			rss_hash4_5 = _mm256_and_si256
+					(rss_hash4_5, rss_hash_msk);
+			rss_hash2_3 = _mm256_and_si256
+					(rss_hash2_3, rss_hash_msk);
+			rss_hash0_1 = _mm256_and_si256
+					(rss_hash0_1, rss_hash_msk);
 
-					mb6_7 = _mm256_or_si256
-						(mb6_7, rss_hash6_7);
-					mb4_5 = _mm256_or_si256
-						(mb4_5, rss_hash4_5);
-					mb2_3 = _mm256_or_si256
-						(mb2_3, rss_hash2_3);
-					mb0_1 = _mm256_or_si256
-						(mb0_1, rss_hash0_1);
-				}
-
-				if (rxq->rx_flags & IAVF_RX_FLAGS_VLAN_TAG_LOC_L2TAG2_2) {
-					/* merge the status/error-1 bits into one register */
-					const __m256i status1_4_7 =
-						_mm256_unpacklo_epi32
-						(raw_desc_bh6_7,
-						 raw_desc_bh4_5);
-					const __m256i status1_0_3 =
-						_mm256_unpacklo_epi32
-						(raw_desc_bh2_3,
-						 raw_desc_bh0_1);
-
-					const __m256i status1_0_7 =
-						_mm256_unpacklo_epi64
-						(status1_4_7, status1_0_3);
-
-					const __m256i l2tag2p_flag_mask =
-						_mm256_set1_epi32
-						(1 << IAVF_RX_FLEX_DESC_STATUS1_L2TAG2P_S);
-
-					__m256i l2tag2p_flag_bits =
-						_mm256_and_si256
-						(status1_0_7,
-						 l2tag2p_flag_mask);
-
-					l2tag2p_flag_bits =
-						_mm256_srli_epi32
-						(l2tag2p_flag_bits,
-						 IAVF_RX_FLEX_DESC_STATUS1_L2TAG2P_S);
-
-					const __m256i l2tag2_flags_shuf =
-						_mm256_set_epi8
-							(0, 0, 0, 0,
-							 0, 0, 0, 0,
-							 0, 0, 0, 0,
-							 0, 0,
-							 RTE_MBUF_F_RX_VLAN |
-							 RTE_MBUF_F_RX_VLAN_STRIPPED,
-							 0,
-							 /* end up 128-bits */
-							 0, 0, 0, 0,
-							 0, 0, 0, 0,
-							 0, 0, 0, 0,
-							 0, 0,
-							 RTE_MBUF_F_RX_VLAN |
-							 RTE_MBUF_F_RX_VLAN_STRIPPED,
-							 0);
-
-					vlan_flags =
-						_mm256_shuffle_epi8
-							(l2tag2_flags_shuf,
-							 l2tag2p_flag_bits);
-
-					/* merge with vlan_flags */
-					mbuf_flags = _mm256_or_si256
-							(mbuf_flags,
-							 vlan_flags);
-
-					/* L2TAG2_2 */
-					__m256i vlan_tci6_7 =
-						_mm256_slli_si256
-							(raw_desc_bh6_7, 4);
-					__m256i vlan_tci4_5 =
-						_mm256_slli_si256
-							(raw_desc_bh4_5, 4);
-					__m256i vlan_tci2_3 =
-						_mm256_slli_si256
-							(raw_desc_bh2_3, 4);
-					__m256i vlan_tci0_1 =
-						_mm256_slli_si256
-							(raw_desc_bh0_1, 4);
-
-					const __m256i vlan_tci_msk =
-						_mm256_set_epi32
-						(0, 0xFFFF0000, 0, 0,
-						 0, 0xFFFF0000, 0, 0);
-
-					vlan_tci6_7 = _mm256_and_si256
-							(vlan_tci6_7,
-							 vlan_tci_msk);
-					vlan_tci4_5 = _mm256_and_si256
-							(vlan_tci4_5,
-							 vlan_tci_msk);
-					vlan_tci2_3 = _mm256_and_si256
-							(vlan_tci2_3,
-							 vlan_tci_msk);
-					vlan_tci0_1 = _mm256_and_si256
-							(vlan_tci0_1,
-							 vlan_tci_msk);
-
-					mb6_7 = _mm256_or_si256
-							(mb6_7, vlan_tci6_7);
-					mb4_5 = _mm256_or_si256
-							(mb4_5, vlan_tci4_5);
-					mb2_3 = _mm256_or_si256
-							(mb2_3, vlan_tci2_3);
-					mb0_1 = _mm256_or_si256
-							(mb0_1, vlan_tci0_1);
-				}
-#endif /* IAVF_RX_RSS_OFFLOAD */
-
-#ifdef IAVF_RX_TS_OFFLOAD
-				if (offloads & RTE_ETH_RX_OFFLOAD_TIMESTAMP) {
-					uint32_t mask = 0xFFFFFFFF;
-					__m256i ts;
-					__m256i ts_low = _mm256_setzero_si256();
-					__m256i ts_low1;
-					__m256i ts_low2;
-					__m256i max_ret;
-					__m256i cmp_ret;
-					uint8_t ret = 0;
-					uint8_t shift = 8;
-					__m256i ts_desp_mask = _mm256_set_epi32(mask, 0, 0, 0, mask, 0, 0, 0);
-					__m256i cmp_mask = _mm256_set1_epi32(mask);
-					__m256i ts_permute_mask = _mm256_set_epi32(7, 3, 6, 2, 5, 1, 4, 0);
-
-					ts = _mm256_and_si256(raw_desc_bh0_1, ts_desp_mask);
-					ts_low = _mm256_or_si256(ts_low, _mm256_srli_si256(ts, 3 * 4));
-					ts = _mm256_and_si256(raw_desc_bh2_3, ts_desp_mask);
-					ts_low = _mm256_or_si256(ts_low, _mm256_srli_si256(ts, 2 * 4));
-					ts = _mm256_and_si256(raw_desc_bh4_5, ts_desp_mask);
-					ts_low = _mm256_or_si256(ts_low, _mm256_srli_si256(ts, 4));
-					ts = _mm256_and_si256(raw_desc_bh6_7, ts_desp_mask);
-					ts_low = _mm256_or_si256(ts_low, ts);
-
-					ts_low1 = _mm256_permutevar8x32_epi32(ts_low, ts_permute_mask);
-					ts_low2 = _mm256_permutevar8x32_epi32(ts_low1,
-								_mm256_set_epi32(6, 5, 4, 3, 2, 1, 0, 7));
-					ts_low2 = _mm256_and_si256(ts_low2,
-								_mm256_set_epi32(mask, mask, mask, mask, mask, mask, mask, 0));
-					ts_low2 = _mm256_or_si256(ts_low2, hw_low_last);
-					hw_low_last = _mm256_and_si256(ts_low1,
-								_mm256_set_epi32(0, 0, 0, 0, 0, 0, 0, mask));
-
-					*RTE_MBUF_DYNFIELD(rx_pkts[i + 0],
-						iavf_timestamp_dynfield_offset, uint32_t *) = _mm256_extract_epi32(ts_low1, 0);
-					*RTE_MBUF_DYNFIELD(rx_pkts[i + 1],
-						iavf_timestamp_dynfield_offset, uint32_t *) = _mm256_extract_epi32(ts_low1, 1);
-					*RTE_MBUF_DYNFIELD(rx_pkts[i + 2],
-						iavf_timestamp_dynfield_offset, uint32_t *) = _mm256_extract_epi32(ts_low1, 2);
-					*RTE_MBUF_DYNFIELD(rx_pkts[i + 3],
-						iavf_timestamp_dynfield_offset, uint32_t *) = _mm256_extract_epi32(ts_low1, 3);
-					*RTE_MBUF_DYNFIELD(rx_pkts[i + 4],
-						iavf_timestamp_dynfield_offset, uint32_t *) = _mm256_extract_epi32(ts_low1, 4);
-					*RTE_MBUF_DYNFIELD(rx_pkts[i + 5],
-						iavf_timestamp_dynfield_offset, uint32_t *) = _mm256_extract_epi32(ts_low1, 5);
-					*RTE_MBUF_DYNFIELD(rx_pkts[i + 6],
-						iavf_timestamp_dynfield_offset, uint32_t *) = _mm256_extract_epi32(ts_low1, 6);
-					*RTE_MBUF_DYNFIELD(rx_pkts[i + 7],
-						iavf_timestamp_dynfield_offset, uint32_t *) = _mm256_extract_epi32(ts_low1, 7);
-
-					{
-						uint32_t in_timestamp;
-
-						in_timestamp = *RTE_MBUF_DYNFIELD(rx_pkts[i + 0],
-										iavf_timestamp_dynfield_offset, uint32_t *);
-						rxq->phc_time = iavf_tstamp_convert_32b_64b(rxq->phc_time, in_timestamp);
-					}
-
-					*RTE_MBUF_DYNFIELD(rx_pkts[i + 0],
-						iavf_timestamp_dynfield_offset + 4, uint32_t *) = (uint32_t)(rxq->phc_time >> 32);
-					*RTE_MBUF_DYNFIELD(rx_pkts[i + 1],
-						iavf_timestamp_dynfield_offset + 4, uint32_t *) = (uint32_t)(rxq->phc_time >> 32);
-					*RTE_MBUF_DYNFIELD(rx_pkts[i + 2],
-						iavf_timestamp_dynfield_offset + 4, uint32_t *) = (uint32_t)(rxq->phc_time >> 32);
-					*RTE_MBUF_DYNFIELD(rx_pkts[i + 3],
-						iavf_timestamp_dynfield_offset + 4, uint32_t *) = (uint32_t)(rxq->phc_time >> 32);
-					*RTE_MBUF_DYNFIELD(rx_pkts[i + 4],
-						iavf_timestamp_dynfield_offset + 4, uint32_t *) = (uint32_t)(rxq->phc_time >> 32);
-					*RTE_MBUF_DYNFIELD(rx_pkts[i + 5],
-						iavf_timestamp_dynfield_offset + 4, uint32_t *) = (uint32_t)(rxq->phc_time >> 32);
-					*RTE_MBUF_DYNFIELD(rx_pkts[i + 6],
-						iavf_timestamp_dynfield_offset + 4, uint32_t *) = (uint32_t)(rxq->phc_time >> 32);
-					*RTE_MBUF_DYNFIELD(rx_pkts[i + 7],
-						iavf_timestamp_dynfield_offset + 4, uint32_t *) = (uint32_t)(rxq->phc_time >> 32);
-
-					max_ret = _mm256_max_epu32(ts_low2, ts_low1);
-					cmp_ret = _mm256_andnot_si256(_mm256_cmpeq_epi32(max_ret, ts_low1), cmp_mask);
-
-					if (_mm256_testz_si256(cmp_ret, cmp_mask)) {
-						inflection_point = 0;
-					} else {
-						inflection_point = 1;
-						while (shift > 1) {
-							shift = shift >> 1;
-							__m256i mask_low = _mm256_setzero_si256();
-							__m256i mask_high = _mm256_setzero_si256();
-							switch (shift) {
-							case 4:
-								mask_low = _mm256_set_epi32(0, 0, 0, 0, mask, mask, mask, mask);
-								mask_high = _mm256_set_epi32(mask, mask, mask, mask, 0, 0, 0, 0);
-								break;
-							case 2:
-								mask_low = _mm256_srli_si256(cmp_mask, 2 * 4);
-								mask_high = _mm256_slli_si256(cmp_mask, 2 * 4);
-								break;
-							case 1:
-								mask_low = _mm256_srli_si256(cmp_mask, 1 * 4);
-								mask_high = _mm256_slli_si256(cmp_mask, 1 * 4);
-								break;
-							}
-							ret = _mm256_testz_si256(cmp_ret, mask_low);
-							if (ret) {
-								ret = _mm256_testz_si256(cmp_ret, mask_high);
-								inflection_point += ret ? 0 : shift;
-								cmp_mask = mask_high;
-							} else {
-								cmp_mask = mask_low;
-							}
-						}
-					}
-					mbuf_flags = _mm256_or_si256(mbuf_flags,
-						_mm256_set1_epi32(iavf_timestamp_dynflag));
-				}
-#endif /* IAVF_RX_TS_OFFLOAD */
-			} /* if() on RSS hash or RX timestamp parsing */
-#endif
-		}
+			mb6_7 = _mm256_or_si256(mb6_7, rss_hash6_7);
+			mb4_5 = _mm256_or_si256(mb4_5, rss_hash4_5);
+			mb2_3 = _mm256_or_si256(mb2_3, rss_hash2_3);
+			mb0_1 = _mm256_or_si256(mb0_1, rss_hash0_1);
+		} /* if() on RSS hash parsing */
 #endif
 
 		/**
@@ -1534,72 +1216,17 @@ _iavf_recv_raw_pkts_vec_avx512_flex_rxd(struct iavf_rx_queue *rxq,
 		status0_7 = _mm256_packs_epi32(status0_7,
 					       _mm256_setzero_si256());
 
-		uint64_t burst = rte_popcount64
+		uint64_t burst = __builtin_popcountll
 					(_mm_cvtsi128_si64
 						(_mm256_extracti128_si256
 							(status0_7, 1)));
-		burst += rte_popcount64
+		burst += __builtin_popcountll
 				(_mm_cvtsi128_si64
 					(_mm256_castsi256_si128(status0_7)));
 		received += burst;
-#ifndef RTE_LIBRTE_IAVF_16BYTE_RX_DESC
-#ifdef IAVF_RX_TS_OFFLOAD
-		if (rxq->offloads & RTE_ETH_RX_OFFLOAD_TIMESTAMP) {
-			inflection_point = (inflection_point <= burst) ? inflection_point : 0;
-			switch (inflection_point) {
-			case 1:
-				*RTE_MBUF_DYNFIELD(rx_pkts[i + 0],
-					iavf_timestamp_dynfield_offset + 4, uint32_t *) += 1;
-				/* fallthrough */
-			case 2:
-				*RTE_MBUF_DYNFIELD(rx_pkts[i + 1],
-					iavf_timestamp_dynfield_offset + 4, uint32_t *) += 1;
-				/* fallthrough */
-			case 3:
-				*RTE_MBUF_DYNFIELD(rx_pkts[i + 2],
-					iavf_timestamp_dynfield_offset + 4, uint32_t *) += 1;
-				/* fallthrough */
-			case 4:
-				*RTE_MBUF_DYNFIELD(rx_pkts[i + 3],
-					iavf_timestamp_dynfield_offset + 4, uint32_t *) += 1;
-				/* fallthrough */
-			case 5:
-				*RTE_MBUF_DYNFIELD(rx_pkts[i + 4],
-					iavf_timestamp_dynfield_offset + 4, uint32_t *) += 1;
-				/* fallthrough */
-			case 6:
-				*RTE_MBUF_DYNFIELD(rx_pkts[i + 5],
-					iavf_timestamp_dynfield_offset + 4, uint32_t *) += 1;
-				/* fallthrough */
-			case 7:
-				*RTE_MBUF_DYNFIELD(rx_pkts[i + 6],
-					iavf_timestamp_dynfield_offset + 4, uint32_t *) += 1;
-				/* fallthrough */
-			case 8:
-				*RTE_MBUF_DYNFIELD(rx_pkts[i + 7],
-					iavf_timestamp_dynfield_offset + 4, uint32_t *) += 1;
-				rxq->phc_time += (uint64_t)1 << 32;
-				/* fallthrough */
-			case 0:
-				break;
-			default:
-				PMD_DRV_LOG(ERR, "invalid inflection point for rx timestamp");
-				break;
-			}
-		}
-#endif
-#endif
 		if (burst != IAVF_DESCS_PER_LOOP_AVX)
 			break;
 	}
-
-#ifndef RTE_LIBRTE_IAVF_16BYTE_RX_DESC
-#ifdef IAVF_RX_TS_OFFLOAD
-	if (received > 0 && (rxq->offloads & RTE_ETH_RX_OFFLOAD_TIMESTAMP))
-		rxq->phc_time = *RTE_MBUF_DYNFIELD(rx_pkts[received - 1],
-			iavf_timestamp_dynfield_offset, rte_mbuf_timestamp_t *);
-#endif
-#endif
 
 	/* update tail pointers */
 	rxq->rx_tail += received;
@@ -1620,8 +1247,7 @@ uint16_t
 iavf_recv_pkts_vec_avx512(void *rx_queue, struct rte_mbuf **rx_pkts,
 			  uint16_t nb_pkts)
 {
-	return _iavf_recv_raw_pkts_vec_avx512(rx_queue, rx_pkts, nb_pkts,
-					      NULL, false);
+	return _iavf_recv_raw_pkts_vec_avx512(rx_queue, rx_pkts, nb_pkts, NULL);
 }
 
 /**
@@ -1633,7 +1259,7 @@ iavf_recv_pkts_vec_avx512_flex_rxd(void *rx_queue, struct rte_mbuf **rx_pkts,
 				   uint16_t nb_pkts)
 {
 	return _iavf_recv_raw_pkts_vec_avx512_flex_rxd(rx_queue, rx_pkts,
-						       nb_pkts, NULL, false);
+						       nb_pkts, NULL);
 }
 
 /**
@@ -1641,16 +1267,16 @@ iavf_recv_pkts_vec_avx512_flex_rxd(void *rx_queue, struct rte_mbuf **rx_pkts,
  * Notice:
  * - nb_pkts < IAVF_DESCS_PER_LOOP, just return no packet
  */
-static __rte_always_inline uint16_t
+static uint16_t
 iavf_recv_scattered_burst_vec_avx512(void *rx_queue, struct rte_mbuf **rx_pkts,
-				     uint16_t nb_pkts, bool offload)
+				     uint16_t nb_pkts)
 {
 	struct iavf_rx_queue *rxq = rx_queue;
 	uint8_t split_flags[IAVF_VPMD_RX_MAX_BURST] = {0};
 
 	/* get some new buffers */
 	uint16_t nb_bufs = _iavf_recv_raw_pkts_vec_avx512(rxq, rx_pkts, nb_pkts,
-							  split_flags, offload);
+							  split_flags);
 	if (nb_bufs == 0)
 		return 0;
 
@@ -1683,30 +1309,22 @@ iavf_recv_scattered_burst_vec_avx512(void *rx_queue, struct rte_mbuf **rx_pkts,
  * Notice:
  * - nb_pkts < IAVF_DESCS_PER_LOOP, just return no packet
  */
-static __rte_always_inline uint16_t
-iavf_recv_scattered_pkts_vec_avx512_cmn(void *rx_queue, struct rte_mbuf **rx_pkts,
-					uint16_t nb_pkts, bool offload)
+uint16_t
+iavf_recv_scattered_pkts_vec_avx512(void *rx_queue, struct rte_mbuf **rx_pkts,
+				    uint16_t nb_pkts)
 {
 	uint16_t retval = 0;
 
 	while (nb_pkts > IAVF_VPMD_RX_MAX_BURST) {
 		uint16_t burst = iavf_recv_scattered_burst_vec_avx512(rx_queue,
-				rx_pkts + retval, IAVF_VPMD_RX_MAX_BURST, offload);
+				rx_pkts + retval, IAVF_VPMD_RX_MAX_BURST);
 		retval += burst;
 		nb_pkts -= burst;
 		if (burst < IAVF_VPMD_RX_MAX_BURST)
 			return retval;
 	}
 	return retval + iavf_recv_scattered_burst_vec_avx512(rx_queue,
-				rx_pkts + retval, nb_pkts, offload);
-}
-
-uint16_t
-iavf_recv_scattered_pkts_vec_avx512(void *rx_queue, struct rte_mbuf **rx_pkts,
-				    uint16_t nb_pkts)
-{
-	return iavf_recv_scattered_pkts_vec_avx512_cmn(rx_queue, rx_pkts,
-						       nb_pkts, false);
+				rx_pkts + retval, nb_pkts);
 }
 
 /**
@@ -1715,18 +1333,17 @@ iavf_recv_scattered_pkts_vec_avx512(void *rx_queue, struct rte_mbuf **rx_pkts,
  * Notice:
  * - nb_pkts < IAVF_DESCS_PER_LOOP, just return no packet
  */
-static __rte_always_inline uint16_t
+static uint16_t
 iavf_recv_scattered_burst_vec_avx512_flex_rxd(void *rx_queue,
 					      struct rte_mbuf **rx_pkts,
-					      uint16_t nb_pkts,
-					      bool offload)
+					      uint16_t nb_pkts)
 {
 	struct iavf_rx_queue *rxq = rx_queue;
 	uint8_t split_flags[IAVF_VPMD_RX_MAX_BURST] = {0};
 
 	/* get some new buffers */
 	uint16_t nb_bufs = _iavf_recv_raw_pkts_vec_avx512_flex_rxd(rxq,
-					rx_pkts, nb_pkts, split_flags, offload);
+					rx_pkts, nb_pkts, split_flags);
 	if (nb_bufs == 0)
 		return 0;
 
@@ -1759,11 +1376,10 @@ iavf_recv_scattered_burst_vec_avx512_flex_rxd(void *rx_queue,
  * Notice:
  * - nb_pkts < IAVF_DESCS_PER_LOOP, just return no packet
  */
-static __rte_always_inline uint16_t
-iavf_recv_scattered_pkts_vec_avx512_flex_rxd_cmn(void *rx_queue,
-						 struct rte_mbuf **rx_pkts,
-						 uint16_t nb_pkts,
-						 bool offload)
+uint16_t
+iavf_recv_scattered_pkts_vec_avx512_flex_rxd(void *rx_queue,
+					     struct rte_mbuf **rx_pkts,
+					     uint16_t nb_pkts)
 {
 	uint16_t retval = 0;
 
@@ -1771,65 +1387,14 @@ iavf_recv_scattered_pkts_vec_avx512_flex_rxd_cmn(void *rx_queue,
 		uint16_t burst =
 			iavf_recv_scattered_burst_vec_avx512_flex_rxd
 				(rx_queue, rx_pkts + retval,
-				 IAVF_VPMD_RX_MAX_BURST, offload);
+				 IAVF_VPMD_RX_MAX_BURST);
 		retval += burst;
 		nb_pkts -= burst;
 		if (burst < IAVF_VPMD_RX_MAX_BURST)
 			return retval;
 	}
 	return retval + iavf_recv_scattered_burst_vec_avx512_flex_rxd(rx_queue,
-				rx_pkts + retval, nb_pkts, offload);
-}
-
-uint16_t
-iavf_recv_scattered_pkts_vec_avx512_flex_rxd(void *rx_queue,
-					     struct rte_mbuf **rx_pkts,
-					     uint16_t nb_pkts)
-{
-	return iavf_recv_scattered_pkts_vec_avx512_flex_rxd_cmn(rx_queue,
-								rx_pkts,
-								nb_pkts,
-								false);
-}
-
-uint16_t
-iavf_recv_pkts_vec_avx512_offload(void *rx_queue, struct rte_mbuf **rx_pkts,
-				  uint16_t nb_pkts)
-{
-	return _iavf_recv_raw_pkts_vec_avx512(rx_queue, rx_pkts,
-					      nb_pkts, NULL, true);
-}
-
-uint16_t
-iavf_recv_scattered_pkts_vec_avx512_offload(void *rx_queue,
-					    struct rte_mbuf **rx_pkts,
-					    uint16_t nb_pkts)
-{
-	return iavf_recv_scattered_pkts_vec_avx512_cmn(rx_queue, rx_pkts,
-						       nb_pkts, true);
-}
-
-uint16_t
-iavf_recv_pkts_vec_avx512_flex_rxd_offload(void *rx_queue,
-					   struct rte_mbuf **rx_pkts,
-					   uint16_t nb_pkts)
-{
-	return _iavf_recv_raw_pkts_vec_avx512_flex_rxd(rx_queue,
-						       rx_pkts,
-						       nb_pkts,
-						       NULL,
-						       true);
-}
-
-uint16_t
-iavf_recv_scattered_pkts_vec_avx512_flex_rxd_offload(void *rx_queue,
-						     struct rte_mbuf **rx_pkts,
-						     uint16_t nb_pkts)
-{
-	return iavf_recv_scattered_pkts_vec_avx512_flex_rxd_cmn(rx_queue,
-								rx_pkts,
-								nb_pkts,
-								true);
+				rx_pkts + retval, nb_pkts);
 }
 
 static __rte_always_inline int
@@ -1847,15 +1412,15 @@ iavf_tx_free_bufs_avx512(struct iavf_tx_queue *txq)
 	    rte_cpu_to_le_64(IAVF_TX_DESC_DTYPE_DESC_DONE))
 		return 0;
 
-	n = txq->rs_thresh >> txq->use_ctx;
+	n = txq->rs_thresh;
 
 	 /* first buffer to free from S/W ring is at index
 	  * tx_next_dd - (tx_rs_thresh-1)
 	  */
 	txep = (void *)txq->sw_ring;
-	txep += (txq->next_dd >> txq->use_ctx) - (n - 1);
+	txep += txq->next_dd - (n - 1);
 
-	if (txq->offloads & RTE_ETH_TX_OFFLOAD_MBUF_FAST_FREE && (n & 31) == 0) {
+	if (txq->offloads & DEV_TX_OFFLOAD_MBUF_FAST_FREE && (n & 31) == 0) {
 		struct rte_mempool *mp = txep[0].mbuf->pool;
 		struct rte_mempool_cache *cache = rte_mempool_default_cache(mp,
 								rte_lcore_id());
@@ -1880,7 +1445,6 @@ iavf_tx_free_bufs_avx512(struct iavf_tx_queue *txq)
 		uint32_t copied = 0;
 		/* n is multiple of 32 */
 		while (copied < n) {
-#ifdef RTE_ARCH_64
 			const __m512i a = _mm512_loadu_si512(&txep[copied]);
 			const __m512i b = _mm512_loadu_si512(&txep[copied + 8]);
 			const __m512i c = _mm512_loadu_si512(&txep[copied + 16]);
@@ -1890,12 +1454,6 @@ iavf_tx_free_bufs_avx512(struct iavf_tx_queue *txq)
 			_mm512_storeu_si512(&cache_objs[copied + 8], b);
 			_mm512_storeu_si512(&cache_objs[copied + 16], c);
 			_mm512_storeu_si512(&cache_objs[copied + 24], d);
-#else
-			const __m512i a = _mm512_loadu_si512(&txep[copied]);
-			const __m512i b = _mm512_loadu_si512(&txep[copied + 16]);
-			_mm512_storeu_si512(&cache_objs[copied], a);
-			_mm512_storeu_si512(&cache_objs[copied + 16], b);
-#endif
 			copied += 32;
 		}
 		cache->len += n;
@@ -1957,17 +1515,14 @@ tx_backlog_entry_avx512(struct iavf_tx_vec_entry *txep,
 		txep[i].mbuf = tx_pkts[i];
 }
 
-static __rte_always_inline void
+static inline void
 iavf_vtx1(volatile struct iavf_tx_desc *txdp,
-	  struct rte_mbuf *pkt, uint64_t flags,
-	  bool offload)
+	  struct rte_mbuf *pkt, uint64_t flags)
 {
 	uint64_t high_qw =
 		(IAVF_TX_DESC_DTYPE_DATA |
 		 ((uint64_t)flags  << IAVF_TXD_QW1_CMD_SHIFT) |
 		 ((uint64_t)pkt->data_len << IAVF_TXD_QW1_TX_BUF_SZ_SHIFT));
-	if (offload)
-		iavf_txd_enable_offload(pkt, &high_qw);
 
 	__m128i descriptor = _mm_set_epi64x(high_qw,
 					    pkt->buf_iova + pkt->data_off);
@@ -1976,328 +1531,62 @@ iavf_vtx1(volatile struct iavf_tx_desc *txdp,
 
 #define IAVF_TX_LEN_MASK 0xAA
 #define IAVF_TX_OFF_MASK 0x55
-static __rte_always_inline void
+static inline void
 iavf_vtx(volatile struct iavf_tx_desc *txdp,
-		struct rte_mbuf **pkt, uint16_t nb_pkts,  uint64_t flags,
-		bool offload)
+	 struct rte_mbuf **pkt, uint16_t nb_pkts,  uint64_t flags)
 {
 	const uint64_t hi_qw_tmpl = (IAVF_TX_DESC_DTYPE_DATA |
 			((uint64_t)flags  << IAVF_TXD_QW1_CMD_SHIFT));
 
 	/* if unaligned on 32-bit boundary, do one to align */
 	if (((uintptr_t)txdp & 0x1F) != 0 && nb_pkts != 0) {
-		iavf_vtx1(txdp, *pkt, flags, offload);
-		nb_pkts--; txdp++; pkt++;
+		iavf_vtx1(txdp, *pkt, flags);
+		nb_pkts--, txdp++, pkt++;
 	}
 
 	/* do 4 at a time while possible, in bursts */
 	for (; nb_pkts > 3; txdp += 4, pkt += 4, nb_pkts -= 4) {
-		uint64_t hi_qw3 =
-			hi_qw_tmpl |
-			((uint64_t)pkt[3]->data_len <<
-			 IAVF_TXD_QW1_TX_BUF_SZ_SHIFT);
-		uint64_t hi_qw2 =
-			hi_qw_tmpl |
-			((uint64_t)pkt[2]->data_len <<
-			 IAVF_TXD_QW1_TX_BUF_SZ_SHIFT);
-		uint64_t hi_qw1 =
-			hi_qw_tmpl |
-			((uint64_t)pkt[1]->data_len <<
-			 IAVF_TXD_QW1_TX_BUF_SZ_SHIFT);
-		uint64_t hi_qw0 =
-			hi_qw_tmpl |
-			((uint64_t)pkt[0]->data_len <<
-			 IAVF_TXD_QW1_TX_BUF_SZ_SHIFT);
-		if (offload) {
-			iavf_txd_enable_offload(pkt[3], &hi_qw3);
-			iavf_txd_enable_offload(pkt[2], &hi_qw2);
-			iavf_txd_enable_offload(pkt[1], &hi_qw1);
-			iavf_txd_enable_offload(pkt[0], &hi_qw0);
-		}
-
-		__m512i desc0_3 =
+		__m512i desc4 =
 			_mm512_set_epi64
-				(hi_qw3,
-				 pkt[3]->buf_iova + pkt[3]->data_off,
-				 hi_qw2,
-				 pkt[2]->buf_iova + pkt[2]->data_off,
-				 hi_qw1,
-				 pkt[1]->buf_iova + pkt[1]->data_off,
-				 hi_qw0,
-				 pkt[0]->buf_iova + pkt[0]->data_off);
-		_mm512_storeu_si512((void *)txdp, desc0_3);
+				((uint64_t)pkt[3]->data_len,
+				 pkt[3]->buf_iova,
+				 (uint64_t)pkt[2]->data_len,
+				 pkt[2]->buf_iova,
+				 (uint64_t)pkt[1]->data_len,
+				 pkt[1]->buf_iova,
+				 (uint64_t)pkt[0]->data_len,
+				 pkt[0]->buf_iova);
+		__m512i hi_qw_tmpl_4 = _mm512_set1_epi64(hi_qw_tmpl);
+		__m512i data_off_4 =
+			_mm512_set_epi64
+				(0,
+				 pkt[3]->data_off,
+				 0,
+				 pkt[2]->data_off,
+				 0,
+				 pkt[1]->data_off,
+				 0,
+				 pkt[0]->data_off);
+
+		desc4 = _mm512_mask_slli_epi64(desc4, IAVF_TX_LEN_MASK, desc4,
+					       IAVF_TXD_QW1_TX_BUF_SZ_SHIFT);
+		desc4 = _mm512_mask_or_epi64(desc4, IAVF_TX_LEN_MASK, desc4,
+					     hi_qw_tmpl_4);
+		desc4 = _mm512_mask_add_epi64(desc4, IAVF_TX_OFF_MASK, desc4,
+					      data_off_4);
+		_mm512_storeu_si512((void *)txdp, desc4);
 	}
 
 	/* do any last ones */
 	while (nb_pkts) {
-		iavf_vtx1(txdp, *pkt, flags, offload);
-		txdp++; pkt++; nb_pkts--;
+		iavf_vtx1(txdp, *pkt, flags);
+		txdp++, pkt++, nb_pkts--;
 	}
 }
 
-static __rte_always_inline void
-iavf_fill_ctx_desc_tunneling_avx512(uint64_t *low_ctx_qw, struct rte_mbuf *pkt)
-{
-	if (pkt->ol_flags & RTE_MBUF_F_TX_TUNNEL_MASK) {
-		uint64_t eip_typ = IAVF_TX_CTX_DESC_EIPT_NONE;
-		uint64_t eip_len = 0;
-		uint64_t eip_noinc = 0;
-		/* Default - IP_ID is increment in each segment of LSO */
-
-		switch (pkt->ol_flags & (RTE_MBUF_F_TX_OUTER_IPV4 |
-				RTE_MBUF_F_TX_OUTER_IPV6 |
-				RTE_MBUF_F_TX_OUTER_IP_CKSUM)) {
-		case RTE_MBUF_F_TX_OUTER_IPV4:
-			eip_typ = IAVF_TX_CTX_DESC_EIPT_IPV4_NO_CHECKSUM_OFFLOAD;
-			eip_len = pkt->outer_l3_len >> 2;
-		break;
-		case RTE_MBUF_F_TX_OUTER_IPV4 | RTE_MBUF_F_TX_OUTER_IP_CKSUM:
-			eip_typ = IAVF_TX_CTX_DESC_EIPT_IPV4_CHECKSUM_OFFLOAD;
-			eip_len = pkt->outer_l3_len >> 2;
-		break;
-		case RTE_MBUF_F_TX_OUTER_IPV6:
-			eip_typ = IAVF_TX_CTX_DESC_EIPT_IPV6;
-			eip_len = pkt->outer_l3_len >> 2;
-		break;
-		}
-
-		/* L4TUNT: L4 Tunneling Type */
-		switch (pkt->ol_flags & RTE_MBUF_F_TX_TUNNEL_MASK) {
-		case RTE_MBUF_F_TX_TUNNEL_IPIP:
-			/* for non UDP / GRE tunneling, set to 00b */
-			break;
-		case RTE_MBUF_F_TX_TUNNEL_VXLAN:
-		case RTE_MBUF_F_TX_TUNNEL_VXLAN_GPE:
-		case RTE_MBUF_F_TX_TUNNEL_GTP:
-		case RTE_MBUF_F_TX_TUNNEL_GENEVE:
-			eip_typ |= IAVF_TXD_CTX_UDP_TUNNELING;
-			break;
-		case RTE_MBUF_F_TX_TUNNEL_GRE:
-			eip_typ |= IAVF_TXD_CTX_GRE_TUNNELING;
-			break;
-		default:
-			PMD_TX_LOG(ERR, "Tunnel type not supported");
-			return;
-		}
-
-		/* L4TUNLEN: L4 Tunneling Length, in Words
-		 *
-		 * We depend on app to set rte_mbuf.l2_len correctly.
-		 * For IP in GRE it should be set to the length of the GRE
-		 * header;
-		 * For MAC in GRE or MAC in UDP it should be set to the length
-		 * of the GRE or UDP headers plus the inner MAC up to including
-		 * its last Ethertype.
-		 * If MPLS labels exists, it should include them as well.
-		 */
-		eip_typ |= (pkt->l2_len >> 1) << IAVF_TXD_CTX_QW0_NATLEN_SHIFT;
-
-		/**
-		 * Calculate the tunneling UDP checksum.
-		 * Shall be set only if L4TUNT = 01b and EIPT is not zero
-		 */
-		if ((eip_typ & (IAVF_TX_CTX_EXT_IP_IPV4 |
-					IAVF_TX_CTX_EXT_IP_IPV6 |
-					IAVF_TX_CTX_EXT_IP_IPV4_NO_CSUM)) &&
-				(eip_typ & IAVF_TXD_CTX_UDP_TUNNELING) &&
-				(pkt->ol_flags & RTE_MBUF_F_TX_OUTER_UDP_CKSUM))
-			eip_typ |= IAVF_TXD_CTX_QW0_L4T_CS_MASK;
-
-		*low_ctx_qw = eip_typ << IAVF_TXD_CTX_QW0_TUN_PARAMS_EIPT_SHIFT |
-			eip_len << IAVF_TXD_CTX_QW0_TUN_PARAMS_EIPLEN_SHIFT |
-			eip_noinc << IAVF_TXD_CTX_QW0_TUN_PARAMS_EIP_NOINC_SHIFT;
-
-	} else {
-		*low_ctx_qw = 0;
-	}
-}
-
-static inline void
-iavf_fill_ctx_desc_tunnelling_field(volatile uint64_t *qw0,
-		const struct rte_mbuf *m)
-{
-	uint64_t eip_typ = IAVF_TX_CTX_DESC_EIPT_NONE;
-	uint64_t eip_len = 0;
-	uint64_t eip_noinc = 0;
-	/* Default - IP_ID is increment in each segment of LSO */
-
-	switch (m->ol_flags & (RTE_MBUF_F_TX_OUTER_IPV4 |
-			RTE_MBUF_F_TX_OUTER_IPV6 |
-			RTE_MBUF_F_TX_OUTER_IP_CKSUM)) {
-	case RTE_MBUF_F_TX_OUTER_IPV4:
-		eip_typ = IAVF_TX_CTX_DESC_EIPT_IPV4_NO_CHECKSUM_OFFLOAD;
-		eip_len = m->outer_l3_len >> 2;
-	break;
-	case RTE_MBUF_F_TX_OUTER_IPV4 | RTE_MBUF_F_TX_OUTER_IP_CKSUM:
-		eip_typ = IAVF_TX_CTX_DESC_EIPT_IPV4_CHECKSUM_OFFLOAD;
-		eip_len = m->outer_l3_len >> 2;
-	break;
-	case RTE_MBUF_F_TX_OUTER_IPV6:
-		eip_typ = IAVF_TX_CTX_DESC_EIPT_IPV6;
-		eip_len = m->outer_l3_len >> 2;
-	break;
-	}
-
-	/* L4TUNT: L4 Tunneling Type */
-	switch (m->ol_flags & RTE_MBUF_F_TX_TUNNEL_MASK) {
-	case RTE_MBUF_F_TX_TUNNEL_IPIP:
-		/* for non UDP / GRE tunneling, set to 00b */
-		break;
-	case RTE_MBUF_F_TX_TUNNEL_VXLAN:
-	case RTE_MBUF_F_TX_TUNNEL_VXLAN_GPE:
-	case RTE_MBUF_F_TX_TUNNEL_GTP:
-	case RTE_MBUF_F_TX_TUNNEL_GENEVE:
-		eip_typ |= IAVF_TXD_CTX_UDP_TUNNELING;
-		break;
-	case RTE_MBUF_F_TX_TUNNEL_GRE:
-		eip_typ |= IAVF_TXD_CTX_GRE_TUNNELING;
-		break;
-	default:
-		PMD_TX_LOG(ERR, "Tunnel type not supported");
-		return;
-	}
-
-	/* L4TUNLEN: L4 Tunneling Length, in Words
-	 *
-	 * We depend on app to set rte_mbuf.l2_len correctly.
-	 * For IP in GRE it should be set to the length of the GRE
-	 * header;
-	 * For MAC in GRE or MAC in UDP it should be set to the length
-	 * of the GRE or UDP headers plus the inner MAC up to including
-	 * its last Ethertype.
-	 * If MPLS labels exists, it should include them as well.
-	 */
-	eip_typ |= (m->l2_len >> 1) << IAVF_TXD_CTX_QW0_NATLEN_SHIFT;
-
-	/**
-	 * Calculate the tunneling UDP checksum.
-	 * Shall be set only if L4TUNT = 01b and EIPT is not zero
-	 */
-	if ((eip_typ & (IAVF_TX_CTX_EXT_IP_IPV6 |
-				IAVF_TX_CTX_EXT_IP_IPV4 |
-				IAVF_TX_CTX_EXT_IP_IPV4_NO_CSUM)) &&
-			(eip_typ & IAVF_TXD_CTX_UDP_TUNNELING) &&
-			(m->ol_flags & RTE_MBUF_F_TX_OUTER_UDP_CKSUM))
-		eip_typ |= IAVF_TXD_CTX_QW0_L4T_CS_MASK;
-
-	*qw0 = eip_typ << IAVF_TXD_CTX_QW0_TUN_PARAMS_EIPT_SHIFT |
-		eip_len << IAVF_TXD_CTX_QW0_TUN_PARAMS_EIPLEN_SHIFT |
-		eip_noinc << IAVF_TXD_CTX_QW0_TUN_PARAMS_EIP_NOINC_SHIFT;
-}
-
-static __rte_always_inline void
-ctx_vtx1(volatile struct iavf_tx_desc *txdp, struct rte_mbuf *pkt,
-		uint64_t flags, bool offload, uint8_t vlan_flag)
-{
-	uint64_t high_ctx_qw = IAVF_TX_DESC_DTYPE_CONTEXT;
-	uint64_t low_ctx_qw = 0;
-
-	if (((pkt->ol_flags & RTE_MBUF_F_TX_VLAN) || offload)) {
-		if (offload)
-			iavf_fill_ctx_desc_tunneling_avx512(&low_ctx_qw, pkt);
-		if ((pkt->ol_flags & RTE_MBUF_F_TX_VLAN) ||
-				(vlan_flag & IAVF_TX_FLAGS_VLAN_TAG_LOC_L2TAG2)) {
-			high_ctx_qw |= IAVF_TX_CTX_DESC_IL2TAG2 << IAVF_TXD_CTX_QW1_CMD_SHIFT;
-			low_ctx_qw |= (uint64_t)pkt->vlan_tci << IAVF_TXD_CTX_QW0_L2TAG2_PARAM;
-		}
-	}
-	if (IAVF_CHECK_TX_LLDP(pkt))
-		high_ctx_qw |= IAVF_TX_CTX_DESC_SWTCH_UPLINK
-			<< IAVF_TXD_CTX_QW1_CMD_SHIFT;
-	uint64_t high_data_qw = (IAVF_TX_DESC_DTYPE_DATA |
-				((uint64_t)flags  << IAVF_TXD_QW1_CMD_SHIFT) |
-				((uint64_t)pkt->data_len << IAVF_TXD_QW1_TX_BUF_SZ_SHIFT));
-	if (offload)
-		iavf_txd_enable_offload(pkt, &high_data_qw);
-
-	__m256i ctx_data_desc = _mm256_set_epi64x(high_data_qw, pkt->buf_iova + pkt->data_off,
-							high_ctx_qw, low_ctx_qw);
-
-	_mm256_storeu_si256((__m256i *)txdp, ctx_data_desc);
-}
-
-static __rte_always_inline void
-ctx_vtx(volatile struct iavf_tx_desc *txdp,
-		struct rte_mbuf **pkt, uint16_t nb_pkts,  uint64_t flags,
-		bool offload, uint8_t vlan_flag)
-{
-	uint64_t hi_data_qw_tmpl = (IAVF_TX_DESC_DTYPE_DATA |
-					((uint64_t)flags  << IAVF_TXD_QW1_CMD_SHIFT));
-
-	/* if unaligned on 32-bit boundary, do one to align */
-	if (((uintptr_t)txdp & 0x1F) != 0 && nb_pkts != 0) {
-		ctx_vtx1(txdp, *pkt, flags, offload, vlan_flag);
-		nb_pkts--; txdp++; pkt++;
-	}
-
-	for (; nb_pkts > 1; txdp += 4, pkt += 2, nb_pkts -= 2) {
-		uint64_t hi_ctx_qw1 = IAVF_TX_DESC_DTYPE_CONTEXT;
-		uint64_t hi_ctx_qw0 = IAVF_TX_DESC_DTYPE_CONTEXT;
-		uint64_t low_ctx_qw1 = 0;
-		uint64_t low_ctx_qw0 = 0;
-		uint64_t hi_data_qw1 = 0;
-		uint64_t hi_data_qw0 = 0;
-
-		hi_data_qw1 = hi_data_qw_tmpl |
-				((uint64_t)pkt[1]->data_len <<
-					IAVF_TXD_QW1_TX_BUF_SZ_SHIFT);
-		hi_data_qw0 = hi_data_qw_tmpl |
-				((uint64_t)pkt[0]->data_len <<
-					IAVF_TXD_QW1_TX_BUF_SZ_SHIFT);
-
-		if (pkt[1]->ol_flags & RTE_MBUF_F_TX_VLAN) {
-			if (vlan_flag & IAVF_TX_FLAGS_VLAN_TAG_LOC_L2TAG2) {
-				hi_ctx_qw1 |=
-					IAVF_TX_CTX_DESC_IL2TAG2 << IAVF_TXD_CTX_QW1_CMD_SHIFT;
-				low_ctx_qw1 |=
-					(uint64_t)pkt[1]->vlan_tci << IAVF_TXD_CTX_QW0_L2TAG2_PARAM;
-			} else {
-				hi_data_qw1 |=
-					(uint64_t)pkt[1]->vlan_tci << IAVF_TXD_QW1_L2TAG1_SHIFT;
-			}
-		}
-		if (IAVF_CHECK_TX_LLDP(pkt[1]))
-			hi_ctx_qw1 |= IAVF_TX_CTX_DESC_SWTCH_UPLINK
-				<< IAVF_TXD_CTX_QW1_CMD_SHIFT;
-
-		if (pkt[0]->ol_flags & RTE_MBUF_F_TX_VLAN) {
-			if (vlan_flag & IAVF_TX_FLAGS_VLAN_TAG_LOC_L2TAG2) {
-				hi_ctx_qw0 |=
-					IAVF_TX_CTX_DESC_IL2TAG2 << IAVF_TXD_CTX_QW1_CMD_SHIFT;
-				low_ctx_qw0 |=
-					(uint64_t)pkt[0]->vlan_tci << IAVF_TXD_CTX_QW0_L2TAG2_PARAM;
-			} else {
-				hi_data_qw0 |=
-					(uint64_t)pkt[0]->vlan_tci << IAVF_TXD_QW1_L2TAG1_SHIFT;
-			}
-		}
-		if (IAVF_CHECK_TX_LLDP(pkt[0]))
-			hi_ctx_qw0 |= IAVF_TX_CTX_DESC_SWTCH_UPLINK
-				<< IAVF_TXD_CTX_QW1_CMD_SHIFT;
-
-		if (offload) {
-			iavf_txd_enable_offload(pkt[1], &hi_data_qw1);
-			iavf_txd_enable_offload(pkt[0], &hi_data_qw0);
-			iavf_fill_ctx_desc_tunnelling_field(&low_ctx_qw1, pkt[1]);
-			iavf_fill_ctx_desc_tunnelling_field(&low_ctx_qw0, pkt[0]);
-		}
-
-		__m512i desc0_3 =
-				_mm512_set_epi64
-						(hi_data_qw1, pkt[1]->buf_iova + pkt[1]->data_off,
-						hi_ctx_qw1, low_ctx_qw1,
-						hi_data_qw0, pkt[0]->buf_iova + pkt[0]->data_off,
-						hi_ctx_qw0, low_ctx_qw0);
-		_mm512_storeu_si512((void *)txdp, desc0_3);
-	}
-
-	if (nb_pkts)
-		ctx_vtx1(txdp, *pkt, flags, offload, vlan_flag);
-}
-
-static __rte_always_inline uint16_t
+static inline uint16_t
 iavf_xmit_fixed_burst_vec_avx512(void *tx_queue, struct rte_mbuf **tx_pkts,
-				 uint16_t nb_pkts, bool offload)
+				 uint16_t nb_pkts)
 {
 	struct iavf_tx_queue *txq = (struct iavf_tx_queue *)tx_queue;
 	volatile struct iavf_tx_desc *txdp;
@@ -2306,6 +1595,9 @@ iavf_xmit_fixed_burst_vec_avx512(void *tx_queue, struct rte_mbuf **tx_pkts,
 	/* bit2 is reserved and must be set to 1 according to Spec */
 	uint64_t flags = IAVF_TX_DESC_CMD_EOP | IAVF_TX_DESC_CMD_ICRC;
 	uint64_t rs = IAVF_TX_DESC_CMD_RS | flags;
+
+	/* cross rx_thresh boundary is not allowed */
+	nb_pkts = RTE_MIN(nb_pkts, txq->rs_thresh);
 
 	if (txq->nb_free < txq->free_thresh)
 		iavf_tx_free_bufs_avx512(txq);
@@ -2325,11 +1617,11 @@ iavf_xmit_fixed_burst_vec_avx512(void *tx_queue, struct rte_mbuf **tx_pkts,
 	if (nb_commit >= n) {
 		tx_backlog_entry_avx512(txep, tx_pkts, n);
 
-		iavf_vtx(txdp, tx_pkts, n - 1, flags, offload);
+		iavf_vtx(txdp, tx_pkts, n - 1, flags);
 		tx_pkts += (n - 1);
 		txdp += (n - 1);
 
-		iavf_vtx1(txdp, *tx_pkts++, rs, offload);
+		iavf_vtx1(txdp, *tx_pkts++, rs);
 
 		nb_commit = (uint16_t)(nb_commit - n);
 
@@ -2344,7 +1636,7 @@ iavf_xmit_fixed_burst_vec_avx512(void *tx_queue, struct rte_mbuf **tx_pkts,
 
 	tx_backlog_entry_avx512(txep, tx_pkts, nb_commit);
 
-	iavf_vtx(txdp, tx_pkts, nb_commit, flags, offload);
+	iavf_vtx(txdp, tx_pkts, nb_commit, flags);
 
 	tx_id = (uint16_t)(tx_id + nb_commit);
 	if (tx_id > txq->next_rs) {
@@ -2357,158 +1649,24 @@ iavf_xmit_fixed_burst_vec_avx512(void *tx_queue, struct rte_mbuf **tx_pkts,
 
 	txq->tx_tail = tx_id;
 
-	IAVF_PCI_REG_WC_WRITE(txq->qtx_tail, txq->tx_tail);
+	IAVF_PCI_REG_WRITE(txq->qtx_tail, txq->tx_tail);
 
 	return nb_pkts;
-}
-
-static __rte_always_inline uint16_t
-iavf_xmit_fixed_burst_vec_avx512_ctx(void *tx_queue, struct rte_mbuf **tx_pkts,
-				 uint16_t nb_pkts, bool offload)
-{
-	struct iavf_tx_queue *txq = (struct iavf_tx_queue *)tx_queue;
-	volatile struct iavf_tx_desc *txdp;
-	struct iavf_tx_vec_entry *txep;
-	uint16_t n, nb_commit, nb_mbuf, tx_id;
-	/* bit2 is reserved and must be set to 1 according to Spec */
-	uint64_t flags = IAVF_TX_DESC_CMD_EOP | IAVF_TX_DESC_CMD_ICRC;
-	uint64_t rs = IAVF_TX_DESC_CMD_RS | flags;
-
-	if (txq->nb_free < txq->free_thresh)
-		iavf_tx_free_bufs_avx512(txq);
-
-	nb_commit = (uint16_t)RTE_MIN(txq->nb_free, nb_pkts << 1);
-	nb_commit &= 0xFFFE;
-	if (unlikely(nb_commit == 0))
-		return 0;
-
-	nb_pkts = nb_commit >> 1;
-	tx_id = txq->tx_tail;
-	txdp = &txq->tx_ring[tx_id];
-	txep = (void *)txq->sw_ring;
-	txep += (tx_id >> 1);
-
-	txq->nb_free = (uint16_t)(txq->nb_free - nb_commit);
-	n = (uint16_t)(txq->nb_tx_desc - tx_id);
-
-	if (n != 0 && nb_commit >= n) {
-		nb_mbuf = n >> 1;
-		tx_backlog_entry_avx512(txep, tx_pkts, nb_mbuf);
-
-		ctx_vtx(txdp, tx_pkts, nb_mbuf - 1, flags, offload, txq->vlan_flag);
-		tx_pkts += (nb_mbuf - 1);
-		txdp += (n - 2);
-		ctx_vtx1(txdp, *tx_pkts++, rs, offload, txq->vlan_flag);
-
-		nb_commit = (uint16_t)(nb_commit - n);
-
-		txq->next_rs = (uint16_t)(txq->rs_thresh - 1);
-		tx_id = 0;
-		/* avoid reach the end of ring */
-		txdp = txq->tx_ring;
-		txep = (void *)txq->sw_ring;
-	}
-
-	nb_mbuf = nb_commit >> 1;
-	tx_backlog_entry_avx512(txep, tx_pkts, nb_mbuf);
-
-	ctx_vtx(txdp, tx_pkts, nb_mbuf, flags, offload, txq->vlan_flag);
-	tx_id = (uint16_t)(tx_id + nb_commit);
-
-	if (tx_id > txq->next_rs) {
-		txq->tx_ring[txq->next_rs].cmd_type_offset_bsz |=
-			rte_cpu_to_le_64(((uint64_t)IAVF_TX_DESC_CMD_RS) <<
-					 IAVF_TXD_QW1_CMD_SHIFT);
-		txq->next_rs =
-			(uint16_t)(txq->next_rs + txq->rs_thresh);
-	}
-
-	txq->tx_tail = tx_id;
-
-	IAVF_PCI_REG_WC_WRITE(txq->qtx_tail, txq->tx_tail);
-	return nb_pkts;
-}
-
-static __rte_always_inline uint16_t
-iavf_xmit_pkts_vec_avx512_cmn(void *tx_queue, struct rte_mbuf **tx_pkts,
-			      uint16_t nb_pkts, bool offload)
-{
-	uint16_t nb_tx = 0;
-	struct iavf_tx_queue *txq = (struct iavf_tx_queue *)tx_queue;
-
-	while (nb_pkts) {
-		uint16_t ret, num;
-
-		/* cross rs_thresh boundary is not allowed */
-		num = (uint16_t)RTE_MIN(nb_pkts, txq->rs_thresh);
-		ret = iavf_xmit_fixed_burst_vec_avx512(tx_queue, &tx_pkts[nb_tx],
-						       num, offload);
-		nb_tx += ret;
-		nb_pkts -= ret;
-		if (ret < num)
-			break;
-	}
-
-	return nb_tx;
 }
 
 uint16_t
 iavf_xmit_pkts_vec_avx512(void *tx_queue, struct rte_mbuf **tx_pkts,
 			  uint16_t nb_pkts)
 {
-	return iavf_xmit_pkts_vec_avx512_cmn(tx_queue, tx_pkts, nb_pkts, false);
-}
-
-void __rte_cold
-iavf_tx_queue_release_mbufs_avx512(struct iavf_tx_queue *txq)
-{
-	unsigned int i;
-	const uint16_t max_desc = (uint16_t)(txq->nb_tx_desc - 1);
-	const uint16_t end_desc = txq->tx_tail >> txq->use_ctx; /* next empty slot */
-	const uint16_t wrap_point = txq->nb_tx_desc >> txq->use_ctx;  /* end of SW ring */
-	struct iavf_tx_vec_entry *swr = (void *)txq->sw_ring;
-
-	if (!txq->sw_ring || txq->nb_free == max_desc)
-		return;
-
-	i = (txq->next_dd - txq->rs_thresh + 1) >> txq->use_ctx;
-	while (i != end_desc) {
-		rte_pktmbuf_free_seg(swr[i].mbuf);
-		swr[i].mbuf = NULL;
-		if (++i == wrap_point)
-			i = 0;
-	}
-}
-
-int __rte_cold
-iavf_txq_vec_setup_avx512(struct iavf_tx_queue *txq)
-{
-	txq->rel_mbufs_type = IAVF_REL_MBUFS_AVX512_VEC;
-	return 0;
-}
-
-uint16_t
-iavf_xmit_pkts_vec_avx512_offload(void *tx_queue, struct rte_mbuf **tx_pkts,
-				  uint16_t nb_pkts)
-{
-	return iavf_xmit_pkts_vec_avx512_cmn(tx_queue, tx_pkts, nb_pkts, true);
-}
-
-static __rte_always_inline uint16_t
-iavf_xmit_pkts_vec_avx512_ctx_cmn(void *tx_queue, struct rte_mbuf **tx_pkts,
-				  uint16_t nb_pkts, bool offload)
-{
 	uint16_t nb_tx = 0;
 	struct iavf_tx_queue *txq = (struct iavf_tx_queue *)tx_queue;
 
 	while (nb_pkts) {
 		uint16_t ret, num;
 
-		/* cross rs_thresh boundary is not allowed */
-		num = (uint16_t)RTE_MIN(nb_pkts << 1, txq->rs_thresh);
-		num = num >> 1;
-		ret = iavf_xmit_fixed_burst_vec_avx512_ctx(tx_queue, &tx_pkts[nb_tx],
-						       num, offload);
+		num = (uint16_t)RTE_MIN(nb_pkts, txq->rs_thresh);
+		ret = iavf_xmit_fixed_burst_vec_avx512(tx_queue, &tx_pkts[nb_tx],
+						       num);
 		nb_tx += ret;
 		nb_pkts -= ret;
 		if (ret < num)
@@ -2518,16 +1676,33 @@ iavf_xmit_pkts_vec_avx512_ctx_cmn(void *tx_queue, struct rte_mbuf **tx_pkts,
 	return nb_tx;
 }
 
-uint16_t
-iavf_xmit_pkts_vec_avx512_ctx_offload(void *tx_queue, struct rte_mbuf **tx_pkts,
-				  uint16_t nb_pkts)
+static inline void
+iavf_tx_queue_release_mbufs_avx512(struct iavf_tx_queue *txq)
 {
-	return iavf_xmit_pkts_vec_avx512_ctx_cmn(tx_queue, tx_pkts, nb_pkts, true);
+	unsigned int i;
+	const uint16_t max_desc = (uint16_t)(txq->nb_tx_desc - 1);
+	struct iavf_tx_vec_entry *swr = (void *)txq->sw_ring;
+
+	if (!txq->sw_ring || txq->nb_free == max_desc)
+		return;
+
+	i = txq->next_dd - txq->rs_thresh + 1;
+	if (txq->tx_tail < i) {
+		for (; i < txq->nb_tx_desc; i++) {
+			rte_pktmbuf_free_seg(swr[i].mbuf);
+			swr[i].mbuf = NULL;
+		}
+		i = 0;
+	}
 }
 
-uint16_t
-iavf_xmit_pkts_vec_avx512_ctx(void *tx_queue, struct rte_mbuf **tx_pkts,
-				  uint16_t nb_pkts)
+static const struct iavf_txq_ops avx512_vec_txq_ops = {
+	.release_mbufs = iavf_tx_queue_release_mbufs_avx512,
+};
+
+int __rte_cold
+iavf_txq_vec_setup_avx512(struct iavf_tx_queue *txq)
 {
-	return iavf_xmit_pkts_vec_avx512_ctx_cmn(tx_queue, tx_pkts, nb_pkts, false);
+	txq->ops = &avx512_vec_txq_ops;
+	return 0;
 }

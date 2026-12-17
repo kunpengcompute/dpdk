@@ -4,19 +4,19 @@
 
 #include <stdint.h>
 
-#include <bus_pci_driver.h>
+#include <rte_bus_pci.h>
 #include <rte_ethdev.h>
 #include <rte_pci.h>
 #include <rte_malloc.h>
 
 #include <rte_mbuf.h>
 #include <rte_sched.h>
-#include <ethdev_driver.h>
+#include <rte_ethdev_driver.h>
 
 #include <rte_io.h>
 #include <rte_rawdev.h>
 #include <rte_rawdev_pmd.h>
-#include <bus_ifpga_driver.h>
+#include <rte_bus_ifpga.h>
 #include <ifpga_common.h>
 #include <ifpga_logs.h>
 #include <ifpga_rawdev.h>
@@ -203,7 +203,7 @@ ipn3ke_vbng_init_done(struct ipn3ke_hw *hw)
 	}
 
 	if (!timeout) {
-		IPN3KE_AFU_PMD_ERR("IPN3KE vBNG INIT timeout.");
+		IPN3KE_AFU_PMD_ERR("IPN3KE vBNG INIT timeout.\n");
 		return -1;
 	}
 
@@ -348,7 +348,7 @@ ipn3ke_hw_init(struct rte_afu_device *afu_dev,
 		hw->acc_tm = 1;
 		hw->acc_flow = 1;
 
-		IPN3KE_AFU_PMD_DEBUG("UPL_version is 0x%x",
+		IPN3KE_AFU_PMD_DEBUG("UPL_version is 0x%x\n",
 			IPN3KE_READ_REG(hw, 0));
 	}
 
@@ -469,6 +469,7 @@ static int ipn3ke_vswitch_probe(struct rte_afu_device *afu_dev)
 	struct ipn3ke_hw *hw;
 	struct rte_eth_dev *i40e_eth;
 	struct ifpga_rawdev *ifpga_dev;
+	uint16_t port_id;
 	int i, j, retval;
 	char *fvl_bdf;
 
@@ -482,7 +483,7 @@ static int ipn3ke_vswitch_probe(struct rte_afu_device *afu_dev)
 					RTE_CACHE_LINE_SIZE,
 					afu_dev->device.numa_node);
 		if (!hw) {
-			IPN3KE_AFU_PMD_ERR("failed to allocate hardware data");
+			IPN3KE_AFU_PMD_ERR("failed to allocate hardwart data");
 				retval = -ENOMEM;
 				return -ENOMEM;
 		}
@@ -518,12 +519,14 @@ static int ipn3ke_vswitch_probe(struct rte_afu_device *afu_dev)
 
 		for (; j < 8; j++) {
 			fvl_bdf = ifpga_dev->fvl_bdf[j];
-			i40e_eth = rte_eth_dev_get_by_name(fvl_bdf);
-			if (!i40e_eth) {
+			retval = rte_eth_dev_get_port_by_name(fvl_bdf,
+				&port_id);
+			if (retval) {
 				continue;
 			} else {
+				i40e_eth = &rte_eth_devices[port_id];
 				rpst.i40e_pf_eth = i40e_eth;
-				rpst.i40e_pf_eth_port_id = i40e_eth->data->port_id;
+				rpst.i40e_pf_eth_port_id = port_id;
 
 				j++;
 				break;
@@ -558,7 +561,7 @@ static int ipn3ke_vswitch_remove(struct rte_afu_device *afu_dev)
 		snprintf(name, sizeof(name), "net_%s_representor_%d",
 			afu_dev->device.name, i);
 
-		ethdev = rte_eth_dev_allocated(name);
+		ethdev = rte_eth_dev_allocated(afu_dev->device.name);
 		if (ethdev != NULL)
 			rte_eth_dev_destroy(ethdev, ipn3ke_rpst_uninit);
 	}
@@ -580,4 +583,4 @@ static struct rte_afu_driver afu_ipn3ke_driver = {
 };
 
 RTE_PMD_REGISTER_AFU(net_ipn3ke_afu, afu_ipn3ke_driver);
-RTE_LOG_REGISTER_DEFAULT(ipn3ke_afu_logtype, NOTICE);
+RTE_LOG_REGISTER(ipn3ke_afu_logtype, pmd.afu.ipn3ke, NOTICE);

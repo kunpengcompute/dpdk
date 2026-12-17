@@ -9,11 +9,6 @@
 #include <stdio.h>
 #include <errno.h>
 #include <unistd.h>
-#include <dirent.h>
-#include <net/if.h>
-#include <net/if_arp.h>
-#include <netinet/in.h>
-#include <sys/ioctl.h>
 
 #include <rte_ethdev.h>
 #include <rte_memcpy.h>
@@ -25,15 +20,13 @@
 #include <rte_atomic.h>
 #include <rte_branch_prediction.h>
 #include <rte_ether.h>
-#include <ethdev_driver.h>
+#include <rte_ethdev_driver.h>
 #include <rte_cycles.h>
 #include <rte_errno.h>
 #include <rte_memory.h>
 #include <rte_eal.h>
-#include <dev_driver.h>
-#include <bus_driver.h>
-#include <bus_vmbus_driver.h>
-#include <rte_alarm.h>
+#include <rte_dev.h>
+#include <rte_bus_vmbus.h>
 
 #include "hn_logs.h"
 #include "hn_var.h"
@@ -41,55 +34,21 @@
 #include "hn_nvs.h"
 #include "ndis.h"
 
-/* Spinlock for netvsc_shared_data */
-static rte_spinlock_t netvsc_shared_data_lock = RTE_SPINLOCK_INITIALIZER;
+#define HN_TX_OFFLOAD_CAPS (DEV_TX_OFFLOAD_IPV4_CKSUM | \
+			    DEV_TX_OFFLOAD_TCP_CKSUM  | \
+			    DEV_TX_OFFLOAD_UDP_CKSUM  | \
+			    DEV_TX_OFFLOAD_TCP_TSO    | \
+			    DEV_TX_OFFLOAD_MULTI_SEGS | \
+			    DEV_TX_OFFLOAD_VLAN_INSERT)
 
-static struct netvsc_shared_data {
-	RTE_ATOMIC(uint32_t) secondary_cnt;
-} *netvsc_shared_data;
-
-static const struct rte_memzone *netvsc_shared_mz;
-#define MZ_NETVSC_SHARED_DATA "netvsc_shared_data"
-
-static struct netvsc_local_data {
-	bool init_done;
-	unsigned int primary_cnt;
-	unsigned int secondary_cnt;
-} netvsc_local_data;
-
-#define NETVSC_MP_NAME "net_netvsc_mp"
-#define NETVSC_MP_REQ_TIMEOUT_SEC 5
-
-struct netvsc_mp_param {
-	enum netvsc_mp_req_type type;
-	int vf_port;
-	int result;
-};
-
-#define HN_TX_OFFLOAD_CAPS (RTE_ETH_TX_OFFLOAD_IPV4_CKSUM | \
-			    RTE_ETH_TX_OFFLOAD_TCP_CKSUM  | \
-			    RTE_ETH_TX_OFFLOAD_UDP_CKSUM  | \
-			    RTE_ETH_TX_OFFLOAD_TCP_TSO    | \
-			    RTE_ETH_TX_OFFLOAD_MULTI_SEGS | \
-			    RTE_ETH_TX_OFFLOAD_VLAN_INSERT)
-
-#define HN_RX_OFFLOAD_CAPS (RTE_ETH_RX_OFFLOAD_CHECKSUM | \
-			    RTE_ETH_RX_OFFLOAD_VLAN_STRIP | \
-			    RTE_ETH_RX_OFFLOAD_RSS_HASH)
+#define HN_RX_OFFLOAD_CAPS (DEV_RX_OFFLOAD_CHECKSUM | \
+			    DEV_RX_OFFLOAD_VLAN_STRIP | \
+			    DEV_RX_OFFLOAD_RSS_HASH)
 
 #define NETVSC_ARG_LATENCY "latency"
 #define NETVSC_ARG_RXBREAK "rx_copybreak"
 #define NETVSC_ARG_TXBREAK "tx_copybreak"
 #define NETVSC_ARG_RX_EXTMBUF_ENABLE "rx_extmbuf_enable"
-
-/* Retry interval for hot-add VF device (microseconds) */
-#define NETVSC_HOTADD_RETRY_INTERVAL 1000000
-
-/* Max retries when net/ directory exists but no matching MAC found.
- * On multi-NIC PCI devices, a second VF may register later.
- * 120 retries = ~2 minutes.
- */
-#define NETVSC_MAX_MAC_RETRY 120
 
 struct hn_xstats_name_off {
 	char name[RTE_ETH_XSTATS_NAME_SIZE];
@@ -165,9 +124,9 @@ eth_dev_vmbus_allocate(struct rte_vmbus_device *dev, size_t private_data_size)
 	eth_dev->device = &dev->device;
 
 	/* interrupt is simulated */
-	rte_intr_type_set(dev->intr_handle, RTE_INTR_HANDLE_EXT);
+	dev->intr_handle.type = RTE_INTR_HANDLE_EXT;
 	eth_dev->data->dev_flags |= RTE_ETH_DEV_INTR_LSC;
-	eth_dev->intr_handle = dev->intr_handle;
+	eth_dev->intr_handle = &dev->intr_handle;
 
 	return eth_dev;
 }
@@ -270,21 +229,21 @@ hn_dev_link_update(struct rte_eth_dev *dev,
 	hn_rndis_get_linkspeed(hv);
 
 	link = (struct rte_eth_link) {
-		.link_duplex = RTE_ETH_LINK_FULL_DUPLEX,
-		.link_autoneg = RTE_ETH_LINK_SPEED_FIXED,
+		.link_duplex = ETH_LINK_FULL_DUPLEX,
+		.link_autoneg = ETH_LINK_SPEED_FIXED,
 		.link_speed = hv->link_speed / 10000,
 	};
 
 	if (hv->link_status == NDIS_MEDIA_STATE_CONNECTED)
-		link.link_status = RTE_ETH_LINK_UP;
+		link.link_status = ETH_LINK_UP;
 	else
-		link.link_status = RTE_ETH_LINK_DOWN;
+		link.link_status = ETH_LINK_DOWN;
 
 	if (old.link_status == link.link_status)
 		return 0;
 
 	PMD_INIT_LOG(DEBUG, "Port %d is %s", dev->data->port_id,
-		     (link.link_status == RTE_ETH_LINK_UP) ? "up" : "down");
+		     (link.link_status == ETH_LINK_UP) ? "up" : "down");
 
 	return rte_eth_linkstatus_set(dev, &link);
 }
@@ -295,14 +254,14 @@ static int hn_dev_info_get(struct rte_eth_dev *dev,
 	struct hn_data *hv = dev->data->dev_private;
 	int rc;
 
-	dev_info->speed_capa = RTE_ETH_LINK_SPEED_10G;
+	dev_info->speed_capa = ETH_LINK_SPEED_10G;
 	dev_info->min_rx_bufsize = HN_MIN_RX_BUF_SIZE;
 	dev_info->max_rx_pktlen  = HN_MAX_XFER_LEN;
 	dev_info->max_mac_addrs  = 1;
 
 	dev_info->hash_key_size = NDIS_HASH_KEYSIZE_TOEPLITZ;
 	dev_info->flow_type_rss_offloads = hv->rss_offloads;
-	dev_info->reta_size = RTE_ETH_RSS_RETA_SIZE_128;
+	dev_info->reta_size = ETH_RSS_RETA_SIZE_128;
 
 	dev_info->max_rx_queues = hv->max_queues;
 	dev_info->max_tx_queues = hv->max_queues;
@@ -338,21 +297,12 @@ static int hn_rss_reta_update(struct rte_eth_dev *dev,
 	}
 
 	for (i = 0; i < NDIS_HASH_INDCNT; i++) {
-		uint16_t idx = i / RTE_ETH_RETA_GROUP_SIZE;
-		uint16_t shift = i % RTE_ETH_RETA_GROUP_SIZE;
+		uint16_t idx = i / RTE_RETA_GROUP_SIZE;
+		uint16_t shift = i % RTE_RETA_GROUP_SIZE;
 		uint64_t mask = (uint64_t)1 << shift;
 
 		if (reta_conf[idx].mask & mask)
 			hv->rss_ind[i] = reta_conf[idx].reta[shift];
-
-		/*
-		 * Ensure we don't allow config that directs traffic to an Rx
-		 * queue that we aren't going to poll
-		 */
-		if (hv->rss_ind[i] >=  dev->data->nb_rx_queues) {
-			PMD_DRV_LOG(ERR, "RSS distributing traffic to invalid Rx queue");
-			return -EINVAL;
-		}
 	}
 
 	err = hn_rndis_conf_rss(hv, NDIS_RSS_FLAG_DISABLE);
@@ -387,8 +337,8 @@ static int hn_rss_reta_query(struct rte_eth_dev *dev,
 	}
 
 	for (i = 0; i < NDIS_HASH_INDCNT; i++) {
-		uint16_t idx = i / RTE_ETH_RETA_GROUP_SIZE;
-		uint16_t shift = i % RTE_ETH_RETA_GROUP_SIZE;
+		uint16_t idx = i / RTE_RETA_GROUP_SIZE;
+		uint16_t shift = i % RTE_RETA_GROUP_SIZE;
 		uint64_t mask = (uint64_t)1 << shift;
 
 		if (reta_conf[idx].mask & mask)
@@ -403,17 +353,17 @@ static void hn_rss_hash_init(struct hn_data *hv,
 	/* Convert from DPDK RSS hash flags to NDIS hash flags */
 	hv->rss_hash = NDIS_HASH_FUNCTION_TOEPLITZ;
 
-	if (rss_conf->rss_hf & RTE_ETH_RSS_IPV4)
+	if (rss_conf->rss_hf & ETH_RSS_IPV4)
 		hv->rss_hash |= NDIS_HASH_IPV4;
-	if (rss_conf->rss_hf & RTE_ETH_RSS_NONFRAG_IPV4_TCP)
+	if (rss_conf->rss_hf & ETH_RSS_NONFRAG_IPV4_TCP)
 		hv->rss_hash |= NDIS_HASH_TCP_IPV4;
-	if (rss_conf->rss_hf & RTE_ETH_RSS_IPV6)
+	if (rss_conf->rss_hf & ETH_RSS_IPV6)
 		hv->rss_hash |=  NDIS_HASH_IPV6;
-	if (rss_conf->rss_hf & RTE_ETH_RSS_IPV6_EX)
+	if (rss_conf->rss_hf & ETH_RSS_IPV6_EX)
 		hv->rss_hash |=  NDIS_HASH_IPV6_EX;
-	if (rss_conf->rss_hf & RTE_ETH_RSS_NONFRAG_IPV6_TCP)
+	if (rss_conf->rss_hf & ETH_RSS_NONFRAG_IPV6_TCP)
 		hv->rss_hash |= NDIS_HASH_TCP_IPV6;
-	if (rss_conf->rss_hf & RTE_ETH_RSS_IPV6_TCP_EX)
+	if (rss_conf->rss_hf & ETH_RSS_IPV6_TCP_EX)
 		hv->rss_hash |= NDIS_HASH_TCP_IPV6_EX;
 
 	memcpy(hv->rss_key, rss_conf->rss_key ? : rss_default_key,
@@ -468,22 +418,22 @@ static int hn_rss_hash_conf_get(struct rte_eth_dev *dev,
 
 	rss_conf->rss_hf = 0;
 	if (hv->rss_hash & NDIS_HASH_IPV4)
-		rss_conf->rss_hf |= RTE_ETH_RSS_IPV4;
+		rss_conf->rss_hf |= ETH_RSS_IPV4;
 
 	if (hv->rss_hash & NDIS_HASH_TCP_IPV4)
-		rss_conf->rss_hf |= RTE_ETH_RSS_NONFRAG_IPV4_TCP;
+		rss_conf->rss_hf |= ETH_RSS_NONFRAG_IPV4_TCP;
 
 	if (hv->rss_hash & NDIS_HASH_IPV6)
-		rss_conf->rss_hf |= RTE_ETH_RSS_IPV6;
+		rss_conf->rss_hf |= ETH_RSS_IPV6;
 
 	if (hv->rss_hash & NDIS_HASH_IPV6_EX)
-		rss_conf->rss_hf |= RTE_ETH_RSS_IPV6_EX;
+		rss_conf->rss_hf |= ETH_RSS_IPV6_EX;
 
 	if (hv->rss_hash & NDIS_HASH_TCP_IPV6)
-		rss_conf->rss_hf |= RTE_ETH_RSS_NONFRAG_IPV6_TCP;
+		rss_conf->rss_hf |= ETH_RSS_NONFRAG_IPV6_TCP;
 
 	if (hv->rss_hash & NDIS_HASH_TCP_IPV6_EX)
-		rss_conf->rss_hf |= RTE_ETH_RSS_IPV6_TCP_EX;
+		rss_conf->rss_hf |= ETH_RSS_IPV6_TCP_EX;
 
 	return 0;
 }
@@ -592,238 +542,6 @@ static int hn_subchan_configure(struct hn_data *hv,
 	return err;
 }
 
-static void netvsc_hotplug_retry(void *args)
-{
-	int ret;
-	struct hv_hotadd_context *hot_ctx = args;
-	struct hn_data *hv = hot_ctx->hv;
-	struct rte_eth_dev *dev = &rte_eth_devices[hv->port_id];
-	struct rte_devargs *d = &hot_ctx->da;
-	char buf[256];
-
-	DIR *di = NULL;
-	struct dirent *dir;
-	struct ifreq req;
-	struct rte_ether_addr eth_addr;
-	int s;
-
-	PMD_DRV_LOG(DEBUG, "%s: retry count %d",
-		    __func__, hot_ctx->eal_hot_plug_retry);
-
-	hot_ctx->eal_hot_plug_retry++;
-
-	/* Check if PCI device still exists — if it disappeared, give up.
-	 * Otherwise keep retrying indefinitely until the net directory
-	 * appears.  This is safe because:
-	 * - MANA driver probe can take >100s after PCI rescan
-	 * - The retry uses rte_eal_alarm callbacks serialized on the
-	 *   EAL interrupt thread, preventing races with device close
-	 * - Device close cancels pending alarms and frees the context
-	 * - If the PCI device is removed, the access() check below
-	 *   detects the missing sysfs path and stops immediately
-	 */
-	snprintf(buf, sizeof(buf), "/sys/bus/pci/devices/%s", d->name);
-	if (access(buf, F_OK) != 0) {
-		PMD_DRV_LOG(NOTICE,
-			    "PCI device %s no longer exists, giving up after %d retries",
-			    d->name, hot_ctx->eal_hot_plug_retry);
-		goto free_hotadd_ctx;
-	}
-
-	snprintf(buf, sizeof(buf), "/sys/bus/pci/devices/%s/net", d->name);
-	di = opendir(buf);
-	if (!di) {
-		if (hot_ctx->eal_hot_plug_retry % 30 == 0)
-			PMD_DRV_LOG(NOTICE,
-				    "%s: waiting for %s (retry %d, %ds elapsed)",
-				    __func__, buf, hot_ctx->eal_hot_plug_retry,
-				    hot_ctx->eal_hot_plug_retry);
-		else
-			PMD_DRV_LOG(DEBUG, "%s: can't open directory %s, "
-				    "retrying in 1 second", __func__, buf);
-		rte_eal_alarm_set(NETVSC_HOTADD_RETRY_INTERVAL,
-				  netvsc_hotplug_retry, hot_ctx);
-		return;
-	}
-
-	while ((dir = readdir(di))) {
-		/* Skip . and .. directories */
-		if (!strcmp(dir->d_name, ".") || !strcmp(dir->d_name, ".."))
-			continue;
-
-		/* trying to get mac address if this is a network device*/
-		s = socket(PF_INET, SOCK_DGRAM, IPPROTO_IP);
-		if (s == -1) {
-			PMD_DRV_LOG(ERR, "Failed to create socket errno %d",
-				    errno);
-			break;
-		}
-		strlcpy(req.ifr_name, dir->d_name, sizeof(req.ifr_name));
-		ret = ioctl(s, SIOCGIFHWADDR, &req);
-		close(s);
-		if (ret == -1) {
-			/* Interface may be renamed by udev (e.g. eth1 → ens1).
-			 * Retry from the top — the PCI device check above
-			 * ensures we stop if the device disappears.
-			 */
-			PMD_DRV_LOG(DEBUG,
-				    "Failed to send SIOCGIFHWADDR for device %s, "
-				    "interface may be renaming, retrying",
-				    dir->d_name);
-			closedir(di);
-			rte_eal_alarm_set(NETVSC_HOTADD_RETRY_INTERVAL,
-					  netvsc_hotplug_retry, hot_ctx);
-			return;
-		}
-		if (req.ifr_hwaddr.sa_family != ARPHRD_ETHER)
-			continue;
-
-		memcpy(eth_addr.addr_bytes, req.ifr_hwaddr.sa_data,
-		       RTE_DIM(eth_addr.addr_bytes));
-
-		if (rte_is_same_ether_addr(&eth_addr, dev->data->mac_addrs)) {
-			PMD_DRV_LOG(NOTICE,
-				    "Found matching MAC address, adding device %s network name %s",
-				    d->name, dir->d_name);
-
-			/* If this device has been hot removed from this
-			 * parent device, restore its args.
-			 */
-			ret = rte_eal_hotplug_add(d->bus->name, d->name,
-						  hv->vf_devargs ?
-						  hv->vf_devargs : "");
-			if (ret == -ENODEV) {
-				/* IB device not ready yet (mana_ib not probed).
-				 * Restart the full retry from the PCI device
-				 * check so we re-verify the device exists and
-				 * get fresh interface names after any renames.
-				 * This retries indefinitely — the PCI sysfs
-				 * check at the top of this function ensures
-				 * we stop if the device disappears.
-				 */
-				PMD_DRV_LOG(NOTICE,
-					    "IB device not ready for %s, "
-					    "restarting probe in 1 second",
-					    d->name);
-				closedir(di);
-				rte_eal_alarm_set(NETVSC_HOTADD_RETRY_INTERVAL,
-						  netvsc_hotplug_retry,
-						  hot_ctx);
-				return;
-			}
-
-			if (ret && ret != -EEXIST)
-				PMD_DRV_LOG(ERR,
-					    "Failed to add PCI device %s (ret=%d)",
-					    d->name, ret);
-
-			ret = hn_vf_add(dev, hv);
-			if (ret)
-				PMD_DRV_LOG(ERR, "Failed to add VF: %d", ret);
-			break;
-		}
-	}
-
-	/* If we opened the net directory but didn't find a matching MAC,
-	 * the VF interface may not have appeared yet (e.g. on a multi-NIC
-	 * PCI device, the second VF registers later). Retry.
-	 */
-	if (di != NULL) {
-		closedir(di);
-		di = NULL;
-		if (dir == NULL) {
-			/* readdir returned NULL — loop ended without match */
-			hot_ctx->mac_retry++;
-			if (hot_ctx->mac_retry < NETVSC_MAX_MAC_RETRY) {
-				PMD_DRV_LOG(DEBUG,
-					    "%s: no matching MAC found in %s, "
-					    "retrying in 1 second (mac_retry %d/%d)",
-					    __func__, buf,
-					    hot_ctx->mac_retry,
-					    NETVSC_MAX_MAC_RETRY);
-				rte_eal_alarm_set(NETVSC_HOTADD_RETRY_INTERVAL,
-						  netvsc_hotplug_retry,
-						  hot_ctx);
-				return;
-			}
-			PMD_DRV_LOG(NOTICE,
-				    "%s: no matching MAC found after %d retries, giving up",
-				    __func__, hot_ctx->mac_retry);
-		}
-	}
-
-free_hotadd_ctx:
-	if (di != NULL)
-		closedir(di);
-
-	rte_spinlock_lock(&hv->hotadd_lock);
-	LIST_REMOVE(hot_ctx, list);
-	rte_spinlock_unlock(&hv->hotadd_lock);
-
-	rte_devargs_reset(d);
-	rte_free(hot_ctx);
-}
-
-static void
-netvsc_hotadd_callback(const char *device_name, enum rte_dev_event_type type,
-		       void *arg)
-{
-	struct hn_data *hv = arg;
-	struct hv_hotadd_context *hot_ctx;
-	struct rte_devargs *d;
-	int ret;
-
-	PMD_DRV_LOG(INFO, "Device notification type=%d device_name=%s",
-		    type, device_name);
-
-	switch (type) {
-	case RTE_DEV_EVENT_ADD:
-		/* if we already has a VF, don't check on hot add */
-		if (hv->vf_ctx.vf_state > vf_removed)
-			break;
-
-		hot_ctx = rte_zmalloc("NETVSC-HOTADD", sizeof(*hot_ctx),
-				      rte_mem_page_size());
-
-		if (!hot_ctx) {
-			PMD_DRV_LOG(ERR, "Failed to allocate hotadd context");
-			return;
-		}
-
-		hot_ctx->hv = hv;
-		d = &hot_ctx->da;
-
-		ret = rte_devargs_parse(d, device_name);
-		if (ret) {
-			PMD_DRV_LOG(ERR,
-				    "devargs parsing failed ret=%d", ret);
-			goto free_ctx;
-		}
-
-		if (!strcmp(d->bus->name, "pci")) {
-			/* Start the process of figuring out if this
-			 * PCI device is a VF device
-			 */
-			rte_spinlock_lock(&hv->hotadd_lock);
-			LIST_INSERT_HEAD(&hv->hotadd_list, hot_ctx, list);
-			rte_spinlock_unlock(&hv->hotadd_lock);
-			rte_eal_alarm_set(NETVSC_HOTADD_RETRY_INTERVAL,
-					  netvsc_hotplug_retry, hot_ctx);
-			return;
-		}
-
-		/* We will switch to VF on RDNIS configure message
-		 * sent from VSP
-		 */
-free_ctx:
-		rte_free(hot_ctx);
-		break;
-
-	default:
-		break;
-	}
-}
-
 static int hn_dev_configure(struct rte_eth_dev *dev)
 {
 	struct rte_eth_conf *dev_conf = &dev->data->dev_conf;
@@ -836,8 +554,8 @@ static int hn_dev_configure(struct rte_eth_dev *dev)
 
 	PMD_INIT_FUNC_TRACE();
 
-	if (dev_conf->rxmode.mq_mode & RTE_ETH_MQ_RX_RSS_FLAG)
-		dev_conf->rxmode.offloads |= RTE_ETH_RX_OFFLOAD_RSS_HASH;
+	if (dev_conf->rxmode.mq_mode & ETH_MQ_RX_RSS_FLAG)
+		dev_conf->rxmode.offloads |= DEV_RX_OFFLOAD_RSS_HASH;
 
 	unsupported = txmode->offloads & ~HN_TX_OFFLOAD_CAPS;
 	if (unsupported) {
@@ -855,7 +573,7 @@ static int hn_dev_configure(struct rte_eth_dev *dev)
 		return -EINVAL;
 	}
 
-	hv->vlan_strip = !!(rxmode->offloads & RTE_ETH_RX_OFFLOAD_VLAN_STRIP);
+	hv->vlan_strip = !!(rxmode->offloads & DEV_RX_OFFLOAD_VLAN_STRIP);
 
 	err = hn_rndis_conf_offload(hv, txmode->offloads,
 				    rxmode->offloads);
@@ -899,7 +617,7 @@ static int hn_dev_configure(struct rte_eth_dev *dev)
 		}
 	}
 
-	return hn_vf_configure_locked(dev, dev_conf);
+	return hn_vf_configure(dev, dev_conf);
 }
 
 static int hn_dev_stats_get(struct rte_eth_dev *dev,
@@ -920,8 +638,8 @@ static int hn_dev_stats_get(struct rte_eth_dev *dev,
 		stats->oerrors += txq->stats.errors;
 
 		if (i < RTE_ETHDEV_QUEUE_STAT_CNTRS) {
-			stats->q_opackets[i] += txq->stats.packets;
-			stats->q_obytes[i] += txq->stats.bytes;
+			stats->q_opackets[i] = txq->stats.packets;
+			stats->q_obytes[i] = txq->stats.bytes;
 		}
 	}
 
@@ -937,12 +655,12 @@ static int hn_dev_stats_get(struct rte_eth_dev *dev,
 		stats->imissed += rxq->stats.ring_full;
 
 		if (i < RTE_ETHDEV_QUEUE_STAT_CNTRS) {
-			stats->q_ipackets[i] += rxq->stats.packets;
-			stats->q_ibytes[i] += rxq->stats.bytes;
+			stats->q_ipackets[i] = rxq->stats.packets;
+			stats->q_ibytes[i] = rxq->stats.bytes;
 		}
 	}
 
-	stats->rx_nombuf += dev->data->rx_mbuf_alloc_failed;
+	stats->rx_nombuf = dev->data->rx_mbuf_alloc_failed;
 	return 0;
 }
 
@@ -1105,43 +823,24 @@ static int
 hn_dev_start(struct rte_eth_dev *dev)
 {
 	struct hn_data *hv = dev->data->dev_private;
-	int i, error;
+	int error;
 
 	PMD_INIT_FUNC_TRACE();
-
-	/* Register to monitor hot plug events */
-	error = rte_dev_event_callback_register(NULL, netvsc_hotadd_callback,
-						hv);
-	if (error) {
-		PMD_DRV_LOG(ERR, "failed to register device event callback");
-		return error;
-	}
 
 	error = hn_rndis_set_rxfilter(hv,
 				      NDIS_PACKET_TYPE_BROADCAST |
 				      NDIS_PACKET_TYPE_ALL_MULTICAST |
 				      NDIS_PACKET_TYPE_DIRECTED);
-	if (error) {
-		rte_dev_event_callback_unregister(NULL,
-						  netvsc_hotadd_callback, hv);
+	if (error)
 		return error;
-	}
 
 	error = hn_vf_start(dev);
-	if (error) {
+	if (error)
 		hn_rndis_set_rxfilter(hv, 0);
-		rte_dev_event_callback_unregister(NULL,
-						  netvsc_hotadd_callback, hv);
-		return error;
-	}
 
 	/* Initialize Link state */
-	hn_dev_link_update(dev, 0);
-
-	for (i = 0; i < hv->num_queues; i++) {
-		dev->data->tx_queue_state[i] = RTE_ETH_QUEUE_STATE_STARTED;
-		dev->data->rx_queue_state[i] = RTE_ETH_QUEUE_STATE_STARTED;
-	}
+	if (error == 0)
+		hn_dev_link_update(dev, 0);
 
 	return error;
 }
@@ -1150,49 +849,59 @@ static int
 hn_dev_stop(struct rte_eth_dev *dev)
 {
 	struct hn_data *hv = dev->data->dev_private;
-	int i, ret;
 
 	PMD_INIT_FUNC_TRACE();
 	dev->data->dev_started = 0;
 
-	rte_dev_event_callback_unregister(NULL, netvsc_hotadd_callback, hv);
 	hn_rndis_set_rxfilter(hv, 0);
-	ret = hn_vf_stop(dev);
-
-	for (i = 0; i < hv->num_queues; i++) {
-		dev->data->tx_queue_state[i] = RTE_ETH_QUEUE_STATE_STOPPED;
-		dev->data->rx_queue_state[i] = RTE_ETH_QUEUE_STATE_STOPPED;
-	}
-
-	return ret;
+	return hn_vf_stop(dev);
 }
 
 static int
 hn_dev_close(struct rte_eth_dev *dev)
 {
 	int ret;
-	struct hn_data *hv = dev->data->dev_private;
-	struct hv_hotadd_context *hot_ctx;
 
 	PMD_INIT_FUNC_TRACE();
 	if (rte_eal_process_type() != RTE_PROC_PRIMARY)
 		return 0;
-
-	rte_spinlock_lock(&hv->hotadd_lock);
-	while (!LIST_EMPTY(&hv->hotadd_list)) {
-		hot_ctx = LIST_FIRST(&hv->hotadd_list);
-		rte_eal_alarm_cancel(netvsc_hotplug_retry, hot_ctx);
-		LIST_REMOVE(hot_ctx, list);
-		rte_devargs_reset(&hot_ctx->da);
-		rte_free(hot_ctx);
-	}
-	rte_spinlock_unlock(&hv->hotadd_lock);
 
 	ret = hn_vf_close(dev);
 	hn_dev_free_queues(dev);
 
 	return ret;
 }
+
+static const struct eth_dev_ops hn_eth_dev_ops = {
+	.dev_configure		= hn_dev_configure,
+	.dev_start		= hn_dev_start,
+	.dev_stop		= hn_dev_stop,
+	.dev_close		= hn_dev_close,
+	.dev_infos_get		= hn_dev_info_get,
+	.txq_info_get		= hn_dev_tx_queue_info,
+	.rxq_info_get		= hn_dev_rx_queue_info,
+	.dev_supported_ptypes_get = hn_vf_supported_ptypes,
+	.promiscuous_enable     = hn_dev_promiscuous_enable,
+	.promiscuous_disable    = hn_dev_promiscuous_disable,
+	.allmulticast_enable    = hn_dev_allmulticast_enable,
+	.allmulticast_disable   = hn_dev_allmulticast_disable,
+	.set_mc_addr_list	= hn_dev_mc_addr_list,
+	.reta_update		= hn_rss_reta_update,
+	.reta_query             = hn_rss_reta_query,
+	.rss_hash_update	= hn_rss_hash_update,
+	.rss_hash_conf_get      = hn_rss_hash_conf_get,
+	.tx_queue_setup		= hn_dev_tx_queue_setup,
+	.tx_queue_release	= hn_dev_tx_queue_release,
+	.tx_done_cleanup        = hn_dev_tx_done_cleanup,
+	.rx_queue_setup		= hn_dev_rx_queue_setup,
+	.rx_queue_release	= hn_dev_rx_queue_release,
+	.link_update		= hn_dev_link_update,
+	.stats_get		= hn_dev_stats_get,
+	.stats_reset            = hn_dev_stats_reset,
+	.xstats_get		= hn_dev_xstats_get,
+	.xstats_get_names	= hn_dev_xstats_get_names,
+	.xstats_reset		= hn_dev_xstats_reset,
+};
 
 /*
  * Setup connection between PMD and kernel.
@@ -1233,183 +942,16 @@ hn_detach(struct hn_data *hv)
 	hn_rndis_detach(hv);
 }
 
-/*
- * Connects EXISTING rx/tx queues to NEW vmbus channel(s), and
- * re-initializes NDIS and RNDIS, including re-sending initial
- * NDIS/RNDIS configuration. To be used after the underlying vmbus
- * has been un- and re-mapped, e.g. as must happen when the device
- * MTU is changed.
- */
-static int
-hn_reinit(struct rte_eth_dev *dev, uint16_t mtu)
-{
-	struct hn_data *hv = dev->data->dev_private;
-	struct hn_rx_queue **rxqs = (struct hn_rx_queue **)dev->data->rx_queues;
-	struct hn_tx_queue **txqs = (struct hn_tx_queue **)dev->data->tx_queues;
-	int i, ret = 0;
-
-	/* Point primary queues at new primary channel */
-	if (rxqs[0]) {
-		rxqs[0]->chan = hv->channels[0];
-		txqs[0]->chan = hv->channels[0];
-	}
-
-	ret = hn_attach(hv, mtu);
-	if (ret)
-		return ret;
-
-	/* Create vmbus subchannels, additional RNDIS configuration */
-	ret = hn_dev_configure(dev);
-	if (ret)
-		return ret;
-
-	/* Point any additional queues at new subchannels */
-	if (rxqs[0]) {
-		for (i = 1; i < dev->data->nb_rx_queues; i++)
-			rxqs[i]->chan = hv->channels[i];
-		for (i = 1; i < dev->data->nb_tx_queues; i++)
-			txqs[i]->chan = hv->channels[i];
-	}
-
-	return ret;
-}
-
-static int
-hn_dev_mtu_set(struct rte_eth_dev *dev, uint16_t mtu)
-{
-	struct hn_data *hv = dev->data->dev_private;
-	unsigned int orig_mtu = dev->data->mtu;
-	uint32_t rndis_mtu;
-	int ret = 0;
-	int i;
-
-	if (dev->data->dev_started) {
-		PMD_DRV_LOG(ERR, "Device must be stopped before changing MTU");
-		return -EBUSY;
-	}
-
-	/* Change MTU of underlying VF dev first, if it exists */
-	ret = hn_vf_mtu_set(dev, mtu);
-	if (ret)
-		return ret;
-
-	/* Free chimney bitmap and rxbuf_info before NVS detach */
-	hn_chim_uninit(dev);
-	rte_free(hv->primary->rxbuf_info);
-	hv->primary->rxbuf_info = NULL;
-
-	/* Release channel resources */
-	hn_detach(hv);
-
-	/* Close any secondary vmbus channels */
-	for (i = 1; i < hv->num_queues; i++) {
-		rte_vmbus_chan_close(hv->channels[i]);
-		hv->channels[i] = NULL;
-	}
-	hv->num_queues = 1;
-
-	/* Close primary vmbus channel */
-	rte_vmbus_chan_close(hv->channels[0]);
-	rte_free(hv->channels[0]);
-
-	/* Unmap and re-map vmbus device */
-	rte_vmbus_unmap_device(hv->vmbus);
-	ret = rte_vmbus_map_device(hv->vmbus);
-	if (ret) {
-		/* This is a catastrophic error - the device is unusable */
-		PMD_DRV_LOG(ERR, "Could not re-map vmbus device!");
-		return ret;
-	}
-
-	/* Update pointers to re-mapped UIO resources */
-	hv->rxbuf_res = hv->vmbus->resource[HV_RECV_BUF_MAP];
-	hv->chim_res  = hv->vmbus->resource[HV_SEND_BUF_MAP];
-
-	/* Re-open the primary vmbus channel */
-	ret = rte_vmbus_chan_open(hv->vmbus, &hv->channels[0]);
-	if (ret) {
-		/* This is a catastrophic error - the device is unusable */
-		PMD_DRV_LOG(ERR, "Could not re-open vmbus channel!");
-		return ret;
-	}
-
-	hv->primary->chan = hv->channels[0];
-	rte_vmbus_set_latency(hv->vmbus, hv->channels[0], hv->latency);
-
-	ret = hn_reinit(dev, mtu);
-	if (!ret) {
-		hn_chim_init(dev);
-		goto out;
-	}
-
-	/* In case of error, attempt to restore original MTU */
-	ret = hn_reinit(dev, orig_mtu);
-	if (ret)
-		PMD_DRV_LOG(ERR, "Restoring original MTU failed for netvsc");
-	else
-		hn_chim_init(dev);
-
-	ret = hn_vf_mtu_set(dev, orig_mtu);
-	if (ret)
-		PMD_DRV_LOG(ERR, "Restoring original MTU failed for VF");
-
-out:
-	if (hn_rndis_get_mtu(hv, &rndis_mtu)) {
-		PMD_DRV_LOG(ERR, "Could not get MTU via RNDIS");
-	} else {
-		dev->data->mtu = (uint16_t)rndis_mtu;
-		PMD_DRV_LOG(DEBUG, "RNDIS MTU is %u", dev->data->mtu);
-	}
-
-	return ret;
-}
-
-static const struct eth_dev_ops hn_eth_dev_ops = {
-	.dev_configure		= hn_dev_configure,
-	.dev_start		= hn_dev_start,
-	.dev_stop		= hn_dev_stop,
-	.dev_close		= hn_dev_close,
-	.dev_infos_get		= hn_dev_info_get,
-	.txq_info_get		= hn_dev_tx_queue_info,
-	.rxq_info_get		= hn_dev_rx_queue_info,
-	.dev_supported_ptypes_get = hn_vf_supported_ptypes,
-	.promiscuous_enable     = hn_dev_promiscuous_enable,
-	.promiscuous_disable    = hn_dev_promiscuous_disable,
-	.allmulticast_enable    = hn_dev_allmulticast_enable,
-	.allmulticast_disable   = hn_dev_allmulticast_disable,
-	.set_mc_addr_list	= hn_dev_mc_addr_list,
-	.mtu_set                = hn_dev_mtu_set,
-	.reta_update		= hn_rss_reta_update,
-	.reta_query             = hn_rss_reta_query,
-	.rss_hash_update	= hn_rss_hash_update,
-	.rss_hash_conf_get      = hn_rss_hash_conf_get,
-	.tx_queue_setup		= hn_dev_tx_queue_setup,
-	.tx_queue_release	= hn_dev_tx_queue_release,
-	.tx_done_cleanup        = hn_dev_tx_done_cleanup,
-	.rx_queue_setup		= hn_dev_rx_queue_setup,
-	.rx_queue_release	= hn_dev_rx_queue_release,
-	.link_update		= hn_dev_link_update,
-	.stats_get		= hn_dev_stats_get,
-	.stats_reset            = hn_dev_stats_reset,
-	.xstats_get		= hn_dev_xstats_get,
-	.xstats_get_names	= hn_dev_xstats_get_names,
-	.xstats_reset		= hn_dev_xstats_reset,
-};
-
 static int
 eth_hn_dev_init(struct rte_eth_dev *eth_dev)
 {
 	struct hn_data *hv = eth_dev->data->dev_private;
 	struct rte_device *device = eth_dev->device;
 	struct rte_vmbus_device *vmbus;
-	uint32_t mtu;
 	unsigned int rxr_cnt;
 	int err, max_chan;
 
 	PMD_INIT_FUNC_TRACE();
-
-	rte_spinlock_init(&hv->hotadd_lock);
-	LIST_INIT(&hv->hotadd_list);
 
 	vmbus = container_of(device, struct rte_vmbus_device, device);
 	eth_dev->dev_ops = &hn_eth_dev_ops;
@@ -1438,8 +980,8 @@ eth_hn_dev_init(struct rte_eth_dev *eth_dev)
 	}
 
 	hv->vmbus = vmbus;
-	hv->rxbuf_res = vmbus->resource[HV_RECV_BUF_MAP];
-	hv->chim_res  = vmbus->resource[HV_SEND_BUF_MAP];
+	hv->rxbuf_res = &vmbus->resource[HV_RECV_BUF_MAP];
+	hv->chim_res  = &vmbus->resource[HV_SEND_BUF_MAP];
 	hv->port_id = eth_dev->data->port_id;
 	hv->latency = HN_CHAN_LATENCY_NS;
 	hv->rx_copybreak = HN_RXCOPY_THRESHOLD;
@@ -1448,10 +990,7 @@ eth_hn_dev_init(struct rte_eth_dev *eth_dev)
 	hv->max_queues = 1;
 
 	rte_rwlock_init(&hv->vf_lock);
-	hv->vf_ctx.vf_vsc_switched = false;
-	hv->vf_ctx.vf_vsp_reported = false;
-	hv->vf_ctx.vf_attached = false;
-	hv->vf_ctx.vf_state = vf_unknown;
+	hv->vf_port = HN_INVALID_PORT;
 
 	err = hn_parse_args(eth_dev);
 	if (err)
@@ -1475,10 +1014,8 @@ eth_hn_dev_init(struct rte_eth_dev *eth_dev)
 	hv->primary = hn_rx_queue_alloc(hv, 0,
 					eth_dev->device->numa_node);
 
-	if (!hv->primary) {
-		err = -ENOMEM;
-		goto failed;
-	}
+	if (!hv->primary)
+		return -ENOMEM;
 
 	err = hn_attach(hv, RTE_ETHER_MTU);
 	if  (err)
@@ -1487,12 +1024,6 @@ eth_hn_dev_init(struct rte_eth_dev *eth_dev)
 	err = hn_chim_init(eth_dev);
 	if (err)
 		goto failed;
-
-	err = hn_rndis_get_mtu(hv, &mtu);
-	if (err)
-		goto failed;
-	eth_dev->data->mtu = (uint16_t)mtu;
-	PMD_INIT_LOG(DEBUG, "RNDIS MTU is %u", eth_dev->data->mtu);
 
 	err = hn_rndis_get_eaddr(hv, eth_dev->data->mac_addrs->addr_bytes);
 	if (err)
@@ -1504,10 +1035,8 @@ eth_hn_dev_init(struct rte_eth_dev *eth_dev)
 
 	max_chan = rte_vmbus_max_channels(vmbus);
 	PMD_INIT_LOG(DEBUG, "VMBus max channels %d", max_chan);
-	if (max_chan <= 0) {
-		err = max_chan ? max_chan : -ENODEV;
+	if (max_chan <= 0)
 		goto failed;
-	}
 
 	if (hn_rndis_query_rsscaps(hv, &rxr_cnt) != 0)
 		rxr_cnt = 1;
@@ -1515,12 +1044,13 @@ eth_hn_dev_init(struct rte_eth_dev *eth_dev)
 	hv->max_queues = RTE_MIN(rxr_cnt, (unsigned int)max_chan);
 
 	/* If VF was reported but not added, do it now */
-	rte_rwlock_write_lock(&hv->vf_lock);
-	if (hv->vf_ctx.vf_vsp_reported && !hv->vf_ctx.vf_vsc_switched) {
+	if (hv->vf_present && !hn_vf_attached(hv)) {
 		PMD_INIT_LOG(DEBUG, "Adding VF device");
-		err = hn_vf_add_unlocked(eth_dev, hv);
+
+		err = hn_vf_add(eth_dev, hv);
+		if (err)
+			hv->vf_present = 0;
 	}
-	rte_rwlock_write_unlock(&hv->vf_lock);
 
 	return 0;
 
@@ -1529,8 +1059,6 @@ failed:
 
 	hn_chim_uninit(eth_dev);
 	hn_detach(hv);
-	rte_free(hv->primary);
-	rte_vmbus_chan_close(hv->channels[0]);
 	return err;
 }
 
@@ -1539,7 +1067,6 @@ eth_hn_dev_uninit(struct rte_eth_dev *eth_dev)
 {
 	struct hn_data *hv = eth_dev->data->dev_private;
 	int ret, ret_stop;
-	int i;
 
 	PMD_INIT_FUNC_TRACE();
 
@@ -1549,237 +1076,15 @@ eth_hn_dev_uninit(struct rte_eth_dev *eth_dev)
 	ret_stop = hn_dev_stop(eth_dev);
 	hn_dev_close(eth_dev);
 
-	free(hv->vf_devargs);
-	hv->vf_devargs = NULL;
-
 	hn_detach(hv);
 	hn_chim_uninit(eth_dev);
-
-	/* Close any subchannels before closing the primary channel */
-	for (i = 1; i < HN_MAX_CHANNELS; i++) {
-		if (hv->channels[i] != NULL) {
-			rte_vmbus_chan_close(hv->channels[i]);
-			hv->channels[i] = NULL;
-		}
-	}
-
-	rte_vmbus_chan_close(hv->channels[0]);
+	rte_vmbus_chan_close(hv->primary->chan);
+	rte_free(hv->primary);
 	ret = rte_eth_dev_owner_delete(hv->owner.id);
 	if (ret != 0)
 		return ret;
 
 	return ret_stop;
-}
-
-static int
-netvsc_mp_primary_handle(const struct rte_mp_msg *mp_msg __rte_unused,
-			  const void *peer __rte_unused)
-{
-	/* Stub function required for multi-process message handling registration */
-	return 0;
-}
-
-static void
-mp_init_msg(struct rte_mp_msg *msg, enum netvsc_mp_req_type type, int vf_port)
-{
-	struct netvsc_mp_param *param;
-
-	strlcpy(msg->name, NETVSC_MP_NAME, sizeof(msg->name));
-	msg->len_param = sizeof(*param);
-
-	param = (struct netvsc_mp_param *)msg->param;
-	param->type = type;
-	param->vf_port = vf_port;
-}
-
-static int netvsc_secondary_handle_device_remove(int vf_port)
-{
-	if (!rte_eth_dev_is_valid_port(vf_port)) {
-		/* VF not probed in this secondary — nothing to release */
-		PMD_DRV_LOG(DEBUG, "VF port %u not present in secondary, skipping",
-			    vf_port);
-		return 0;
-	}
-
-	PMD_DRV_LOG(DEBUG, "Secondary releasing VF port %d", vf_port);
-	return rte_eth_dev_release_port(&rte_eth_devices[vf_port]);
-}
-
-static int
-netvsc_mp_secondary_handle(const struct rte_mp_msg *mp_msg, const void *peer)
-{
-	struct rte_mp_msg mp_res = { 0 };
-	struct netvsc_mp_param *res = (struct netvsc_mp_param *)mp_res.param;
-	const struct netvsc_mp_param *param =
-		(const struct netvsc_mp_param *)mp_msg->param;
-	int ret = 0;
-
-	mp_init_msg(&mp_res, param->type, param->vf_port);
-
-	switch (param->type) {
-	case NETVSC_MP_REQ_VF_REMOVE:
-		res->result = netvsc_secondary_handle_device_remove(param->vf_port);
-		ret = rte_mp_reply(&mp_res, peer);
-		break;
-
-	default:
-		PMD_DRV_LOG(ERR, "Unknown primary MP type %u", param->type);
-		ret = -EINVAL;
-	}
-
-	return ret;
-}
-
-static int netvsc_mp_init_primary(void)
-{
-	int ret;
-	ret = rte_mp_action_register(NETVSC_MP_NAME, netvsc_mp_primary_handle);
-	if (ret && rte_errno != ENOTSUP) {
-		PMD_DRV_LOG(ERR, "Failed to register primary handler %d %d",
-			ret, rte_errno);
-		return -1;
-	}
-
-	return 0;
-}
-
-static void netvsc_mp_uninit_primary(void)
-{
-	rte_mp_action_unregister(NETVSC_MP_NAME);
-}
-
-static int netvsc_mp_init_secondary(void)
-{
-	return rte_mp_action_register(NETVSC_MP_NAME, netvsc_mp_secondary_handle);
-}
-
-static void netvsc_mp_uninit_secondary(void)
-{
-	rte_mp_action_unregister(NETVSC_MP_NAME);
-}
-
-int netvsc_mp_req_vf(struct hn_data *hv, enum netvsc_mp_req_type type,
-		     int vf_port)
-{
-	struct rte_mp_msg mp_req = { 0 };
-	struct rte_mp_msg *mp_res;
-	struct rte_mp_reply mp_rep = { 0 };
-	struct netvsc_mp_param *res;
-	struct timespec ts = {.tv_sec = NETVSC_MP_REQ_TIMEOUT_SEC, .tv_nsec = 0};
-	int i, ret;
-
-	/* if secondary count is 0, return */
-	if (rte_atomic_load_explicit(&netvsc_shared_data->secondary_cnt,
-			rte_memory_order_acquire) == 0)
-		return 0;
-
-	mp_init_msg(&mp_req, type, vf_port);
-
-	ret = rte_mp_request_sync(&mp_req, &mp_rep, &ts);
-	if (ret) {
-		if (rte_errno != ENOTSUP)
-			PMD_DRV_LOG(ERR, "port %u failed to request VF remove",
-				    hv->port_id);
-		else
-			ret = 0;
-		goto exit;
-	}
-
-	if (mp_rep.nb_sent != mp_rep.nb_received) {
-		PMD_DRV_LOG(ERR, "port %u not all secondaries responded type %d",
-			    hv->port_id, type);
-		ret = -1;
-		goto exit;
-	}
-	for (i = 0; i < mp_rep.nb_received; i++) {
-		mp_res = &mp_rep.msgs[i];
-		res = (struct netvsc_mp_param *)mp_res->param;
-		if (res->result) {
-			PMD_DRV_LOG(ERR, "port %u request failed on secondary %d",
-				    hv->port_id, i);
-			ret = -1;
-			goto exit;
-		}
-	}
-
-exit:
-	free(mp_rep.msgs);
-	return ret;
-}
-
-static int netvsc_init_once(void)
-{
-	int ret = 0;
-	const struct rte_memzone *secondary_mz;
-
-	if (netvsc_local_data.init_done)
-		return 0;
-
-	switch (rte_eal_process_type()) {
-	case RTE_PROC_PRIMARY:
-		netvsc_shared_mz = rte_memzone_reserve(MZ_NETVSC_SHARED_DATA,
-				sizeof(*netvsc_shared_data), SOCKET_ID_ANY, 0);
-		if (!netvsc_shared_mz) {
-			PMD_DRV_LOG(ERR, "Cannot allocate netvsc shared data");
-			return -rte_errno;
-		}
-		netvsc_shared_data = netvsc_shared_mz->addr;
-		rte_atomic_store_explicit(&netvsc_shared_data->secondary_cnt,
-				0, rte_memory_order_release);
-
-		ret = netvsc_mp_init_primary();
-		if (ret) {
-			rte_memzone_free(netvsc_shared_mz);
-			netvsc_shared_mz = NULL;
-			netvsc_shared_data = NULL;
-			break;
-		}
-
-		PMD_DRV_LOG(DEBUG, "MP INIT PRIMARY");
-		netvsc_local_data.init_done = true;
-		break;
-
-	case RTE_PROC_SECONDARY:
-		secondary_mz = rte_memzone_lookup(MZ_NETVSC_SHARED_DATA);
-		if (!secondary_mz) {
-			PMD_DRV_LOG(ERR, "Cannot attach netvsc shared data");
-			return -rte_errno;
-		}
-		netvsc_shared_data = secondary_mz->addr;
-		ret = netvsc_mp_init_secondary();
-		if (ret) {
-			netvsc_shared_data = NULL;
-			break;
-		}
-
-		PMD_DRV_LOG(DEBUG, "MP INIT SECONDARY");
-		netvsc_local_data.init_done = true;
-		break;
-
-	default:
-		/* Impossible */
-		ret = -EPROTO;
-		break;
-	}
-
-	return ret;
-}
-
-static void netvsc_uninit_once(void)
-{
-	if (netvsc_local_data.primary_cnt ||
-	    netvsc_local_data.secondary_cnt)
-		return;
-
-	if (rte_eal_process_type() == RTE_PROC_PRIMARY) {
-		netvsc_mp_uninit_primary();
-		rte_memzone_free(netvsc_shared_mz);
-		netvsc_shared_mz = NULL;
-		netvsc_shared_data = NULL;
-	} else {
-		netvsc_mp_uninit_secondary();
-	}
-	netvsc_local_data.init_done = false;
 }
 
 static int eth_hn_probe(struct rte_vmbus_driver *drv __rte_unused,
@@ -1790,57 +1095,15 @@ static int eth_hn_probe(struct rte_vmbus_driver *drv __rte_unused,
 
 	PMD_INIT_FUNC_TRACE();
 
-	rte_spinlock_lock(&netvsc_shared_data_lock);
-	ret = netvsc_init_once();
-	if (!ret) {
-		if (rte_eal_process_type() == RTE_PROC_PRIMARY) {
-			netvsc_local_data.primary_cnt++;
-		} else {
-			rte_atomic_fetch_add_explicit(&netvsc_shared_data->secondary_cnt,
-						      1, rte_memory_order_release);
-			netvsc_local_data.secondary_cnt++;
-		}
-	}
-	rte_spinlock_unlock(&netvsc_shared_data_lock);
-	if (ret)
-		return ret;
-
-	ret = rte_dev_event_monitor_start();
-	if (ret) {
-		PMD_DRV_LOG(ERR, "Failed to start device event monitoring");
-		goto init_once_failed;
-	}
-
 	eth_dev = eth_dev_vmbus_allocate(dev, sizeof(struct hn_data));
-	if (!eth_dev) {
-		ret = -ENOMEM;
-		goto vmbus_alloc_failed;
-	}
+	if (!eth_dev)
+		return -ENOMEM;
 
 	ret = eth_hn_dev_init(eth_dev);
 	if (ret)
-		goto dev_init_failed;
-
-	rte_eth_dev_probing_finish(eth_dev);
-	return ret;
-
-dev_init_failed:
-	eth_dev_vmbus_release(eth_dev);
-
-vmbus_alloc_failed:
-	rte_dev_event_monitor_stop();
-
-init_once_failed:
-	rte_spinlock_lock(&netvsc_shared_data_lock);
-	if (rte_eal_process_type() == RTE_PROC_PRIMARY) {
-		netvsc_local_data.primary_cnt--;
-	} else {
-		rte_atomic_fetch_sub_explicit(&netvsc_shared_data->secondary_cnt,
-					      1, rte_memory_order_release);
-		netvsc_local_data.secondary_cnt--;
-	}
-	netvsc_uninit_once();
-	rte_spinlock_unlock(&netvsc_shared_data_lock);
+		eth_dev_vmbus_release(eth_dev);
+	else
+		rte_eth_dev_probing_finish(eth_dev);
 
 	return ret;
 }
@@ -1853,31 +1116,15 @@ static int eth_hn_remove(struct rte_vmbus_device *dev)
 	PMD_INIT_FUNC_TRACE();
 
 	eth_dev = rte_eth_dev_allocated(dev->device.name);
-	if (!eth_dev) {
-		ret = 0; /* port already released */
-		goto uninit;
-	}
+	if (!eth_dev)
+		return 0; /* port already released */
 
 	ret = eth_hn_dev_uninit(eth_dev);
 	if (ret)
-		goto uninit;
+		return ret;
 
 	eth_dev_vmbus_release(eth_dev);
-	rte_dev_event_monitor_stop();
-
-uninit:
-	rte_spinlock_lock(&netvsc_shared_data_lock);
-	if (rte_eal_process_type() == RTE_PROC_PRIMARY) {
-		netvsc_local_data.primary_cnt--;
-	} else {
-		rte_atomic_fetch_sub_explicit(&netvsc_shared_data->secondary_cnt,
-				1, rte_memory_order_release);
-		netvsc_local_data.secondary_cnt--;
-	}
-	netvsc_uninit_once();
-	rte_spinlock_unlock(&netvsc_shared_data_lock);
-
-	return ret;
+	return 0;
 }
 
 /* Network device GUID */
@@ -1895,8 +1142,8 @@ static struct rte_vmbus_driver rte_netvsc_pmd = {
 
 RTE_PMD_REGISTER_VMBUS(net_netvsc, rte_netvsc_pmd);
 RTE_PMD_REGISTER_KMOD_DEP(net_netvsc, "* uio_hv_generic");
-RTE_LOG_REGISTER_SUFFIX(hn_logtype_init, init, NOTICE);
-RTE_LOG_REGISTER_SUFFIX(hn_logtype_driver, driver, NOTICE);
+RTE_LOG_REGISTER(hn_logtype_init, pmd.net.netvsc.init, NOTICE);
+RTE_LOG_REGISTER(hn_logtype_driver, pmd.net.netvsc.driver, NOTICE);
 RTE_PMD_REGISTER_PARAM_STRING(net_netvsc,
 			      NETVSC_ARG_LATENCY "=<uint32> "
 			      NETVSC_ARG_RXBREAK "=<uint32> "

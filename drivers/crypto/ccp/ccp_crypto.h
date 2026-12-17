@@ -70,7 +70,7 @@
 /* Maximum length for digest */
 #define DIGEST_LENGTH_MAX	64
 
-/* SHA LSB initialization values */
+/* SHA LSB intialiazation values */
 
 #define SHA1_H0		0x67452301UL
 #define SHA1_H1		0xefcdab89UL
@@ -246,7 +246,7 @@ enum ccp_hash_op {
 };
 
 /* CCP crypto private session structure */
-struct __rte_cache_aligned ccp_session {
+struct ccp_session {
 	bool auth_opt;
 	enum ccp_cmd_order cmd_id;
 	/**< chain order mode */
@@ -314,7 +314,7 @@ struct __rte_cache_aligned ccp_session {
 	/**< AEAD Algorithm */
 
 	uint32_t reserved;
-};
+} __rte_cache_aligned;
 
 extern uint8_t ccp_cryptodev_driver_id;
 

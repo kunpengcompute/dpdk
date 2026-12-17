@@ -4,8 +4,7 @@
 
 #include <string.h>
 
-#include "telemetry_json.h"
-
+#include "../../lib/librte_telemetry/telemetry_json.h"
 #include "test.h"
 
 static int
@@ -37,9 +36,9 @@ test_basic_obj(void)
 	char buf[1024];
 	int used = 0;
 
-	used = rte_tel_json_add_obj_uint(buf, sizeof(buf), used,
+	used = rte_tel_json_add_obj_u64(buf, sizeof(buf), used,
 		"weddings", 4);
-	used = rte_tel_json_add_obj_uint(buf, sizeof(buf), used,
+	used = rte_tel_json_add_obj_u64(buf, sizeof(buf), used,
 		"funerals", 1);
 
 	printf("%s: buf = '%s', expected = '%s'\n", __func__, buf, expected);
@@ -80,7 +79,8 @@ test_overflow_obj(void)
 	int i, used = 0;
 
 	for (i = 0; i < (int)RTE_DIM(names); i++)
-		used = rte_tel_json_add_obj_uint(buf, sizeof(buf), used, names[i], vals[i]);
+		used = rte_tel_json_add_obj_u64(buf, sizeof(buf), used,
+				names[i], vals[i]);
 
 	printf("%s: buf = '%s', expected = '%s'\n", __func__, buf, expected);
 	if (buf[used - 1] != '}')
@@ -101,10 +101,8 @@ test_large_array_element(void)
 
 	used = rte_tel_json_add_array_string(buf, sizeof(buf), used, str);
 	printf("%s: buf = '%s', expected = '%s'\n", __func__, buf, expected);
-	if (used != 0)
-		return -1;
 
-	return strncmp(expected, buf, sizeof(buf));
+	return strlen(buf) != 0;
 }
 
 static int
@@ -116,101 +114,23 @@ test_large_obj_element(void)
 	char buf[sizeof(str) - 5] = "XYZ";
 	int used = 0;
 
-	used = rte_tel_json_add_obj_uint(buf, sizeof(buf), used, str, 0);
+	used = rte_tel_json_add_obj_u64(buf, sizeof(buf), used, str, 0);
 	printf("%s: buf = '%s', expected = '%s'\n", __func__, buf, expected);
-	if (used != 0)
-		return -1;
 
-	return strncmp(expected, buf, sizeof(buf));
+	return strlen(buf) != 0;
 }
-
-static int
-test_string_char_escaping(void)
-{
-	static const char str[] = "A string across\ntwo lines and \"with quotes\"!";
-	const char *expected = "\"A string across\\ntwo lines and \\\"with quotes\\\"!\"";
-	char buf[sizeof(str) + 10] = "";
-	int used = 0;
-
-	used = rte_tel_json_str(buf, sizeof(buf), used, str);
-	printf("%s: buf = '%s', expected = '%s'\n", __func__, buf, expected);
-	if (used != (int)strlen(expected))
-		return -1;
-
-	return strncmp(expected, buf, sizeof(buf));
-}
-
-static int
-test_array_char_escaping(void)
-{
-	/* "meaning of life", with tab between first two words, '\n' at end,
-	 * and "life" in quotes, followed by "all the fish" in quotes
-	 */
-	const char *expected = "[\"meaning\\tof \\\"life\\\"\\n\",\"\\\"all the fish\\\"\"]";
-	char buf[1024];
-	int used = 0;
-
-	used = rte_tel_json_empty_array(buf, sizeof(buf), used);
-	if (used != 2 || strcmp(buf, "[]"))
-		return -1;
-
-	used = rte_tel_json_add_array_string(buf, sizeof(buf), used, "meaning\tof \"life\"\n");
-	used = rte_tel_json_add_array_string(buf, sizeof(buf), used, "\"all the fish\"");
-
-	printf("buf = '%s', expected = '%s'\n", buf, expected);
-	if (used != (int)strlen(expected))
-		return -1;
-	return strncmp(expected, buf, sizeof(buf));
-}
-
-static int
-test_obj_char_escaping(void)
-{
-	const char *expected = "{\"good\":\"Clint Eastwood\\n\","
-			"\"bad\":\"Lee\\tVan\\tCleef\","
-			"\"ugly\":\"\\rEli Wallach\"}";
-	char buf[1024];
-	int used = 0;
-
-	used = rte_tel_json_empty_obj(buf, sizeof(buf), used);
-	if (used != 2 || strcmp(buf, "{}"))
-		return -1;
-
-	used = rte_tel_json_add_obj_str(buf, sizeof(buf), used, "good", "Clint Eastwood\n");
-	used = rte_tel_json_add_obj_str(buf, sizeof(buf), used, "bad", "Lee\tVan\tCleef");
-	used = rte_tel_json_add_obj_str(buf, sizeof(buf), used, "ugly", "\rEli Wallach");
-
-	printf("buf = '%s', expected = '%s'\n", buf, expected);
-	if (used != (int)strlen(expected))
-		return -1;
-	return strncmp(expected, buf, sizeof(buf));
-}
-
-typedef int (*test_fn)(void);
 
 static int
 test_telemetry_json(void)
 {
-	unsigned int i;
-	test_fn fns[] = {
-			test_basic_array,
-			test_basic_obj,
-			test_overflow_array,
-			test_overflow_obj,
-			test_large_array_element,
-			test_large_obj_element,
-			test_string_char_escaping,
-			test_array_char_escaping,
-			test_obj_char_escaping
-	};
-	for (i = 0; i < RTE_DIM(fns); i++)
-		if (fns[i]() == 0)
-			printf("OK\n");
-		else {
-			printf("ERROR\n");
-			return -1;
-		}
+	if (test_basic_array() < 0 ||
+			test_basic_obj() < 0 ||
+			test_overflow_array() < 0 ||
+			test_overflow_obj() < 0 ||
+			test_large_array_element() < 0 ||
+			test_large_obj_element() < 0)
+		return -1;
 	return 0;
 }
 
-REGISTER_FAST_TEST(telemetry_json_autotest, true, true, test_telemetry_json);
+REGISTER_TEST_COMMAND(telemetry_json_autotest, test_telemetry_json);

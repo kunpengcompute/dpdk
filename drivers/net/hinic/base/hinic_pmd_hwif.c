@@ -2,7 +2,7 @@
  * Copyright(c) 2017 Huawei Technologies Co., Ltd
  */
 
-#include <bus_pci_driver.h>
+#include <rte_bus_pci.h>
 
 #include "hinic_compat.h"
 #include "hinic_csr.h"

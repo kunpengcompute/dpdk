@@ -408,7 +408,7 @@ test_rcu_qsbr_synchronize_reader(void *arg)
 
 /*
  * rte_rcu_qsbr_synchronize: Wait till all the reader threads have entered
- * the quiescent state.
+ * the queiscent state.
  */
 static int
 test_rcu_qsbr_synchronize(void)
@@ -443,7 +443,7 @@ test_rcu_qsbr_synchronize(void)
 	rte_rcu_qsbr_synchronize(t[0], RTE_MAX_LCORE - 1);
 	rte_rcu_qsbr_thread_offline(t[0], RTE_MAX_LCORE - 1);
 
-	/* Test if the API returns after unregistering all the threads */
+	/* Test if the API returns after unregisterng all the threads */
 	for (i = 0; i < RTE_MAX_LCORE; i++)
 		rte_rcu_qsbr_thread_unregister(t[0], i);
 	rte_rcu_qsbr_synchronize(t[0], RTE_QSBR_THRID_INVALID);
@@ -1418,4 +1418,4 @@ test_fail:
 	return -1;
 }
 
-REGISTER_FAST_TEST(rcu_qsbr_autotest, true, true, test_rcu_qsbr_main);
+REGISTER_TEST_COMMAND(rcu_qsbr_autotest, test_rcu_qsbr_main);

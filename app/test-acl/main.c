@@ -48,19 +48,11 @@
 
 #define	RULE_NUM		0x10000
 
-#define COMMENT_LEAD_CHAR	'#'
-
 enum {
 	DUMP_NONE,
 	DUMP_SEARCH,
 	DUMP_PKT,
 	DUMP_MAX
-};
-
-enum {
-	IPV6_FRMT_NONE,
-	IPV6_FRMT_U32,
-	IPV6_FRMT_U64,
 };
 
 struct acl_alg {
@@ -129,7 +121,7 @@ static struct {
 		.name = "default",
 		.alg = RTE_ACL_CLASSIFY_DEFAULT,
 	},
-	.ipv6 = IPV6_FRMT_NONE,
+	.ipv6 = 0
 };
 
 static struct rte_acl_param prm = {
@@ -216,7 +208,6 @@ struct rte_acl_field_def ipv4_defs[NUM_FIELDS_IPV4] = {
 #define	IPV6_ADDR_LEN	16
 #define	IPV6_ADDR_U16	(IPV6_ADDR_LEN / sizeof(uint16_t))
 #define	IPV6_ADDR_U32	(IPV6_ADDR_LEN / sizeof(uint32_t))
-#define	IPV6_ADDR_U64	(IPV6_ADDR_LEN / sizeof(uint64_t))
 
 struct ipv6_5tuple {
 	uint8_t  proto;
@@ -226,7 +217,6 @@ struct ipv6_5tuple {
 	uint16_t port_dst;
 };
 
-/* treat IPV6 address as uint32_t[4] (default mode) */
 enum {
 	PROTO_FIELD_IPV6,
 	SRC1_FIELD_IPV6,
@@ -240,27 +230,6 @@ enum {
 	SRCP_FIELD_IPV6,
 	DSTP_FIELD_IPV6,
 	NUM_FIELDS_IPV6
-};
-
-/* treat IPV6 address as uint64_t[2] (default mode) */
-enum {
-	PROTO_FIELD_IPV6_U64,
-	SRC1_FIELD_IPV6_U64,
-	SRC2_FIELD_IPV6_U64,
-	DST1_FIELD_IPV6_U64,
-	DST2_FIELD_IPV6_U64,
-	SRCP_FIELD_IPV6_U64,
-	DSTP_FIELD_IPV6_U64,
-	NUM_FIELDS_IPV6_U64
-};
-
-enum {
-	PROTO_INDEX_IPV6_U64 = PROTO_FIELD_IPV6_U64,
-	SRC1_INDEX_IPV6_U64 = SRC1_FIELD_IPV6_U64,
-	SRC2_INDEX_IPV6_U64 = SRC2_FIELD_IPV6_U64 + 1,
-	DST1_INDEX_IPV6_U64 = DST1_FIELD_IPV6_U64 + 2,
-	DST2_INDEX_IPV6_U64 = DST2_FIELD_IPV6_U64 + 3,
-	PRT_INDEX_IPV6_U64 = SRCP_FIELD_IPV6 + 4,
 };
 
 struct rte_acl_field_def ipv6_defs[NUM_FIELDS_IPV6] = {
@@ -343,57 +312,6 @@ struct rte_acl_field_def ipv6_defs[NUM_FIELDS_IPV6] = {
 	},
 };
 
-struct rte_acl_field_def ipv6_u64_defs[NUM_FIELDS_IPV6_U64] = {
-	{
-		.type = RTE_ACL_FIELD_TYPE_BITMASK,
-		.size = sizeof(uint8_t),
-		.field_index = PROTO_FIELD_IPV6_U64,
-		.input_index = PROTO_FIELD_IPV6_U64,
-		.offset = offsetof(struct ipv6_5tuple, proto),
-	},
-	{
-		.type = RTE_ACL_FIELD_TYPE_MASK,
-		.size = sizeof(uint64_t),
-		.field_index = SRC1_FIELD_IPV6_U64,
-		.input_index = SRC1_INDEX_IPV6_U64,
-		.offset = offsetof(struct ipv6_5tuple, ip_src[0]),
-	},
-	{
-		.type = RTE_ACL_FIELD_TYPE_MASK,
-		.size = sizeof(uint64_t),
-		.field_index = SRC2_FIELD_IPV6_U64,
-		.input_index = SRC2_INDEX_IPV6_U64,
-		.offset = offsetof(struct ipv6_5tuple, ip_src[2]),
-	},
-	{
-		.type = RTE_ACL_FIELD_TYPE_MASK,
-		.size = sizeof(uint64_t),
-		.field_index = DST1_FIELD_IPV6_U64,
-		.input_index = DST1_INDEX_IPV6_U64,
-		.offset = offsetof(struct ipv6_5tuple, ip_dst[0]),
-	},
-	{
-		.type = RTE_ACL_FIELD_TYPE_MASK,
-		.size = sizeof(uint64_t),
-		.field_index = DST2_FIELD_IPV6_U64,
-		.input_index = DST2_INDEX_IPV6_U64,
-		.offset = offsetof(struct ipv6_5tuple, ip_dst[2]),
-	},
-	{
-		.type = RTE_ACL_FIELD_TYPE_RANGE,
-		.size = sizeof(uint16_t),
-		.field_index = SRCP_FIELD_IPV6_U64,
-		.input_index = PRT_INDEX_IPV6_U64,
-		.offset = offsetof(struct ipv6_5tuple, port_src),
-	},
-	{
-		.type = RTE_ACL_FIELD_TYPE_RANGE,
-		.size = sizeof(uint16_t),
-		.field_index = DSTP_FIELD_IPV6_U64,
-		.input_index = PRT_INDEX_IPV6_U64,
-		.offset = offsetof(struct ipv6_5tuple, port_dst),
-	},
-};
 
 enum {
 	CB_FLD_SRC_ADDR,
@@ -465,11 +383,49 @@ parse_cb_ipv4_trace(char *str, struct ipv4_5tuple *v)
 	return 0;
 }
 
+/*
+ * Parses IPV6 address, exepcts the following format:
+ * XXXX:XXXX:XXXX:XXXX:XXXX:XXXX:XXXX:XXXX (where X - is a hexedecimal digit).
+ */
+static int
+parse_ipv6_addr(const char *in, const char **end, uint32_t v[IPV6_ADDR_U32],
+	char dlm)
+{
+	uint32_t addr[IPV6_ADDR_U16];
+
+	GET_CB_FIELD(in, addr[0], 16, UINT16_MAX, ':');
+	GET_CB_FIELD(in, addr[1], 16, UINT16_MAX, ':');
+	GET_CB_FIELD(in, addr[2], 16, UINT16_MAX, ':');
+	GET_CB_FIELD(in, addr[3], 16, UINT16_MAX, ':');
+	GET_CB_FIELD(in, addr[4], 16, UINT16_MAX, ':');
+	GET_CB_FIELD(in, addr[5], 16, UINT16_MAX, ':');
+	GET_CB_FIELD(in, addr[6], 16, UINT16_MAX, ':');
+	GET_CB_FIELD(in, addr[7], 16, UINT16_MAX, dlm);
+
+	*end = in;
+
+	v[0] = (addr[0] << 16) + addr[1];
+	v[1] = (addr[2] << 16) + addr[3];
+	v[2] = (addr[4] << 16) + addr[5];
+	v[3] = (addr[6] << 16) + addr[7];
+
+	return 0;
+}
+
 static int
 parse_cb_ipv6_addr_trace(const char *in, uint32_t v[IPV6_ADDR_U32])
 {
-	if (inet_pton(AF_INET6, in, v) != 1)
-		return -EINVAL;
+	int32_t rc;
+	const char *end;
+
+	rc = parse_ipv6_addr(in, &end, v, 0);
+	if (rc != 0)
+		return rc;
+
+	v[0] = rte_cpu_to_be_32(v[0]);
+	v[1] = rte_cpu_to_be_32(v[1]);
+	v[2] = rte_cpu_to_be_32(v[2]);
+	v[3] = rte_cpu_to_be_32(v[3]);
 
 	return 0;
 }
@@ -516,28 +472,13 @@ parse_cb_ipv6_trace(char *str, struct ipv6_5tuple *v)
 	return 0;
 }
 
-/* Bypass comment and empty lines */
-static int
-skip_line(const char *buf)
-{
-	uint32_t i;
-
-	for (i = 0; isspace(buf[i]) != 0; i++)
-		;
-
-	if (buf[i] == 0 || buf[i] == COMMENT_LEAD_CHAR)
-		return 1;
-
-	return 0;
-}
-
 static void
 tracef_init(void)
 {
 	static const char name[] = APP_NAME;
 	FILE *f;
 	size_t sz;
-	uint32_t i, k, n;
+	uint32_t n;
 	struct ipv4_5tuple *v;
 	struct ipv6_5tuple *w;
 
@@ -556,67 +497,45 @@ tracef_init(void)
 
 	v = config.traces;
 	w = config.traces;
-	k = 0;
-	n = 0;
-	for (i = 0; n != config.nb_traces; i++) {
+	for (n = 0; n != config.nb_traces; n++) {
 
 		if (fgets(line, sizeof(line), f) == NULL)
 			break;
-
-		if (skip_line(line) != 0) {
-			k++;
-			continue;
-		}
-
-		n = i - k;
 
 		if (config.ipv6) {
 			if (parse_cb_ipv6_trace(line, w + n) != 0)
 				rte_exit(EXIT_FAILURE,
 					"%s: failed to parse ipv6 trace "
 					"record at line %u\n",
-					config.trace_file, i + 1);
+					config.trace_file, n + 1);
 		} else {
 			if (parse_cb_ipv4_trace(line, v + n) != 0)
 				rte_exit(EXIT_FAILURE,
 					"%s: failed to parse ipv4 trace "
 					"record at line %u\n",
-					config.trace_file, i + 1);
+					config.trace_file, n + 1);
 		}
 	}
 
-	config.used_traces = i - k;
+	config.used_traces = n;
 	fclose(f);
 }
 
 static int
-parse_ipv6_u32_net(char *in, struct rte_acl_field field[IPV6_ADDR_U32])
+parse_ipv6_net(const char *in, struct rte_acl_field field[4])
 {
-	char *sa, *sm, *sv;
-	uint32_t i, m, v[IPV6_ADDR_U32];
-
-	const char *dlm = "/";
+	int32_t rc;
+	const char *mp;
+	uint32_t i, m, v[4];
 	const uint32_t nbu32 = sizeof(uint32_t) * CHAR_BIT;
 
 	/* get address. */
-	sv = NULL;
-	sa = strtok_r(in, dlm, &sv);
-	if (sa == NULL)
-		return -EINVAL;
-	sm = strtok_r(NULL, dlm, &sv);
-	if (sm == NULL)
-		return -EINVAL;
-
-	if (inet_pton(AF_INET6, sa, v) != 1)
-		return -EINVAL;
-
-	v[0] = rte_be_to_cpu_32(v[0]);
-	v[1] = rte_be_to_cpu_32(v[1]);
-	v[2] = rte_be_to_cpu_32(v[2]);
-	v[3] = rte_be_to_cpu_32(v[3]);
+	rc = parse_ipv6_addr(in, &mp, v, '/');
+	if (rc != 0)
+		return rc;
 
 	/* get mask. */
-	GET_CB_FIELD(sm, m, 0, CHAR_BIT * sizeof(v), 0);
+	GET_CB_FIELD(mp, m, 0, CHAR_BIT * sizeof(v), 0);
 
 	/* put all together. */
 	for (i = 0; i != RTE_DIM(v); i++) {
@@ -624,7 +543,7 @@ parse_ipv6_u32_net(char *in, struct rte_acl_field field[IPV6_ADDR_U32])
 			field[i].mask_range.u32 = nbu32;
 		else
 			field[i].mask_range.u32 = m > (i * nbu32) ?
-				m - (i * nbu32) : 0;
+				m - (i * 32) : 0;
 
 		field[i].value.u32 = v[i];
 	}
@@ -632,87 +551,13 @@ parse_ipv6_u32_net(char *in, struct rte_acl_field field[IPV6_ADDR_U32])
 	return 0;
 }
 
-static int
-parse_ipv6_u64_net(char *in, struct rte_acl_field field[IPV6_ADDR_U64])
-{
-	char *sa, *sm, *sv;
-	uint32_t i, m;
-	uint64_t v[IPV6_ADDR_U64];
-
-	const char *dlm = "/";
-	const uint32_t nbu64 = sizeof(uint64_t) * CHAR_BIT;
-
-	/* get address. */
-	sv = NULL;
-	sa = strtok_r(in, dlm, &sv);
-	if (sa == NULL)
-		return -EINVAL;
-	sm = strtok_r(NULL, dlm, &sv);
-	if (sm == NULL)
-		return -EINVAL;
-
-	if (inet_pton(AF_INET6, sa, v) != 1)
-		return -EINVAL;
-
-	v[0] = rte_be_to_cpu_64(v[0]);
-	v[1] = rte_be_to_cpu_64(v[1]);
-
-	/* get mask. */
-	GET_CB_FIELD(sm, m, 0, CHAR_BIT * sizeof(v), 0);
-
-	/* put all together. */
-	for (i = 0; i != RTE_DIM(v); i++) {
-		if (m >= (i + 1) * nbu64)
-			field[i].mask_range.u32 = nbu64;
-		else
-			field[i].mask_range.u32 = m > (i * nbu64) ?
-				m - (i * nbu64) : 0;
-
-		field[i].value.u64 = v[i];
-	}
-
-	return 0;
-}
 
 static int
-parse_cb_ipv6_rule(char *str, struct acl_rule *v, int frmt)
+parse_cb_ipv6_rule(char *str, struct acl_rule *v)
 {
 	int i, rc;
-	uint32_t fidx;
-	const uint32_t *field_map;
 	char *s, *sp, *in[CB_FLD_NUM];
-	int (*parse_ipv6_net)(char *s, struct rte_acl_field f[]);
-
 	static const char *dlm = " \t\n";
-
-	static const uint32_t field_map_u32[CB_FLD_NUM] = {
-		[CB_FLD_SRC_ADDR] = SRC1_FIELD_IPV6,
-		[CB_FLD_DST_ADDR] = DST1_FIELD_IPV6,
-		[CB_FLD_SRC_PORT_LOW] = SRCP_FIELD_IPV6,
-		[CB_FLD_SRC_PORT_HIGH] = SRCP_FIELD_IPV6,
-		[CB_FLD_DST_PORT_LOW] = DSTP_FIELD_IPV6,
-		[CB_FLD_DST_PORT_HIGH] = DSTP_FIELD_IPV6,
-		[CB_FLD_PROTO] = PROTO_FIELD_IPV6,
-	};
-
-	static const uint32_t field_map_u64[CB_FLD_NUM] = {
-		[CB_FLD_SRC_ADDR] = SRC1_FIELD_IPV6_U64,
-		[CB_FLD_DST_ADDR] = DST1_FIELD_IPV6_U64,
-		[CB_FLD_SRC_PORT_LOW] = SRCP_FIELD_IPV6_U64,
-		[CB_FLD_SRC_PORT_HIGH] = SRCP_FIELD_IPV6_U64,
-		[CB_FLD_DST_PORT_LOW] = DSTP_FIELD_IPV6_U64,
-		[CB_FLD_DST_PORT_HIGH] = DSTP_FIELD_IPV6_U64,
-		[CB_FLD_PROTO] = PROTO_FIELD_IPV6_U64,
-	};
-
-	if (frmt == IPV6_FRMT_U32) {
-		field_map = field_map_u32;
-		parse_ipv6_net = parse_ipv6_u32_net;
-	} else if (frmt == IPV6_FRMT_U64) {
-		field_map = field_map_u64;
-		parse_ipv6_net = parse_ipv6_u64_net;
-	} else
-		return -ENOTSUP;
 
 	/*
 	 * Skip leading '@'
@@ -729,30 +574,28 @@ parse_cb_ipv6_rule(char *str, struct acl_rule *v, int frmt)
 		s = NULL;
 	}
 
-	fidx = CB_FLD_SRC_ADDR;
-	rc = parse_ipv6_net(in[fidx], v->field + field_map[fidx]);
+	rc = parse_ipv6_net(in[CB_FLD_SRC_ADDR], v->field + SRC1_FIELD_IPV6);
 	if (rc != 0) {
 		RTE_LOG(ERR, TESTACL,
-			"failed to read source address/mask: %s\n", in[fidx]);
+			"failed to read source address/mask: %s\n",
+			in[CB_FLD_SRC_ADDR]);
 		return rc;
 	}
 
-	fidx = CB_FLD_DST_ADDR;
-	rc = parse_ipv6_net(in[fidx], v->field + field_map[fidx]);
+	rc = parse_ipv6_net(in[CB_FLD_DST_ADDR], v->field + DST1_FIELD_IPV6);
 	if (rc != 0) {
 		RTE_LOG(ERR, TESTACL,
 			"failed to read destination address/mask: %s\n",
-			in[fidx]);
+			in[CB_FLD_DST_ADDR]);
 		return rc;
 	}
 
 	/* source port. */
-	fidx = CB_FLD_SRC_PORT_LOW;
-	GET_CB_FIELD(in[fidx], v->field[field_map[fidx]].value.u16,
+	GET_CB_FIELD(in[CB_FLD_SRC_PORT_LOW],
+		v->field[SRCP_FIELD_IPV6].value.u16,
 		0, UINT16_MAX, 0);
-
-	fidx = CB_FLD_SRC_PORT_HIGH;
-	GET_CB_FIELD(in[fidx], v->field[field_map[fidx]].mask_range.u16,
+	GET_CB_FIELD(in[CB_FLD_SRC_PORT_HIGH],
+		v->field[SRCP_FIELD_IPV6].mask_range.u16,
 		0, UINT16_MAX, 0);
 
 	if (strncmp(in[CB_FLD_SRC_PORT_DLM], cb_port_delim,
@@ -760,61 +603,37 @@ parse_cb_ipv6_rule(char *str, struct acl_rule *v, int frmt)
 		return -EINVAL;
 
 	/* destination port. */
-	fidx = CB_FLD_DST_PORT_LOW;
-	GET_CB_FIELD(in[fidx], v->field[field_map[fidx]].value.u16,
+	GET_CB_FIELD(in[CB_FLD_DST_PORT_LOW],
+		v->field[DSTP_FIELD_IPV6].value.u16,
 		0, UINT16_MAX, 0);
-
-	fidx = CB_FLD_DST_PORT_HIGH;
-	GET_CB_FIELD(in[fidx], v->field[field_map[fidx]].mask_range.u16,
+	GET_CB_FIELD(in[CB_FLD_DST_PORT_HIGH],
+		v->field[DSTP_FIELD_IPV6].mask_range.u16,
 		0, UINT16_MAX, 0);
 
 	if (strncmp(in[CB_FLD_DST_PORT_DLM], cb_port_delim,
 			sizeof(cb_port_delim)) != 0)
 		return -EINVAL;
 
-	fidx = CB_FLD_PROTO;
-	GET_CB_FIELD(in[fidx], v->field[field_map[fidx]].value.u8,
+	GET_CB_FIELD(in[CB_FLD_PROTO], v->field[PROTO_FIELD_IPV6].value.u8,
 		0, UINT8_MAX, '/');
-	GET_CB_FIELD(in[fidx], v->field[field_map[fidx]].mask_range.u8,
+	GET_CB_FIELD(in[CB_FLD_PROTO], v->field[PROTO_FIELD_IPV6].mask_range.u8,
 		0, UINT8_MAX, 0);
 
 	return 0;
 }
 
 static int
-parse_cb_ipv6_u32_rule(char *str, struct acl_rule *v)
+parse_ipv4_net(const char *in, uint32_t *addr, uint32_t *mask_len)
 {
-	return parse_cb_ipv6_rule(str, v, IPV6_FRMT_U32);
-}
+	uint8_t a, b, c, d, m;
 
-static int
-parse_cb_ipv6_u64_rule(char *str, struct acl_rule *v)
-{
-	return parse_cb_ipv6_rule(str, v, IPV6_FRMT_U64);
-}
+	GET_CB_FIELD(in, a, 0, UINT8_MAX, '.');
+	GET_CB_FIELD(in, b, 0, UINT8_MAX, '.');
+	GET_CB_FIELD(in, c, 0, UINT8_MAX, '.');
+	GET_CB_FIELD(in, d, 0, UINT8_MAX, '/');
+	GET_CB_FIELD(in, m, 0, sizeof(uint32_t) * CHAR_BIT, 0);
 
-static int
-parse_ipv4_net(char *in, uint32_t *addr, uint32_t *mask_len)
-{
-	char *sa, *sm, *sv;
-	uint32_t m, v;
-
-	const char *dlm = "/";
-
-	sv = NULL;
-	sa = strtok_r(in, dlm, &sv);
-	if (sa == NULL)
-		return -EINVAL;
-	sm = strtok_r(NULL, dlm, &sv);
-	if (sm == NULL)
-		return -EINVAL;
-
-	if (inet_pton(AF_INET, sa, &v) != 1)
-		return -EINVAL;
-
-	addr[0] = rte_be_to_cpu_32(v);
-
-	GET_CB_FIELD(sm, m, 0, sizeof(uint32_t) * CHAR_BIT, 0);
+	addr[0] = RTE_IPV4(a, b, c, d);
 	mask_len[0] = m;
 
 	return 0;
@@ -908,33 +727,20 @@ static int
 add_cb_rules(FILE *f, struct rte_acl_ctx *ctx)
 {
 	int rc;
-	uint32_t i, k, n;
+	uint32_t n;
 	struct acl_rule v;
 	parse_5tuple parser;
 
-	static const parse_5tuple parser_func[] = {
-		[IPV6_FRMT_NONE] = parse_cb_ipv4_rule,
-		[IPV6_FRMT_U32] = parse_cb_ipv6_u32_rule,
-		[IPV6_FRMT_U64] = parse_cb_ipv6_u64_rule,
-	};
-
 	memset(&v, 0, sizeof(v));
-	parser = parser_func[config.ipv6];
+	parser = (config.ipv6 != 0) ? parse_cb_ipv6_rule : parse_cb_ipv4_rule;
 
-	k = 0;
-	for (i = 1; fgets(line, sizeof(line), f) != NULL; i++) {
+	for (n = 1; fgets(line, sizeof(line), f) != NULL; n++) {
 
-		if (skip_line(line) != 0) {
-			k++;
-			continue;
-		}
-
-		n = i - k;
 		rc = parser(line, &v);
 		if (rc != 0) {
 			RTE_LOG(ERR, TESTACL, "line %u: parse_cb_ipv4vlan_rule"
 				" failed, error code: %d (%s)\n",
-				i, rc, strerror(-rc));
+				n, rc, strerror(-rc));
 			return rc;
 		}
 
@@ -947,7 +753,7 @@ add_cb_rules(FILE *f, struct rte_acl_ctx *ctx)
 		if (rc != 0) {
 			RTE_LOG(ERR, TESTACL, "line %u: failed to add rules "
 				"into ACL context, error code: %d (%s)\n",
-				i, rc, strerror(-rc));
+				n, rc, strerror(-rc));
 			return rc;
 		}
 	}
@@ -965,12 +771,9 @@ acx_init(void)
 	memset(&cfg, 0, sizeof(cfg));
 
 	/* setup ACL build config. */
-	if (config.ipv6 == IPV6_FRMT_U32) {
+	if (config.ipv6) {
 		cfg.num_fields = RTE_DIM(ipv6_defs);
 		memcpy(&cfg.defs, ipv6_defs, sizeof(ipv6_defs));
-	} else if (config.ipv6 == IPV6_FRMT_U64) {
-		cfg.num_fields = RTE_DIM(ipv6_u64_defs);
-		memcpy(&cfg.defs, ipv6_u64_defs, sizeof(ipv6_u64_defs));
 	} else {
 		cfg.num_fields = RTE_DIM(ipv4_defs);
 		memcpy(&cfg.defs, ipv4_defs, sizeof(ipv4_defs));
@@ -1123,37 +926,6 @@ get_alg_opt(const char *opt, const char *name)
 }
 
 static void
-get_ipv6_opt(const char *opt, const char *name)
-{
-	uint32_t i;
-
-	static const struct {
-		const char *name;
-		uint32_t val;
-	} ipv6_opt[] = {
-		{
-			.name = "4B",
-			.val = IPV6_FRMT_U32,
-		},
-		{
-			.name = "8B",
-			.val = IPV6_FRMT_U64,
-		},
-	};
-
-	for (i = 0; i != RTE_DIM(ipv6_opt); i++) {
-		if (strcmp(opt, ipv6_opt[i].name) == 0) {
-			config.ipv6 = ipv6_opt[i].val;
-			return;
-		}
-	}
-
-	rte_exit(-EINVAL, "invalid value: \"%s\" for option: %s\n",
-		opt, name);
-}
-
-
-static void
 print_usage(const char *prgname)
 {
 	uint32_t i, n, rc;
@@ -1189,12 +961,12 @@ print_usage(const char *prgname)
 			"should be either 1 or multiple of %zu, "
 			"but not greater then %u]\n"
 		"[--" OPT_MAX_SIZE
-			"=<size limit (in bytes) for runtime ACL structures> "
+			"=<size limit (in bytes) for runtime ACL strucutures> "
 			"leave 0 for default behaviour]\n"
 		"[--" OPT_ITER_NUM "=<number of iterations to perform>]\n"
 		"[--" OPT_VERBOSE "=<verbose level>]\n"
 		"[--" OPT_SEARCH_ALG "=%s]\n"
-		"[--" OPT_IPV6 "(=4B | 8B) <IPv6 rules and trace files>]\n",
+		"[--" OPT_IPV6 "=<IPv6 rules and trace files>]\n",
 		prgname, RTE_ACL_RESULTS_MULTIPLIER,
 		(uint32_t)RTE_ACL_MAX_CATEGORIES,
 		buf);
@@ -1245,7 +1017,7 @@ get_input_opts(int argc, char **argv)
 		{OPT_ITER_NUM, 1, 0, 0},
 		{OPT_VERBOSE, 1, 0, 0},
 		{OPT_SEARCH_ALG, 1, 0, 0},
-		{OPT_IPV6, 2, 0, 0},
+		{OPT_IPV6, 0, 0, 0},
 		{NULL, 0, 0, 0}
 	};
 
@@ -1294,9 +1066,7 @@ get_input_opts(int argc, char **argv)
 				OPT_SEARCH_ALG) == 0) {
 			get_alg_opt(optarg, lgopts[opt_idx].name);
 		} else if (strcmp(lgopts[opt_idx].name, OPT_IPV6) == 0) {
-			config.ipv6 = IPV6_FRMT_U32;
-			if (optarg != NULL)
-				get_ipv6_opt(optarg, lgopts[opt_idx].name);
+			config.ipv6 = 1;
 		}
 	}
 	config.trace_sz = config.ipv6 ? sizeof(struct ipv6_5tuple) :

@@ -45,14 +45,14 @@ struct {
 	struct rte_hash *h;
 } tbl_rw_test_param;
 
-static RTE_ATOMIC(uint64_t) gcycles;
-static RTE_ATOMIC(uint64_t) ginsertions;
+static rte_atomic64_t gcycles;
+static rte_atomic64_t ginsertions;
 
-static RTE_ATOMIC(uint64_t) gread_cycles;
-static RTE_ATOMIC(uint64_t) gwrite_cycles;
+static rte_atomic64_t gread_cycles;
+static rte_atomic64_t gwrite_cycles;
 
-static RTE_ATOMIC(uint64_t) greads;
-static RTE_ATOMIC(uint64_t) gwrites;
+static rte_atomic64_t greads;
+static rte_atomic64_t gwrites;
 
 static int
 test_hash_readwrite_worker(__rte_unused void *arg)
@@ -64,11 +64,6 @@ test_hash_readwrite_worker(__rte_unused void *arg)
 
 	ret = rte_malloc(NULL, sizeof(int) *
 				tbl_rw_test_param.num_insert, 0);
-	if (ret == NULL) {
-		printf("allocation failed\n");
-		return -1;
-	}
-
 	for (i = 0; i < rte_lcore_count(); i++) {
 		if (worker_core_ids[i] == lcore_id)
 			break;
@@ -115,8 +110,8 @@ test_hash_readwrite_worker(__rte_unused void *arg)
 	}
 
 	cycles = rte_rdtsc_precise() - begin;
-	rte_atomic_fetch_add_explicit(&gcycles, cycles, rte_memory_order_relaxed);
-	rte_atomic_fetch_add_explicit(&ginsertions, i - offset, rte_memory_order_relaxed);
+	rte_atomic64_add(&gcycles, cycles);
+	rte_atomic64_add(&ginsertions, i - offset);
 
 	for (; i < offset + tbl_rw_test_param.num_insert; i++)
 		tbl_rw_test_param.keys[i] = RTE_RWTEST_FAIL;
@@ -167,7 +162,7 @@ init_params(int use_ext, int use_htm, int rw_lf, int use_jhash)
 
 	handle = rte_hash_create(&hash_params);
 	if (handle == NULL) {
-		printf("hash creation failed\n");
+		printf("hash creation failed");
 		return -1;
 	}
 
@@ -214,8 +209,11 @@ test_hash_readwrite_functional(int use_htm, int use_rw_lf, int use_ext)
 	int worker_cnt = rte_lcore_count() - 1;
 	uint32_t tot_insert = 0;
 
-	rte_atomic_store_explicit(&gcycles, 0, rte_memory_order_relaxed);
-	rte_atomic_store_explicit(&ginsertions, 0, rte_memory_order_relaxed);
+	rte_atomic64_init(&gcycles);
+	rte_atomic64_clear(&gcycles);
+
+	rte_atomic64_init(&ginsertions);
+	rte_atomic64_clear(&ginsertions);
 
 	if (init_params(use_ext, use_htm, use_rw_lf, use_jhash) != 0)
 		goto err;
@@ -274,8 +272,8 @@ test_hash_readwrite_functional(int use_htm, int use_rw_lf, int use_ext)
 	printf("No key corrupted during read-write test.\n");
 
 	unsigned long long int cycles_per_insertion =
-		rte_atomic_load_explicit(&gcycles, rte_memory_order_relaxed) /
-		rte_atomic_load_explicit(&ginsertions, rte_memory_order_relaxed);
+		rte_atomic64_read(&gcycles) /
+		rte_atomic64_read(&ginsertions);
 
 	printf("cycles per insertion and lookup: %llu\n", cycles_per_insertion);
 
@@ -315,8 +313,8 @@ test_rw_reader(void *arg)
 	}
 
 	cycles = rte_rdtsc_precise() - begin;
-	rte_atomic_fetch_add_explicit(&gread_cycles, cycles, rte_memory_order_relaxed);
-	rte_atomic_fetch_add_explicit(&greads, i, rte_memory_order_relaxed);
+	rte_atomic64_add(&gread_cycles, cycles);
+	rte_atomic64_add(&greads, i);
 	return 0;
 }
 
@@ -349,9 +347,8 @@ test_rw_writer(void *arg)
 	}
 
 	cycles = rte_rdtsc_precise() - begin;
-	rte_atomic_fetch_add_explicit(&gwrite_cycles, cycles, rte_memory_order_relaxed);
-	rte_atomic_fetch_add_explicit(&gwrites, tbl_rw_test_param.num_insert,
-							rte_memory_order_relaxed);
+	rte_atomic64_add(&gwrite_cycles, cycles);
+	rte_atomic64_add(&gwrites, tbl_rw_test_param.num_insert);
 	return 0;
 }
 
@@ -374,11 +371,15 @@ test_hash_readwrite_perf(struct perf *perf_results, int use_htm,
 
 	uint64_t start = 0, end = 0;
 
-	rte_atomic_store_explicit(&gwrites, 0, rte_memory_order_relaxed);
-	rte_atomic_store_explicit(&greads, 0, rte_memory_order_relaxed);
+	rte_atomic64_init(&greads);
+	rte_atomic64_init(&gwrites);
+	rte_atomic64_clear(&gwrites);
+	rte_atomic64_clear(&greads);
 
-	rte_atomic_store_explicit(&gread_cycles, 0, rte_memory_order_relaxed);
-	rte_atomic_store_explicit(&gwrite_cycles, 0, rte_memory_order_relaxed);
+	rte_atomic64_init(&gread_cycles);
+	rte_atomic64_clear(&gread_cycles);
+	rte_atomic64_init(&gwrite_cycles);
+	rte_atomic64_clear(&gwrite_cycles);
 
 	if (init_params(0, use_htm, 0, use_jhash) != 0)
 		goto err;
@@ -435,10 +436,10 @@ test_hash_readwrite_perf(struct perf *perf_results, int use_htm,
 		if (tot_worker_lcore < core_cnt[n] * 2)
 			goto finish;
 
-		rte_atomic_store_explicit(&greads, 0, rte_memory_order_relaxed);
-		rte_atomic_store_explicit(&gread_cycles, 0, rte_memory_order_relaxed);
-		rte_atomic_store_explicit(&gwrites, 0, rte_memory_order_relaxed);
-		rte_atomic_store_explicit(&gwrite_cycles, 0, rte_memory_order_relaxed);
+		rte_atomic64_clear(&greads);
+		rte_atomic64_clear(&gread_cycles);
+		rte_atomic64_clear(&gwrites);
+		rte_atomic64_clear(&gwrite_cycles);
 
 		rte_hash_reset(tbl_rw_test_param.h);
 
@@ -480,8 +481,8 @@ test_hash_readwrite_perf(struct perf *perf_results, int use_htm,
 
 		if (reader_faster) {
 			unsigned long long int cycles_per_insertion =
-				rte_atomic_load_explicit(&gread_cycles, rte_memory_order_relaxed) /
-				rte_atomic_load_explicit(&greads, rte_memory_order_relaxed);
+				rte_atomic64_read(&gread_cycles) /
+				rte_atomic64_read(&greads);
 			perf_results->read_only[n] = cycles_per_insertion;
 			printf("Reader only: cycles per lookup: %llu\n",
 							cycles_per_insertion);
@@ -489,17 +490,17 @@ test_hash_readwrite_perf(struct perf *perf_results, int use_htm,
 
 		else {
 			unsigned long long int cycles_per_insertion =
-				rte_atomic_load_explicit(&gwrite_cycles, rte_memory_order_relaxed) /
-				rte_atomic_load_explicit(&gwrites, rte_memory_order_relaxed);
+				rte_atomic64_read(&gwrite_cycles) /
+				rte_atomic64_read(&gwrites);
 			perf_results->write_only[n] = cycles_per_insertion;
 			printf("Writer only: cycles per writes: %llu\n",
 							cycles_per_insertion);
 		}
 
-		rte_atomic_store_explicit(&greads, 0, rte_memory_order_relaxed);
-		rte_atomic_store_explicit(&gread_cycles, 0, rte_memory_order_relaxed);
-		rte_atomic_store_explicit(&gwrites, 0, rte_memory_order_relaxed);
-		rte_atomic_store_explicit(&gwrite_cycles, 0, rte_memory_order_relaxed);
+		rte_atomic64_clear(&greads);
+		rte_atomic64_clear(&gread_cycles);
+		rte_atomic64_clear(&gwrites);
+		rte_atomic64_clear(&gwrite_cycles);
 
 		rte_hash_reset(tbl_rw_test_param.h);
 
@@ -574,8 +575,8 @@ test_hash_readwrite_perf(struct perf *perf_results, int use_htm,
 
 		if (reader_faster) {
 			unsigned long long int cycles_per_insertion =
-				rte_atomic_load_explicit(&gread_cycles, rte_memory_order_relaxed) /
-				rte_atomic_load_explicit(&greads, rte_memory_order_relaxed);
+				rte_atomic64_read(&gread_cycles) /
+				rte_atomic64_read(&greads);
 			perf_results->read_write_r[n] = cycles_per_insertion;
 			printf("Read-write cycles per lookup: %llu\n",
 							cycles_per_insertion);
@@ -583,8 +584,8 @@ test_hash_readwrite_perf(struct perf *perf_results, int use_htm,
 
 		else {
 			unsigned long long int cycles_per_insertion =
-				rte_atomic_load_explicit(&gwrite_cycles, rte_memory_order_relaxed) /
-				rte_atomic_load_explicit(&gwrites, rte_memory_order_relaxed);
+				rte_atomic64_read(&gwrite_cycles) /
+				rte_atomic64_read(&gwrites);
 			perf_results->read_write_w[n] = cycles_per_insertion;
 			printf("Read-write cycles per writes: %llu\n",
 							cycles_per_insertion);
@@ -669,12 +670,8 @@ test_hash_rw_perf_main(void)
 	printf("Results summary:\n");
 	printf("================\n");
 
-	printf("HTM:\n");
-	printf("  single read: %u\n", htm_results.single_read);
-	printf("  single write: %u\n", htm_results.single_write);
-	printf("non HTM:\n");
-	printf("  single read: %u\n", non_htm_results.single_read);
-	printf("  single write: %u\n", non_htm_results.single_write);
+	printf("single read: %u\n", htm_results.single_read);
+	printf("single write: %u\n", htm_results.single_write);
 	for (i = 0; i < NUM_TEST; i++) {
 		printf("+++ core_cnt: %u +++\n", core_cnt[i]);
 		printf("HTM:\n");
@@ -765,5 +762,5 @@ test_hash_rw_func_main(void)
 	return 0;
 }
 
-REGISTER_FAST_TEST(hash_readwrite_func_autotest, false, true, test_hash_rw_func_main);
-REGISTER_PERF_TEST(hash_readwrite_perf_autotest, test_hash_rw_perf_main);
+REGISTER_TEST_COMMAND(hash_readwrite_func_autotest, test_hash_rw_func_main);
+REGISTER_TEST_COMMAND(hash_readwrite_perf_autotest, test_hash_rw_perf_main);

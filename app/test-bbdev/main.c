@@ -7,14 +7,12 @@
 #include <stdio.h>
 #include <string.h>
 #include <stdbool.h>
-#include <stdlib.h>
 
 #include <rte_eal.h>
 #include <rte_common.h>
 #include <rte_string_fns.h>
 #include <rte_cycles.h>
 #include <rte_lcore.h>
-#include <rte_os_shim.h>
 
 #include "main.h"
 
@@ -108,8 +106,7 @@ unit_test_suite_runner(struct unit_test_suite *suite)
 	end = rte_rdtsc_precise();
 
 	printf(" + ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~ +\n");
-	printf(" + Test Suite Summary : %s - %s\n",
-			suite->suite_name, get_vector_filename());
+	printf(" + Test Suite Summary : %s\n", suite->suite_name);
 	printf(" + Tests Total :       %2d\n", total);
 	printf(" + Tests Skipped :     %2d\n", skipped);
 	printf(" + Tests Passed :      %2d\n", succeeded);

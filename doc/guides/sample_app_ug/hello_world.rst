@@ -1,12 +1,8 @@
-..  SPDX-License-Identifier: BSD-3-Clause
+o..  SPDX-License-Identifier: BSD-3-Clause
     Copyright(c) 2010-2014 Intel Corporation.
 
 Hello World Sample Application
 ==============================
-
-
-Overview
---------
 
 The Hello World sample application is an example of the simplest DPDK application that can be written.
 The application simply prints an "helloworld" message on every enabled lcore.
@@ -33,7 +29,7 @@ and the Environment Abstraction Layer (EAL) options.
 Explanation
 -----------
 
-The following sections provide an explanation of the code.
+The following sections provide some explanation of code.
 
 EAL Initialization
 ~~~~~~~~~~~~~~~~~~
@@ -41,10 +37,16 @@ EAL Initialization
 The first task is to initialize the Environment Abstraction Layer (EAL).
 This is done in the main() function using the following code:
 
-.. literalinclude:: ../../../examples/helloworld/main.c
-    :language: c
-    :start-after: Initialization of Environment Abstraction Layer (EAL). 8<
-    :end-before: >8 End of initialization of Environment Abstraction Layer
+.. code-block:: c
+
+    int
+
+    main(int argc, char **argv)
+
+    {
+        ret = rte_eal_init(argc, argv);
+        if (ret < 0)
+            rte_panic("Cannot init EAL\n");
 
 This call finishes the initialization process that was started before main() is called (in case of a Linux environment).
 The argc and argv arguments are provided to the rte_eal_init() function.
@@ -57,25 +59,36 @@ Once the EAL is initialized, the application is ready to launch a function on an
 In this example, lcore_hello() is called on every available lcore.
 The following is the definition of the function:
 
-.. literalinclude:: ../../../examples/helloworld/main.c
-    :language: c
-    :start-after: Launch a function on lcore. 8<
-    :end-before: >8 End of launching function on lcore.
+.. code-block:: c
+
+    static int
+    lcore_hello(__rte_unused void *arg)
+    {
+        unsigned lcore_id;
+
+        lcore_id = rte_lcore_id();
+        printf("hello from core %u\n", lcore_id);
+        return 0;
+    }
 
 The code that launches the function on each lcore is as follows:
 
-.. literalinclude:: ../../../examples/helloworld/main.c
-    :language: c
-    :start-after: Launches the function on each lcore. 8<
-    :end-before: >8 End of launching the function on each lcore.
-    :dedent: 1
+.. code-block:: c
+
+    /* call lcore_hello() on every worker lcore */
+
+    RTE_LCORE_FOREACH_WORKER(lcore_id) {
+       rte_eal_remote_launch(lcore_hello, NULL, lcore_id);
+    }
+
+    /* call it on main lcore too */
+
+    lcore_hello(NULL);
 
 The following code is equivalent and simpler:
 
-.. literalinclude:: ../../../examples/helloworld/main.c
-    :language: c
-    :start-after: Simpler equivalent. 8<
-    :end-before: >8 End of simpler equivalent.
-    :dedent: 2
+.. code-block:: c
+
+    rte_eal_mp_remote_launch(lcore_hello, NULL, CALL_MAIN);
 
 Refer to the *DPDK API Reference* for detailed information on the rte_eal_mp_remote_launch() function.

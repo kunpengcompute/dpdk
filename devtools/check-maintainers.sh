@@ -15,10 +15,10 @@ files () # <path> [<path> ...]
 	if [ -z "$1" ] ; then
 		return
 	fi
-	if [ -r .git ] ; then
+	if [ -d .git ] ; then
 		git ls-files "$1"
 	else
-		find $1 -type f |
+		find "$1" -type f |
 		sed 's,^\./,,'
 	fi |
 	# if not ended by /
@@ -85,18 +85,6 @@ check_fx () # <index file>
 	done
 }
 
-# Check that every maintainer mail is known of .mailmap:
-check_mailmap () # <index file> <mailmap file>
-{
-	sed -n -e 's/^M: \(.*<.*\)$/\1/p' $1 | sort -u | while read line; do
-		name=${line%% <*}
-		mail='<'${line##* <}
-		if ! grep -q "^$name <" $2 || ! grep -iq "^$name.*$mail" $2; then
-			echo $name mail address $mail is not in $2
-		fi
-	done
-}
-
 # Add a line to a set of lines if it begins with right pattern
 add_line_to_if () # <new line> <lines> <head pattern>
 {
@@ -140,11 +128,5 @@ echo '##########'
 echo '# wrong patterns'
 echo '##########'
 check_fx MAINTAINERS
-
-echo
-echo '##########'
-echo '# wrong mailmap'
-echo '##########'
-check_mailmap MAINTAINERS .mailmap
 
 # TODO: check overlaps

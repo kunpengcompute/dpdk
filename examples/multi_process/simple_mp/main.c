@@ -4,7 +4,7 @@
 
 /*
  * This sample application is a simple multi-process application which
- * demonstrates sharing of queues and memory pools between processes, and
+ * demostrates sharing of queues and memory pools between processes, and
  * using those queues/pools for communication between the processes.
  *
  * Application is designed to run with two processes, a primary and a
@@ -16,7 +16,6 @@
 #include <stdio.h>
 #include <string.h>
 #include <stdint.h>
-#include <stdlib.h>
 #include <inttypes.h>
 #include <stdarg.h>
 #include <errno.h>
@@ -31,6 +30,7 @@
 #include <rte_per_lcore.h>
 #include <rte_lcore.h>
 #include <rte_debug.h>
+#include <rte_atomic.h>
 #include <rte_branch_prediction.h>
 #include <rte_ring.h>
 #include <rte_log.h>
@@ -87,7 +87,6 @@ main(int argc, char **argv)
 	if (ret < 0)
 		rte_exit(EXIT_FAILURE, "Cannot init EAL\n");
 
-	/* Start of ring structure. 8< */
 	if (rte_eal_process_type() == RTE_PROC_PRIMARY){
 		send_ring = rte_ring_create(_PRI_2_SEC, ring_size, rte_socket_id(), flags);
 		recv_ring = rte_ring_create(_SEC_2_PRI, ring_size, rte_socket_id(), flags);
@@ -100,7 +99,6 @@ main(int argc, char **argv)
 		send_ring = rte_ring_lookup(_SEC_2_PRI);
 		message_pool = rte_mempool_lookup(_MSG_POOL);
 	}
-	/* >8 End of ring structure. */
 	if (send_ring == NULL)
 		rte_exit(EXIT_FAILURE, "Problem getting sending ring\n");
 	if (recv_ring == NULL)
@@ -123,9 +121,5 @@ main(int argc, char **argv)
 	cmdline_stdin_exit(cl);
 
 	rte_eal_mp_wait_lcore();
-
-	/* clean up the EAL */
-	rte_eal_cleanup();
-
 	return 0;
 }

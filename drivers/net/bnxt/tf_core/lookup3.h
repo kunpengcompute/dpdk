@@ -122,7 +122,7 @@ static inline uint32_t hashword(const uint32_t *k,
 				size_t length,
 				uint32_t initval) {
 	uint32_t a, b, c;
-	int index = length - 1;
+	int index = 12;
 
 	/* Set up the internal state */
 	a = 0xdeadbeef + (((uint32_t)length) << 2) + initval;
@@ -157,4 +157,5 @@ static inline uint32_t hashword(const uint32_t *k,
 	/*------------------------------------------------- report the result */
 	return c;
 }
+
 #endif /* _LOOKUP3_H_ */

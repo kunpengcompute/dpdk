@@ -2,11 +2,10 @@
  * Copyright(c) 2017 Intel Corporation
  */
 
-#include <stdlib.h>
 #include <string.h>
 
 #include <rte_common.h>
-#include <bus_vdev_driver.h>
+#include <rte_bus_vdev.h>
 #include <rte_malloc.h>
 #include <rte_ring.h>
 #include <rte_kvargs.h>
@@ -16,12 +15,11 @@
 
 #define DRIVER_NAME baseband_null
 
-RTE_LOG_REGISTER_DEFAULT(bbdev_null_logtype, NOTICE);
-#define RTE_LOGTYPE_BBDEV_NULL bbdev_null_logtype
+RTE_LOG_REGISTER(bbdev_null_logtype, pmd.bb.null, NOTICE);
 
 /* Helper macro for logging */
-#define rte_bbdev_log(level, ...) \
-	RTE_LOG_LINE(level, BBDEV_NULL, __VA_ARGS__)
+#define rte_bbdev_log(level, fmt, ...) \
+	rte_log(RTE_LOG_ ## level, bbdev_null_logtype, fmt "\n", ##__VA_ARGS__)
 
 #define rte_bbdev_log_debug(fmt, ...) \
 	rte_bbdev_log(DEBUG, RTE_STR(__LINE__) ":%s() " fmt, __func__, \
@@ -33,7 +31,7 @@ struct bbdev_null_params {
 	uint16_t queues_num;  /*< Null BBDEV queues number */
 };
 
-/* Acceptable params for null BBDEV devices */
+/* Accecptable params for null BBDEV devices */
 #define BBDEV_NULL_MAX_NB_QUEUES_ARG  "max_nb_queues"
 #define BBDEV_NULL_SOCKET_ID_ARG      "socket_id"
 
@@ -48,9 +46,9 @@ struct bbdev_private {
 };
 
 /* queue */
-struct __rte_cache_aligned bbdev_queue {
+struct bbdev_queue {
 	struct rte_ring *processed_pkts;  /* Ring for processed packets */
-};
+} __rte_cache_aligned;
 
 /* Get device info */
 static void
@@ -78,13 +76,6 @@ info_get(struct rte_bbdev *dev, struct rte_bbdev_driver_info *dev_info)
 	dev_info->capabilities = bbdev_capabilities;
 	dev_info->cpu_flag_reqs = NULL;
 	dev_info->min_alignment = 0;
-
-	/* BBDEV null device does not process the data, so
-	 * endianness setting is not relevant, but setting it
-	 * here for code completeness.
-	 */
-	dev_info->data_endianness = RTE_LITTLE_ENDIAN;
-	dev_info->device_status = RTE_BBDEV_DEV_NOT_SUPPORTED;
 
 	rte_bbdev_log_debug("got device info from %u", dev->data->dev_id);
 }
@@ -254,7 +245,8 @@ parse_bbdev_null_params(struct bbdev_null_params *params,
 	}
 
 exit:
-	rte_kvargs_free(kvlist);
+	if (kvlist)
+		rte_kvargs_free(kvlist);
 	return ret;
 }
 

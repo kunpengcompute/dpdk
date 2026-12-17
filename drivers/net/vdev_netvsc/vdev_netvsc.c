@@ -24,10 +24,10 @@
 #include <unistd.h>
 
 #include <rte_alarm.h>
-#include <bus_driver.h>
-#include <bus_vdev_driver.h>
+#include <rte_bus.h>
+#include <rte_bus_vdev.h>
 #include <rte_common.h>
-#include <dev_driver.h>
+#include <rte_dev.h>
 #include <rte_errno.h>
 #include <rte_ethdev.h>
 #include <rte_ether.h>
@@ -48,11 +48,14 @@
 #define NETVSC_CLASS_ID "{f8615163-df3e-46c5-913f-f2d2f965ed0e}"
 #define NETVSC_MAX_ROUTE_LINE_SIZE 300
 
-RTE_LOG_REGISTER_DEFAULT(vdev_netvsc_logtype, NOTICE);
-#define RTE_LOGTYPE_VDEV_NETVSC vdev_netvsc_logtype
+RTE_LOG_REGISTER(vdev_netvsc_logtype, pmd.net.vdev_netvsc, NOTICE);
 
 #define DRV_LOG(level, ...) \
-	RTE_LOG_LINE(level, VDEV_NETVSC, __VA_ARGS__)
+	rte_log(RTE_LOG_ ## level, \
+		vdev_netvsc_logtype, \
+		RTE_FMT(VDEV_NETVSC_DRIVER_NAME ": " \
+			RTE_FMT_HEAD(__VA_ARGS__,) "\n", \
+		RTE_FMT_TAIL(__VA_ARGS__,)))
 
 /** Context structure for a vdev_netvsc instance. */
 struct vdev_netvsc_ctx {
@@ -714,7 +717,8 @@ vdev_netvsc_vdev_probe(struct rte_vdev_device *dev)
 error:
 	++vdev_netvsc_ctx_inst;
 ignore:
-	rte_kvargs_free(kvargs);
+	if (kvargs)
+		rte_kvargs_free(kvargs);
 	/* Reset alarm if there are device context created */
 	if (vdev_netvsc_ctx_count) {
 		ret = rte_eal_alarm_set(VDEV_NETVSC_PROBE_MS * 1000,

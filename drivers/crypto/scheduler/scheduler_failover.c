@@ -2,7 +2,7 @@
  * Copyright(c) 2017 Intel Corporation
  */
 
-#include <cryptodev_pmd.h>
+#include <rte_cryptodev.h>
 #include <rte_malloc.h>
 
 #include "rte_cryptodev_scheduler_operations.h"
@@ -16,19 +16,18 @@
 struct fo_scheduler_qp_ctx {
 	struct scheduler_worker primary_worker;
 	struct scheduler_worker secondary_worker;
-	uint8_t primary_worker_index;
-	uint8_t secondary_worker_index;
 
 	uint8_t deq_idx;
 };
 
 static __rte_always_inline uint16_t
 failover_worker_enqueue(struct scheduler_worker *worker,
-		struct rte_crypto_op **ops, uint16_t nb_ops, uint8_t index)
+		struct rte_crypto_op **ops, uint16_t nb_ops)
 {
-	uint16_t processed_ops;
+	uint16_t i, processed_ops;
 
-	scheduler_set_worker_sessions(ops, nb_ops, index);
+	for (i = 0; i < nb_ops && i < 4; i++)
+		rte_prefetch0(ops[i]->sym->session);
 
 	processed_ops = rte_cryptodev_enqueue_burst(worker->dev_id,
 			worker->qp_id, ops, nb_ops);
@@ -48,20 +47,13 @@ schedule_enqueue(void *qp, struct rte_crypto_op **ops, uint16_t nb_ops)
 		return 0;
 
 	enqueued_ops = failover_worker_enqueue(&qp_ctx->primary_worker,
-			ops, nb_ops, PRIMARY_WORKER_IDX);
+			ops, nb_ops);
 
-	if (enqueued_ops < nb_ops) {
-		scheduler_retrieve_sessions(&ops[enqueued_ops],
-						nb_ops - enqueued_ops);
+	if (enqueued_ops < nb_ops)
 		enqueued_ops += failover_worker_enqueue(
 				&qp_ctx->secondary_worker,
 				&ops[enqueued_ops],
-				nb_ops - enqueued_ops,
-				SECONDARY_WORKER_IDX);
-		if (enqueued_ops < nb_ops)
-			scheduler_retrieve_sessions(&ops[enqueued_ops],
-						nb_ops - enqueued_ops);
-	}
+				nb_ops - enqueued_ops);
 
 	return enqueued_ops;
 }
@@ -102,7 +94,7 @@ schedule_dequeue(void *qp, struct rte_crypto_op **ops, uint16_t nb_ops)
 	qp_ctx->deq_idx = (~qp_ctx->deq_idx) & WORKER_SWITCH_MASK;
 
 	if (nb_deq_ops == nb_ops)
-		goto retrieve_sessions;
+		return nb_deq_ops;
 
 	worker = workers[qp_ctx->deq_idx];
 
@@ -111,9 +103,6 @@ schedule_dequeue(void *qp, struct rte_crypto_op **ops, uint16_t nb_ops)
 			worker->qp_id, &ops[nb_deq_ops], nb_ops - nb_deq_ops);
 		worker->nb_inflight_cops -= nb_deq_ops2;
 	}
-
-retrieve_sessions:
-	scheduler_retrieve_sessions(ops, nb_deq_ops + nb_deq_ops2);
 
 	return nb_deq_ops + nb_deq_ops2;
 }
@@ -167,9 +156,6 @@ scheduler_start(struct rte_cryptodev *dev)
 		struct fo_scheduler_qp_ctx *qp_ctx =
 			((struct scheduler_qp_ctx *)
 				dev->data->queue_pairs[i])->private_qp_ctx;
-
-		sched_ctx->workers[PRIMARY_WORKER_IDX].qp_id = i;
-		sched_ctx->workers[SECONDARY_WORKER_IDX].qp_id = i;
 
 		rte_memcpy(&qp_ctx->primary_worker,
 				&sched_ctx->workers[PRIMARY_WORKER_IDX],

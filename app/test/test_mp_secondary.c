@@ -14,16 +14,6 @@
 #include <errno.h>
 #include <string.h>
 #include <unistd.h>
-
-#ifndef RTE_EXEC_ENV_LINUX
-int
-test_mp_secondary(void)
-{
-	printf("Multiprocess support only present on Linux, skipping test\n");
-	return TEST_SKIPPED;
-}
-#else
-
 #include <sys/wait.h>
 #include <libgen.h>
 #include <dirent.h>
@@ -38,6 +28,7 @@ test_mp_secondary(void)
 #include <rte_lcore.h>
 #include <rte_errno.h>
 #include <rte_branch_prediction.h>
+#include <rte_atomic.h>
 #include <rte_ring.h>
 #include <rte_debug.h>
 #include <rte_log.h>
@@ -221,6 +212,4 @@ test_mp_secondary(void)
 	return run_object_creation_tests();
 }
 
-#endif /* !RTE_EXEC_ENV_WINDOWS */
-
-REGISTER_FAST_TEST(multiprocess_autotest, false, false, test_mp_secondary);
+REGISTER_TEST_COMMAND(multiprocess_autotest, test_mp_secondary);

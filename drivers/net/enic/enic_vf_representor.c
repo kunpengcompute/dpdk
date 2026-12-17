@@ -5,11 +5,11 @@
 #include <stdint.h>
 #include <stdio.h>
 
-#include <bus_pci_driver.h>
+#include <rte_bus_pci.h>
 #include <rte_common.h>
-#include <dev_driver.h>
-#include <ethdev_driver.h>
-#include <ethdev_pci.h>
+#include <rte_dev.h>
+#include <rte_ethdev_driver.h>
+#include <rte_ethdev_pci.h>
 #include <rte_flow_driver.h>
 #include <rte_kvargs.h>
 #include <rte_pci.h>
@@ -64,16 +64,14 @@ static int enic_vf_dev_tx_queue_setup(struct rte_eth_dev *eth_dev,
 	/* Pass vf not pf because of cq index calculation. See enic_alloc_wq */
 	err = enic_alloc_wq(&vf->enic, queue_idx, socket_id, nb_desc);
 	if (err) {
-		ENICPMD_LOG(ERR, "error in allocating wq");
+		ENICPMD_LOG(ERR, "error in allocating wq\n");
 		return err;
 	}
 	return 0;
 }
 
-static void enic_vf_dev_tx_queue_release(struct rte_eth_dev *dev, uint16_t qid)
+static void enic_vf_dev_tx_queue_release(void *txq)
 {
-	void *txq = dev->data->tx_queues[qid];
-
 	ENICPMD_FUNC_TRACE();
 	if (rte_eal_process_type() != RTE_PROC_PRIMARY)
 		return;
@@ -104,16 +102,14 @@ static int enic_vf_dev_rx_queue_setup(struct rte_eth_dev *eth_dev,
 	ret = enic_alloc_rq(&vf->enic, queue_idx, socket_id, mp, nb_desc,
 			    rx_conf->rx_free_thresh);
 	if (ret) {
-		ENICPMD_LOG(ERR, "error in allocating rq");
+		ENICPMD_LOG(ERR, "error in allocating rq\n");
 		return ret;
 	}
 	return 0;
 }
 
-static void enic_vf_dev_rx_queue_release(struct rte_eth_dev *dev, uint16_t qid)
+static void enic_vf_dev_rx_queue_release(void *rxq)
 {
-	void *rxq = dev->data->rx_queues[qid];
-
 	ENICPMD_FUNC_TRACE();
 	if (rte_eal_process_type() != RTE_PROC_PRIMARY)
 		return;
@@ -230,14 +226,14 @@ static int enic_vf_dev_start(struct rte_eth_dev *eth_dev)
 	/* enic_enable */
 	ret = enic_alloc_rx_queue_mbufs(pf, &pf->rq[index]);
 	if (ret) {
-		ENICPMD_LOG(ERR, "Failed to alloc sop RX queue mbufs");
+		ENICPMD_LOG(ERR, "Failed to alloc sop RX queue mbufs\n");
 		return ret;
 	}
 	ret = enic_alloc_rx_queue_mbufs(pf, data_rq);
 	if (ret) {
 		/* Release the allocated mbufs for the sop rq*/
 		enic_rxmbuf_queue_release(pf, &pf->rq[index]);
-		ENICPMD_LOG(ERR, "Failed to alloc data RX queue mbufs");
+		ENICPMD_LOG(ERR, "Failed to alloc data RX queue mbufs\n");
 		return ret;
 	}
 	enic_start_rq(pf, vf->pf_rq_sop_idx);
@@ -381,21 +377,34 @@ static const struct rte_flow_ops enic_vf_flow_ops = {
 };
 
 static int
-enic_vf_flow_ops_get(struct rte_eth_dev *eth_dev,
-		     const struct rte_flow_ops **ops)
+enic_vf_filter_ctrl(struct rte_eth_dev *eth_dev,
+		    enum rte_filter_type filter_type,
+		    enum rte_filter_op filter_op,
+		    void *arg)
 {
 	struct enic_vf_representor *vf;
+	int ret = 0;
 
 	ENICPMD_FUNC_TRACE();
 	vf = eth_dev->data->dev_private;
-	if (vf->enic.flow_filter_mode != FILTER_FLOWMAN) {
-		ENICPMD_LOG(WARNING,
-				"VF representors require flowman support for rte_flow API");
-		return -EINVAL;
+	switch (filter_type) {
+	case RTE_ETH_FILTER_GENERIC:
+		if (filter_op != RTE_ETH_FILTER_GET)
+			return -EINVAL;
+		if (vf->enic.flow_filter_mode == FILTER_FLOWMAN) {
+			*(const void **)arg = &enic_vf_flow_ops;
+		} else {
+			ENICPMD_LOG(WARNING, "VF representors require flowman support for rte_flow API");
+			ret = -EINVAL;
+		}
+		break;
+	default:
+		ENICPMD_LOG(WARNING, "Filter type (%d) not supported",
+			    filter_type);
+		ret = -EINVAL;
+		break;
 	}
-
-	*ops = &enic_vf_flow_ops;
-	return 0;
+	return ret;
 }
 
 static int enic_vf_link_update(struct rte_eth_dev *eth_dev,
@@ -430,7 +439,7 @@ static int enic_vf_stats_get(struct rte_eth_dev *eth_dev,
 	/* Get VF stats via PF */
 	err = vnic_dev_stats_dump(vf->enic.vdev, &vs);
 	if (err) {
-		ENICPMD_LOG(ERR, "error in getting stats");
+		ENICPMD_LOG(ERR, "error in getting stats\n");
 		return err;
 	}
 	stats->ipackets = vs->rx.rx_frames_ok;
@@ -453,7 +462,7 @@ static int enic_vf_stats_reset(struct rte_eth_dev *eth_dev)
 	/* Ask PF to clear VF stats */
 	err = vnic_dev_stats_clear(vf->enic.vdev);
 	if (err)
-		ENICPMD_LOG(ERR, "error in clearing stats");
+		ENICPMD_LOG(ERR, "error in clearing stats\n");
 	return err;
 }
 
@@ -557,7 +566,7 @@ static const struct eth_dev_ops enic_vf_representor_dev_ops = {
 	.dev_start            = enic_vf_dev_start,
 	.dev_stop             = enic_vf_dev_stop,
 	.dev_close            = enic_vf_dev_close,
-	.flow_ops_get         = enic_vf_flow_ops_get,
+	.filter_ctrl          = enic_vf_filter_ctrl,
 	.link_update          = enic_vf_link_update,
 	.promiscuous_enable   = enic_vf_promiscuous_enable,
 	.promiscuous_disable  = enic_vf_promiscuous_disable,
@@ -581,7 +590,7 @@ static int get_vf_config(struct enic_vf_representor *vf)
 	/* VF MAC */
 	err = vnic_dev_get_mac_addr(vf->enic.vdev, vf->mac_addr.addr_bytes);
 	if (err) {
-		ENICPMD_LOG(ERR, "error in getting MAC address");
+		ENICPMD_LOG(ERR, "error in getting MAC address\n");
 		return err;
 	}
 	rte_ether_addr_copy(&vf->mac_addr, vf->eth_dev->data->mac_addrs);
@@ -591,7 +600,7 @@ static int get_vf_config(struct enic_vf_representor *vf)
 			    offsetof(struct vnic_enet_config, mtu),
 			    sizeof(c->mtu), &c->mtu);
 	if (err) {
-		ENICPMD_LOG(ERR, "error in getting MTU");
+		ENICPMD_LOG(ERR, "error in getting MTU\n");
 		return err;
 	}
 	/*
@@ -663,9 +672,9 @@ int enic_vf_representor_init(struct rte_eth_dev *eth_dev, void *init_params)
 
 	eth_dev->device->driver = pf->rte_dev->device->driver;
 	eth_dev->dev_ops = &enic_vf_representor_dev_ops;
-	eth_dev->data->dev_flags |= RTE_ETH_DEV_REPRESENTOR;
+	eth_dev->data->dev_flags |= RTE_ETH_DEV_REPRESENTOR |
+					RTE_ETH_DEV_AUTOFILL_QUEUE_XSTATS;
 	eth_dev->data->representor_id = vf->vf_id;
-	eth_dev->data->backer_port_id = pf->port_id;
 	eth_dev->data->mac_addrs = rte_zmalloc("enic_mac_addr_vf",
 		sizeof(struct rte_ether_addr) *
 		ENIC_UNICAST_PERFECT_FILTERS, 0);
@@ -707,7 +716,7 @@ int enic_vf_representor_init(struct rte_eth_dev *eth_dev, void *init_params)
 	LIST_INIT(&vf_enic->memzone_list);
 	rte_spinlock_init(&vf_enic->memzone_list_lock);
 	addr = &vf->bdf;
-	snprintf(vf_enic->bdf_name, PCI_PRI_STR_SIZE, PCI_PRI_FMT,
+	snprintf(vf_enic->bdf_name, ENICPMD_BDF_LENGTH, "%04x:%02x:%02x.%x",
 		 addr->domain, addr->bus, addr->devid, addr->function);
 	return 0;
 }

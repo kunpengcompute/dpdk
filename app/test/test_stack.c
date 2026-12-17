@@ -4,6 +4,7 @@
 
 #include <string.h>
 
+#include <rte_atomic.h>
 #include <rte_lcore.h>
 #include <rte_malloc.h>
 #include <rte_random.h>
@@ -268,12 +269,10 @@ test_free_null(void)
 	return 0;
 }
 
-#define NUM_ITERS_BASE  100000u
-#define NUM_ITERS_MIN   1000u
+#define NUM_ITERS_PER_THREAD 100000
 
 struct test_args {
 	struct rte_stack *s;
-	unsigned int num_iters;
 };
 
 static struct test_args thread_test_args;
@@ -282,9 +281,9 @@ static int
 stack_thread_push_pop(__rte_unused void *args)
 {
 	void *obj_table[MAX_BULK];
-	unsigned int i;
+	int i;
 
-	for (i = 0; i < thread_test_args.num_iters; i++) {
+	for (i = 0; i < NUM_ITERS_PER_THREAD; i++) {
 		unsigned int num;
 
 		num = rte_rand() % MAX_BULK;
@@ -310,14 +309,12 @@ test_stack_multithreaded(uint32_t flags)
 {
 	unsigned int lcore_id;
 	struct rte_stack *s;
-	unsigned int iterations;
 	int result = 0;
 
 	if (rte_lcore_count() < 2) {
 		printf("Not enough cores for test_stack_multithreaded, expecting at least 2\n");
 		return TEST_SKIPPED;
 	}
-	iterations = test_scale_iterations(NUM_ITERS_BASE, NUM_ITERS_MIN);
 
 	printf("[%s():%u] Running with %u lcores\n",
 	       __func__, __LINE__, rte_lcore_count());
@@ -329,7 +326,6 @@ test_stack_multithreaded(uint32_t flags)
 		return -1;
 	}
 
-	thread_test_args.num_iters = iterations;
 	thread_test_args.s = s;
 
 	if (rte_eal_mp_remote_launch(stack_thread_push_pop, NULL, CALL_MAIN))
@@ -377,12 +373,8 @@ test_stack(void)
 static int
 test_lf_stack(void)
 {
-#if defined(RTE_STACK_LF_SUPPORTED)
 	return __test_stack(RTE_STACK_F_LF);
-#else
-	return TEST_SKIPPED;
-#endif
 }
 
-REGISTER_FAST_TEST(stack_autotest, false, true, test_stack);
-REGISTER_FAST_TEST(stack_lf_autotest, false, true, test_lf_stack);
+REGISTER_TEST_COMMAND(stack_autotest, test_stack);
+REGISTER_TEST_COMMAND(stack_lf_autotest, test_lf_stack);
